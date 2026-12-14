@@ -1,0 +1,313 @@
+use std::collections::HashMap;
+use std::f32::consts::FRAC_PI_4;
+
+use bytes::Bytes;
+
+use crate::limiter::LookaheadSoftLimiter;
+use crate::rx_track::{RxTrackTelemetry, RxUserTrack, UserRxPrefs};
+use crate::{FRAME_SAMPLES_10MS, FRAME_SAMPLES_20MS, INTERNAL_SAMPLE_RATE};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MixerConfig {
+    pub master_volume: f32,
+    pub target_lufs: f32,
+    pub spatial_pan_enabled: bool,
+    /// Attenuation applied to non-priority tracks when a priority speaker talks (6.0..=8.0 dB).
+    pub ducking_db: f32,
+    pub self_deaf: bool,
+}
+
+impl Default for MixerConfig {
+    fn default() -> Self {
+        Self {
+            master_volume: 1.0,
+            target_lufs: -20.0,
+            spatial_pan_enabled: true,
+            ducking_db: 7.0,
+            self_deaf: false,
+        }
+    }
+}
+
+/// Multi-user RX spatial mixer:
+/// - Tracks per-`session_id` `RxUserTrack`s and preserves user preferences across talkspurts
+/// - Automatically assigns subtle stereo panning (`±15%–25%`) when multiple users speak simultaneously
+/// - Smart-ducks non-priority speakers smoothly (`-6` to `-8 dB`) when any priority speaker talks
+/// - Enforces `-1.0 dBTP` master lookahead soft limiter on stereo output
+pub struct SpatialMixer {
+    config: MixerConfig,
+    tracks: HashMap<u32, RxUserTrack>,
+    prefs: HashMap<u32, UserRxPrefs>,
+    server_priorities: HashMap<u32, bool>,
+    master_limiter: LookaheadSoftLimiter,
+    /// Scratch buffer holding per-track rendered 10 ms frames to avoid allocations in `mix_10ms`.
+    rendered_scratch: Vec<(u32, bool, bool, [f32; FRAME_SAMPLES_10MS])>,
+    active_sessions_scratch: Vec<u32>,
+    stale_sessions_scratch: Vec<u32>,
+}
+
+impl SpatialMixer {
+    const IDLE_EVICT_TICKS: u32 = 3000; // 30 seconds at 10 ms per tick
+    /// Smooth pan slew (~100 ms time constant per 10 ms tick).
+    const PAN_SLEW_ALPHA: f32 = 0.095;
+    /// Fast ducking attack (~15 ms -> alpha ~ 0.49 per 10 ms tick).
+    const DUCK_ATTACK_ALPHA: f32 = 0.49;
+    /// Smooth ducking release (~250 ms -> alpha ~ 0.039 per 10 ms tick).
+    const DUCK_RELEASE_ALPHA: f32 = 0.039;
+
+    pub fn new(config: MixerConfig) -> Self {
+        Self {
+            config,
+            tracks: HashMap::with_capacity(32),
+            prefs: HashMap::with_capacity(64),
+            server_priorities: HashMap::with_capacity(64),
+            master_limiter: LookaheadSoftLimiter::new(INTERNAL_SAMPLE_RATE, 2),
+            rendered_scratch: Vec::with_capacity(32),
+            active_sessions_scratch: Vec::with_capacity(32),
+            stale_sessions_scratch: Vec::with_capacity(16),
+        }
+    }
+
+    pub fn update_config(&mut self, config: MixerConfig) {
+        let lufs_changed = (self.config.target_lufs - config.target_lufs).abs() > 1e-3;
+        self.config = config;
+        if lufs_changed {
+            for (&sid, track) in self.tracks.iter_mut() {
+                let p = self.prefs.get(&sid).copied().unwrap_or_default();
+                track.apply_prefs(p, config.target_lufs);
+            }
+        }
+    }
+
+    pub fn set_user_prefs(&mut self, session_id: u32, prefs: UserRxPrefs) {
+        self.prefs.insert(session_id, prefs);
+        if let Some(track) = self.tracks.get_mut(&session_id) {
+            track.apply_prefs(prefs, self.config.target_lufs);
+        }
+    }
+
+    pub fn get_user_prefs(&self, session_id: u32) -> UserRxPrefs {
+        self.prefs.get(&session_id).copied().unwrap_or_default()
+    }
+
+    pub fn set_server_priority(&mut self, session_id: u32, priority: bool) {
+        self.server_priorities.insert(session_id, priority);
+        if let Some(track) = self.tracks.get_mut(&session_id) {
+            track.server_priority = priority;
+        }
+    }
+
+    pub fn reset_user_lufs(&mut self, session_id: u32) {
+        if let Some(track) = self.tracks.get_mut(&session_id) {
+            track.reset_lufs();
+        }
+    }
+
+    pub fn remove_user(&mut self, session_id: u32) {
+        self.tracks.remove(&session_id);
+        self.server_priorities.remove(&session_id);
+    }
+
+    pub fn push_voice_packet(&mut self, session_id: u32, seq: u64, payload: Bytes, is_last: bool) {
+        if let Some(track) = self.tracks.get_mut(&session_id) {
+            track.push_packet(seq, payload, is_last);
+            return;
+        }
+
+        let prefs = self.prefs.get(&session_id).copied().unwrap_or_default();
+        if let Ok(mut track) = RxUserTrack::new(session_id, prefs, self.config.target_lufs) {
+            track.server_priority = self.server_priorities.get(&session_id).copied().unwrap_or(false);
+            track.push_packet(seq, payload, is_last);
+            self.tracks.insert(session_id, track);
+        }
+    }
+
+    /// Mixes all active users into one 10 ms 48 kHz interleaved stereo frame (`960` floats).
+    pub fn mix_10ms(&mut self, out_stereo: &mut [f32; FRAME_SAMPLES_20MS]) {
+        out_stereo.fill(0.0);
+        self.rendered_scratch.clear();
+        self.active_sessions_scratch.clear();
+        self.stale_sessions_scratch.clear();
+
+        // 1. Render each user's 10 ms track
+        for (&sid, track) in self.tracks.iter_mut() {
+            let mut mono = [0.0f32; FRAME_SAMPLES_10MS];
+            let active = track.render_10ms(&mut mono);
+            if active {
+                self.active_sessions_scratch.push(sid);
+            } else if track.total_idle_ticks >= Self::IDLE_EVICT_TICKS {
+                self.stale_sessions_scratch.push(sid);
+            }
+            self.rendered_scratch
+                .push((sid, active, track.is_priority(), mono));
+        }
+
+        for sid in self.stale_sessions_scratch.drain(..) {
+            self.tracks.remove(&sid);
+        }
+
+        if self.config.self_deaf || self.active_sessions_scratch.is_empty() {
+            // Still feed silence through master limiter so delay line clears cleanly
+            self.master_limiter
+                .process_stereo_interleaved_in_place(out_stereo);
+            return;
+        }
+
+        // Deterministic speaker order for stable spatial panning positions
+        self.active_sessions_scratch.sort_unstable();
+        let active_count = self.active_sessions_scratch.len();
+        let any_priority_speaking = self
+            .rendered_scratch
+            .iter()
+            .any(|(_, active, is_prio, _)| *active && *is_prio);
+        let duck_target = 10.0f32.powf(-self.config.ducking_db.clamp(0.0, 18.0) / 20.0);
+
+        for (sid, active, is_prio, mono) in self.rendered_scratch.iter() {
+            if !*active {
+                continue;
+            }
+            let Some(track) = self.tracks.get_mut(sid) else {
+                continue;
+            };
+
+            // 2. Target pan in [-0.25, +0.25] when multiple speakers overlap
+            let target_pan = if !self.config.spatial_pan_enabled || active_count <= 1 {
+                0.0
+            } else {
+                let idx = self
+                    .active_sessions_scratch
+                    .binary_search(sid)
+                    .unwrap_or(0);
+                compute_pan_for_slot(idx, active_count)
+            };
+
+            let start_pan = track.current_pan;
+            let end_pan = start_pan + (target_pan - start_pan) * Self::PAN_SLEW_ALPHA;
+            track.current_pan = end_pan;
+
+            // 3. Priority Speaker Smart Ducking
+            let target_duck = if any_priority_speaking && !*is_prio {
+                duck_target
+            } else {
+                1.0
+            };
+            let start_duck = track.duck_gain;
+            let duck_alpha = if target_duck < start_duck {
+                Self::DUCK_ATTACK_ALPHA
+            } else {
+                Self::DUCK_RELEASE_ALPHA
+            };
+            let end_duck = start_duck + (target_duck - start_duck) * duck_alpha;
+            track.duck_gain = end_duck;
+
+            // Constant-power pan normalized so center (pan = 0) yields unity (1.0, 1.0)
+            let inv_n = 1.0 / FRAME_SAMPLES_10MS as f32;
+            for (i, &sample) in mono.iter().enumerate() {
+                let t = (i + 1) as f32 * inv_n;
+                let pan = start_pan + (end_pan - start_pan) * t;
+                let duck = start_duck + (end_duck - start_duck) * t;
+                let (gl, gr) = stereo_pan_gains(pan);
+                let s = sample * duck;
+                out_stereo[i * 2] += s * gl;
+                out_stereo[i * 2 + 1] += s * gr;
+            }
+        }
+
+        let master = self.config.master_volume.clamp(0.0, 2.0);
+        if (master - 1.0).abs() > 1e-4 {
+            for s in out_stereo.iter_mut() {
+                *s *= master;
+            }
+        }
+
+        self.master_limiter
+            .process_stereo_interleaved_in_place(out_stereo);
+    }
+
+    pub fn collect_telemetry(&self, out: &mut Vec<RxTrackTelemetry>) {
+        out.clear();
+        for track in self.tracks.values() {
+            out.push(track.telemetry());
+        }
+    }
+}
+
+/// Assigns subtle stereo pan in `[-0.25, +0.25]` (15%–25%) across concurrent speakers.
+#[inline]
+fn compute_pan_for_slot(slot: usize, total: usize) -> f32 {
+    match total {
+        0 | 1 => 0.0,
+        2 => {
+            if slot == 0 {
+                -0.20
+            } else {
+                0.20
+            }
+        }
+        3 => match slot {
+            0 => -0.25,
+            1 => 0.0,
+            _ => 0.25,
+        },
+        _ => {
+            let norm = (slot as f32 / (total - 1) as f32) * 2.0 - 1.0; // [-1, 1]
+            norm * 0.25
+        }
+    }
+}
+
+/// Constant-power stereo pan normalized to `1.0` per channel at `pan = 0.0`.
+#[inline]
+fn stereo_pan_gains(pan: f32) -> (f32, f32) {
+    let p = pan.clamp(-1.0, 1.0);
+    let theta = FRAC_PI_4 * (1.0 + p);
+    const SQRT2: f32 = std::f32::consts::SQRT_2;
+    (theta.cos() * SQRT2, theta.sin() * SQRT2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::VoiceEncoder;
+    use crate::limiter::LIMITER_CEILING_LINEAR;
+    use std::f32::consts::TAU;
+
+    fn make_opus_packet(freq: f32) -> Bytes {
+        let mut enc = VoiceEncoder::new(40_000).unwrap();
+        let pcm: Vec<f32> = (0..960)
+            .map(|i| (TAU * freq * i as f32 / 48_000.0).sin() * 0.35)
+            .collect();
+        let mut buf = [0u8; 512];
+        let n = enc.encode(&pcm, &mut buf).unwrap();
+        Bytes::copy_from_slice(&buf[..n])
+    }
+
+    #[test]
+    fn spatial_pan_separates_concurrent_speakers_and_smart_ducks_non_priority() {
+        let mut mixer = SpatialMixer::new(MixerConfig::default());
+        let p1 = make_opus_packet(350.0);
+        let p2 = make_opus_packet(650.0);
+
+        // Mark session 1 as priority speaker
+        mixer.set_server_priority(1, true);
+
+        let mut stereo = [0.0f32; FRAME_SAMPLES_20MS];
+        for k in 0..20u64 {
+            mixer.push_voice_packet(1, k * 2, p1.clone(), false);
+            mixer.push_voice_packet(2, k * 2, p2.clone(), false);
+            mixer.mix_10ms(&mut stereo);
+            mixer.mix_10ms(&mut stereo);
+        }
+
+        // Verify pan offsets converged near -0.20 and +0.20, and non-priority track was ducked!
+        let t1 = &mixer.tracks[&1];
+        let t2 = &mixer.tracks[&2];
+        assert!(t1.current_pan < -0.15, "expected left pan, got {}", t1.current_pan);
+        assert!(t2.current_pan > 0.15, "expected right pan, got {}", t2.current_pan);
+        assert!(t1.duck_gain > 0.99);
+        assert!(t2.duck_gain < 0.55, "expected ~-7dB ducking, got {}", t2.duck_gain);
+
+        // Verify master limiter strictly stays below -1.0 dBTP
+        assert!(stereo.iter().all(|s| s.abs() <= LIMITER_CEILING_LINEAR + 1e-6));
+    }
+}

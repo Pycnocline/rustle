@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/mumble-dsp",
+    "crates/mumble-core",
+    "crates/mumble-win",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+mumble-dsp = { path = "crates/mumble-dsp" }
+mumble-core = { path = "crates/mumble-core" }
+
+mumble-client-protocol = "0.4.1"
+wasapi = "0.28.0"
+windows = "0.62.2"
+windows-numerics = "0.3"
+rtrb = "0.4.1"
+rusty-opus = "1.2.1"
+opus-codec = "0.2.0"
+earshot = "2.0.0"
+aec3 = "0.5.0"
+deep-filter-rt = "0.2.0"
+ndarray = "0.17"
+
+bytes = "1"
+crossbeam-channel = "0.5"
+rcgen = "0.14"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

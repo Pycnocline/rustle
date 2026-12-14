@@ -1,0 +1,24 @@
+[package]
+name = "mumble-dsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["codec-rusty-opus"]
+codec-rusty-opus = ["dep:rusty-opus"]
+codec-libopus = ["dep:opus-codec"]
+codec-libopus-dred = ["codec-libopus", "opus-codec/dred"]
+deep-filter = ["dep:deep-filter-rt", "dep:ndarray"]
+
+[dependencies]
+aec3 = { workspace = true }
+bytes = { workspace = true }
+earshot = { workspace = true }
+thiserror = { workspace = true }
+
+rusty-opus = { workspace = true, optional = true }
+opus-codec = { workspace = true, optional = true }
+deep-filter-rt = { workspace = true, optional = true }
+ndarray = { workspace = true, optional = true }

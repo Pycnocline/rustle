@@ -1,0 +1,309 @@
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+
+/// Snapshot of audio diagnostics safe to read from the UI thread without locking.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AudioDiagnosticsSnapshot {
+    pub input_rms_db: f32,
+    pub input_peak_db: f32,
+    pub output_peak_db: f32,
+    pub vad_probability: f32,
+    pub vad_active: bool,
+    pub ptt_active: bool,
+    pub tx_active: bool,
+    pub capture_sample_rate: u32,
+    pub capture_channels: u16,
+    pub render_sample_rate: u32,
+    pub render_channels: u16,
+    pub playback_sample_rate: u32,
+    pub playback_channels: u16,
+    /// True when capture delivered 1.5+ seconds of continuous pure zeros / WASAPI SILENT frames.
+    pub capture_silent_alert: bool,
+    pub capture_silent_ms: u32,
+    pub capture_xruns: u64,
+    pub playback_xruns: u64,
+    pub aec_erle_db: f32,
+    pub aec_delay_ms: i32,
+}
+
+/// Lock-free, allocation-free diagnostics shared between WASAPI RT threads, DSP threads, and UI.
+#[derive(Debug)]
+pub struct AtomicAudioDiagnostics {
+    input_rms_db_bits: AtomicU32,
+    input_peak_db_bits: AtomicU32,
+    output_peak_db_bits: AtomicU32,
+    vad_prob_bits: AtomicU32,
+    vad_active: AtomicBool,
+    ptt_active: AtomicBool,
+    tx_active: AtomicBool,
+
+    capture_sample_rate: AtomicU32,
+    capture_channels: AtomicU32,
+    render_sample_rate: AtomicU32,
+    render_channels: AtomicU32,
+    playback_sample_rate: AtomicU32,
+    playback_channels: AtomicU32,
+
+    consecutive_zero_frames: AtomicU64,
+    capture_silent_ms: AtomicU32,
+    capture_silent_alert: AtomicBool,
+
+    capture_xruns: AtomicU64,
+    playback_xruns: AtomicU64,
+    aec_erle_db_bits: AtomicU32,
+    aec_delay_ms: AtomicI32,
+}
+
+impl Default for AtomicAudioDiagnostics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AtomicAudioDiagnostics {
+    /// Trigger capture silent alert after 1,500 ms (1.5 s) of continuous all-zero frames.
+    pub const SILENT_ALERT_THRESHOLD_MS: u64 = 1500;
+    const ZERO_EPSILON: f32 = 1e-7;
+    const FLOOR_DB: f32 = -96.0;
+
+    pub fn new() -> Self {
+        let floor_bits = Self::FLOOR_DB.to_bits();
+        Self {
+            input_rms_db_bits: AtomicU32::new(floor_bits),
+            input_peak_db_bits: AtomicU32::new(floor_bits),
+            output_peak_db_bits: AtomicU32::new(floor_bits),
+            vad_prob_bits: AtomicU32::new(0.0f32.to_bits()),
+            vad_active: AtomicBool::new(false),
+            ptt_active: AtomicBool::new(false),
+            tx_active: AtomicBool::new(false),
+            capture_sample_rate: AtomicU32::new(48_000),
+            capture_channels: AtomicU32::new(1),
+            render_sample_rate: AtomicU32::new(48_000),
+            render_channels: AtomicU32::new(2),
+            playback_sample_rate: AtomicU32::new(48_000),
+            playback_channels: AtomicU32::new(2),
+            consecutive_zero_frames: AtomicU64::new(0),
+            capture_silent_ms: AtomicU32::new(0),
+            capture_silent_alert: AtomicBool::new(false),
+            capture_xruns: AtomicU64::new(0),
+            playback_xruns: AtomicU64::new(0),
+            aec_erle_db_bits: AtomicU32::new(0.0f32.to_bits()),
+            aec_delay_ms: AtomicI32::new(0),
+        }
+    }
+
+    pub fn set_capture_format(&self, sample_rate: u32, channels: u16) {
+        self.capture_sample_rate
+            .store(sample_rate.max(1), Ordering::Relaxed);
+        self.capture_channels
+            .store(u32::from(channels.max(1)), Ordering::Relaxed);
+        self.reset_silent_monitor();
+    }
+
+    pub fn set_render_format(&self, sample_rate: u32, channels: u16) {
+        self.render_sample_rate
+            .store(sample_rate.max(1), Ordering::Relaxed);
+        self.render_channels
+            .store(u32::from(channels.max(1)), Ordering::Relaxed);
+    }
+
+    pub fn set_playback_format(&self, sample_rate: u32, channels: u16) {
+        self.playback_sample_rate
+            .store(sample_rate.max(1), Ordering::Relaxed);
+        self.playback_channels
+            .store(u32::from(channels.max(1)), Ordering::Relaxed);
+    }
+
+    pub fn reset_silent_monitor(&self) {
+        self.consecutive_zero_frames.store(0, Ordering::Relaxed);
+        self.capture_silent_ms.store(0, Ordering::Relaxed);
+        self.capture_silent_alert.store(false, Ordering::Relaxed);
+    }
+
+    /// Observe raw mono-downmixed capture samples inside the real-time capture loop.
+    /// Zero allocations, zero locks, wait-free atomics only.
+    #[inline]
+    pub fn observe_capture_samples(&self, mono_samples: &[f32], wasapi_silent_flag: bool) {
+        if mono_samples.is_empty() {
+            return;
+        }
+
+        let mut peak = 0.0f32;
+        let mut sum_sq = 0.0f32;
+        let mut any_nonzero = false;
+
+        if !wasapi_silent_flag {
+            for &s in mono_samples {
+                if s.is_finite() {
+                    let a = s.abs();
+                    if a > Self::ZERO_EPSILON {
+                        any_nonzero = true;
+                    }
+                    if a > peak {
+                        peak = a;
+                    }
+                    sum_sq += s * s;
+                }
+            }
+        }
+
+        let rms = if wasapi_silent_flag {
+            0.0
+        } else {
+            (sum_sq / mono_samples.len() as f32).sqrt()
+        };
+
+        self.input_rms_db_bits
+            .store(linear_to_dbfs(rms, Self::FLOOR_DB).to_bits(), Ordering::Relaxed);
+        self.input_peak_db_bits
+            .store(linear_to_dbfs(peak, Self::FLOOR_DB).to_bits(), Ordering::Relaxed);
+
+        if any_nonzero {
+            self.consecutive_zero_frames.store(0, Ordering::Relaxed);
+            self.capture_silent_ms.store(0, Ordering::Relaxed);
+            self.capture_silent_alert.store(false, Ordering::Relaxed);
+        } else {
+            let sr = u64::from(self.capture_sample_rate.load(Ordering::Relaxed).max(1));
+            let total_frames = self
+                .consecutive_zero_frames
+                .fetch_add(mono_samples.len() as u64, Ordering::Relaxed)
+                + mono_samples.len() as u64;
+            let silent_ms = (total_frames.saturating_mul(1000)) / sr;
+            self.capture_silent_ms
+                .store(silent_ms.min(u32::MAX as u64) as u32, Ordering::Relaxed);
+            if silent_ms >= Self::SILENT_ALERT_THRESHOLD_MS {
+                self.capture_silent_alert.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn observe_output_stereo(&self, stereo_samples: &[f32]) {
+        let mut peak = 0.0f32;
+        for &s in stereo_samples {
+            if s.is_finite() {
+                let a = s.abs();
+                if a > peak {
+                    peak = a;
+                }
+            }
+        }
+        self.output_peak_db_bits
+            .store(linear_to_dbfs(peak, Self::FLOOR_DB).to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_tx_state(&self, vad_prob: f32, vad_active: bool, ptt_active: bool, tx_active: bool) {
+        self.vad_prob_bits
+            .store(vad_prob.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.vad_active.store(vad_active, Ordering::Relaxed);
+        self.ptt_active.store(ptt_active, Ordering::Relaxed);
+        self.tx_active.store(tx_active, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_aec_metrics(&self, erle_db: f32, delay_ms: i32) {
+        self.aec_erle_db_bits
+            .store(erle_db.to_bits(), Ordering::Relaxed);
+        self.aec_delay_ms.store(delay_ms, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn capture_sample_rate(&self) -> u32 {
+        self.capture_sample_rate.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn render_sample_rate(&self) -> u32 {
+        self.render_sample_rate.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn playback_sample_rate(&self) -> u32 {
+        self.playback_sample_rate.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn inc_capture_xrun(&self) {
+        self.capture_xruns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_playback_xrun(&self) {
+        self.playback_xruns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> AudioDiagnosticsSnapshot {
+        AudioDiagnosticsSnapshot {
+            input_rms_db: f32::from_bits(self.input_rms_db_bits.load(Ordering::Relaxed)),
+            input_peak_db: f32::from_bits(self.input_peak_db_bits.load(Ordering::Relaxed)),
+            output_peak_db: f32::from_bits(self.output_peak_db_bits.load(Ordering::Relaxed)),
+            vad_probability: f32::from_bits(self.vad_prob_bits.load(Ordering::Relaxed)),
+            vad_active: self.vad_active.load(Ordering::Relaxed),
+            ptt_active: self.ptt_active.load(Ordering::Relaxed),
+            tx_active: self.tx_active.load(Ordering::Relaxed),
+            capture_sample_rate: self.capture_sample_rate.load(Ordering::Relaxed),
+            capture_channels: self.capture_channels.load(Ordering::Relaxed) as u16,
+            render_sample_rate: self.render_sample_rate.load(Ordering::Relaxed),
+            render_channels: self.render_channels.load(Ordering::Relaxed) as u16,
+            playback_sample_rate: self.playback_sample_rate.load(Ordering::Relaxed),
+            playback_channels: self.playback_channels.load(Ordering::Relaxed) as u16,
+            capture_silent_alert: self.capture_silent_alert.load(Ordering::Relaxed),
+            capture_silent_ms: self.capture_silent_ms.load(Ordering::Relaxed),
+            capture_xruns: self.capture_xruns.load(Ordering::Relaxed),
+            playback_xruns: self.playback_xruns.load(Ordering::Relaxed),
+            aec_erle_db: f32::from_bits(self.aec_erle_db_bits.load(Ordering::Relaxed)),
+            aec_delay_ms: self.aec_delay_ms.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[inline]
+pub fn linear_to_dbfs(linear: f32, floor_db: f32) -> f32 {
+    if !linear.is_finite() || linear <= 1e-10 {
+        floor_db
+    } else {
+        (20.0 * linear.log10()).max(floor_db)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silent_monitor_triggers_after_1500ms_and_clears_on_signal() {
+        let diag = AtomicAudioDiagnostics::new();
+        diag.set_capture_format(48_000, 1);
+
+        let zeros = [0.0f32; 480]; // 10 ms
+        for _ in 0..149 {
+            diag.observe_capture_samples(&zeros, false);
+            assert!(!diag.snapshot().capture_silent_alert);
+        }
+
+        // Crosses 1,500 ms boundary
+        diag.observe_capture_samples(&zeros, false);
+        let snap = diag.snapshot();
+        assert!(snap.capture_silent_alert);
+        assert!(snap.capture_silent_ms >= 1500);
+
+        // Non-zero signal clears immediately
+        let mut active = [0.0f32; 480];
+        active[10] = 0.05;
+        diag.observe_capture_samples(&active, false);
+        let snap2 = diag.snapshot();
+        assert!(!snap2.capture_silent_alert);
+        assert_eq!(snap2.capture_silent_ms, 0);
+    }
+
+    #[test]
+    fn wasapi_silent_flag_counts_as_silent_even_if_buffer_has_garbage() {
+        let diag = AtomicAudioDiagnostics::new();
+        diag.set_capture_format(16_000, 1);
+        let non_zero = [0.5f32; 1600]; // 100 ms
+        for _ in 0..15 {
+            diag.observe_capture_samples(&non_zero, true);
+        }
+        assert!(diag.snapshot().capture_silent_alert);
+    }
+}
