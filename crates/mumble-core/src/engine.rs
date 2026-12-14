@@ -98,7 +98,7 @@ pub struct CoreEngine {
 
 impl CoreEngine {
     pub fn start(config_dir: PathBuf, ui_notify: UiNotifyCallback) -> Self {
-        set_client_release("Mumble Lite 0.2");
+        set_client_release(concat!("Mumble Lite ", env!("CARGO_PKG_VERSION")));
 
         let config = AppConfig::load_from_dir(&config_dir);
         let initial_audio = config.audio.clone();
@@ -267,6 +267,7 @@ impl CoreEngine {
             .map(|g| g.clone())
             .unwrap_or_default();
         s.diagnostics = self.diagnostics.snapshot();
+        s.whisper_active = self.whisper_active.load(Ordering::Relaxed);
         s
     }
 
@@ -294,6 +295,10 @@ impl CoreEngine {
         &self.whisper_active
     }
 
+    pub fn notify_whisper_changed(&self) {
+        notify_structural(&self.snapshot_version, &self.ui_notify);
+    }
+
     pub fn config_dir(&self) -> &Path {
         &self.config_dir
     }
@@ -309,6 +314,7 @@ impl CoreEngine {
         if let Ok(mut cfg) = self.config.lock() {
             f(&mut cfg);
             let _ = cfg.save_to_dir(&self.config_dir);
+            self.snapshot_version.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -483,7 +489,11 @@ fn apply_mixer_message(
         MixerMessage::SetUserPrefs(sid, prefs) => mixer.set_user_prefs(sid, prefs),
         MixerMessage::ResetUserLufs(sid) => mixer.reset_user_lufs(sid),
         MixerMessage::UpdateConfig(cfg) => mixer.update_config(cfg),
-        MixerMessage::PlayCue(kind) => cue_player.trigger(kind, 1.0),
+        MixerMessage::PlayCue(kind) => {
+            if playback_tx.is_some() {
+                cue_player.trigger(kind, 1.0);
+            }
+        }
         MixerMessage::StartRecording(path) => {
             if let Some(prev) = recorder.take() {
                 let _ = prev.stop();
@@ -503,6 +513,9 @@ fn apply_mixer_message(
         }
         MixerMessage::StopLoopback => mixer.remove_user(mumble_dsp::LOOPBACK_SESSION_ID),
         MixerMessage::SwapPlayback(next) => {
+            if next.is_none() {
+                cue_player.clear();
+            }
             *playback_tx = next;
             out_resampler.reset();
         }
@@ -718,6 +731,18 @@ fn sync_audio_streams(
     }
 }
 
+fn send_own_recording_state(sess: &ActiveSession, recording: bool) {
+    if let Some(sid) = sess.handle.state().session {
+        let _ = sess.handle.send_admin_user_state(
+            mumble_client_protocol::proto::UserState {
+                session: Some(sid),
+                recording: Some(recording),
+                ..Default::default()
+            },
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn network_control_loop(
     config_dir: PathBuf,
@@ -751,6 +776,7 @@ async fn network_control_loop(
     let mut last_connect_req: Option<PendingConnect> = None;
     let mut user_requested_disconnect = false;
     let mut reconnect_deadline: Option<tokio::time::Instant> = None;
+    let mut cue_audio_deadline: Option<tokio::time::Instant> = None;
 
     let mut stats_interval = tokio::time::interval(Duration::from_millis(1000));
     stats_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -849,7 +875,10 @@ async fn network_control_loop(
                         ).await;
 
                         sync_audio_streams(
-                            active.is_some() || audio_preview || loopback_test,
+                            active.is_some()
+                                || audio_preview
+                                || loopback_test
+                                || cue_audio_deadline.is_some(),
                             false,
                             &mut stream_ctrl,
                             &audio_cfg,
@@ -871,6 +900,9 @@ async fn network_control_loop(
                         if recording_active {
                             recording_active = false;
                             let _ = mixer_tx.send(MixerMessage::StopRecording);
+                            if let Some(sess) = &active {
+                                send_own_recording_state(sess, false);
+                            }
                         }
                         if let Some(sess) = active.take() {
                             sess.handle.disconnect();
@@ -896,11 +928,16 @@ async fn network_control_loop(
                             s.recording_active = false;
                         }
                         let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
-                        if audio_cfg.audio_cues_enabled && audio_cfg.cue_connect_disconnect {
+                        if stream_ctrl.is_some()
+                            && audio_cfg.audio_cues_enabled
+                            && audio_cfg.cue_connect_disconnect
+                        {
                             let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::Disconnected));
+                            cue_audio_deadline =
+                                Some(tokio::time::Instant::now() + Duration::from_millis(260));
                         }
                         sync_audio_streams(
-                            audio_preview || loopback_test,
+                            audio_preview || loopback_test || cue_audio_deadline.is_some(),
                             false,
                             &mut stream_ctrl,
                             &audio_cfg,
@@ -1266,6 +1303,9 @@ async fn network_control_loop(
                         }
                     }
                     CoreCommand::UpdateNetworkConfig(net) => {
+                        if !net.auto_reconnect {
+                            reconnect_deadline = None;
+                        }
                         if let Ok(mut cfg) = config.lock() {
                             cfg.network = net;
                             let _ = cfg.save_to_dir(&config_dir);
@@ -1278,7 +1318,10 @@ async fn network_control_loop(
                         }
                         let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
                         sync_audio_streams(
-                            active.is_some() || audio_preview || loopback_test,
+                            active.is_some()
+                                || audio_preview
+                                || loopback_test
+                                || cue_audio_deadline.is_some(),
                             false,
                             &mut stream_ctrl,
                             &audio_cfg,
@@ -1318,6 +1361,9 @@ async fn network_control_loop(
                                         recording_active = true;
                                         let path_str = path.display().to_string();
                                         let _ = mixer_tx.send(MixerMessage::StartRecording(path));
+                                        if let Some(sess) = &active {
+                                            send_own_recording_state(sess, true);
+                                        }
                                         if cfg_now.audio.audio_cues_enabled && cfg_now.audio.cue_mute_deaf {
                                             let _ = mixer_tx.send(MixerMessage::PlayCue(
                                                 mumble_dsp::CueKind::RecordingStart,
@@ -1342,6 +1388,9 @@ async fn network_control_loop(
                         if recording_active {
                             recording_active = false;
                             let _ = mixer_tx.send(MixerMessage::StopRecording);
+                            if let Some(sess) = &active {
+                                send_own_recording_state(sess, false);
+                            }
                             let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
                             if audio_cfg.audio_cues_enabled && audio_cfg.cue_mute_deaf {
                                 let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::RecordingStop));
@@ -1356,6 +1405,25 @@ async fn network_control_loop(
                     CoreCommand::PlayCue(kind) => {
                         let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
                         if audio_cfg.audio_cues_enabled {
+                            if stream_ctrl.is_none() {
+                                sync_audio_streams(
+                                    true,
+                                    false,
+                                    &mut stream_ctrl,
+                                    &audio_cfg,
+                                    &diagnostics,
+                                    &audio_active,
+                                    &tx_swap_tx,
+                                    &tx_wake,
+                                    &mixer_tx,
+                                    &snapshot_version,
+                                    &ui_notify,
+                                );
+                            }
+                            if active.is_none() && !audio_preview && !loopback_test {
+                                cue_audio_deadline =
+                                    Some(tokio::time::Instant::now() + Duration::from_millis(320));
+                            }
                             let _ = mixer_tx.send(MixerMessage::PlayCue(kind));
                         }
                     }
@@ -1490,7 +1558,10 @@ async fn network_control_loop(
                         }
                         let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(&new_audio, self_deaf)));
 
-                        let want_audio = active.is_some() || audio_preview || loopback_test;
+                        let want_audio = active.is_some()
+                            || audio_preview
+                            || loopback_test
+                            || cue_audio_deadline.is_some();
                         if stream_ctrl.is_some() && need_stream_restart {
                             sync_audio_streams(
                                 want_audio,
@@ -1516,7 +1587,10 @@ async fn network_control_loop(
                         audio_preview = preview;
                         let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
                         sync_audio_streams(
-                            active.is_some() || audio_preview || loopback_test,
+                            active.is_some()
+                                || audio_preview
+                                || loopback_test
+                                || cue_audio_deadline.is_some(),
                             false,
                             &mut stream_ctrl,
                             &audio_cfg,
@@ -1588,7 +1662,10 @@ async fn network_control_loop(
                                             self_deaf,
                                         ).await;
                                         sync_audio_streams(
-                                            active.is_some() || audio_preview || loopback_test,
+                                            active.is_some()
+                                                || audio_preview
+                                                || loopback_test
+                                                || cue_audio_deadline.is_some(),
                                             false,
                                             &mut stream_ctrl,
                                             &audio_cfg,
@@ -1637,7 +1714,10 @@ async fn network_control_loop(
                                             self_deaf,
                                         ).await;
                                         sync_audio_streams(
-                                            active.is_some() || audio_preview || loopback_test,
+                                            active.is_some()
+                                                || audio_preview
+                                                || loopback_test
+                                                || cue_audio_deadline.is_some(),
                                             false,
                                             &mut stream_ctrl,
                                             &audio_cfg,
@@ -1676,8 +1756,13 @@ async fn network_control_loop(
                         );
                         if was_active && active.is_none() {
                             let cfg_now = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            if cfg_now.audio.audio_cues_enabled && cfg_now.audio.cue_connect_disconnect {
+                            if stream_ctrl.is_some()
+                                && cfg_now.audio.audio_cues_enabled
+                                && cfg_now.audio.cue_connect_disconnect
+                            {
                                 let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::Disconnected));
+                                cue_audio_deadline =
+                                    Some(tokio::time::Instant::now() + Duration::from_millis(260));
                             }
                             if recording_active {
                                 recording_active = false;
@@ -1687,7 +1772,7 @@ async fn network_control_loop(
                                 }
                             }
                             sync_audio_streams(
-                                audio_preview || loopback_test,
+                                audio_preview || loopback_test || cue_audio_deadline.is_some(),
                                 false,
                                 &mut stream_ctrl,
                                 &cfg_now.audio,
@@ -1787,10 +1872,12 @@ async fn network_control_loop(
 
             _ = sleep_until_some_instant(reconnect_deadline) => {
                 reconnect_deadline = None;
-                if active.is_none() && !user_requested_disconnect
+                let cfg_now = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if active.is_none()
+                    && !user_requested_disconnect
+                    && cfg_now.network.auto_reconnect
                     && let Some(req) = last_connect_req.clone()
                 {
-                    let cfg_now = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     sync_audio_streams(
                         true,
                         false,
@@ -1821,7 +1908,10 @@ async fn network_control_loop(
                         self_deaf,
                     ).await;
                     sync_audio_streams(
-                        active.is_some() || audio_preview || loopback_test,
+                        active.is_some()
+                            || audio_preview
+                            || loopback_test
+                            || cue_audio_deadline.is_some(),
                         false,
                         &mut stream_ctrl,
                         &cfg_now.audio,
@@ -1842,6 +1932,24 @@ async fn network_control_loop(
                         reconnect_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(delay));
                     }
                 }
+            }
+
+            _ = sleep_until_some_instant(cue_audio_deadline) => {
+                cue_audio_deadline = None;
+                let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
+                sync_audio_streams(
+                    active.is_some() || audio_preview || loopback_test,
+                    false,
+                    &mut stream_ctrl,
+                    &audio_cfg,
+                    &diagnostics,
+                    &audio_active,
+                    &tx_swap_tx,
+                    &tx_wake,
+                    &mixer_tx,
+                    &snapshot_version,
+                    &ui_notify,
+                );
             }
         }
     }
@@ -2103,8 +2211,22 @@ fn handle_protocol_event(
         }
         Event::UserUpdated(change) => {
             if let Some(sess) = active {
+                let prev_own_ch = snapshot.read().ok().and_then(|s| s.own_channel_id);
                 let state = sess.handle.state();
                 sync_server_state(&state, config, snapshot, mixer_tx);
+                let new_own_ch = state.own_user().map(|u| u.channel_id);
+                if new_own_ch != prev_own_ch {
+                    let whisper_cfg = config
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .whisper
+                        .clone();
+                    if whisper_cfg.mode == crate::config::WhisperTargetMode::ChannelTree
+                        && whisper_cfg.channel_id.is_none()
+                    {
+                        send_whisper_target(&sess.handle, &whisper_cfg, &state);
+                    }
+                }
                 let _ = mixer_tx.send(MixerMessage::SetServerPriority(
                     change.user.session,
                     change.user.priority_speaker,
@@ -2626,81 +2748,97 @@ async fn ping_servers_task(
     snapshot_version: Arc<AtomicU64>,
     ui_notify: UiNotifyCallback,
 ) {
-    use mumble_client_protocol::query;
     for (idx, (host, port)) in targets.into_iter().enumerate() {
-        let key = AppConfig::cert_key(&host, port);
-        let res: Result<crate::model::ServerPingView, String> = async {
-            let addr = resolve_socket_addr(&host, port)
-                .await
-                .map_err(|e| format!("DNS error: {e}"))?;
-            let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
-            let sock = tokio::net::UdpSocket::bind(bind_addr)
-                .await
-                .map_err(|e| format!("UDP bind error: {e}"))?;
-            let echo = ((idx as u64).wrapping_add(1)) ^ 0x4D55_4D42_4C45_0000;
-            let mut buf = [0u8; 64];
-
-            let pkt = query::encode_query(echo);
-            let started = std::time::Instant::now();
-            sock.send_to(&pkt, addr)
-                .await
-                .map_err(|e| format!("Send error: {e}"))?;
-
-            let modern_recv =
-                tokio::time::timeout(Duration::from_millis(600), sock.recv_from(&mut buf)).await;
-            let (n, started_rtt) = match modern_recv {
-                Ok(Ok((n, _))) => (n, started),
-                Ok(Err(e)) => return Err(format!("Recv error: {e}")),
-                Err(_) => {
-                    let legacy_pkt = query::encode_legacy_query(echo);
-                    let legacy_started = std::time::Instant::now();
-                    sock.send_to(&legacy_pkt, addr)
-                        .await
-                        .map_err(|e| format!("Send error: {e}"))?;
-                    let (n, _) = tokio::time::timeout(
-                        Duration::from_millis(800),
-                        sock.recv_from(&mut buf),
-                    )
-                    .await
-                    .map_err(|_| "Timeout".to_owned())?
-                    .map_err(|e| format!("Recv error: {e}"))?;
-                    (n, legacy_started)
-                }
-            };
-
-            let rtt_ms = started_rtt.elapsed().as_millis() as u32;
-            let ans = query::decode_answer(&buf[..n])
-                .filter(|a| a.echo == echo)
-                .ok_or_else(|| "Invalid query reply".to_owned())?;
-            Ok(crate::model::ServerPingView {
-                key: key.clone(),
-                online: true,
-                rtt_ms: Some(rtt_ms),
-                users: Some(ans.users),
-                max_users: Some(ans.max_users),
-                version: Some(ans.version.to_string()),
-                error: None,
-            })
-        }
-        .await;
-
-        let entry = match res {
-            Ok(v) => v,
-            Err(err) => crate::model::ServerPingView {
-                key: key.clone(),
-                online: false,
-                rtt_ms: None,
-                users: None,
-                max_users: None,
-                version: None,
-                error: Some(err),
-            },
-        };
-        if let Ok(mut s) = snapshot.write() {
-            s.server_pings.insert(key, entry);
-        }
-        notify_structural(&snapshot_version, &ui_notify);
+        let snap = Arc::clone(&snapshot);
+        let ver = Arc::clone(&snapshot_version);
+        let notify = Arc::clone(&ui_notify);
+        tokio::spawn(async move {
+            ping_single_server(idx, host, port, snap, ver, notify).await;
+        });
     }
+}
+
+async fn ping_single_server(
+    idx: usize,
+    host: String,
+    port: u16,
+    snapshot: Arc<RwLock<UiSnapshot>>,
+    snapshot_version: Arc<AtomicU64>,
+    ui_notify: UiNotifyCallback,
+) {
+    use mumble_client_protocol::query;
+    let key = AppConfig::cert_key(&host, port);
+    let res: Result<crate::model::ServerPingView, String> = async {
+        let addr = resolve_socket_addr(&host, port)
+            .await
+            .map_err(|e| format!("DNS error: {e}"))?;
+        let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let sock = tokio::net::UdpSocket::bind(bind_addr)
+            .await
+            .map_err(|e| format!("UDP bind error: {e}"))?;
+        let echo = ((idx as u64).wrapping_add(1)) ^ 0x4D55_4D42_4C45_0000;
+        let mut buf = [0u8; 64];
+
+        let pkt = query::encode_query(echo);
+        let started = std::time::Instant::now();
+        sock.send_to(&pkt, addr)
+            .await
+            .map_err(|e| format!("Send error: {e}"))?;
+
+        let modern_recv =
+            tokio::time::timeout(Duration::from_millis(600), sock.recv_from(&mut buf)).await;
+        let (n, started_rtt) = match modern_recv {
+            Ok(Ok((n, _))) => (n, started),
+            Ok(Err(e)) => return Err(format!("Recv error: {e}")),
+            Err(_) => {
+                let legacy_pkt = query::encode_legacy_query(echo);
+                let legacy_started = std::time::Instant::now();
+                sock.send_to(&legacy_pkt, addr)
+                    .await
+                    .map_err(|e| format!("Send error: {e}"))?;
+                let (n, _) = tokio::time::timeout(
+                    Duration::from_millis(800),
+                    sock.recv_from(&mut buf),
+                )
+                .await
+                .map_err(|_| "Timeout".to_owned())?
+                .map_err(|e| format!("Recv error: {e}"))?;
+                (n, legacy_started)
+            }
+        };
+
+        let rtt_ms = started_rtt.elapsed().as_millis() as u32;
+        let ans = query::decode_answer(&buf[..n])
+            .filter(|a| a.echo == echo)
+            .ok_or_else(|| "Invalid query reply".to_owned())?;
+        Ok(crate::model::ServerPingView {
+            key: key.clone(),
+            online: true,
+            rtt_ms: Some(rtt_ms),
+            users: Some(ans.users),
+            max_users: Some(ans.max_users),
+            version: Some(ans.version.to_string()),
+            error: None,
+        })
+    }
+    .await;
+
+    let entry = match res {
+        Ok(v) => v,
+        Err(err) => crate::model::ServerPingView {
+            key: key.clone(),
+            online: false,
+            rtt_ms: None,
+            users: None,
+            max_users: None,
+            version: None,
+            error: Some(err),
+        },
+    };
+    if let Ok(mut s) = snapshot.write() {
+        s.server_pings.insert(key, entry);
+    }
+    notify_structural(&snapshot_version, &ui_notify);
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
@@ -2863,6 +3001,22 @@ mod tests {
         let mut engine = CoreEngine::start(dir.clone(), Arc::new(|| {}));
 
         engine.send(CoreCommand::PlayCue(mumble_dsp::CueKind::Connected));
+        thread::sleep(Duration::from_millis(60));
+        assert!(engine.is_audio_active());
+        thread::sleep(Duration::from_millis(400));
+        assert!(!engine.is_audio_active());
+
+        engine
+            .whisper_flag()
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        engine.notify_whisper_changed();
+        assert!(engine.snapshot().whisper_active);
+        engine
+            .whisper_flag()
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        engine.notify_whisper_changed();
+        assert!(!engine.snapshot().whisper_active);
+
         engine.send(CoreCommand::SetLoopbackTest(true));
         thread::sleep(Duration::from_millis(60));
         assert!(engine.snapshot().loopback_test_active);
@@ -2900,6 +3054,87 @@ mod tests {
         });
         assert!(engine.config_copy().servers.is_empty());
 
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn udp_server_ping_decodes_legacy_reply_and_handles_offline() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("mumble_core_ping_{nonce}"));
+        let mut engine = CoreEngine::start(dir.clone(), Arc::new(|| {}));
+
+        let offline_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let offline_port = offline_sock.local_addr().unwrap().port();
+        drop(offline_sock);
+
+        let mock_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        mock_sock
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mock_port = mock_sock.local_addr().unwrap().port();
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let responder = thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            while !stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok((n, src)) = mock_sock.recv_from(&mut buf)
+                    && n == 12
+                    && &buf[..4] == [0u8, 0, 0, 0].as_slice()
+                {
+                    let mut reply = [0u8; 24];
+                    let v1 = mumble_client_protocol::MumbleVersion::new(1, 4, 230)
+                        .to_v1()
+                        .to_be_bytes();
+                    reply[0..4].copy_from_slice(&v1);
+                    reply[4..12].copy_from_slice(&buf[4..12]);
+                    reply[12..16].copy_from_slice(&7u32.to_be_bytes());
+                    reply[16..20].copy_from_slice(&32u32.to_be_bytes());
+                    reply[20..24].copy_from_slice(&72_000u32.to_be_bytes());
+                    let _ = mock_sock.send_to(&reply, src);
+                }
+            }
+        });
+
+        engine.send(CoreCommand::PingServers(vec![
+            ("127.0.0.1".into(), mock_port),
+            ("127.0.0.1".into(), offline_port),
+        ]));
+
+        let mock_key = format!("127.0.0.1:{mock_port}");
+        let offline_key = format!("127.0.0.1:{offline_port}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let pings = loop {
+            let snap = engine.snapshot();
+            if snap.server_pings.contains_key(&mock_key)
+                && snap.server_pings.contains_key(&offline_key)
+            {
+                break snap.server_pings;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for UDP server pings: {:?}",
+                snap.server_pings
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+
+        let mock_ping = &pings[&mock_key];
+        assert!(mock_ping.online);
+        assert_eq!(mock_ping.users, Some(7));
+        assert_eq!(mock_ping.max_users, Some(32));
+        assert_eq!(mock_ping.version.as_deref(), Some("1.4.230"));
+        assert!(mock_ping.rtt_ms.is_some());
+
+        let offline_ping = &pings[&offline_key];
+        assert!(!offline_ping.online);
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = responder.join();
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

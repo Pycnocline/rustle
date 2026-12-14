@@ -219,8 +219,17 @@ export component ChannelModal inherits Rectangle {
                     spacing: 9px;
 
                     CheckBox {
-                        text: "Create New Subchannel under \"" + root.cm-name + "\" (unchecked = edit selected)";
+                        text: "Create new subchannel (unchecked = edit selected)";
                         checked <=> root.cm-create-mode;
+                        toggled => {
+                            if (self.checked) {
+                                root.cm-edit-name = "";
+                                root.cm-edit-desc = "";
+                                root.cm-edit-pos = "0";
+                                root.cm-edit-max-users = "0";
+                                root.cm-edit-temp = false;
+                            }
+                        }
                     }
                     HorizontalLayout {
                         spacing: 8px;

@@ -245,7 +245,7 @@ impl AppController {
                 }
             }
             TrayAction::WhisperChanged(_down) => {
-                self.on_core_notify();
+                self.core.borrow().notify_whisper_changed();
             }
             TrayAction::QuitApp => {
                 self.request_quit();

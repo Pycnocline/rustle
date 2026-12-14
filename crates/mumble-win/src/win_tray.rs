@@ -395,12 +395,13 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_APP_TRAY_SYNC => {
             let next = st.desired.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if next.hotkeys != st.applied_hotkeys.get() {
+                let prev_hk = st.applied_hotkeys.get();
                 st.applied_hotkeys.set(next.hotkeys);
-                if !next.hotkeys.ptt_enabled {
+                if !next.hotkeys.ptt_enabled || next.hotkeys.ptt_bind != prev_hk.ptt_bind {
                     st.ptt_flag.store(false, Ordering::Relaxed);
                     st.ptt_held.set(false);
                 }
-                if next.hotkeys.whisper.is_none() {
+                if next.hotkeys.whisper != prev_hk.whisper {
                     st.whisper_flag.store(false, Ordering::Relaxed);
                     st.whisper_held.set(false);
                 }

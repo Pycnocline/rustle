@@ -73,8 +73,8 @@ export component ConnectModal inherits Rectangle {
 
             // Saved Bookmarks Pane
             Rectangle {
-                horizontal-stretch: 45;
-                min-width: 185px;
+                width: max(190px, min(285px, root.width * 0.43));
+                horizontal-stretch: 0;
                 background: #f8fafc;
 
                 VerticalLayout {
@@ -138,6 +138,7 @@ export component ConnectModal inherits Rectangle {
 
                                     VerticalLayout {
                                         horizontal-stretch: 1;
+                                        min-width: 0px;
                                         alignment: center;
                                         spacing: 2px;
                                         Text {
@@ -194,7 +195,8 @@ export component ConnectModal inherits Rectangle {
 
             // Server Form Pane
             conn-scroll := ScrollView {
-                horizontal-stretch: 55;
+                horizontal-stretch: 1;
+                min-width: 0px;
                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                 content-width: self.visible-width;
 
@@ -207,45 +209,50 @@ export component ConnectModal inherits Rectangle {
 
                     HorizontalLayout {
                         spacing: 8px;
-                        Text { width: 78px; text: "Label:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        Text { width: 72px; text: "Label:"; font-size: 12px; color: #374151; vertical-alignment: center; }
                         LineEdit {
                             horizontal-stretch: 1;
+                            min-width: 60px;
                             text <=> root.conn-name;
                             placeholder-text: "Bookmark name (optional)";
                         }
                     }
                     HorizontalLayout {
                         spacing: 8px;
-                        Text { width: 78px; text: "Host:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        Text { width: 72px; text: "Host:"; font-size: 12px; color: #374151; vertical-alignment: center; }
                         LineEdit {
                             horizontal-stretch: 1;
+                            min-width: 60px;
                             text <=> root.conn-host;
                             accepted => { root.submit-connect-clicked(); }
                         }
                     }
                     HorizontalLayout {
                         spacing: 8px;
-                        Text { width: 78px; text: "Port:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        Text { width: 72px; text: "Port:"; font-size: 12px; color: #374151; vertical-alignment: center; }
                         LineEdit {
                             horizontal-stretch: 1;
+                            min-width: 60px;
                             text <=> root.conn-port;
                             accepted => { root.submit-connect-clicked(); }
                         }
                     }
                     HorizontalLayout {
                         spacing: 8px;
-                        Text { width: 78px; text: "Username:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        Text { width: 72px; text: "Username:"; font-size: 12px; color: #374151; vertical-alignment: center; }
                         LineEdit {
                             horizontal-stretch: 1;
+                            min-width: 60px;
                             text <=> root.conn-username;
                             accepted => { root.submit-connect-clicked(); }
                         }
                     }
                     HorizontalLayout {
                         spacing: 8px;
-                        Text { width: 78px; text: "Password:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        Text { width: 72px; text: "Password:"; font-size: 12px; color: #374151; vertical-alignment: center; }
                         LineEdit {
                             horizontal-stretch: 1;
+                            min-width: 60px;
                             text <=> root.conn-password;
                             input-type: InputType.password;
                             placeholder-text: "Optional";
@@ -254,9 +261,10 @@ export component ConnectModal inherits Rectangle {
                     }
                     HorizontalLayout {
                         spacing: 8px;
-                        Text { width: 78px; text: "Tokens:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        Text { width: 72px; text: "Tokens:"; font-size: 12px; color: #374151; vertical-alignment: center; }
                         LineEdit {
                             horizontal-stretch: 1;
+                            min-width: 60px;
                             text <=> root.conn-tokens;
                             placeholder-text: "Comma-separated access tokens";
                         }

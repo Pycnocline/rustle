@@ -907,7 +907,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "Escape key must close open modal immediately"
     );
 
-    // 4. Settings modal: all tabs, screenshots 4/5/6, close & save roundtrip
+    // 4. Settings modal: all tabs, screenshots 4/5/6/13, close & save roundtrip
     open_settings_modal(&app, &cfg, &snap, &cert_tmp_dir, false);
     assert_eq!(app.get_active_modal().as_str(), "settings");
     assert_eq!(app.get_set_tab(), 0);
@@ -915,6 +915,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
 
     app.set_set_tab(1);
     assert_eq!(app.get_set_tab(), 1);
+    capture_and_save_png(&app, 920, 600, "13_settings_dsp_cues_modal.png");
 
     app.set_set_tab(2);
     assert_eq!(app.get_set_tab(), 2);
@@ -961,7 +962,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.invoke_close_modal();
     assert_eq!(app.get_active_modal().as_str(), "");
 
-    // 6. Channel & ACL modal: verify ACL rules + builder helper, screenshot 8, close
+    // 6. Channel & ACL modal: verify ACL rules + builder helper, screenshots 8 & 12, close
     let ch1 = snap.channels.get(&1).expect("Channel 1 in mock snapshot");
     let other_ids = open_channel_modal(&app, &snap, ch1);
     assert!(!other_ids.is_empty());
@@ -972,6 +973,15 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.set_cm_tab(2); // ACL Editor
     capture_and_save_png(&app, 920, 600, "08_channel_acl_modal.png");
 
+    app.set_cm_tab(1); // Edit / Create in narrow viewport
+    capture_and_save_png(&app, 580, 440, "12_narrow_channel_edit_modal.png");
+
+    app.invoke_close_modal();
+    assert_eq!(app.get_active_modal().as_str(), "");
+
+    // Narrow Connect & Bookmarks modal screenshot
+    open_connect_modal(&app, &cfg, &snap, Some(0));
+    capture_and_save_png(&app, 580, 440, "11_narrow_connect_modal.png");
     app.invoke_close_modal();
     assert_eq!(app.get_active_modal().as_str(), "");
 
@@ -1014,6 +1024,127 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert_eq!(*captured_tofu.borrow(), Some(0));
 
     let _ = fs::remove_dir_all(&cert_tmp_dir);
+    drop(app);
+
+    // 9. Real CoreEngine + bind_app_window end-to-end flow (persistence, certs, bookmarks, mute/deaf, loopback, whisper)
+    let e2e_dir = std::env::temp_dir().join(format!("mumble-lite-e2e-{nonce}"));
+    let _ = fs::remove_dir_all(&e2e_dir);
+    {
+        let core = Rc::new(RefCell::new(CoreEngine::start(
+            e2e_dir.clone(),
+            Arc::new(|| {}),
+        )));
+        let live_app = AppWindow::new().expect("create live E2E AppWindow");
+        let rt = bind_app_window(
+            &live_app,
+            Rc::clone(&core),
+            UiHostHooks {
+                tray_available: true,
+                on_hide_to_tray: Rc::new(|| {}),
+                on_quit: Rc::new(|| {}),
+                on_hotkeys_changed: Rc::new(|_, _, _| {}),
+            },
+        );
+        rt.refresh_from_core(&live_app);
+
+        // 9a. Settings save persists to config.toml across Audio/DSP/Network/UI/Shortcuts
+        live_app.invoke_toolbar_settings_clicked();
+        assert_eq!(live_app.get_active_modal().as_str(), "settings");
+        live_app.set_set_tx_mode_idx(1); // PushToTalk
+        live_app.set_set_lufs_idx(2); // -18 LUFS
+        live_app.set_set_force_tcp(true);
+        live_app.set_set_show_user_count(false);
+        let f2_shortcut_idx = PttKeyBind::PRESETS
+            .iter()
+            .position(|k| *k == PttKeyBind::F2)
+            .expect("F2 preset exists")
+            + 1;
+        live_app.set_set_hk_mute_idx(f2_shortcut_idx as i32);
+        live_app.invoke_submit_settings();
+        assert_eq!(live_app.get_active_modal().as_str(), "");
+
+        std::thread::sleep(Duration::from_millis(80));
+        let persisted = AppConfig::load_from_dir(&e2e_dir);
+        assert_eq!(persisted.audio.transmit_mode, ConfigTransmitMode::PushToTalk);
+        assert!((persisted.audio.target_lufs - (-18.0)).abs() < 0.01);
+        assert!(persisted.network.force_tcp);
+        assert!(!persisted.ui.show_user_count);
+        assert_eq!(persisted.shortcuts.toggle_mute, Some(PttKeyBind::F2));
+
+        // 9b. Regenerate client cert updates both disk identity and modal fingerprint
+        live_app.invoke_toolbar_settings_clicked();
+        let before_sha = live_app.get_cert_sha256().to_string();
+        assert!(!before_sha.is_empty());
+        live_app.invoke_regenerate_client_cert();
+        let after_sha = live_app.get_cert_sha256().to_string();
+        assert_ne!(before_sha, after_sha);
+        let disk_summary =
+            mumble_core::inspect_client_identity(&e2e_dir).expect("regenerated identity on disk");
+        assert_eq!(disk_summary.sha256_hex, after_sha);
+        live_app.invoke_close_modal();
+        assert_eq!(live_app.get_active_modal().as_str(), "");
+
+        // 9c. Bookmark save & delete
+        live_app.invoke_toolbar_connect_clicked();
+        assert_eq!(live_app.get_active_modal().as_str(), "connect");
+        live_app.set_conn_name("E2E Server".into());
+        live_app.set_conn_host("127.0.0.1".into());
+        live_app.set_conn_port("64738".into());
+        live_app.set_conn_username("E2EUser".into());
+        live_app.invoke_save_bookmark();
+        assert_eq!(core.borrow().config_copy().servers.len(), 1);
+        live_app.invoke_delete_bookmark(0);
+        assert!(core.borrow().config_copy().servers.is_empty());
+        live_app.invoke_close_modal();
+        assert_eq!(live_app.get_active_modal().as_str(), "");
+
+        // 9d. Mute & Deafen toolbar toggles propagate via CoreEngine snapshot
+        live_app.invoke_toolbar_mute_clicked();
+        live_app.invoke_toolbar_deaf_clicked();
+        std::thread::sleep(Duration::from_millis(60));
+        rt.refresh_from_core(&live_app);
+        assert!(live_app.get_self_mute());
+        assert!(live_app.get_self_deaf());
+
+        // 9e. Loopback test activates audio streams and closes cleanly back to 0 Hz timer
+        live_app.invoke_toolbar_settings_clicked();
+        live_app.invoke_toggle_loopback_test(true);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(core.borrow().is_audio_active());
+        live_app.invoke_close_modal();
+        std::thread::sleep(Duration::from_millis(80));
+        rt.refresh_from_core(&live_app);
+        mock_elapsed_time(Duration::from_millis(50));
+        assert!(!core.borrow().is_audio_active());
+        assert!(
+            slint::platform::duration_until_next_timer_update().is_none(),
+            "closing Settings with active loopback must restore 0 Hz idle timer"
+        );
+
+        // 9f. Instant whisper indicator propagation
+        core.borrow()
+            .whisper_flag()
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        core.borrow().notify_whisper_changed();
+        rt.refresh_from_core(&live_app);
+        assert!(live_app.get_whisper_active());
+        core.borrow()
+            .whisper_flag()
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        core.borrow().notify_whisper_changed();
+        rt.refresh_from_core(&live_app);
+        assert!(!live_app.get_whisper_active());
+
+        mock_elapsed_time(Duration::from_millis(50));
+        assert!(slint::platform::duration_until_next_timer_update().is_none());
+
+        drop(rt);
+        drop(live_app);
+        if let Ok(mut c) = core.try_borrow_mut() {
+            c.shutdown();
+        }
+    }
+    let _ = fs::remove_dir_all(&e2e_dir);
 
     // Confirm zero background timers leaked across all UI flows
     assert!(slint::platform::duration_until_next_timer_update().is_none());

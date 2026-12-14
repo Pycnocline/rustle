@@ -628,6 +628,14 @@ impl UiRuntime {
             } else if active_modal == "user-menu" {
                 let target_sess = app.get_um_session() as u32;
                 if let Some(user) = snap.users.get(&target_sess) {
+                    app.set_um_registered(user.user_id.is_some());
+                    app.set_um_srv_mute(user.server_mute);
+                    app.set_um_srv_deaf(user.server_deaf);
+                    app.set_um_srv_suppress(user.suppressed);
+                    app.set_um_srv_priority(user.server_priority);
+                    if !user.is_self {
+                        app.set_um_remote_comment(user.comment.clone().unwrap_or_default().into());
+                    }
                     app.set_um_telemetry(format_user_telemetry(user).into());
                     sync_user_stats_text(app, &snap);
                 } else {
@@ -636,8 +644,7 @@ impl UiRuntime {
             } else if active_modal == "channel-menu" {
                 let target_ch = app.get_cm_id() as u32;
                 if let Some(ch) = snap.channels.get(&target_ch) {
-                    app.set_cm_listening(ch.is_listening);
-                    app.set_cm_description_ro(ch.description.clone().unwrap_or_default().into());
+                    sync_channel_modal_live(app, &snap, ch);
                     let acl_for_ch = self
                         .state
                         .borrow()
@@ -980,7 +987,13 @@ pub fn bind_app_window(
             let snap = c.snapshot();
             if let Some(ch) = snap.channels.get(&cid) {
                 let other_ids = open_channel_modal(&app, &snap, ch);
-                rt.state.borrow_mut().link_other_ids = other_ids;
+                {
+                    let mut st = rt.state.borrow_mut();
+                    st.link_other_ids = other_ids;
+                    if st.editing_acl.as_ref().is_some_and(|a| a.channel_id != cid) {
+                        st.editing_acl = None;
+                    }
+                }
                 c.send(CoreCommand::RequestBlobs {
                     comment_sessions: Vec::new(),
                     channel_descriptions: vec![cid],
@@ -1216,10 +1229,6 @@ pub fn bind_app_window(
             {
                 let c = core.borrow();
                 c.update_ui_settings(|cfg_mut| {
-                    cfg_mut.audio = new_audio.clone();
-                    cfg_mut.shortcuts = new_shortcuts;
-                    cfg_mut.whisper = new_whisper.clone();
-                    cfg_mut.network = new_network.clone();
                     cfg_mut.ui = new_ui;
                 });
                 c.send(CoreCommand::UpdateAudioSettings(new_audio.clone()));
@@ -1652,7 +1661,11 @@ pub fn bind_app_window(
         let app_w = app.as_weak();
         app.on_remove_acl_rule(move |idx| {
             let Some(app) = app_w.upgrade() else { return };
+            let cid = app.get_cm_id() as u32;
             let mut st = rt.state.borrow_mut();
+            if st.editing_acl.as_ref().is_some_and(|a| a.channel_id != cid) {
+                st.editing_acl = None;
+            }
             if let Some(acl) = st.editing_acl.as_mut() {
                 let i = idx.max(0) as usize;
                 if i < acl.acls.len() && !acl.acls[i].inherited {
@@ -1672,6 +1685,9 @@ pub fn bind_app_window(
                 let cid = app.get_cm_id() as u32;
                 let cname = app.get_cm_name().to_string();
                 let mut st = rt.state.borrow_mut();
+                if st.editing_acl.as_ref().is_some_and(|a| a.channel_id != cid) {
+                    st.editing_acl = None;
+                }
                 let acl = st.editing_acl.get_or_insert_with(|| AclView {
                     channel_id: cid,
                     channel_name: cname,
@@ -1694,13 +1710,19 @@ pub fn bind_app_window(
             let Some(app) = app_w.upgrade() else { return };
             let cid = app.get_cm_id() as u32;
             let cname = app.get_cm_name().to_string();
-            let mut acl = rt.state.borrow().editing_acl.clone().unwrap_or(AclView {
-                channel_id: cid,
-                channel_name: cname,
-                inherit_acls: true,
-                groups: Vec::new(),
-                acls: Vec::new(),
-            });
+            let mut acl = rt
+                .state
+                .borrow()
+                .editing_acl
+                .clone()
+                .filter(|a| a.channel_id == cid)
+                .unwrap_or(AclView {
+                    channel_id: cid,
+                    channel_name: cname,
+                    inherit_acls: true,
+                    groups: Vec::new(),
+                    acls: Vec::new(),
+                });
             acl.channel_id = cid;
             acl.inherit_acls = app.get_cm_acl_inherit();
             core.borrow().send(CoreCommand::SendAcl(acl));

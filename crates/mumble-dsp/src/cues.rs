@@ -108,6 +108,10 @@ impl CuePlayer {
         self.slots.iter().any(|s| s.is_some())
     }
 
+    pub fn clear(&mut self) {
+        self.slots = [None; 4];
+    }
+
     pub fn mix_into_stereo_10ms(&mut self, out_stereo: &mut [f32; FRAME_SAMPLES_20MS]) {
         if !self.is_active() {
             return;
@@ -210,5 +214,17 @@ mod tests {
             }
             assert!(max_abs > 0.01, "cue {kind:?} emitted near-silence");
         }
+    }
+
+    #[test]
+    fn clear_stops_active_cues_immediately() {
+        let mut player = CuePlayer::new();
+        player.trigger(CueKind::Disconnected, 1.0);
+        assert!(player.is_active());
+        player.clear();
+        assert!(!player.is_active());
+        let mut buf = [0.0f32; FRAME_SAMPLES_20MS];
+        player.mix_into_stereo_10ms(&mut buf);
+        assert!(buf.iter().all(|&s| s == 0.0));
     }
 }

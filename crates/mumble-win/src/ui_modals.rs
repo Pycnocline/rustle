@@ -793,9 +793,7 @@ pub fn read_user_prefs_from_ui(app: &AppWindow) -> (u32, UserRxPrefs) {
     (session, prefs)
 }
 
-pub fn open_channel_modal(app: &AppWindow, snap: &UiSnapshot, ch: &ChannelView) -> Vec<u32> {
-    app.set_cm_tab(0);
-    app.set_cm_id(ch.id as i32);
+pub fn sync_channel_modal_live(app: &AppWindow, snap: &UiSnapshot, ch: &ChannelView) {
     app.set_cm_name(ch.name.clone().into());
     let max_u = ch
         .max_users
@@ -843,6 +841,12 @@ pub fn open_channel_modal(app: &AppWindow, snap: &UiSnapshot, ch: &ChannelView) 
         .unwrap_or(2);
     app.set_cm_listen_vol_idx(lv_idx as i32);
     app.set_cm_listen_vol_val(USER_VOL_CHOICES[lv_idx].1.into());
+}
+
+pub fn open_channel_modal(app: &AppWindow, snap: &UiSnapshot, ch: &ChannelView) -> Vec<u32> {
+    app.set_cm_tab(0);
+    app.set_cm_id(ch.id as i32);
+    sync_channel_modal_live(app, snap, ch);
 
     let others: Vec<&ChannelView> = ordered_channels(snap)
         .into_iter()
