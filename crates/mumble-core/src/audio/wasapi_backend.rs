@@ -6,7 +6,7 @@ use std::time::Duration;
 use mumble_dsp::AtomicAudioDiagnostics;
 use wasapi::{
     AudioClient, AudioClientProperties, DeviceCollection, DeviceEnumerator, Direction, SampleType,
-    StreamCategory, StreamMode, WasapiError, WaveFormat, initialize_mta,
+    StreamCategory, StreamMode, WasapiError, WaveFormat, deinitialize, initialize_mta,
 };
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::{
@@ -16,6 +16,24 @@ use windows::core::w;
 
 use super::{AudioStreamChannels, AudioStreamConfig, AudioStreamController};
 use crate::model::{AudioDeviceInfo, AudioDeviceList};
+
+struct ComMtaGuard(bool);
+
+impl ComMtaGuard {
+    fn enter() -> Self {
+        Self(initialize_mta().is_ok())
+    }
+}
+
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                deinitialize();
+            }
+        }
+    }
+}
 
 struct MmcssProAudioGuard(Option<HANDLE>);
 
@@ -64,8 +82,18 @@ impl FormatInfo {
 }
 
 pub fn enumerate_audio_devices() -> AudioDeviceList {
+    match thread::Builder::new()
+        .name("wasapi-enum".to_owned())
+        .spawn(enumerate_audio_devices_mta)
+    {
+        Ok(jh) => jh.join().unwrap_or_default(),
+        Err(_) => AudioDeviceList::default(),
+    }
+}
+
+fn enumerate_audio_devices_mta() -> AudioDeviceList {
+    let _com = ComMtaGuard::enter();
     let mut list = AudioDeviceList::default();
-    let _ = initialize_mta();
     let Ok(enumerator) = DeviceEnumerator::new() else {
         return list;
     };
@@ -194,7 +222,7 @@ fn capture_thread_main(
     tx_wake: Option<thread::Thread>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let _ = initialize_mta();
+    let _com = ComMtaGuard::enter();
     let _mmcss = MmcssProAudioGuard::enter();
 
     while !shutdown.load(Ordering::Acquire) {
@@ -318,7 +346,7 @@ fn loopback_thread_main(
     diagnostics: Arc<AtomicAudioDiagnostics>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let _ = initialize_mta();
+    let _com = ComMtaGuard::enter();
     let _mmcss = MmcssProAudioGuard::enter();
 
     while !shutdown.load(Ordering::Acquire) {
@@ -438,7 +466,7 @@ fn playback_thread_main(
     diagnostics: Arc<AtomicAudioDiagnostics>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let _ = initialize_mta();
+    let _com = ComMtaGuard::enter();
     let _mmcss = MmcssProAudioGuard::enter();
 
     while !shutdown.load(Ordering::Acquire) {

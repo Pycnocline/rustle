@@ -91,17 +91,14 @@ impl CoreEngine {
         set_client_release("Mumble Lite 0.2");
 
         let config = AppConfig::load_from_dir(&config_dir);
-        let devices = enumerate_audio_devices();
         let initial_audio = config.audio.clone();
 
         let init_snap = UiSnapshot {
             audio_settings: initial_audio.clone(),
-            devices,
             chat_log: vec![ChatEntry {
                 timestamp: now_hms(),
                 sender: "System".to_owned(),
-                text: "Mumble Lite ready. Click Connect or press Ctrl+O to join a server."
-                    .to_owned(),
+                text: "Mumble Lite ready. Click Connect to join a server.".to_owned(),
                 is_system: true,
             }],
             ..Default::default()
@@ -686,6 +683,13 @@ async fn network_control_loop(
 
     let mut stats_interval = tokio::time::interval(Duration::from_millis(1000));
     stats_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    // Enumerate WASAPI/audio devices off the caller/UI thread so startup never touches GUI COM STA.
+    let init_devs = enumerate_audio_devices();
+    if let Ok(mut s) = snapshot.write() {
+        s.devices = init_devs;
+    }
+    notify_structural(&snapshot_version, &ui_notify);
 
     loop {
         if shutdown.load(Ordering::Acquire) {

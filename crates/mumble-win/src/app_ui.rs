@@ -421,15 +421,15 @@ pub fn read_connect_from_ui(app: &AppWindow) -> Result<(String, u16, String, Opt
     parse_connect_inputs(&host, &port, &user, &pass)
 }
 
-pub fn open_settings_modal(
+pub fn sync_settings_device_models(
     app: &AppWindow,
-    snap: &UiSnapshot,
-    minimize_to_tray: bool,
-    mic_preview: bool,
+    devices: &AudioDeviceList,
+    selected_in_id: Option<&str>,
+    selected_out_id: Option<&str>,
 ) {
-    let mut in_names = Vec::with_capacity(1 + snap.devices.inputs.len());
+    let mut in_names = Vec::with_capacity(1 + devices.inputs.len());
     in_names.push(SharedString::from(DEFAULT_DEVICE_LABEL));
-    for d in &snap.devices.inputs {
+    for d in &devices.inputs {
         let label = if d.is_default {
             format!("{} [Default]", d.name)
         } else {
@@ -437,11 +437,8 @@ pub fn open_settings_modal(
         };
         in_names.push(SharedString::from(label));
     }
-    let in_idx = snap
-        .audio_settings
-        .input_device_id
-        .as_deref()
-        .and_then(|id| snap.devices.inputs.iter().position(|d| d.id == id))
+    let in_idx = selected_in_id
+        .and_then(|id| devices.inputs.iter().position(|d| d.id == id))
         .map(|i| i + 1)
         .unwrap_or(0);
     let in_val = in_names
@@ -452,9 +449,9 @@ pub fn open_settings_modal(
     app.set_set_in_dev_idx(in_idx as i32);
     app.set_set_in_dev_val(in_val);
 
-    let mut out_names = Vec::with_capacity(1 + snap.devices.outputs.len());
+    let mut out_names = Vec::with_capacity(1 + devices.outputs.len());
     out_names.push(SharedString::from(DEFAULT_DEVICE_LABEL));
-    for d in &snap.devices.outputs {
+    for d in &devices.outputs {
         let label = if d.is_default {
             format!("{} [Default]", d.name)
         } else {
@@ -462,11 +459,8 @@ pub fn open_settings_modal(
         };
         out_names.push(SharedString::from(label));
     }
-    let out_idx = snap
-        .audio_settings
-        .output_device_id
-        .as_deref()
-        .and_then(|id| snap.devices.outputs.iter().position(|d| d.id == id))
+    let out_idx = selected_out_id
+        .and_then(|id| devices.outputs.iter().position(|d| d.id == id))
         .map(|i| i + 1)
         .unwrap_or(0);
     let out_val = out_names
@@ -476,6 +470,20 @@ pub fn open_settings_modal(
     app.set_out_device_names(ModelRc::new(VecModel::from(out_names)));
     app.set_set_out_dev_idx(out_idx as i32);
     app.set_set_out_dev_val(out_val);
+}
+
+pub fn open_settings_modal(
+    app: &AppWindow,
+    snap: &UiSnapshot,
+    minimize_to_tray: bool,
+    mic_preview: bool,
+) {
+    sync_settings_device_models(
+        app,
+        &snap.devices,
+        snap.audio_settings.input_device_id.as_deref(),
+        snap.audio_settings.output_device_id.as_deref(),
+    );
 
     let tx_idx = match snap.audio_settings.transmit_mode {
         ConfigTransmitMode::Vad => 0,
@@ -712,6 +720,7 @@ pub struct UiHostHooks {
 
 struct UiState {
     last_snapshot_version: u64,
+    last_devices: AudioDeviceList,
     collapsed: HashSet<u32>,
     selected: Option<(bool, u32)>,
     mic_preview: bool,
@@ -724,6 +733,7 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             last_snapshot_version: u64::MAX,
+            last_devices: AudioDeviceList::default(),
             collapsed: HashSet::new(),
             selected: None,
             mic_preview: false,
@@ -751,14 +761,48 @@ impl UiRuntime {
         let ver_changed = self.state.borrow().last_snapshot_version != cur_ver;
         if ver_changed {
             let snap = self.core.borrow().snapshot();
-            let (collapsed_copy, selected_copy, prev_tofu_id) = {
+            let (collapsed_copy, selected_copy, prev_tofu_id, prev_devices) = {
                 let mut st = self.state.borrow_mut();
                 st.last_snapshot_version = cur_ver;
                 st.meta = DiagBarMeta::from_snapshot(&snap, audio_active);
-                (st.collapsed.clone(), st.selected, st.pending_tofu_id)
+                let prev_devs = if st.last_devices != snap.devices {
+                    Some(std::mem::replace(&mut st.last_devices, snap.devices.clone()))
+                } else {
+                    None
+                };
+                (st.collapsed.clone(), st.selected, st.pending_tofu_id, prev_devs)
             };
 
             sync_structural(app, &snap, &collapsed_copy, selected_copy, self.tray_available);
+
+            if app.get_active_modal() == "settings"
+                && let Some(prev) = prev_devices
+            {
+                let in_idx = app.get_set_in_dev_idx();
+                let selected_in = if in_idx > 0 {
+                    prev.inputs.get((in_idx - 1) as usize).map(|d| d.id.clone())
+                } else if prev.inputs.is_empty() {
+                    snap.audio_settings.input_device_id.clone()
+                } else {
+                    None
+                };
+
+                let out_idx = app.get_set_out_dev_idx();
+                let selected_out = if out_idx > 0 {
+                    prev.outputs.get((out_idx - 1) as usize).map(|d| d.id.clone())
+                } else if prev.outputs.is_empty() {
+                    snap.audio_settings.output_device_id.clone()
+                } else {
+                    None
+                };
+
+                sync_settings_device_models(
+                    app,
+                    &snap.devices,
+                    selected_in.as_deref(),
+                    selected_out.as_deref(),
+                );
+            }
 
             match &snap.pending_tofu {
                 Some(prompt) if prev_tofu_id != Some(prompt.id) => {
@@ -910,13 +954,14 @@ pub fn bind_app_window(
             let Some(app) = app_w.upgrade() else { return };
             let (cfg, snap) = {
                 let c = core.borrow();
-                let s = c.snapshot();
-                if s.devices.inputs.is_empty() && s.devices.outputs.is_empty() {
-                    c.send(CoreCommand::RefreshDevices);
-                }
-                (c.config_copy(), s)
+                c.send(CoreCommand::RefreshDevices);
+                (c.config_copy(), c.snapshot())
             };
-            let mic_preview = rt.state.borrow().mic_preview;
+            let mic_preview = {
+                let mut st = rt.state.borrow_mut();
+                st.last_devices = snap.devices.clone();
+                st.mic_preview
+            };
             open_settings_modal(&app, &snap, cfg.ui.minimize_to_tray, mic_preview);
         });
     }

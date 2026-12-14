@@ -79,7 +79,9 @@ impl AppController {
             app: app.clone_strong(),
             runtime,
         }));
-        let _ = app.show();
+        if let Err(err) = app.show() {
+            tracing::error!(error = %err, "failed to show AppWindow");
+        }
     }
 
     fn ensure_window_visible(self: &Rc<Self>) {
@@ -88,7 +90,9 @@ impl AppController {
         }
         let existing = self.live.borrow().clone();
         if let Some(live) = existing {
-            let _ = live.app.show();
+            if let Err(err) = live.app.show() {
+                tracing::error!(error = %err, "failed to show AppWindow");
+            }
             live.runtime.refresh_from_core(&live.app);
             return;
         }
