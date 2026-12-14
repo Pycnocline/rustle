@@ -1,0 +1,183 @@
+export struct TreeRowModel {
+    is-channel: bool,
+    id: int,
+    depth: int,
+    label: string,
+    suffix: string,
+    has-children: bool,
+    collapsed: bool,
+    is-mine: bool,
+    is-self: bool,
+    is-speaking: bool,
+    is-muted: bool,
+    is-deaf: bool,
+    is-priority: bool,
+    is-listening: bool,
+    is-linked: bool,
+    selected: bool,
+}
+
+export struct ChatEntryModel {
+    timestamp: string,
+    sender: string,
+    text: string,
+    is-system: bool,
+    target-label: string,
+    target-kind: int, // 0 = channel, 1 = tree, 2 = direct, 3 = system
+}
+
+export struct ServerBookmarkModel {
+    index: int,
+    name: string,
+    address: string,
+    username: string,
+    ping-text: string,
+    online: bool,
+    auto-connect: bool,
+    selected: bool,
+}
+
+export struct AclRuleModel {
+    index: int,
+    target: string,
+    flags: string,
+    perms: string,
+    inherited: bool,
+}
+
+export struct BanEntryModel {
+    index: int,
+    name: string,
+    address: string,
+    reason: string,
+    duration-text: string,
+}
+
+export struct RegisteredUserModel {
+    user-id: int,
+    name: string,
+    last-seen: string,
+}
+
+export struct KnownCertModel {
+    key: string,
+    sha256-short: string,
+    issuer: string,
+}
+
+export component ToolbarChip inherits Rectangle {
+    in property <string> text;
+    in property <int> tone: 0; // 0 = neutral, 1 = active green, 2 = active red, 3 = amber
+    in property <bool> chip-enabled: true;
+    callback clicked <=> ta.clicked;
+
+    height: 28px;
+    min-width: txt.preferred-width + 14px;
+    border-radius: 4px;
+    border-width: 1px;
+    opacity: chip-enabled ? 1.0 : 0.45;
+    border-color: tone == 1 ? #86efac : tone == 2 ? #fca5a5 : tone == 3 ? #fcd34d : #c8d1de;
+    background: {
+        if (!chip-enabled) {
+            return #f1f5f9;
+        }
+        if (ta.pressed) {
+            return tone == 1 ? #bbf7d0 : tone == 2 ? #fecaca : tone == 3 ? #fde68a : #dce4f0;
+        }
+        if (ta.has-hover) {
+            return tone == 1 ? #dcfce7 : tone == 2 ? #fee2e2 : tone == 3 ? #fef3c7 : #e9eef6;
+        }
+        return tone == 1 ? #dcfce7 : tone == 2 ? #fee2e2 : tone == 3 ? #fef3c7 : #ffffff;
+    }
+
+    txt := Text {
+        text: root.text;
+        font-size: 12.5px;
+        font-weight: 500;
+        color: tone == 1 ? #166534 : tone == 2 ? #991b1b : tone == 3 ? #92400e : #1f2328;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        enabled: root.chip-enabled;
+        mouse-cursor: root.chip-enabled ? pointer : default;
+    }
+}
+
+export component TabChip inherits Rectangle {
+    in property <string> text;
+    in property <bool> active: false;
+    callback clicked <=> ta.clicked;
+
+    height: 26px;
+    min-width: txt.preferred-width + 18px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: active ? #93c5fd : #d5dce6;
+    background: {
+        if (ta.pressed) {
+            return active ? #dbeafe : #e2e8f0;
+        }
+        if (ta.has-hover) {
+            return active ? #eff6ff : #f1f5f9;
+        }
+        return active ? #eff6ff : #ffffff;
+    }
+
+    txt := Text {
+        text: root.text;
+        font-size: 12px;
+        font-weight: active ? 600 : 500;
+        color: active ? #1d4ed8 : #374151;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+    }
+}
+
+export component ModalCloseBtn inherits Rectangle {
+    callback clicked <=> ta.clicked;
+
+    width: 26px;
+    height: 26px;
+    border-radius: 4px;
+    background: ta.pressed ? #e2e8f0 : ta.has-hover ? #eef2f6 : transparent;
+
+    Text {
+        text: "✕";
+        font-size: 13px;
+        color: #4b5563;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+    }
+}
+
+export component ModalBackdrop inherits FocusScope {
+    callback escape-pressed();
+
+    init => {
+        self.focus();
+    }
+
+    key-pressed(ev) => {
+        if (ev.text == Key.Escape) {
+            root.escape-pressed();
+            return accept;
+        }
+        return reject;
+    }
+}
+
+export component SectionLabel inherits Text {
+    font-size: 11px;
+    font-weight: 700;
+    color: #57606a;
+}

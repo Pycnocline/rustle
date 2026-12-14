@@ -7,6 +7,8 @@ use crate::limiter::LookaheadSoftLimiter;
 use crate::rx_track::{RxTrackTelemetry, RxUserTrack, UserRxPrefs};
 use crate::{FRAME_SAMPLES_10MS, FRAME_SAMPLES_20MS, INTERNAL_SAMPLE_RATE};
 
+pub const LOOPBACK_SESSION_ID: u32 = u32::MAX;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MixerConfig {
     pub master_volume: f32,
@@ -120,7 +122,16 @@ impl SpatialMixer {
             return;
         }
 
-        let prefs = self.prefs.get(&session_id).copied().unwrap_or_default();
+        let prefs = self.prefs.get(&session_id).copied().unwrap_or_else(|| {
+            if session_id == LOOPBACK_SESSION_ID {
+                UserRxPrefs {
+                    gated_lufs_enabled: false,
+                    ..UserRxPrefs::default()
+                }
+            } else {
+                UserRxPrefs::default()
+            }
+        });
         if let Ok(mut track) = RxUserTrack::new(session_id, prefs, self.config.target_lufs) {
             track.server_priority = self.server_priorities.get(&session_id).copied().unwrap_or(false);
             track.push_packet(seq, payload, is_last);
@@ -155,7 +166,12 @@ impl SpatialMixer {
             self.tracks.remove(&sid);
         }
 
-        if self.config.self_deaf || self.active_sessions_scratch.is_empty() {
+        let has_audible = self
+            .active_sessions_scratch
+            .iter()
+            .any(|&sid| !self.config.self_deaf || sid == LOOPBACK_SESSION_ID);
+
+        if !has_audible {
             if self.tail_ticks_remaining > 0 {
                 self.tail_ticks_remaining -= 1;
                 // Drain master lookahead limiter tail cleanly
@@ -166,40 +182,46 @@ impl SpatialMixer {
         }
         self.tail_ticks_remaining = 4;
 
-        // Deterministic speaker order for stable spatial panning positions
+        // Deterministic speaker order for stable spatial panning positions (loopback excluded).
+        self.active_sessions_scratch
+            .retain(|&sid| sid != LOOPBACK_SESSION_ID && !self.config.self_deaf);
         self.active_sessions_scratch.sort_unstable();
         let active_count = self.active_sessions_scratch.len();
         let any_priority_speaking = self
             .rendered_scratch
             .iter()
-            .any(|(_, active, is_prio, _)| *active && *is_prio);
+            .any(|(sid, active, is_prio, _)| {
+                *active && *is_prio && *sid != LOOPBACK_SESSION_ID && !self.config.self_deaf
+            });
         let duck_target = 10.0f32.powf(-self.config.ducking_db.clamp(0.0, 18.0) / 20.0);
 
         for (sid, active, is_prio, mono) in self.rendered_scratch.iter() {
-            if !*active {
+            let is_loopback = *sid == LOOPBACK_SESSION_ID;
+            if !*active || (self.config.self_deaf && !is_loopback) {
                 continue;
             }
             let Some(track) = self.tracks.get_mut(sid) else {
                 continue;
             };
 
-            // 2. Target pan in [-0.25, +0.25] when multiple speakers overlap
-            let target_pan = if !self.config.spatial_pan_enabled || active_count <= 1 {
-                0.0
-            } else {
-                let idx = self
-                    .active_sessions_scratch
-                    .binary_search(sid)
-                    .unwrap_or(0);
-                compute_pan_for_slot(idx, active_count)
-            };
+            // 2. Target pan in [-0.25, +0.25] when multiple remote speakers overlap
+            let target_pan =
+                if is_loopback || !self.config.spatial_pan_enabled || active_count <= 1 {
+                    0.0
+                } else {
+                    let idx = self
+                        .active_sessions_scratch
+                        .binary_search(sid)
+                        .unwrap_or(0);
+                    compute_pan_for_slot(idx, active_count)
+                };
 
             let start_pan = track.current_pan;
             let end_pan = start_pan + (target_pan - start_pan) * Self::PAN_SLEW_ALPHA;
             track.current_pan = end_pan;
 
-            // 3. Priority Speaker Smart Ducking
-            let target_duck = if any_priority_speaking && !*is_prio {
+            // 3. Priority Speaker Smart Ducking (never ducks loopback self-test)
+            let target_duck = if !is_loopback && any_priority_speaking && !*is_prio {
                 duck_target
             } else {
                 1.0
@@ -344,4 +366,45 @@ mod tests {
         }
         assert!(!mixer.has_pending_work());
     }
+
+    #[test]
+    fn loopback_plays_when_self_deaf_and_bypasses_pan() {
+        let cfg = MixerConfig {
+            self_deaf: true,
+            ..MixerConfig::default()
+        };
+        let mut mixer = SpatialMixer::new(cfg);
+        let p_loop = make_opus_packet(440.0);
+        let p_other = make_opus_packet(660.0);
+
+        let mut stereo = [0.0f32; FRAME_SAMPLES_20MS];
+        let mut loop_energy = 0.0f32;
+        let mut pan_diff = 0.0f32;
+
+        // First test while self_deaf=true: only loopback should be audible and dead-center (L == R).
+        for k in 0..10u64 {
+            mixer.push_voice_packet(LOOPBACK_SESSION_ID, k * 2, p_loop.clone(), false);
+            mixer.push_voice_packet(7, k * 2, p_other.clone(), false);
+            mixer.mix_10ms(&mut stereo);
+            for frame in stereo.as_chunks::<2>().0 {
+                loop_energy += frame[0] * frame[0] + frame[1] * frame[1];
+                pan_diff = pan_diff.max((frame[0] - frame[1]).abs());
+            }
+            mixer.mix_10ms(&mut stereo);
+        }
+
+        assert!(loop_energy > 0.01, "expected loopback audio even when self_deaf=true");
+        assert!(pan_diff < 1e-5, "expected zero L/R pan offset for loopback, got {pan_diff}");
+
+        // Next disable self_deaf and verify loopback keeps zero pan even alongside another speaker.
+        mixer.update_config(MixerConfig::default());
+        for k in 10..20u64 {
+            mixer.push_voice_packet(LOOPBACK_SESSION_ID, k * 2, p_loop.clone(), false);
+            mixer.push_voice_packet(7, k * 2, p_other.clone(), false);
+            mixer.mix_10ms(&mut stereo);
+            mixer.mix_10ms(&mut stereo);
+        }
+        assert!(mixer.tracks[&LOOPBACK_SESSION_ID].current_pan.abs() < 1e-6);
+    }
 }
+

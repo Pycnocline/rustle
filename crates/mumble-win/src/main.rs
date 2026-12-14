@@ -5,11 +5,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mumble_core::{AppConfig, CoreEngine};
+use mumble_core::{AppConfig, CoreCommand, CoreEngine};
 #[cfg(windows)]
-use mumble_core::{ConfigTransmitMode, ConnectionStatus, CoreCommand};
+use mumble_core::{ConfigTransmitMode, ConnectionStatus, CueKind};
 #[cfg(windows)]
-use mumble_win::win_tray::{TrayAction, TrayStatusKind, WinTray};
+use mumble_win::win_tray::{HotkeyConfig, TrayAction, TrayStatusKind, WinTray};
 use mumble_win::{
     AppWindow,
     app_ui::{UiHostHooks, UiRuntime, bind_app_window},
@@ -46,7 +46,7 @@ impl AppController {
     fn build_hooks(self: &Rc<Self>) -> UiHostHooks {
         let ctrl_hide = Rc::downgrade(self);
         let ctrl_quit = Rc::downgrade(self);
-        let ctrl_ptt = Rc::downgrade(self);
+        let ctrl_hotkeys = Rc::downgrade(self);
 
         UiHostHooks {
             tray_available: self.tray_available,
@@ -58,15 +58,21 @@ impl AppController {
                 let Some(ctrl) = ctrl_quit.upgrade() else { return };
                 ctrl.request_quit();
             }),
-            on_ptt_changed: Rc::new(move |_enabled, _bind| {
+            on_hotkeys_changed: Rc::new(move |_enabled, _bind, _shortcuts| {
                 #[cfg(windows)]
-                if let Some(ctrl) = ctrl_ptt.upgrade()
+                if let Some(ctrl) = ctrl_hotkeys.upgrade()
                     && let Some(ref tray) = *ctrl.tray.borrow()
                 {
-                    tray.update_ptt(_enabled, _bind);
+                    tray.update_hotkeys(HotkeyConfig {
+                        ptt_enabled: _enabled,
+                        ptt_bind: _bind,
+                        toggle_mute: _shortcuts.toggle_mute,
+                        toggle_deaf: _shortcuts.toggle_deaf,
+                        whisper: _shortcuts.whisper,
+                    });
                 }
                 #[cfg(not(windows))]
-                let _ = &ctrl_ptt;
+                let _ = (&ctrl_hotkeys, _shortcuts);
             }),
         }
     }
@@ -162,7 +168,7 @@ impl AppController {
 
         #[cfg(windows)]
         if let Some(ref tray) = *self.tray.borrow() {
-            let (kind, tooltip) = if audio_active
+            let (kind, mut tooltip) = if audio_active
                 && snap.diagnostics.capture_silent_alert
                 && !snap.self_mute
                 && !snap.self_deaf
@@ -195,6 +201,12 @@ impl AppController {
                     ),
                 }
             };
+            if snap.recording_active {
+                tooltip.push_str(" (Recording)");
+            }
+            if snap.whisper_active {
+                tooltip.push_str(" (Whispering)");
+            }
             tray.update_status(kind, snap.self_mute, snap.self_deaf, &tooltip);
         }
 
@@ -220,6 +232,20 @@ impl AppController {
                 let c = self.core.borrow();
                 let next = !c.snapshot().self_deaf;
                 c.send(CoreCommand::SetSelfDeaf(next));
+            }
+            TrayAction::PttChanged(down) => {
+                let c = self.core.borrow();
+                let audio = c.config_copy().audio;
+                if audio.audio_cues_enabled && audio.cue_ptt_beep {
+                    c.send(CoreCommand::PlayCue(if down {
+                        CueKind::PttOn
+                    } else {
+                        CueKind::PttOff
+                    }));
+                }
+            }
+            TrayAction::WhisperChanged(_down) => {
+                self.on_core_notify();
             }
             TrayAction::QuitApp => {
                 self.request_quit();
@@ -266,12 +292,19 @@ fn main() {
     #[cfg(windows)]
     let tray = {
         let cfg = core.borrow().config_copy();
-        let ptt_enabled = cfg.audio.transmit_mode == ConfigTransmitMode::PushToTalk;
         let ptt_flag = Arc::clone(core.borrow().ptt_flag());
+        let whisper_flag = Arc::clone(core.borrow().whisper_flag());
+        let hotkeys = HotkeyConfig {
+            ptt_enabled: cfg.audio.transmit_mode == ConfigTransmitMode::PushToTalk,
+            ptt_bind: cfg.audio.ptt_key,
+            toggle_mute: cfg.shortcuts.toggle_mute,
+            toggle_deaf: cfg.shortcuts.toggle_deaf,
+            whisper: cfg.shortcuts.whisper,
+        };
         match WinTray::start(
             ptt_flag,
-            ptt_enabled,
-            cfg.audio.ptt_key,
+            whisper_flag,
+            hotkeys,
             Arc::new(|action| {
                 let _ = slint::invoke_from_event_loop(move || {
                     with_controller(|ctrl| ctrl.handle_tray_action(action));
@@ -305,6 +338,27 @@ fn main() {
     });
 
     controller.bind_existing_window(init_app);
+
+    let cfg = core.borrow().config_copy();
+    if let Some(bookmark) = cfg
+        .servers
+        .iter()
+        .find(|s| s.auto_connect)
+        .or_else(|| {
+            cfg.network
+                .auto_connect_first_bookmark
+                .then(|| cfg.servers.first())
+                .flatten()
+        })
+    {
+        core.borrow().send(CoreCommand::Connect {
+            host: bookmark.host.clone(),
+            port: bookmark.port,
+            username: bookmark.username.clone(),
+            password: bookmark.password.clone(),
+            tokens: bookmark.tokens.clone(),
+        });
+    }
 
     if let Err(err) = slint::run_event_loop_until_quit() {
         tracing::error!(error = %err, "Slint event loop exited with error");

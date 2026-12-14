@@ -4,17 +4,23 @@ pub mod config;
 pub mod engine;
 pub mod model;
 
-pub use cert::{TofuDecision, TofuPrompt, TofuReason};
+pub use cert::{
+    ClientCertSummary, TofuDecision, TofuPrompt, TofuReason, inspect_client_identity,
+    regenerate_client_identity,
+};
 pub use config::{
-    AppConfig, AudioSettings, ConfigNsMode, ConfigTransmitMode, PinnedCert, PttKeyBind,
-    SavedServer, SavedUserPrefs, UiSettings,
+    AppConfig, AudioSettings, ConfigNsMode, ConfigTransmitMode, NetworkSettings, PinnedCert,
+    PttKeyBind, SavedServer, SavedUserPrefs, ShortcutsConfig, UiSettings, WhisperConfig,
+    WhisperTargetMode,
 };
 pub use engine::{CoreEngine, UiNotifyCallback};
 pub use model::{
-    AudioDeviceInfo, AudioDeviceList, ChannelView, ChatEntry, ConnectionStatus, CoreCommand,
-    TransportKind, TreeRow, UiSnapshot, UserView, build_tree_rows, strip_html_basic,
+    AclGroupView, AclRuleView, AclView, AudioDeviceInfo, AudioDeviceList, BanView, ChannelView,
+    ChatEntry, ChatTargetMode, ConnectionStatus, CoreCommand, RegisteredUserView, ServerInfoView,
+    ServerPingView, TransportKind, TreeRow, UiSnapshot, UserStatsView, UserView, build_tree_rows,
+    strip_html_basic,
 };
 pub use mumble_dsp::{
-    AtomicAudioDiagnostics, AudioDiagnosticsSnapshot, RxNoiseSuppressionMode, TransmitMode,
-    UserRxPrefs,
+    AtomicAudioDiagnostics, AudioDiagnosticsSnapshot, CueKind, RxNoiseSuppressionMode,
+    TransmitMode, UserRxPrefs,
 };

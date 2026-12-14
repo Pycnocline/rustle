@@ -1,9 +1,11 @@
 pub mod codec;
+pub mod cues;
 pub mod diagnostics;
 pub mod gated_lufs;
 pub mod jitter;
 pub mod limiter;
 pub mod mixer;
+pub mod recorder;
 pub mod resampler;
 pub mod rx_track;
 pub mod tx_pipeline;
@@ -21,11 +23,13 @@ pub const VAD_SAMPLE_RATE: u32 = 16_000;
 pub const VAD_FRAME_SAMPLES: usize = 256;
 
 pub use codec::{CodecError, VoiceDecoder, VoiceEncoder, opus_packet_10ms_frames};
+pub use cues::{CueKind, CuePlayer};
 pub use diagnostics::{AtomicAudioDiagnostics, AudioDiagnosticsSnapshot, linear_to_dbfs};
 pub use gated_lufs::GatedLufsNormalizer;
 pub use jitter::{AdaptiveJitterBuffer, JitterPop};
 pub use limiter::{LIMITER_CEILING_DBTP, LIMITER_CEILING_LINEAR, LookaheadSoftLimiter};
-pub use mixer::{MixerConfig, SpatialMixer};
+pub use mixer::{LOOPBACK_SESSION_ID, MixerConfig, SpatialMixer};
+pub use recorder::WavRecorder;
 pub use resampler::{Decimator3to1, StreamingResampler};
 pub use rx_track::{RxNoiseSuppressionMode, RxTrackTelemetry, RxUserTrack, UserRxPrefs};
 pub use tx_pipeline::{TransmitMode, TxConfig, TxEncodedPacket, TxPipeline};

@@ -15,6 +15,8 @@ pub struct SavedServer {
     pub password: Option<String>,
     #[serde(default)]
     pub tokens: Vec<String>,
+    #[serde(default)]
+    pub auto_connect: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -164,6 +166,18 @@ pub struct AudioSettings {
     pub smart_ducking_db: f32,
     #[serde(default = "default_one")]
     pub master_volume: f32,
+    #[serde(default = "default_true")]
+    pub audio_cues_enabled: bool,
+    #[serde(default = "default_true")]
+    pub cue_ptt_beep: bool,
+    #[serde(default = "default_true")]
+    pub cue_mute_deaf: bool,
+    #[serde(default = "default_true")]
+    pub cue_connect_disconnect: bool,
+    #[serde(default = "default_true")]
+    pub cue_user_join_leave: bool,
+    #[serde(default = "default_true")]
+    pub cue_text_message: bool,
 }
 
 impl Default for AudioSettings {
@@ -186,6 +200,12 @@ impl Default for AudioSettings {
             spatial_pan_enabled: true,
             smart_ducking_db: 7.0,
             master_volume: 1.0,
+            audio_cues_enabled: true,
+            cue_ptt_beep: true,
+            cue_mute_deaf: true,
+            cue_connect_disconnect: true,
+            cue_user_join_leave: true,
+            cue_text_message: true,
         }
     }
 }
@@ -202,6 +222,72 @@ impl AudioSettings {
             vad_threshold: self.vad_threshold,
             vad_hangover_ms: self.vad_hangover_ms,
             bitrate_bps: self.opus_bitrate_bps,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShortcutsConfig {
+    #[serde(default)]
+    pub toggle_mute: Option<PttKeyBind>,
+    #[serde(default)]
+    pub toggle_deaf: Option<PttKeyBind>,
+    #[serde(default)]
+    pub whisper: Option<PttKeyBind>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum WhisperTargetMode {
+    #[default]
+    ChannelTree,
+    Users,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WhisperConfig {
+    #[serde(default)]
+    pub mode: WhisperTargetMode,
+    #[serde(default)]
+    pub channel_id: Option<u32>,
+    #[serde(default = "default_true")]
+    pub include_subchannels: bool,
+    #[serde(default)]
+    pub include_linked: bool,
+    #[serde(default)]
+    pub target_sessions: Vec<u32>,
+}
+
+impl Default for WhisperConfig {
+    fn default() -> Self {
+        Self {
+            mode: WhisperTargetMode::ChannelTree,
+            channel_id: None,
+            include_subchannels: true,
+            include_linked: false,
+            target_sessions: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkSettings {
+    #[serde(default)]
+    pub force_tcp: bool,
+    #[serde(default = "default_true")]
+    pub auto_reconnect: bool,
+    #[serde(default = "default_reconnect_secs")]
+    pub reconnect_delay_secs: u64,
+    #[serde(default)]
+    pub auto_connect_first_bookmark: bool,
+}
+
+impl Default for NetworkSettings {
+    fn default() -> Self {
+        Self {
+            force_tcp: false,
+            auto_reconnect: true,
+            reconnect_delay_secs: 3,
+            auto_connect_first_bookmark: false,
         }
     }
 }
@@ -242,6 +328,12 @@ pub struct UiSettings {
     pub window_height: i32,
     #[serde(default = "default_split")]
     pub splitter_ratio: f32,
+    #[serde(default)]
+    pub recording_dir: Option<String>,
+    #[serde(default = "default_true")]
+    pub show_user_count: bool,
+    #[serde(default)]
+    pub always_on_top: bool,
 }
 
 impl Default for UiSettings {
@@ -251,6 +343,9 @@ impl Default for UiSettings {
             window_width: 820,
             window_height: 540,
             splitter_ratio: 0.42,
+            recording_dir: None,
+            show_user_count: true,
+            always_on_top: false,
         }
     }
 }
@@ -270,9 +365,17 @@ pub struct AppConfig {
     #[serde(default)]
     pub audio: AudioSettings,
     #[serde(default)]
+    pub shortcuts: ShortcutsConfig,
+    #[serde(default)]
+    pub whisper: WhisperConfig,
+    #[serde(default)]
+    pub network: NetworkSettings,
+    #[serde(default)]
     pub ui: UiSettings,
     #[serde(default)]
     pub per_user_prefs: HashMap<String, SavedUserPrefs>,
+    #[serde(default)]
+    pub local_comments: HashMap<String, String>,
 }
 
 impl AppConfig {
@@ -288,6 +391,37 @@ impl AppConfig {
             return PathBuf::from(home).join(".config").join("mumble-lite");
         }
         PathBuf::from(".mumble-lite")
+    }
+
+    pub fn effective_recording_dir(&self, config_dir: &Path) -> PathBuf {
+        if let Some(dir) = &self.ui.recording_dir {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        config_dir.join("recordings")
+    }
+
+    pub fn upsert_server(&mut self, server: SavedServer) {
+        if let Some(pos) = self.servers.iter().position(|s| {
+            (s.host.eq_ignore_ascii_case(&server.host)
+                && s.port == server.port
+                && s.username == server.username)
+                || (!server.name.trim().is_empty() && s.name == server.name)
+        }) {
+            self.servers[pos] = server;
+        } else {
+            self.servers.push(server);
+        }
+    }
+
+    pub fn remove_server(&mut self, index: usize) -> Option<SavedServer> {
+        if index < self.servers.len() {
+            Some(self.servers.remove(index))
+        } else {
+            None
+        }
     }
 
     pub fn load_from_dir(dir: &Path) -> Self {
@@ -340,6 +474,9 @@ fn default_ducking_db() -> f32 {
 fn default_one() -> f32 {
     1.0
 }
+fn default_reconnect_secs() -> u64 {
+    3
+}
 fn default_port() -> u16 {
     64738
 }
@@ -366,6 +503,20 @@ mod tests {
             last_host: "voice.example.org".to_owned(),
             ..Default::default()
         };
+        cfg.upsert_server(SavedServer {
+            name: "Main Server".to_owned(),
+            host: "voice.example.org".to_owned(),
+            port: 64738,
+            username: "Alice".to_owned(),
+            password: None,
+            tokens: vec!["vip".to_owned()],
+            auto_connect: true,
+        });
+        cfg.shortcuts.toggle_mute = Some(PttKeyBind::F2);
+        cfg.shortcuts.whisper = Some(PttKeyBind::LeftAlt);
+        cfg.network.force_tcp = true;
+        cfg.whisper.mode = WhisperTargetMode::ChannelTree;
+        cfg.whisper.channel_id = Some(4);
         cfg.known_certs.insert(
             "voice.example.org:64738".to_owned(),
             PinnedCert {
@@ -377,6 +528,28 @@ mod tests {
         let s = toml::to_string_pretty(&cfg).unwrap();
         let decoded: AppConfig = toml::from_str(&s).unwrap();
         assert_eq!(decoded.last_host, "voice.example.org");
+        assert_eq!(decoded.servers.len(), 1);
+        assert!(decoded.servers[0].auto_connect);
+        assert_eq!(decoded.shortcuts.toggle_mute, Some(PttKeyBind::F2));
+        assert_eq!(decoded.shortcuts.whisper, Some(PttKeyBind::LeftAlt));
+        assert!(decoded.network.force_tcp);
+        assert_eq!(decoded.whisper.channel_id, Some(4));
         assert_eq!(decoded.known_certs["voice.example.org:64738"].sha256_hex, "deadbeef");
+    }
+
+    #[test]
+    fn minimal_legacy_toml_uses_sensible_defaults() {
+        let legacy = r#"
+last_host = "10.0.0.2"
+last_port = 64738
+last_username = "LegacyUser"
+"#;
+        let decoded: AppConfig = toml::from_str(legacy).unwrap();
+        assert!(decoded.audio.audio_cues_enabled);
+        assert!(decoded.network.auto_reconnect);
+        assert_eq!(decoded.network.reconnect_delay_secs, 3);
+        assert!(!decoded.network.force_tcp);
+        assert!(decoded.ui.show_user_count);
+        assert_eq!(decoded.shortcuts, ShortcutsConfig::default());
     }
 }

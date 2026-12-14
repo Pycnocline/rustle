@@ -1,0 +1,389 @@
+import {
+    Button,
+    CheckBox,
+    ComboBox,
+    LineEdit,
+    ScrollView,
+} from "std-widgets.slint";
+import {
+    ModalCloseBtn,
+    SectionLabel,
+    TabChip,
+} from "common.slint";
+
+export component UserModal inherits Rectangle {
+    in property <length> host-width: 880px;
+    in property <length> host-height: 560px;
+
+    in-out property <int> um-tab: 0; // 0=Audio&Stats, 1=Comment&DM, 2=Admin
+    in-out property <int> um-session: 0;
+    in property <string> um-name: "";
+    in property <bool> um-is-self: false;
+    in property <bool> um-registered: false;
+
+    // Local RX prefs
+    in-out property <bool> um-local-mute: false;
+    in-out property <bool> um-priority: false;
+    in-out property <bool> um-gated-lufs: true;
+    in-out property <int> um-vol-idx: 2;
+    in-out property <string> um-vol-val: "100%";
+    in-out property <int> um-ns-idx: 0;
+    in-out property <string> um-ns-val: "Off";
+    in property <string> um-telemetry: "";
+    in property <string> um-stats-summary: "Click Refresh Stats to query user statistics.";
+
+    // Comment & Notes
+    in-out property <string> um-remote-comment: "";
+    in-out property <string> um-local-comment: "";
+
+    // Server Admin
+    in-out property <bool> um-srv-mute: false;
+    in-out property <bool> um-srv-deaf: false;
+    in-out property <bool> um-srv-suppress: false;
+    in-out property <bool> um-srv-priority: false;
+    in property <[string]> um-channel-names: [];
+    in-out property <int> um-move-ch-idx: 0;
+    in-out property <string> um-move-ch-val: "";
+    in-out property <string> um-kick-reason: "";
+
+    callback close-clicked();
+    callback apply-user-prefs();
+    callback reset-user-lufs(int);
+    callback refresh-user-stats(int);
+    callback save-own-comment(string);
+    callback save-local-comment(int, string);
+    callback start-dm(int);
+    callback register-self();
+    callback register-user(int);
+    callback apply-admin-user-state();
+    callback move-user-to-channel(int, int);
+    callback kick-ban-user(int, string, bool);
+
+    width: min(490px, host-width - 28px);
+    height: min(440px, host-height - 28px);
+    x: (host-width - self.width) / 2;
+    y: (host-height - self.height) / 2;
+    border-radius: 8px;
+    background: #ffffff;
+    border-width: 1px;
+    border-color: #cbd5e1;
+    clip: true;
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // Header
+        HorizontalLayout {
+            height: 42px;
+            padding-left: 14px;
+            padding-right: 10px;
+            Text {
+                horizontal-stretch: 1;
+                text: "User: " + root.um-name + (root.um-is-self ? " (You)" : "");
+                font-size: 14px;
+                font-weight: 600;
+                color: #1f2328;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            VerticalLayout {
+                alignment: center;
+                ModalCloseBtn { clicked => { root.close-clicked(); } }
+            }
+        }
+        Rectangle { height: 1px; background: #e2e8f0; }
+
+        // Tabs
+        Rectangle {
+            height: 36px;
+            background: #f8fafc;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 6px;
+                alignment: start;
+
+                VerticalLayout {
+                    alignment: center;
+                    TabChip { text: "Audio & Stats"; active: root.um-tab == 0; clicked => { root.um-tab = 0; } }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    TabChip { text: "Comment & DM"; active: root.um-tab == 1; clicked => { root.um-tab = 1; } }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    TabChip { text: "Server Admin"; active: root.um-tab == 2; clicked => { root.um-tab = 2; } }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: #e2e8f0; }
+
+        um-scroll := ScrollView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+            content-width: self.visible-width;
+
+            VerticalLayout {
+                x: 0px;
+                width: max(40px, um-scroll.visible-width - 14px);
+                padding: 14px;
+                spacing: 10px;
+                alignment: start;
+
+                // ---- TAB 0: AUDIO & STATS ----
+                if root.um-tab == 0 : VerticalLayout {
+                    spacing: 9px;
+
+                    if !root.um-is-self : VerticalLayout {
+                        spacing: 8px;
+                        SectionLabel { text: "PER-USER RX MIXER & LAZY DSP"; }
+                        CheckBox {
+                            text: "Local Mute";
+                            checked <=> root.um-local-mute;
+                            toggled => { root.apply-user-prefs(); }
+                        }
+                        CheckBox {
+                            text: "Priority Speaker (Smart Ducking)";
+                            checked <=> root.um-priority;
+                            toggled => { root.apply-user-prefs(); }
+                        }
+                        CheckBox {
+                            text: "Gated LUFS Normalization";
+                            checked <=> root.um-gated-lufs;
+                            toggled => { root.apply-user-prefs(); }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { width: 112px; text: "Local Volume:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                            ComboBox {
+                                horizontal-stretch: 1;
+                                model: ["50%", "75%", "100%", "125%", "150%", "200%"];
+                                current-index <=> root.um-vol-idx;
+                                current-value <=> root.um-vol-val;
+                                selected => { root.apply-user-prefs(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { width: 112px; text: "Noise Suppress:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                            ComboBox {
+                                horizontal-stretch: 1;
+                                model: ["Off", "Light (WebRTC NS)", "Heavy (DeepFilterNet3)"];
+                                current-index <=> root.um-ns-idx;
+                                current-value <=> root.um-ns-val;
+                                selected => { root.apply-user-prefs(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            if root.um-telemetry != "" : Text {
+                                horizontal-stretch: 1;
+                                text: root.um-telemetry;
+                                font-size: 11px;
+                                color: #57606a;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Button {
+                                    text: "Reset LUFS";
+                                    clicked => { root.reset-user-lufs(root.um-session); }
+                                }
+                            }
+                        }
+                        Rectangle { height: 1px; background: #edf2f7; }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        SectionLabel { horizontal-stretch: 1; text: "SERVER CONNECTION & PACKET STATS"; vertical-alignment: center; }
+                        Button { text: "Refresh Stats"; clicked => { root.refresh-user-stats(root.um-session); } }
+                    }
+                    Rectangle {
+                        border-radius: 5px;
+                        border-width: 1px;
+                        border-color: #e2e8f0;
+                        background: #f8fafc;
+                        VerticalLayout {
+                            padding: 9px;
+                            Text {
+                                width: 100%;
+                                text: root.um-stats-summary;
+                                font-size: 11.5px;
+                                color: #1f2328;
+                                wrap: char-wrap;
+                            }
+                        }
+                    }
+                }
+
+                // ---- TAB 1: COMMENT & DM ----
+                if root.um-tab == 1 : VerticalLayout {
+                    spacing: 9px;
+
+                    SectionLabel { text: root.um-is-self ? "YOUR PUBLIC COMMENT" : "USER SERVER COMMENT"; }
+                    if root.um-is-self : HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            text <=> root.um-remote-comment;
+                            placeholder-text: "Enter status/bio comment shown on server";
+                        }
+                        Button {
+                            text: "Set";
+                            primary: true;
+                            clicked => { root.save-own-comment(root.um-remote-comment); }
+                        }
+                    }
+                    if !root.um-is-self : Rectangle {
+                        border-radius: 5px;
+                        border-width: 1px;
+                        border-color: #e2e8f0;
+                        background: #f8fafc;
+                        VerticalLayout {
+                            padding: 8px;
+                            Text {
+                                width: 100%;
+                                text: root.um-remote-comment != "" ? root.um-remote-comment : "(No server comment set)";
+                                font-size: 12px;
+                                color: root.um-remote-comment != "" ? #1f2328 : #64748b;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    SectionLabel { text: "LOCAL PRIVATE NOTE"; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            text <=> root.um-local-comment;
+                            placeholder-text: "Local note saved on this PC (clear to delete)";
+                        }
+                        Button {
+                            text: "Save Note";
+                            clicked => { root.save-local-comment(root.um-session, root.um-local-comment); }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: #edf2f7; }
+                    SectionLabel { text: "ACTIONS"; }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        if !root.um-is-self : Button {
+                            text: "Send Direct Message";
+                            primary: true;
+                            clicked => { root.start-dm(root.um-session); }
+                        }
+                        if root.um-is-self && !root.um-registered : Button {
+                            text: "Register Self on Server";
+                            clicked => { root.register-self(); }
+                        }
+                        if !root.um-is-self && !root.um-registered : Button {
+                            text: "Register User";
+                            clicked => { root.register-user(root.um-session); }
+                        }
+                        if root.um-registered : Text {
+                            text: "✓ Registered account";
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: #166534;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // ---- TAB 2: SERVER ADMIN ----
+                if root.um-tab == 2 : VerticalLayout {
+                    spacing: 9px;
+
+                    SectionLabel { text: "SERVER MODERATION (REQUIRES ACL PERMISSIONS)"; }
+                    GridLayout {
+                        spacing-horizontal: 12px;
+                        spacing-vertical: 6px;
+                        Row {
+                            CheckBox {
+                                text: "Server Mute";
+                                checked <=> root.um-srv-mute;
+                                toggled => { root.apply-admin-user-state(); }
+                            }
+                            CheckBox {
+                                text: "Server Deafen";
+                                checked <=> root.um-srv-deaf;
+                                toggled => { root.apply-admin-user-state(); }
+                            }
+                        }
+                        Row {
+                            CheckBox {
+                                text: "Suppress";
+                                checked <=> root.um-srv-suppress;
+                                toggled => { root.apply-admin-user-state(); }
+                            }
+                            CheckBox {
+                                text: "Server Priority Speaker";
+                                checked <=> root.um-srv-priority;
+                                toggled => { root.apply-admin-user-state(); }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { width: 105px; text: "Move Channel:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: root.um-channel-names;
+                            current-index <=> root.um-move-ch-idx;
+                            current-value <=> root.um-move-ch-val;
+                        }
+                        Button {
+                            text: "Move";
+                            clicked => { root.move-user-to-channel(root.um-session, root.um-move-ch-idx); }
+                        }
+                    }
+
+                    if !root.um-is-self : VerticalLayout {
+                        spacing: 8px;
+                        Rectangle { height: 1px; background: #edf2f7; }
+                        SectionLabel { text: "KICK / BAN"; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text <=> root.um-kick-reason;
+                                placeholder-text: "Optional kick / ban reason";
+                            }
+                            Button {
+                                text: "Kick";
+                                clicked => { root.kick-ban-user(root.um-session, root.um-kick-reason, false); }
+                            }
+                            Button {
+                                text: "Ban";
+                                clicked => { root.kick-ban-user(root.um-session, root.um-kick-reason, true); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: #d5dce6; }
+
+        HorizontalLayout {
+            height: 48px;
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 8px;
+            alignment: end;
+
+            VerticalLayout {
+                alignment: center;
+                Button { text: "Close"; primary: true; clicked => { root.close-clicked(); } }
+            }
+        }
+    }
+}

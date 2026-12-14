@@ -1,0 +1,543 @@
+import {
+    Button,
+    CheckBox,
+    ComboBox,
+    LineEdit,
+    ScrollView,
+} from "std-widgets.slint";
+import {
+    KnownCertModel,
+    ModalCloseBtn,
+    SectionLabel,
+    TabChip,
+} from "common.slint";
+
+export component SettingsModal inherits Rectangle {
+    in property <length> host-width: 880px;
+    in property <length> host-height: 560px;
+
+    in-out property <int> set-tab: 0; // 0=Audio, 1=DSP&Cues, 2=Hotkeys&Whisper, 3=Network&Certs
+
+    // Tab 0: Audio Devices & Test
+    in property <[string]> in-device-names: ["Default Device (Automatic Stream Routing)"];
+    in property <[string]> out-device-names: ["Default Device (Automatic Stream Routing)"];
+    in-out property <int> set-in-dev-idx: 0;
+    in-out property <string> set-in-dev-val: "Default Device (Automatic Stream Routing)";
+    in-out property <int> set-out-dev-idx: 0;
+    in-out property <string> set-out-dev-val: "Default Device (Automatic Stream Routing)";
+    in-out property <int> set-tx-mode-idx: 0;
+    in-out property <string> set-tx-mode-val: "Earshot 2.0 AI VAD (Zero-Calibration)";
+    in property <[string]> ptt-key-names: ["Right Ctrl"];
+    in-out property <int> set-ptt-idx: 0;
+    in-out property <string> set-ptt-val: "Right Ctrl";
+    in-out property <int> set-vad-idx: 1;
+    in-out property <string> set-vad-val: "Normal (0.50)";
+    in-out property <int> set-bitrate-idx: 1;
+    in-out property <string> set-bitrate-val: "40 kbps (Balanced)";
+    in-out property <int> set-master-vol-idx: 2;
+    in-out property <string> set-master-vol-val: "100%";
+    in-out property <bool> set-mic-preview: false;
+    in-out property <bool> set-loopback-test: false;
+
+    // Tab 1: DSP & Audio Cues
+    in-out property <bool> set-hpf: true;
+    in-out property <bool> set-aec: true;
+    in-out property <bool> set-ns: true;
+    in-out property <bool> set-agc: true;
+    in-out property <bool> set-pan: true;
+    in-out property <int> set-lufs-idx: 1;
+    in-out property <string> set-lufs-val: "-20 LUFS";
+    in-out property <int> set-duck-idx: 1;
+    in-out property <string> set-duck-val: "-7 dB";
+    in-out property <bool> set-cues-enabled: true;
+    in-out property <bool> set-cue-ptt: true;
+    in-out property <bool> set-cue-mute: true;
+    in-out property <bool> set-cue-conn: true;
+    in-out property <bool> set-cue-user: true;
+    in-out property <bool> set-cue-msg: true;
+
+    // Tab 2: Hotkeys, Whisper & Interface
+    in property <[string]> shortcut-key-names: ["None"];
+    in-out property <int> set-hk-mute-idx: 0;
+    in-out property <string> set-hk-mute-val: "None";
+    in-out property <int> set-hk-deaf-idx: 0;
+    in-out property <string> set-hk-deaf-val: "None";
+    in-out property <int> set-hk-whisper-idx: 0;
+    in-out property <string> set-hk-whisper-val: "None";
+    in-out property <int> set-wh-mode-idx: 0;
+    in-out property <string> set-wh-mode-val: "Channel Tree";
+    in property <[string]> whisper-channel-names: ["Own Current Channel"];
+    in-out property <int> set-wh-ch-idx: 0;
+    in-out property <string> set-wh-ch-val: "Own Current Channel";
+    in-out property <bool> set-wh-subs: true;
+    in-out property <bool> set-wh-links: false;
+    in-out property <string> set-wh-sessions: "";
+    in-out property <bool> set-minimize-tray: true;
+    in-out property <bool> set-show-user-count: true;
+    in-out property <string> set-recording-dir: "";
+
+    // Tab 3: Network & Certificates
+    in-out property <bool> set-force-tcp: false;
+    in-out property <bool> set-auto-reconnect: true;
+    in-out property <bool> set-auto-connect-startup: false;
+    in-out property <string> set-reconnect-secs: "3";
+    in property <string> cert-path: "";
+    in property <string> cert-sha1: "";
+    in property <string> cert-sha256: "";
+    in-out property <string> cert-status: "";
+    in property <[KnownCertModel]> known-certs: [];
+
+    callback close-clicked();
+    callback save-clicked();
+    callback toggle-mic-preview(bool);
+    callback toggle-loopback-test(bool);
+    callback test-cue-clicked();
+    callback regenerate-client-cert();
+    callback delete-known-cert(string);
+    callback clear-known-certs();
+
+    width: min(580px, host-width - 28px);
+    height: min(500px, host-height - 28px);
+    x: (host-width - self.width) / 2;
+    y: (host-height - self.height) / 2;
+    border-radius: 8px;
+    background: #ffffff;
+    border-width: 1px;
+    border-color: #cbd5e1;
+    clip: true;
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // Header
+        HorizontalLayout {
+            height: 42px;
+            padding-left: 14px;
+            padding-right: 10px;
+            Text {
+                horizontal-stretch: 1;
+                text: "Settings";
+                font-size: 14px;
+                font-weight: 600;
+                color: #1f2328;
+                vertical-alignment: center;
+            }
+            VerticalLayout {
+                alignment: center;
+                ModalCloseBtn { clicked => { root.close-clicked(); } }
+            }
+        }
+        Rectangle { height: 1px; background: #e2e8f0; }
+
+        // Tab Bar
+        Rectangle {
+            height: 36px;
+            background: #f8fafc;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 6px;
+                alignment: start;
+
+                VerticalLayout {
+                    alignment: center;
+                    TabChip { text: "Audio"; active: root.set-tab == 0; clicked => { root.set-tab = 0; } }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    TabChip { text: "DSP & Cues"; active: root.set-tab == 1; clicked => { root.set-tab = 1; } }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    TabChip { text: "Hotkeys & Whisper"; active: root.set-tab == 2; clicked => { root.set-tab = 2; } }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    TabChip { text: "Network & Certs"; active: root.set-tab == 3; clicked => { root.set-tab = 3; } }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: #e2e8f0; }
+
+        settings-scroll := ScrollView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+            content-width: self.visible-width;
+
+            VerticalLayout {
+                x: 0px;
+                width: max(40px, settings-scroll.visible-width - 14px);
+                padding: 14px;
+                spacing: 10px;
+                alignment: start;
+
+                // ---- TAB 0: AUDIO ----
+                if root.set-tab == 0 : VerticalLayout {
+                    spacing: 9px;
+
+                    SectionLabel { text: "AUDIO DEVICES & CODEC"; }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { width: 126px; text: "Input Device:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: root.in-device-names;
+                            current-index <=> root.set-in-dev-idx;
+                            current-value <=> root.set-in-dev-val;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { width: 126px; text: "Output Device:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: root.out-device-names;
+                            current-index <=> root.set-out-dev-idx;
+                            current-value <=> root.set-out-dev-val;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { width: 126px; text: "Transmit Mode:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: [
+                                "Earshot 2.0 AI VAD (Zero-Calibration)",
+                                "Push-To-Talk (Windows Raw Input)",
+                                "Continuous",
+                            ];
+                            current-index <=> root.set-tx-mode-idx;
+                            current-value <=> root.set-tx-mode-val;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { width: 126px; text: "PTT Key / Mouse:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: root.ptt-key-names;
+                            current-index <=> root.set-ptt-idx;
+                            current-value <=> root.set-ptt-val;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { width: 126px; text: "VAD Sensitivity:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: ["Low (0.35)", "Normal (0.50)", "Strict (0.65)", "Very Strict (0.80)"];
+                            current-index <=> root.set-vad-idx;
+                            current-value <=> root.set-vad-val;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { width: 126px; text: "Opus Bitrate:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: ["24 kbps (Low BW)", "40 kbps (Balanced)", "64 kbps (High)", "96 kbps (Studio)"];
+                            current-index <=> root.set-bitrate-idx;
+                            current-value <=> root.set-bitrate-val;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { width: 126px; text: "Master Volume:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: ["50%", "75%", "100%", "125%", "150%", "200%"];
+                            current-index <=> root.set-master-vol-idx;
+                            current-value <=> root.set-master-vol-val;
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: #edf2f7; }
+                    SectionLabel { text: "DIAGNOSTIC & SELF-MONITORING"; }
+
+                    CheckBox {
+                        text: "Live Mic Preview (activate capture while offline to inspect meter)";
+                        checked <=> root.set-mic-preview;
+                        toggled => { root.toggle-mic-preview(self.checked); }
+                    }
+                    CheckBox {
+                        text: "Audio Loopback Test (hear your processed Opus voice locally)";
+                        checked <=> root.set-loopback-test;
+                        toggled => { root.toggle-loopback-test(self.checked); }
+                    }
+                }
+
+                // ---- TAB 1: DSP & AUDIO CUES ----
+                if root.set-tab == 1 : VerticalLayout {
+                    spacing: 9px;
+
+                    SectionLabel { text: "TRANSMIT & MIXER DSP"; }
+
+                    GridLayout {
+                        spacing-horizontal: 12px;
+                        spacing-vertical: 6px;
+                        Row {
+                            CheckBox { text: "High-Pass Filter (HPF)"; checked <=> root.set-hpf; }
+                            CheckBox { text: "AEC3 + Loopback Echo Cancel"; checked <=> root.set-aec; }
+                        }
+                        Row {
+                            CheckBox { text: "TX WebRTC Noise Suppress"; checked <=> root.set-ns; }
+                            CheckBox { text: "TX AGC2 Leveling"; checked <=> root.set-agc; }
+                        }
+                        Row {
+                            CheckBox { text: "Multi-User Stereo Pan (±20%)"; checked <=> root.set-pan; }
+                            Rectangle { }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { width: 126px; text: "Gated LUFS Target:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: ["-23 LUFS", "-20 LUFS", "-18 LUFS", "-16 LUFS"];
+                            current-index <=> root.set-lufs-idx;
+                            current-value <=> root.set-lufs-val;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { width: 126px; text: "Priority Ducking:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: ["-6 dB", "-7 dB", "-8 dB"];
+                            current-index <=> root.set-duck-idx;
+                            current-value <=> root.set-duck-val;
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: #edf2f7; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        SectionLabel { horizontal-stretch: 1; text: "AUDIO CUES (ZERO-ALLOC SYNTHESIZED TONES)"; vertical-alignment: center; }
+                        Button { text: "Test Cue"; clicked => { root.test-cue-clicked(); } }
+                    }
+
+                    CheckBox { text: "Enable Audio Cues"; checked <=> root.set-cues-enabled; }
+                    GridLayout {
+                        spacing-horizontal: 12px;
+                        spacing-vertical: 6px;
+                        Row {
+                            CheckBox { text: "PTT Press / Release Beep"; checked <=> root.set-cue-ptt; }
+                            CheckBox { text: "Mute / Deafen / Recording"; checked <=> root.set-cue-mute; }
+                        }
+                        Row {
+                            CheckBox { text: "Connect / Disconnect"; checked <=> root.set-cue-conn; }
+                            CheckBox { text: "User Join / Leave Channel"; checked <=> root.set-cue-user; }
+                        }
+                        Row {
+                            CheckBox { text: "Incoming Text Message"; checked <=> root.set-cue-msg; }
+                            Rectangle { }
+                        }
+                    }
+                }
+
+                // ---- TAB 2: HOTKEYS, WHISPER & INTERFACE ----
+                if root.set-tab == 2 : VerticalLayout {
+                    spacing: 9px;
+
+                    SectionLabel { text: "GLOBAL SHORTCUTS (WINDOWS RAW INPUT)"; }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { width: 126px; text: "Toggle Mute:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: root.shortcut-key-names;
+                            current-index <=> root.set-hk-mute-idx;
+                            current-value <=> root.set-hk-mute-val;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { width: 126px; text: "Toggle Deafen:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: root.shortcut-key-names;
+                            current-index <=> root.set-hk-deaf-idx;
+                            current-value <=> root.set-hk-deaf-val;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { width: 126px; text: "Push-to-Whisper:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: root.shortcut-key-names;
+                            current-index <=> root.set-hk-whisper-idx;
+                            current-value <=> root.set-hk-whisper-val;
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: #edf2f7; }
+                    SectionLabel { text: "WHISPER TARGET (VOICE TARGET #1)"; }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { width: 126px; text: "Whisper Mode:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: ["Channel Tree", "User Sessions"];
+                            current-index <=> root.set-wh-mode-idx;
+                            current-value <=> root.set-wh-mode-val;
+                        }
+                    }
+                    if root.set-wh-mode-idx == 0 : HorizontalLayout {
+                        spacing: 10px;
+                        Text { width: 126px; text: "Target Channel:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: root.whisper-channel-names;
+                            current-index <=> root.set-wh-ch-idx;
+                            current-value <=> root.set-wh-ch-val;
+                        }
+                    }
+                    if root.set-wh-mode-idx == 0 : HorizontalLayout {
+                        spacing: 14px;
+                        CheckBox { text: "Include Subchannels"; checked <=> root.set-wh-subs; }
+                        CheckBox { text: "Include Linked Channels"; checked <=> root.set-wh-links; }
+                    }
+                    if root.set-wh-mode-idx == 1 : HorizontalLayout {
+                        spacing: 10px;
+                        Text { width: 126px; text: "Session IDs (CSV):"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            text <=> root.set-wh-sessions;
+                            placeholder-text: "e.g. 12, 15, 21";
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: #edf2f7; }
+                    SectionLabel { text: "INTERFACE & RECORDING"; }
+
+                    HorizontalLayout {
+                        spacing: 14px;
+                        CheckBox { text: "Minimize to Tray (Zero VRAM)"; checked <=> root.set-minimize-tray; }
+                        CheckBox { text: "Show User Count on Channels"; checked <=> root.set-show-user-count; }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { width: 126px; text: "Recording Dir:"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            text <=> root.set-recording-dir;
+                            placeholder-text: "Default (config/recordings)";
+                        }
+                    }
+                }
+
+                // ---- TAB 3: NETWORK & CERTIFICATES ----
+                if root.set-tab == 3 : VerticalLayout {
+                    spacing: 9px;
+
+                    SectionLabel { text: "NETWORK & RECONNECT"; }
+
+                    GridLayout {
+                        spacing-horizontal: 12px;
+                        spacing-vertical: 6px;
+                        Row {
+                            CheckBox { text: "Force TCP Voice Tunnel (disable UDP)"; checked <=> root.set-force-tcp; }
+                            CheckBox { text: "Auto-Reconnect on Drop"; checked <=> root.set-auto-reconnect; }
+                        }
+                        Row {
+                            CheckBox { text: "Auto-Connect Bookmark on Startup"; checked <=> root.set-auto-connect-startup; }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text { text: "Retry Delay (s):"; font-size: 12px; color: #374151; vertical-alignment: center; }
+                                LineEdit { width: 60px; text <=> root.set-reconnect-secs; }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: #edf2f7; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        SectionLabel { horizontal-stretch: 1; text: "CLIENT IDENTITY CERTIFICATE (P-256 / PKCS#8)"; vertical-alignment: center; }
+                        Button { text: "Regenerate Cert"; clicked => { root.regenerate-client-cert(); } }
+                    }
+
+                    Rectangle {
+                        border-radius: 5px;
+                        border-width: 1px;
+                        border-color: #e2e8f0;
+                        background: #f8fafc;
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 3px;
+                            Text { width: 100%; text: "Path: " + root.cert-path; font-size: 11px; color: #475569; wrap: char-wrap; }
+                            Text { width: 100%; text: "SHA-1: " + root.cert-sha1; font-size: 11px; color: #1f2328; wrap: char-wrap; }
+                            Text { width: 100%; text: "SHA-256: " + root.cert-sha256; font-size: 11px; color: #1f2328; wrap: char-wrap; }
+                            if root.cert-status != "" : Text {
+                                width: 100%;
+                                text: root.cert-status;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: #166534;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: #edf2f7; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        SectionLabel { horizontal-stretch: 1; text: "TRUSTED SERVER CERTIFICATES (TOFU)"; vertical-alignment: center; }
+                        Button { text: "Clear All"; clicked => { root.clear-known-certs(); } }
+                    }
+
+                    if root.known-certs.length == 0 : Text {
+                        text: "No pinned server certificates stored.";
+                        font-size: 11.5px;
+                        color: #64748b;
+                    }
+
+                    for cert in root.known-certs : Rectangle {
+                        border-radius: 4px;
+                        border-width: 1px;
+                        border-color: #e2e8f0;
+                        background: #ffffff;
+                        HorizontalLayout {
+                            padding: 7px;
+                            spacing: 8px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text { text: cert.key; font-size: 11.5px; font-weight: 600; color: #1f2328; overflow: elide; }
+                                Text { text: cert.sha256-short + (cert.issuer != "" ? " · " + cert.issuer : ""); font-size: 10.5px; color: #64748b; overflow: elide; }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Button { text: "Remove"; clicked => { root.delete-known-cert(cert.key); } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: #d5dce6; }
+
+        // Footer
+        HorizontalLayout {
+            height: 48px;
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 8px;
+            alignment: end;
+
+            VerticalLayout {
+                alignment: center;
+                Button { text: "Cancel"; clicked => { root.close-clicked(); } }
+            }
+            VerticalLayout {
+                alignment: center;
+                Button { text: "Save & Apply"; primary: true; clicked => { root.save-clicked(); } }
+            }
+        }
+    }
+}

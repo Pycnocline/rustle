@@ -61,10 +61,21 @@ pub enum TrayStatusKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotkeyConfig {
+    pub ptt_enabled: bool,
+    pub ptt_bind: PttKeyBind,
+    pub toggle_mute: Option<PttKeyBind>,
+    pub toggle_deaf: Option<PttKeyBind>,
+    pub whisper: Option<PttKeyBind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ShowMain,
     ToggleMute,
     ToggleDeaf,
+    PttChanged(bool),
+    WhisperChanged(bool),
     QuitApp,
 }
 
@@ -74,13 +85,12 @@ struct TrayDesiredState {
     muted: bool,
     deaf: bool,
     tooltip: String,
-    ptt_enabled: bool,
-    ptt_bind: PttKeyBind,
+    hotkeys: HotkeyConfig,
 }
 
 pub type TrayActionCallback = Arc<dyn Fn(TrayAction) + Send + Sync>;
 
-/// Dedicated zero-VRAM `HWND_MESSAGE` tray & conditional Raw Input PTT host.
+/// Dedicated zero-VRAM `HWND_MESSAGE` tray & conditional Raw Input hotkey host.
 /// Communicates strictly via `PostMessageW(hwnd, ...)` — never `PostThreadMessageW`.
 pub struct WinTray {
     hwnd_raw: AtomicIsize,
@@ -91,8 +101,8 @@ pub struct WinTray {
 impl WinTray {
     pub fn start(
         ptt_flag: Arc<AtomicBool>,
-        ptt_enabled: bool,
-        ptt_bind: PttKeyBind,
+        whisper_flag: Arc<AtomicBool>,
+        hotkeys: HotkeyConfig,
         on_action: TrayActionCallback,
     ) -> Result<Self, String> {
         let desired = Arc::new(Mutex::new(TrayDesiredState {
@@ -100,8 +110,7 @@ impl WinTray {
             muted: false,
             deaf: false,
             tooltip: "Mumble Lite — Disconnected".to_owned(),
-            ptt_enabled,
-            ptt_bind,
+            hotkeys,
         }));
         let desired_thr = Arc::clone(&desired);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<isize, String>>(1);
@@ -109,7 +118,7 @@ impl WinTray {
         let thread = thread::Builder::new()
             .name("mumble-tray".to_owned())
             .spawn(move || {
-                tray_thread_main(ptt_flag, desired_thr, on_action, ready_tx);
+                tray_thread_main(ptt_flag, whisper_flag, desired_thr, on_action, ready_tx);
             })
             .map_err(|e| format!("failed to spawn tray thread: {e}"))?;
 
@@ -149,14 +158,13 @@ impl WinTray {
         }
     }
 
-    pub fn update_ptt(&self, enabled: bool, bind: PttKeyBind) {
+    pub fn update_hotkeys(&self, hotkeys: HotkeyConfig) {
         let changed = {
             let mut d = self.desired.lock().unwrap_or_else(|e| e.into_inner());
-            if d.ptt_enabled == enabled && d.ptt_bind == bind {
+            if d.hotkeys == hotkeys {
                 false
             } else {
-                d.ptt_enabled = enabled;
-                d.ptt_bind = bind;
+                d.hotkeys = hotkeys;
                 true
             }
         };
@@ -196,6 +204,7 @@ impl Drop for WinTray {
 
 struct TrayWndData {
     ptt_flag: Arc<AtomicBool>,
+    whisper_flag: Arc<AtomicBool>,
     desired: Arc<Mutex<TrayDesiredState>>,
     on_action: TrayActionCallback,
     icons: [HICON; 4],
@@ -203,12 +212,16 @@ struct TrayWndData {
     applied_muted: Cell<bool>,
     applied_deaf: Cell<bool>,
     applied_tip: Mutex<String>,
-    applied_ptt_enabled: Cell<bool>,
-    applied_ptt_bind: Cell<PttKeyBind>,
+    applied_hotkeys: Cell<HotkeyConfig>,
+    ptt_held: Cell<bool>,
+    whisper_held: Cell<bool>,
+    mute_held: Cell<bool>,
+    deaf_held: Cell<bool>,
 }
 
 fn tray_thread_main(
     ptt_flag: Arc<AtomicBool>,
+    whisper_flag: Arc<AtomicBool>,
     desired: Arc<Mutex<TrayDesiredState>>,
     on_action: TrayActionCallback,
     ready_tx: mpsc::SyncSender<Result<isize, String>>,
@@ -243,6 +256,7 @@ fn tray_thread_main(
 
     let data = Box::new(TrayWndData {
         ptt_flag,
+        whisper_flag,
         desired,
         on_action,
         icons,
@@ -250,8 +264,11 @@ fn tray_thread_main(
         applied_muted: Cell::new(init_desired.muted),
         applied_deaf: Cell::new(init_desired.deaf),
         applied_tip: Mutex::new(init_desired.tooltip.clone()),
-        applied_ptt_enabled: Cell::new(init_desired.ptt_enabled),
-        applied_ptt_bind: Cell::new(init_desired.ptt_bind),
+        applied_hotkeys: Cell::new(init_desired.hotkeys),
+        ptt_held: Cell::new(false),
+        whisper_held: Cell::new(false),
+        mute_held: Cell::new(false),
+        deaf_held: Cell::new(false),
     });
     let data_ptr = Box::into_raw(data);
 
@@ -286,7 +303,7 @@ fn tray_thread_main(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, data_ptr as isize);
     }
 
-    sync_raw_input_registration(hwnd, init_desired.ptt_enabled, init_desired.ptt_bind);
+    sync_raw_input_registration(hwnd, init_desired.hotkeys);
 
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -313,7 +330,16 @@ fn tray_thread_main(
     }
 
     // Ensure clean teardown even if terminated via WM_QUIT externally
-    let _ = sync_raw_input_registration(hwnd, false, PttKeyBind::RightCtrl);
+    let _ = sync_raw_input_registration(
+        hwnd,
+        HotkeyConfig {
+            ptt_enabled: false,
+            ptt_bind: PttKeyBind::RightCtrl,
+            toggle_mute: None,
+            toggle_deaf: None,
+            whisper: None,
+        },
+    );
     let del = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -343,12 +369,13 @@ unsafe extern "system" fn tray_wnd_proc(
 
     match msg {
         WM_INPUT => {
-            if st.applied_ptt_enabled.get() {
-                handle_raw_input(
-                    HRAWINPUT(lparam.0 as *mut _),
-                    st.applied_ptt_bind.get(),
-                    &st.ptt_flag,
-                );
+            let cfg = st.applied_hotkeys.get();
+            if cfg.ptt_enabled
+                || cfg.toggle_mute.is_some()
+                || cfg.toggle_deaf.is_some()
+                || cfg.whisper.is_some()
+            {
+                handle_raw_input(HRAWINPUT(lparam.0 as *mut _), st);
             }
             LRESULT(0)
         }
@@ -367,15 +394,19 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         WM_APP_TRAY_SYNC => {
             let next = st.desired.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if next.ptt_enabled != st.applied_ptt_enabled.get()
-                || next.ptt_bind != st.applied_ptt_bind.get()
-            {
-                st.applied_ptt_enabled.set(next.ptt_enabled);
-                st.applied_ptt_bind.set(next.ptt_bind);
-                if !next.ptt_enabled {
+            if next.hotkeys != st.applied_hotkeys.get() {
+                st.applied_hotkeys.set(next.hotkeys);
+                if !next.hotkeys.ptt_enabled {
                     st.ptt_flag.store(false, Ordering::Relaxed);
+                    st.ptt_held.set(false);
                 }
-                sync_raw_input_registration(hwnd, next.ptt_enabled, next.ptt_bind);
+                if next.hotkeys.whisper.is_none() {
+                    st.whisper_flag.store(false, Ordering::Relaxed);
+                    st.whisper_held.set(false);
+                }
+                st.mute_held.set(false);
+                st.deaf_held.set(false);
+                sync_raw_input_registration(hwnd, next.hotkeys);
             }
             st.applied_muted.set(next.muted);
             st.applied_deaf.set(next.deaf);
@@ -410,9 +441,21 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 }
 
-fn sync_raw_input_registration(hwnd: HWND, enabled: bool, bind: PttKeyBind) -> bool {
-    let want_mouse = enabled && matches!(bind, PttKeyBind::MouseX1 | PttKeyBind::MouseX2);
-    let want_kbd = enabled && !want_mouse;
+fn sync_raw_input_registration(hwnd: HWND, cfg: HotkeyConfig) -> bool {
+    let binds = [
+        cfg.ptt_enabled.then_some(cfg.ptt_bind),
+        cfg.toggle_mute,
+        cfg.toggle_deaf,
+        cfg.whisper,
+    ];
+    let want_mouse = binds
+        .iter()
+        .flatten()
+        .any(|b| matches!(b, PttKeyBind::MouseX1 | PttKeyBind::MouseX2));
+    let want_kbd = binds
+        .iter()
+        .flatten()
+        .any(|b| !matches!(b, PttKeyBind::MouseX1 | PttKeyBind::MouseX2));
 
     let devices = [
         RAWINPUTDEVICE {
@@ -482,7 +525,61 @@ fn show_tray_menu(tray_hwnd: HWND, st: &TrayWndData) {
 }
 
 #[inline]
-fn handle_raw_input(hraw: HRAWINPUT, bind: PttKeyBind, ptt_flag: &AtomicBool) {
+fn matches_keyboard(bind: PttKeyBind, vkey: u16, is_e0: bool) -> bool {
+    match bind {
+        PttKeyBind::RightCtrl => vkey == 0x11 && is_e0,
+        PttKeyBind::LeftAlt => vkey == 0x12 && !is_e0,
+        PttKeyBind::RightAlt => vkey == 0x12 && is_e0,
+        PttKeyBind::CapsLock => vkey == 0x14,
+        PttKeyBind::KeyV => vkey == 0x56,
+        PttKeyBind::KeyB => vkey == 0x42,
+        PttKeyBind::F1 => vkey == 0x70,
+        PttKeyBind::F2 => vkey == 0x71,
+        PttKeyBind::F3 => vkey == 0x72,
+        PttKeyBind::F4 => vkey == 0x73,
+        PttKeyBind::CustomVk(vk) => vkey == vk,
+        PttKeyBind::MouseX1 | PttKeyBind::MouseX2 => false,
+    }
+}
+
+#[inline]
+fn matches_mouse(bind: PttKeyBind, btn_flags: u16) -> Option<bool> {
+    match bind {
+        PttKeyBind::MouseX1 => {
+            if (btn_flags & RI_MOUSE_BUTTON_4_DOWN) != 0 {
+                Some(true)
+            } else if (btn_flags & RI_MOUSE_BUTTON_4_UP) != 0 {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        PttKeyBind::MouseX2 => {
+            if (btn_flags & RI_MOUSE_BUTTON_5_DOWN) != 0 {
+                Some(true)
+            } else if (btn_flags & RI_MOUSE_BUTTON_5_UP) != 0 {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn dispatch_hotkey_edge(bind_down: bool, held_cell: &Cell<bool>, flag: Option<&AtomicBool>, edge_cb: impl FnOnce(bool)) {
+    if let Some(f) = flag {
+        f.store(bind_down, Ordering::Relaxed);
+    }
+    let prev = held_cell.replace(bind_down);
+    if prev != bind_down {
+        edge_cb(bind_down);
+    }
+}
+
+#[inline]
+fn handle_raw_input(hraw: HRAWINPUT, st: &TrayWndData) {
     let mut stack_buf = AlignedRawInputBuf([0u8; 64]);
     let mut size = stack_buf.0.len() as u32;
     let hdr_len = std::mem::size_of::<RAWINPUTHEADER>();
@@ -500,32 +597,46 @@ fn handle_raw_input(hraw: HRAWINPUT, bind: PttKeyBind, ptt_flag: &AtomicBool) {
         return;
     }
 
+    let cfg = st.applied_hotkeys.get();
     let raw = unsafe { &*(stack_buf.0.as_ptr() as *const RAWINPUT) };
     if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
         if (copied as usize) < hdr_len + std::mem::size_of::<RAWKEYBOARD>() {
             return;
         }
         let kb = unsafe { raw.data.keyboard };
-        let is_up = (kb.Flags & RI_KEY_BREAK) != 0;
+        let down = (kb.Flags & RI_KEY_BREAK) == 0;
         let is_e0 = (kb.Flags & RI_KEY_E0) != 0;
         let vkey = kb.VKey;
 
-        let matched = match bind {
-            PttKeyBind::RightCtrl => vkey == 0x11 && is_e0,
-            PttKeyBind::LeftAlt => vkey == 0x12 && !is_e0,
-            PttKeyBind::RightAlt => vkey == 0x12 && is_e0,
-            PttKeyBind::CapsLock => vkey == 0x14,
-            PttKeyBind::KeyV => vkey == 0x56,
-            PttKeyBind::KeyB => vkey == 0x42,
-            PttKeyBind::F1 => vkey == 0x70,
-            PttKeyBind::F2 => vkey == 0x71,
-            PttKeyBind::F3 => vkey == 0x72,
-            PttKeyBind::F4 => vkey == 0x73,
-            PttKeyBind::CustomVk(vk) => vkey == vk,
-            PttKeyBind::MouseX1 | PttKeyBind::MouseX2 => false,
-        };
-        if matched {
-            ptt_flag.store(!is_up, Ordering::Relaxed);
+        if cfg.ptt_enabled && matches_keyboard(cfg.ptt_bind, vkey, is_e0) {
+            dispatch_hotkey_edge(down, &st.ptt_held, Some(&st.ptt_flag), |d| {
+                (st.on_action)(TrayAction::PttChanged(d));
+            });
+        }
+        if let Some(w) = cfg.whisper
+            && matches_keyboard(w, vkey, is_e0)
+        {
+            dispatch_hotkey_edge(down, &st.whisper_held, Some(&st.whisper_flag), |d| {
+                (st.on_action)(TrayAction::WhisperChanged(d));
+            });
+        }
+        if let Some(m) = cfg.toggle_mute
+            && matches_keyboard(m, vkey, is_e0)
+        {
+            dispatch_hotkey_edge(down, &st.mute_held, None, |d| {
+                if d {
+                    (st.on_action)(TrayAction::ToggleMute);
+                }
+            });
+        }
+        if let Some(df) = cfg.toggle_deaf
+            && matches_keyboard(df, vkey, is_e0)
+        {
+            dispatch_hotkey_edge(down, &st.deaf_held, None, |d| {
+                if d {
+                    (st.on_action)(TrayAction::ToggleDeaf);
+                }
+            });
         }
     } else if raw.header.dwType == RIM_TYPEMOUSE.0 {
         if (copied as usize) < hdr_len + std::mem::size_of::<RAWMOUSE>() {
@@ -533,22 +644,38 @@ fn handle_raw_input(hraw: HRAWINPUT, bind: PttKeyBind, ptt_flag: &AtomicBool) {
         }
         let mouse = unsafe { raw.data.mouse };
         let btn_flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
-        match bind {
-            PttKeyBind::MouseX1 => {
-                if (btn_flags & RI_MOUSE_BUTTON_4_DOWN) != 0 {
-                    ptt_flag.store(true, Ordering::Relaxed);
-                } else if (btn_flags & RI_MOUSE_BUTTON_4_UP) != 0 {
-                    ptt_flag.store(false, Ordering::Relaxed);
+
+        if cfg.ptt_enabled
+            && let Some(down) = matches_mouse(cfg.ptt_bind, btn_flags)
+        {
+            dispatch_hotkey_edge(down, &st.ptt_held, Some(&st.ptt_flag), |d| {
+                (st.on_action)(TrayAction::PttChanged(d));
+            });
+        }
+        if let Some(w) = cfg.whisper
+            && let Some(down) = matches_mouse(w, btn_flags)
+        {
+            dispatch_hotkey_edge(down, &st.whisper_held, Some(&st.whisper_flag), |d| {
+                (st.on_action)(TrayAction::WhisperChanged(d));
+            });
+        }
+        if let Some(m) = cfg.toggle_mute
+            && let Some(down) = matches_mouse(m, btn_flags)
+        {
+            dispatch_hotkey_edge(down, &st.mute_held, None, |d| {
+                if d {
+                    (st.on_action)(TrayAction::ToggleMute);
                 }
-            }
-            PttKeyBind::MouseX2 => {
-                if (btn_flags & RI_MOUSE_BUTTON_5_DOWN) != 0 {
-                    ptt_flag.store(true, Ordering::Relaxed);
-                } else if (btn_flags & RI_MOUSE_BUTTON_5_UP) != 0 {
-                    ptt_flag.store(false, Ordering::Relaxed);
+            });
+        }
+        if let Some(df) = cfg.toggle_deaf
+            && let Some(down) = matches_mouse(df, btn_flags)
+        {
+            dispatch_hotkey_edge(down, &st.deaf_held, None, |d| {
+                if d {
+                    (st.on_action)(TrayAction::ToggleDeaf);
                 }
-            }
-            _ => {}
+            });
         }
     }
 }

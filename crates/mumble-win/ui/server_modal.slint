@@ -1,0 +1,325 @@
+import {
+    Button,
+    LineEdit,
+    ScrollView,
+} from "std-widgets.slint";
+import {
+    BanEntryModel,
+    ModalCloseBtn,
+    RegisteredUserModel,
+    SectionLabel,
+    TabChip,
+} from "common.slint";
+
+export component ServerModal inherits Rectangle {
+    in property <length> host-width: 880px;
+    in property <length> host-height: 560px;
+
+    in-out property <int> sh-tab: 0; // 0=ServerInfo, 1=Tokens, 2=Bans, 3=RegisteredUsers
+    in property <string> server-info-text: "Not connected to a server.";
+    in-out property <string> sh-own-comment: "";
+    in property <[string]> access-tokens: [];
+    in-out property <string> sh-new-token: "";
+    in property <[BanEntryModel]> ban-entries: [];
+    in property <[RegisteredUserModel]> registered-users: [];
+    in-out property <string> sh-reg-uid: "";
+    in-out property <string> sh-reg-name: "";
+
+    callback close-clicked();
+    callback save-own-comment(string);
+    callback register-self();
+    callback add-access-token(string);
+    callback remove-access-token(int);
+    callback refresh-ban-list();
+    callback remove-ban-entry(int);
+    callback save-ban-list();
+    callback refresh-user-list();
+    callback select-registered-user(int, string);
+    callback rename-registered-user(string, string);
+    callback unregister-user(string);
+
+    width: min(560px, host-width - 28px);
+    height: min(460px, host-height - 28px);
+    x: (host-width - self.width) / 2;
+    y: (host-height - self.height) / 2;
+    border-radius: 8px;
+    background: #ffffff;
+    border-width: 1px;
+    border-color: #cbd5e1;
+    clip: true;
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // Header
+        HorizontalLayout {
+            height: 42px;
+            padding-left: 14px;
+            padding-right: 10px;
+            Text {
+                horizontal-stretch: 1;
+                text: "Server & Administration";
+                font-size: 14px;
+                font-weight: 600;
+                color: #1f2328;
+                vertical-alignment: center;
+            }
+            VerticalLayout {
+                alignment: center;
+                ModalCloseBtn { clicked => { root.close-clicked(); } }
+            }
+        }
+        Rectangle { height: 1px; background: #e2e8f0; }
+
+        // Tab Bar
+        Rectangle {
+            height: 36px;
+            background: #f8fafc;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 6px;
+                alignment: start;
+
+                VerticalLayout {
+                    alignment: center;
+                    TabChip { text: "Server Info"; active: root.sh-tab == 0; clicked => { root.sh-tab = 0; } }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    TabChip { text: "Access Tokens"; active: root.sh-tab == 1; clicked => { root.sh-tab = 1; } }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    TabChip { text: "Ban List"; active: root.sh-tab == 2; clicked => { root.sh-tab = 2; } }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    TabChip { text: "Registered Users"; active: root.sh-tab == 3; clicked => { root.sh-tab = 3; } }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: #e2e8f0; }
+
+        sh-scroll := ScrollView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+            content-width: self.visible-width;
+
+            VerticalLayout {
+                x: 0px;
+                width: max(40px, sh-scroll.visible-width - 14px);
+                padding: 14px;
+                spacing: 10px;
+                alignment: start;
+
+                // ---- TAB 0: SERVER INFO ----
+                if root.sh-tab == 0 : VerticalLayout {
+                    spacing: 9px;
+
+                    SectionLabel { text: "SERVER DETAILS & CERTIFICATE"; }
+                    Rectangle {
+                        border-radius: 5px;
+                        border-width: 1px;
+                        border-color: #e2e8f0;
+                        background: #f8fafc;
+                        VerticalLayout {
+                            padding: 9px;
+                            Text {
+                                width: 100%;
+                                text: root.server-info-text;
+                                font-size: 11.5px;
+                                color: #1f2328;
+                                wrap: char-wrap;
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: #edf2f7; }
+                    SectionLabel { text: "SELF ACCOUNT ACTIONS"; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            text <=> root.sh-own-comment;
+                            placeholder-text: "Own public comment on server";
+                        }
+                        Button { text: "Set Comment"; clicked => { root.save-own-comment(root.sh-own-comment); } }
+                        Button { text: "Register Self"; clicked => { root.register-self(); } }
+                    }
+                }
+
+                // ---- TAB 1: ACCESS TOKENS ----
+                if root.sh-tab == 1 : VerticalLayout {
+                    spacing: 9px;
+
+                    SectionLabel { text: "ACTIVE CHANNEL ACCESS TOKENS"; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            text <=> root.sh-new-token;
+                            placeholder-text: "Enter access token";
+                            accepted => {
+                                root.add-access-token(self.text);
+                                self.text = "";
+                            }
+                        }
+                        Button {
+                            text: "Add & Apply";
+                            primary: true;
+                            clicked => {
+                                root.add-access-token(root.sh-new-token);
+                                root.sh-new-token = "";
+                            }
+                        }
+                    }
+
+                    if root.access-tokens.length == 0 : Text {
+                        text: "No access tokens active in this session.";
+                        font-size: 11.5px;
+                        color: #64748b;
+                    }
+
+                    for tok[idx] in root.access-tokens : Rectangle {
+                        border-radius: 4px;
+                        border-width: 1px;
+                        border-color: #e2e8f0;
+                        background: #ffffff;
+                        HorizontalLayout {
+                            padding: 7px;
+                            spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: tok;
+                                font-size: 12px;
+                                color: #1f2328;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Button { text: "Remove"; clicked => { root.remove-access-token(idx); } }
+                        }
+                    }
+                }
+
+                // ---- TAB 2: BAN LIST ----
+                if root.sh-tab == 2 : VerticalLayout {
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        SectionLabel { horizontal-stretch: 1; text: "SERVER BAN LIST"; vertical-alignment: center; }
+                        Button { text: "Query Bans"; clicked => { root.refresh-ban-list(); } }
+                        Button { text: "Save Ban List"; primary: true; clicked => { root.save-ban-list(); } }
+                    }
+
+                    if root.ban-entries.length == 0 : Text {
+                        text: "No bans retrieved. Click Query Bans to load from server.";
+                        font-size: 11.5px;
+                        color: #64748b;
+                    }
+
+                    for b in root.ban-entries : Rectangle {
+                        border-radius: 4px;
+                        border-width: 1px;
+                        border-color: #e2e8f0;
+                        background: #ffffff;
+                        HorizontalLayout {
+                            padding: 7px;
+                            spacing: 8px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text {
+                                    text: (b.name != "" ? b.name : "<unnamed>") + " · " + b.address + " (" + b.duration-text + ")";
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: #1f2328;
+                                    overflow: elide;
+                                }
+                                if b.reason != "" : Text {
+                                    text: "Reason: " + b.reason;
+                                    font-size: 11px;
+                                    color: #57606a;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Button { text: "Unban"; clicked => { root.remove-ban-entry(b.index); } }
+                            }
+                        }
+                    }
+                }
+
+                // ---- TAB 3: REGISTERED USERS ----
+                if root.sh-tab == 3 : VerticalLayout {
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        SectionLabel { horizontal-stretch: 1; text: "REGISTERED ACCOUNTS"; vertical-alignment: center; }
+                        Button { text: "Query Users"; clicked => { root.refresh-user-list(); } }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit { width: 76px; text <=> root.sh-reg-uid; placeholder-text: "User ID"; }
+                        LineEdit { horizontal-stretch: 1; text <=> root.sh-reg-name; placeholder-text: "New username"; }
+                        Button { text: "Rename"; primary: true; clicked => { root.rename-registered-user(root.sh-reg-uid, root.sh-reg-name); } }
+                        Button { text: "Unregister"; clicked => { root.unregister-user(root.sh-reg-uid); } }
+                    }
+
+                    if root.registered-users.length == 0 : Text {
+                        text: "No registered users retrieved. Click Query Users (requires Register permission).";
+                        font-size: 11.5px;
+                        color: #64748b;
+                        wrap: word-wrap;
+                    }
+
+                    for ru in root.registered-users : Rectangle {
+                        border-radius: 4px;
+                        border-width: 1px;
+                        border-color: #e2e8f0;
+                        background: ru-ta.has-hover ? #f8fafc : #ffffff;
+                        ru-ta := TouchArea {
+                            clicked => { root.select-registered-user(ru.user-id, ru.name); }
+                        }
+                        HorizontalLayout {
+                            padding: 7px;
+                            spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "#" + ru.user-id + "  " + ru.name;
+                                font-size: 12px;
+                                font-weight: 500;
+                                color: #1f2328;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if ru.last-seen != "" : Text {
+                                text: ru.last-seen;
+                                font-size: 10.5px;
+                                color: #64748b;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: #d5dce6; }
+
+        HorizontalLayout {
+            height: 48px;
+            padding-left: 14px;
+            padding-right: 14px;
+            alignment: end;
+            VerticalLayout {
+                alignment: center;
+                Button { text: "Close"; primary: true; clicked => { root.close-clicked(); } }
+            }
+        }
+    }
+}

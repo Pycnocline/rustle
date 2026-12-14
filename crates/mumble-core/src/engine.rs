@@ -28,8 +28,8 @@ use crate::cert::{
 };
 use crate::config::{AppConfig, AudioSettings, SavedServer, SavedUserPrefs};
 use crate::model::{
-    ChannelView, ChatEntry, ConnectionStatus, CoreCommand, TransportKind, UiSnapshot, UserView,
-    strip_html_basic,
+    ChannelView, ChatEntry, ConnectionStatus, CoreCommand, ServerInfoView, TransportKind,
+    UiSnapshot, UserView, strip_html_basic,
 };
 
 pub type UiNotifyCallback = Arc<dyn Fn() + Send + Sync>;
@@ -43,6 +43,15 @@ enum MixerMessage {
     ResetUserLufs(u32),
     UpdateConfig(MixerConfig),
     SwapPlayback(Option<rtrb::Producer<f32>>),
+    PlayCue(mumble_dsp::CueKind),
+    StartRecording(PathBuf),
+    StopRecording,
+    LoopbackPacket {
+        seq: u64,
+        payload: bytes::Bytes,
+        is_last: bool,
+    },
+    StopLoopback,
     Shutdown,
 }
 
@@ -77,6 +86,7 @@ pub struct CoreEngine {
     snapshot_version: Arc<AtomicU64>,
     diagnostics: Arc<AtomicAudioDiagnostics>,
     ptt_active: Arc<AtomicBool>,
+    whisper_active: Arc<AtomicBool>,
     audio_active: Arc<AtomicBool>,
     cmd_tx: tokio_mpsc::UnboundedSender<CoreCommand>,
     mixer_tx: Sender<MixerMessage>,
@@ -100,6 +110,8 @@ impl CoreEngine {
                 sender: "System".to_owned(),
                 text: "Mumble Lite ready. Click Connect to join a server.".to_owned(),
                 is_system: true,
+                target_mode: crate::model::ChatTargetMode::System,
+                target_label: "System".to_owned(),
             }],
             ..Default::default()
         };
@@ -109,6 +121,7 @@ impl CoreEngine {
         let snapshot_version = Arc::new(AtomicU64::new(1));
         let diagnostics = Arc::new(AtomicAudioDiagnostics::new());
         let ptt_active = Arc::new(AtomicBool::new(false));
+        let whisper_active = Arc::new(AtomicBool::new(false));
         let audio_active = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -126,6 +139,7 @@ impl CoreEngine {
         {
             let diag = Arc::clone(&diagnostics);
             let ptt = Arc::clone(&ptt_active);
+            let whisper = Arc::clone(&whisper_active);
             let shut = Arc::clone(&shutdown);
             let tx_cfg = initial_audio.to_tx_config();
             if let Ok(jh) = thread::Builder::new()
@@ -137,6 +151,7 @@ impl CoreEngine {
                         tx_opus_tx,
                         diag,
                         ptt,
+                        whisper,
                         tx_cfg,
                         shut,
                     )
@@ -187,6 +202,7 @@ impl CoreEngine {
             let snap_ver = Arc::clone(&snapshot_version);
             let diag = Arc::clone(&diagnostics);
             let audio_act = Arc::clone(&audio_active);
+            let whisper_net = Arc::clone(&whisper_active);
             let notify = Arc::clone(&ui_notify);
             let shut = Arc::clone(&shutdown);
             let mixer_tx_net = mixer_tx.clone();
@@ -206,6 +222,7 @@ impl CoreEngine {
                         snap_ver,
                         diag,
                         audio_act,
+                        whisper_net,
                         notify,
                         cmd_rx,
                         tx_opus_rx,
@@ -228,6 +245,7 @@ impl CoreEngine {
             snapshot_version,
             diagnostics,
             ptt_active,
+            whisper_active,
             audio_active,
             cmd_tx,
             mixer_tx,
@@ -270,6 +288,14 @@ impl CoreEngine {
 
     pub fn ptt_flag(&self) -> &Arc<AtomicBool> {
         &self.ptt_active
+    }
+
+    pub fn whisper_flag(&self) -> &Arc<AtomicBool> {
+        &self.whisper_active
+    }
+
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
     }
 
     pub fn config_copy(&self) -> AppConfig {
@@ -320,6 +346,7 @@ fn tx_dsp_thread_main(
     opus_tx: tokio_mpsc::Sender<TxEncodedPacket>,
     diagnostics: Arc<AtomicAudioDiagnostics>,
     ptt_active: Arc<AtomicBool>,
+    whisper_active: Arc<AtomicBool>,
     mut tx_cfg: TxConfig,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -372,7 +399,8 @@ fn tx_dsp_thread_main(
             ren_resampler = StreamingResampler::new(ren_rate, INTERNAL_SAMPLE_RATE, 1, 2048);
         }
 
-        let ptt_down = ptt_active.load(Ordering::Relaxed);
+        let ptt_down =
+            ptt_active.load(Ordering::Relaxed) || whisper_active.load(Ordering::Relaxed);
         let ptt_idle = tx_cfg.transmit_mode == TransmitMode::PushToTalk && !ptt_down;
 
         // Drain loopback render reference (only resample/feed AEC3 when TX pipeline actually runs it)
@@ -411,7 +439,7 @@ fn tx_dsp_thread_main(
         let mut processed_any = false;
         while cap_resampler.pop_exact(&mut frame_cap) {
             processed_any = true;
-            let ptt = ptt_active.load(Ordering::Relaxed);
+            let ptt = ptt_active.load(Ordering::Relaxed) || whisper_active.load(Ordering::Relaxed);
             if let Some(pkt) =
                 pipeline.process_capture_10ms(&frame_cap, ptt, self_muted, Some(&diagnostics))
             {
@@ -435,6 +463,8 @@ fn apply_mixer_message(
     playback_tx: &mut Option<rtrb::Producer<f32>>,
     out_resampler: &mut StreamingResampler,
     telemetry_scratch: &mut Vec<RxTrackTelemetry>,
+    cue_player: &mut mumble_dsp::CuePlayer,
+    recorder: &mut Option<mumble_dsp::WavRecorder>,
 ) -> bool {
     match msg {
         MixerMessage::Packet(pkt) => {
@@ -453,11 +483,35 @@ fn apply_mixer_message(
         MixerMessage::SetUserPrefs(sid, prefs) => mixer.set_user_prefs(sid, prefs),
         MixerMessage::ResetUserLufs(sid) => mixer.reset_user_lufs(sid),
         MixerMessage::UpdateConfig(cfg) => mixer.update_config(cfg),
+        MixerMessage::PlayCue(kind) => cue_player.trigger(kind, 1.0),
+        MixerMessage::StartRecording(path) => {
+            if let Some(prev) = recorder.take() {
+                let _ = prev.stop();
+            }
+            match mumble_dsp::WavRecorder::start(path) {
+                Ok(rec) => *recorder = Some(rec),
+                Err(e) => tracing::warn!("WavRecorder start failed: {e}"),
+            }
+        }
+        MixerMessage::StopRecording => {
+            if let Some(rec) = recorder.take() {
+                let _ = rec.stop();
+            }
+        }
+        MixerMessage::LoopbackPacket { seq, payload, is_last } => {
+            mixer.push_voice_packet(mumble_dsp::LOOPBACK_SESSION_ID, seq, payload, is_last);
+        }
+        MixerMessage::StopLoopback => mixer.remove_user(mumble_dsp::LOOPBACK_SESSION_ID),
         MixerMessage::SwapPlayback(next) => {
             *playback_tx = next;
             out_resampler.reset();
         }
-        MixerMessage::Shutdown => return false,
+        MixerMessage::Shutdown => {
+            if let Some(rec) = recorder.take() {
+                let _ = rec.stop();
+            }
+            return false;
+        }
     }
     true
 }
@@ -476,6 +530,8 @@ fn rx_mixer_thread_main(
     let mut playback_tx: Option<rtrb::Producer<f32>> = None;
     let mut play_rate = diagnostics.playback_sample_rate();
     let mut out_resampler = StreamingResampler::new(INTERNAL_SAMPLE_RATE, play_rate, 2, 2048);
+    let mut cue_player = mumble_dsp::CuePlayer::new();
+    let mut recorder: Option<mumble_dsp::WavRecorder> = None;
 
     let mut stereo_48k = [0.0f32; FRAME_SAMPLES_20MS];
     let mut out_scratch = [0.0f32; 4096];
@@ -483,7 +539,7 @@ fn rx_mixer_thread_main(
     let mut tick_count: u64 = 0;
 
     while !shutdown.load(Ordering::Acquire) {
-        if playback_tx.is_none() || !mixer.has_pending_work() {
+        if playback_tx.is_none() || (!mixer.has_pending_work() && !cue_player.is_active()) {
             match msg_rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(msg) => {
                     if !apply_mixer_message(
@@ -492,6 +548,8 @@ fn rx_mixer_thread_main(
                         &mut playback_tx,
                         &mut out_resampler,
                         &mut telemetry_scratch,
+                        &mut cue_player,
+                        &mut recorder,
                     ) {
                         break;
                     }
@@ -508,6 +566,8 @@ fn rx_mixer_thread_main(
                 &mut playback_tx,
                 &mut out_resampler,
                 &mut telemetry_scratch,
+                &mut cue_player,
+                &mut recorder,
             ) {
                 return;
             }
@@ -522,7 +582,7 @@ fn rx_mixer_thread_main(
         let Some(play_tx) = playback_tx.as_mut() else {
             continue;
         };
-        if !mixer.has_pending_work() {
+        if !mixer.has_pending_work() && !cue_player.is_active() {
             continue;
         }
 
@@ -532,6 +592,10 @@ fn rx_mixer_thread_main(
 
         if current_queued < target_buffer_samples {
             mixer.mix_10ms(&mut stereo_48k);
+            cue_player.mix_into_stereo_10ms(&mut stereo_48k);
+            if let Some(rec) = recorder.as_mut() {
+                let _ = rec.write_stereo_f32(&stereo_48k);
+            }
             diagnostics.observe_output_stereo(&stereo_48k);
 
             out_resampler.push_interleaved(&stereo_48k);
@@ -553,7 +617,7 @@ fn rx_mixer_thread_main(
             }
 
             tick_count = tick_count.wrapping_add(1);
-            if tick_count.is_multiple_of(5) || !mixer.has_pending_work() {
+            if tick_count.is_multiple_of(5) || (!mixer.has_pending_work() && !cue_player.is_active()) {
                 mixer.collect_telemetry(&mut telemetry_scratch);
                 let mut changed = false;
                 if let Ok(mut snap) = snapshot.write() {
@@ -662,6 +726,7 @@ async fn network_control_loop(
     snapshot_version: Arc<AtomicU64>,
     diagnostics: Arc<AtomicAudioDiagnostics>,
     audio_active: Arc<AtomicBool>,
+    whisper_active: Arc<AtomicBool>,
     ui_notify: UiNotifyCallback,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<CoreCommand>,
     mut tx_opus_rx: tokio_mpsc::Receiver<TxEncodedPacket>,
@@ -680,6 +745,12 @@ async fn network_control_loop(
     let mut self_deaf = false;
     let mut audio_preview = false;
     let mut stream_ctrl: Option<AudioStreamController> = None;
+    let mut loopback_test = false;
+    let mut loopback_seq: u64 = 0;
+    let mut recording_active = false;
+    let mut last_connect_req: Option<PendingConnect> = None;
+    let mut user_requested_disconnect = false;
+    let mut reconnect_deadline: Option<tokio::time::Instant> = None;
 
     let mut stats_interval = tokio::time::interval(Duration::from_millis(1000));
     stats_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -707,6 +778,8 @@ async fn network_control_loop(
                         break;
                     }
                     CoreCommand::Connect { host, port, username, password, tokens } => {
+                        user_requested_disconnect = false;
+                        reconnect_deadline = None;
                         if let Some(sess) = active.take() {
                             sess.handle.disconnect();
                         }
@@ -727,6 +800,7 @@ async fn network_control_loop(
                                     username: username.clone(),
                                     password: password.clone(),
                                     tokens: tokens.clone(),
+                                    auto_connect: false,
                                 });
                                 cfg.servers.truncate(16);
                             }
@@ -756,7 +830,8 @@ async fn network_control_loop(
                             tokens,
                             once_trusted_sha256: None,
                         };
-                        attempt_connect(
+                        last_connect_req = Some(req.clone());
+                        let ok = attempt_connect(
                             req,
                             &config_dir,
                             &config,
@@ -774,7 +849,7 @@ async fn network_control_loop(
                         ).await;
 
                         sync_audio_streams(
-                            active.is_some() || audio_preview,
+                            active.is_some() || audio_preview || loopback_test,
                             false,
                             &mut stream_ctrl,
                             &audio_cfg,
@@ -786,8 +861,17 @@ async fn network_control_loop(
                             &snapshot_version,
                             &ui_notify,
                         );
+                        if ok && audio_cfg.audio_cues_enabled && audio_cfg.cue_connect_disconnect {
+                            let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::Connected));
+                        }
                     }
                     CoreCommand::Disconnect => {
+                        user_requested_disconnect = true;
+                        reconnect_deadline = None;
+                        if recording_active {
+                            recording_active = false;
+                            let _ = mixer_tx.send(MixerMessage::StopRecording);
+                        }
                         if let Some(sess) = active.take() {
                             sess.handle.disconnect();
                         }
@@ -798,14 +882,25 @@ async fn network_control_loop(
                             s.status = ConnectionStatus::Disconnected;
                             s.own_session = None;
                             s.own_channel_id = None;
+                            s.root_permissions = None;
                             s.transport = TransportKind::None;
                             s.udp_rtt_ms = None;
                             s.channels.clear();
                             s.users.clear();
+                            s.server_info = None;
+                            s.user_stats = None;
+                            s.active_acl = None;
+                            s.ban_list.clear();
+                            s.registered_users.clear();
+                            s.access_tokens.clear();
+                            s.recording_active = false;
                         }
                         let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
+                        if audio_cfg.audio_cues_enabled && audio_cfg.cue_connect_disconnect {
+                            let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::Disconnected));
+                        }
                         sync_audio_streams(
-                            audio_preview,
+                            audio_preview || loopback_test,
                             false,
                             &mut stream_ctrl,
                             &audio_cfg,
@@ -833,6 +928,13 @@ async fn network_control_loop(
                                     snapshot.read().ok().and_then(|s| s.own_channel_id).unwrap_or(0)
                                 });
                                 if sess.handle.send_text(&TextTarget::channel(target_ch), trimmed).is_ok() {
+                                    let ch_label = sess
+                                        .handle
+                                        .state()
+                                        .channels
+                                        .get(&target_ch)
+                                        .map(|c| format!("#{}", c.name))
+                                        .unwrap_or_else(|| format!("#Channel {target_ch}"));
                                     let own_name = config
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
@@ -844,6 +946,8 @@ async fn network_control_loop(
                                             sender: own_name,
                                             text: trimmed.to_owned(),
                                             is_system: false,
+                                            target_mode: crate::model::ChatTargetMode::Channel,
+                                            target_label: ch_label,
                                         });
                                         if s.chat_log.len() > 200 {
                                             s.chat_log.remove(0);
@@ -852,6 +956,428 @@ async fn network_control_loop(
                                     notify_structural(&snapshot_version, &ui_notify);
                                 }
                             }
+                    }
+                    CoreCommand::SendTreeText { channel_id, message } => {
+                        let clean = message.trim();
+                        if !clean.is_empty()
+                            && let Some(sess) = &active
+                        {
+                            let target = TextTarget {
+                                sessions: Vec::new(),
+                                channels: Vec::new(),
+                                trees: vec![channel_id],
+                            };
+                            if sess.handle.send_text(&target, clean).is_ok() {
+                                let state = sess.handle.state();
+                                let sender = state
+                                    .own_user()
+                                    .map(|u| u.name.clone())
+                                    .unwrap_or_else(|| "You".to_owned());
+                                let ch_name = state
+                                    .channels
+                                    .get(&channel_id)
+                                    .map(|c| c.name.clone())
+                                    .unwrap_or_else(|| format!("Channel {channel_id}"));
+                                if let Ok(mut s) = snapshot.write() {
+                                    s.chat_log.push(ChatEntry {
+                                        timestamp: now_hms(),
+                                        sender,
+                                        text: clean.to_owned(),
+                                        is_system: false,
+                                        target_mode: crate::model::ChatTargetMode::Tree,
+                                        target_label: format!("Tree: #{ch_name}"),
+                                    });
+                                    if s.chat_log.len() > 200 {
+                                        s.chat_log.remove(0);
+                                    }
+                                }
+                                notify_structural(&snapshot_version, &ui_notify);
+                            }
+                        }
+                    }
+                    CoreCommand::SendDirectText { session, message } => {
+                        let clean = message.trim();
+                        if !clean.is_empty()
+                            && let Some(sess) = &active
+                        {
+                            let target = TextTarget {
+                                sessions: vec![session],
+                                channels: Vec::new(),
+                                trees: Vec::new(),
+                            };
+                            if sess.handle.send_text(&target, clean).is_ok() {
+                                let state = sess.handle.state();
+                                let sender = state
+                                    .own_user()
+                                    .map(|u| u.name.clone())
+                                    .unwrap_or_else(|| "You".to_owned());
+                                let peer_name = state
+                                    .users
+                                    .get(&session)
+                                    .map(|u| u.name.clone())
+                                    .unwrap_or_else(|| format!("Session {session}"));
+                                if let Ok(mut s) = snapshot.write() {
+                                    s.chat_log.push(ChatEntry {
+                                        timestamp: now_hms(),
+                                        sender,
+                                        text: clean.to_owned(),
+                                        is_system: false,
+                                        target_mode: crate::model::ChatTargetMode::DirectUser,
+                                        target_label: format!("DM -> {peer_name}"),
+                                    });
+                                    if s.chat_log.len() > 200 {
+                                        s.chat_log.remove(0);
+                                    }
+                                }
+                                notify_structural(&snapshot_version, &ui_notify);
+                            }
+                        }
+                    }
+                    CoreCommand::RequestUserStats { session, stats_only } => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.request_user_stats(session, stats_only);
+                        }
+                    }
+                    CoreCommand::RequestBlobs { comment_sessions, channel_descriptions } => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.request_blobs(&[], &comment_sessions, &channel_descriptions);
+                        }
+                    }
+                    CoreCommand::SetOwnComment(comment) => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.set_comment(comment);
+                        }
+                    }
+                    CoreCommand::SetLocalUserComment { key, comment } => {
+                        if let Ok(mut cfg) = config.lock() {
+                            let trimmed = comment.trim();
+                            if trimmed.is_empty() {
+                                cfg.local_comments.remove(&key);
+                            } else {
+                                cfg.local_comments.insert(key, trimmed.to_owned());
+                            }
+                            let _ = cfg.save_to_dir(&config_dir);
+                        }
+                        if let Some(sess) = &active {
+                            let state = sess.handle.state();
+                            sync_server_state(&state, &config, &snapshot, &mixer_tx);
+                            notify_structural(&snapshot_version, &ui_notify);
+                        }
+                    }
+                    CoreCommand::RegisterSelf => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.register_self();
+                        }
+                    }
+                    CoreCommand::RegisterUser(session) => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.send_admin_user_state(
+                                mumble_client_protocol::proto::UserState {
+                                    session: Some(session),
+                                    user_id: Some(0),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                    CoreCommand::AdminSetUserState {
+                        session,
+                        mute,
+                        deaf,
+                        suppress,
+                        priority_speaker,
+                    } => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.send_admin_user_state(
+                                mumble_client_protocol::proto::UserState {
+                                    session: Some(session),
+                                    mute,
+                                    deaf,
+                                    suppress,
+                                    priority_speaker,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                    CoreCommand::MoveUser { session, channel_id } => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.move_user(session, channel_id);
+                        }
+                    }
+                    CoreCommand::KickBanUser { session, reason, ban } => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.remove_user(session, reason.as_deref(), ban);
+                        }
+                    }
+                    CoreCommand::ListenChannel { channel_id, listen } => {
+                        if let Some(sess) = &active {
+                            let res = if listen {
+                                sess.handle.listen(&[channel_id])
+                            } else {
+                                sess.handle.unlisten(&[channel_id])
+                            };
+                            if let Err(err) = res {
+                                push_system_log(&snapshot, &format!("Channel listen error: {err}"));
+                            } else {
+                                let state = sess.handle.state();
+                                sync_server_state(&state, &config, &snapshot, &mixer_tx);
+                            }
+                            notify_structural(&snapshot_version, &ui_notify);
+                        }
+                    }
+                    CoreCommand::SetListenerVolume { channel_id, volume } => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.set_listener_volume(channel_id, volume);
+                            if let Ok(mut s) = snapshot.write()
+                                && let Some(ch) = s.channels.get_mut(&channel_id)
+                            {
+                                ch.listener_volume = volume;
+                            }
+                            notify_structural(&snapshot_version, &ui_notify);
+                        }
+                    }
+                    CoreCommand::CreateChannel {
+                        parent,
+                        name,
+                        description,
+                        temporary,
+                        position,
+                        max_users,
+                    } => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.send_channel_state(
+                                mumble_client_protocol::proto::ChannelState {
+                                    channel_id: None,
+                                    parent: Some(parent),
+                                    name: Some(name),
+                                    description: (!description.is_empty()).then_some(description),
+                                    temporary: temporary.then_some(true),
+                                    position: Some(position),
+                                    max_users: (max_users > 0).then_some(max_users),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                    CoreCommand::EditChannel {
+                        channel_id,
+                        name,
+                        description,
+                        position,
+                        max_users,
+                        add_links,
+                        remove_links,
+                    } => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.send_channel_state(
+                                mumble_client_protocol::proto::ChannelState {
+                                    channel_id: Some(channel_id),
+                                    name,
+                                    description,
+                                    position,
+                                    max_users,
+                                    links_add: add_links,
+                                    links_remove: remove_links,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                    CoreCommand::RemoveChannel(channel_id) => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.send_channel_remove(channel_id);
+                        }
+                    }
+                    CoreCommand::QueryPermissions(channel_id) => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.query_permissions(channel_id);
+                        }
+                    }
+                    CoreCommand::QueryAcl(channel_id) => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.query_acl(channel_id);
+                        }
+                    }
+                    CoreCommand::SendAcl(acl) => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.send_acl(to_proto_acl(&acl));
+                        }
+                    }
+                    CoreCommand::QueryBanList => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.query_ban_list();
+                        }
+                    }
+                    CoreCommand::SendBanList(bans) => {
+                        if let Some(sess) = &active {
+                            let mut out = Vec::with_capacity(bans.len());
+                            for b in bans {
+                                if let Ok(ip) = b.address.trim().parse::<std::net::IpAddr>() {
+                                    out.push(mumble_client_protocol::Ban {
+                                        address: ip,
+                                        mask: b.mask,
+                                        name: (!b.name.is_empty()).then_some(b.name),
+                                        hash: (!b.hash.is_empty()).then_some(b.hash),
+                                        reason: (!b.reason.is_empty()).then_some(b.reason),
+                                        start: (!b.start.is_empty()).then_some(b.start),
+                                        duration: b.duration,
+                                    });
+                                } else {
+                                    push_system_log(&snapshot, &format!("Skipped invalid ban IP: {}", b.address));
+                                }
+                            }
+                            let _ = sess.handle.send_ban_list(&out);
+                        }
+                    }
+                    CoreCommand::QueryUserList => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.query_user_list();
+                        }
+                    }
+                    CoreCommand::ChangeRegisteredUser { user_id, name } => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.change_registered_user(user_id, name.as_deref());
+                        }
+                    }
+                    CoreCommand::SetAccessTokens(tokens) => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.set_access_tokens(tokens.clone());
+                        }
+                        if let Ok(mut s) = snapshot.write() {
+                            s.access_tokens = tokens;
+                        }
+                        notify_structural(&snapshot_version, &ui_notify);
+                    }
+                    CoreCommand::UpdateShortcutsConfig(sc) => {
+                        if let Ok(mut cfg) = config.lock() {
+                            cfg.shortcuts = sc;
+                            let _ = cfg.save_to_dir(&config_dir);
+                        }
+                    }
+                    CoreCommand::UpdateWhisperConfig(w) => {
+                        if let Ok(mut cfg) = config.lock() {
+                            cfg.whisper = w.clone();
+                            let _ = cfg.save_to_dir(&config_dir);
+                        }
+                        if let Some(sess) = &active {
+                            let state = sess.handle.state();
+                            send_whisper_target(&sess.handle, &w, &state);
+                        }
+                    }
+                    CoreCommand::UpdateNetworkConfig(net) => {
+                        if let Ok(mut cfg) = config.lock() {
+                            cfg.network = net;
+                            let _ = cfg.save_to_dir(&config_dir);
+                        }
+                    }
+                    CoreCommand::SetLoopbackTest(enabled) => {
+                        loopback_test = enabled;
+                        if !enabled {
+                            let _ = mixer_tx.send(MixerMessage::StopLoopback);
+                        }
+                        let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
+                        sync_audio_streams(
+                            active.is_some() || audio_preview || loopback_test,
+                            false,
+                            &mut stream_ctrl,
+                            &audio_cfg,
+                            &diagnostics,
+                            &audio_active,
+                            &tx_swap_tx,
+                            &tx_wake,
+                            &mixer_tx,
+                            &snapshot_version,
+                            &ui_notify,
+                        );
+                        if let Ok(mut s) = snapshot.write() {
+                            s.loopback_test_active = enabled;
+                        }
+                        notify_structural(&snapshot_version, &ui_notify);
+                    }
+                    CoreCommand::StartRecording => {
+                        if !recording_active {
+                            let cfg_now = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            let allowed = snapshot
+                                .read()
+                                .ok()
+                                .and_then(|s| s.server_info.as_ref().map(|i| i.recording_allowed))
+                                .unwrap_or(true);
+                            if !allowed {
+                                push_system_log(&snapshot, "Server disables recording.");
+                                notify_structural(&snapshot_version, &ui_notify);
+                            } else {
+                                let rec_dir = cfg_now.effective_recording_dir(&config_dir);
+                                let secs = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs();
+                                let path = rec_dir.join(format!("mumble-lite-{secs}.wav"));
+                                match std::fs::create_dir_all(&rec_dir) {
+                                    Ok(()) => {
+                                        recording_active = true;
+                                        let path_str = path.display().to_string();
+                                        let _ = mixer_tx.send(MixerMessage::StartRecording(path));
+                                        if cfg_now.audio.audio_cues_enabled && cfg_now.audio.cue_mute_deaf {
+                                            let _ = mixer_tx.send(MixerMessage::PlayCue(
+                                                mumble_dsp::CueKind::RecordingStart,
+                                            ));
+                                        }
+                                        if let Ok(mut s) = snapshot.write() {
+                                            s.recording_active = true;
+                                            s.recording_path = Some(path_str.clone());
+                                        }
+                                        push_system_log(&snapshot, &format!("Recording to {path_str}"));
+                                        notify_structural(&snapshot_version, &ui_notify);
+                                    }
+                                    Err(e) => {
+                                        push_system_log(&snapshot, &format!("Recording dir error: {e}"));
+                                        notify_structural(&snapshot_version, &ui_notify);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    CoreCommand::StopRecording => {
+                        if recording_active {
+                            recording_active = false;
+                            let _ = mixer_tx.send(MixerMessage::StopRecording);
+                            let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
+                            if audio_cfg.audio_cues_enabled && audio_cfg.cue_mute_deaf {
+                                let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::RecordingStop));
+                            }
+                            if let Ok(mut s) = snapshot.write() {
+                                s.recording_active = false;
+                            }
+                            push_system_log(&snapshot, "Recording saved.");
+                            notify_structural(&snapshot_version, &ui_notify);
+                        }
+                    }
+                    CoreCommand::PlayCue(kind) => {
+                        let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
+                        if audio_cfg.audio_cues_enabled {
+                            let _ = mixer_tx.send(MixerMessage::PlayCue(kind));
+                        }
+                    }
+                    CoreCommand::PingServers(targets) => {
+                        tokio::spawn(ping_servers_task(
+                            targets,
+                            Arc::clone(&snapshot),
+                            Arc::clone(&snapshot_version),
+                            Arc::clone(&ui_notify),
+                        ));
+                    }
+                    CoreCommand::DeleteKnownCert(key) => {
+                        if let Ok(mut cfg) = config.lock() {
+                            cfg.known_certs.remove(&key);
+                            let _ = cfg.save_to_dir(&config_dir);
+                        }
+                    }
+                    CoreCommand::ClearKnownCerts => {
+                        if let Ok(mut cfg) = config.lock() {
+                            cfg.known_certs.clear();
+                            let _ = cfg.save_to_dir(&config_dir);
+                        }
                     }
                     CoreCommand::SetSelfMute(mute) => {
                         self_muted = mute;
@@ -865,6 +1391,14 @@ async fn network_control_loop(
                             let _ = sess.handle.set_self_mute(self_muted);
                         }
                         let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
+                        if audio_cfg.audio_cues_enabled && audio_cfg.cue_mute_deaf {
+                            let cue = if self_muted {
+                                mumble_dsp::CueKind::MuteOn
+                            } else {
+                                mumble_dsp::CueKind::MuteOff
+                            };
+                            let _ = mixer_tx.send(MixerMessage::PlayCue(cue));
+                        }
                         let _ = tx_cfg_tx.send((audio_cfg.to_tx_config(), self_muted));
                         if let Some(t) = &tx_wake {
                             t.unpark();
@@ -886,6 +1420,14 @@ async fn network_control_loop(
                             let _ = sess.handle.set_self_mute(self_muted);
                         }
                         let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
+                        if audio_cfg.audio_cues_enabled && audio_cfg.cue_mute_deaf {
+                            let cue = if self_deaf {
+                                mumble_dsp::CueKind::DeafOn
+                            } else {
+                                mumble_dsp::CueKind::DeafOff
+                            };
+                            let _ = mixer_tx.send(MixerMessage::PlayCue(cue));
+                        }
                         let _ = tx_cfg_tx.send((audio_cfg.to_tx_config(), self_muted));
                         if let Some(t) = &tx_wake {
                             t.unpark();
@@ -948,7 +1490,7 @@ async fn network_control_loop(
                         }
                         let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(&new_audio, self_deaf)));
 
-                        let want_audio = active.is_some() || audio_preview;
+                        let want_audio = active.is_some() || audio_preview || loopback_test;
                         if stream_ctrl.is_some() && need_stream_restart {
                             sync_audio_streams(
                                 want_audio,
@@ -974,7 +1516,7 @@ async fn network_control_loop(
                         audio_preview = preview;
                         let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
                         sync_audio_streams(
-                            active.is_some() || audio_preview,
+                            active.is_some() || audio_preview || loopback_test,
                             false,
                             &mut stream_ctrl,
                             &audio_cfg,
@@ -1029,7 +1571,7 @@ async fn network_control_loop(
                                             &snapshot_version,
                                             &ui_notify,
                                         );
-                                        attempt_connect(
+                                        let ok = attempt_connect(
                                             pending.connect,
                                             &config_dir,
                                             &config,
@@ -1046,7 +1588,7 @@ async fn network_control_loop(
                                             self_deaf,
                                         ).await;
                                         sync_audio_streams(
-                                            active.is_some() || audio_preview,
+                                            active.is_some() || audio_preview || loopback_test,
                                             false,
                                             &mut stream_ctrl,
                                             &audio_cfg,
@@ -1058,6 +1600,9 @@ async fn network_control_loop(
                                             &snapshot_version,
                                             &ui_notify,
                                         );
+                                        if ok && audio_cfg.audio_cues_enabled && audio_cfg.cue_connect_disconnect {
+                                            let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::Connected));
+                                        }
                                     }
                                     TofuDecision::TrustOnce => {
                                         let mut req = pending.connect;
@@ -1075,7 +1620,7 @@ async fn network_control_loop(
                                             &snapshot_version,
                                             &ui_notify,
                                         );
-                                        attempt_connect(
+                                        let ok = attempt_connect(
                                             req,
                                             &config_dir,
                                             &config,
@@ -1092,7 +1637,7 @@ async fn network_control_loop(
                                             self_deaf,
                                         ).await;
                                         sync_audio_streams(
-                                            active.is_some() || audio_preview,
+                                            active.is_some() || audio_preview || loopback_test,
                                             false,
                                             &mut stream_ctrl,
                                             &audio_cfg,
@@ -1104,6 +1649,9 @@ async fn network_control_loop(
                                             &snapshot_version,
                                             &ui_notify,
                                         );
+                                        if ok && audio_cfg.audio_cues_enabled && audio_cfg.cue_connect_disconnect {
+                                            let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::Connected));
+                                        }
                                     }
                                 }
                             }
@@ -1115,7 +1663,7 @@ async fn network_control_loop(
                 match maybe_ev {
                     Some(ev) => {
                         let was_active = active.is_some();
-                        handle_protocol_event(
+                        let disconnected_reason = handle_protocol_event(
                             ev,
                             &mut active,
                             &mut proto_events,
@@ -1127,12 +1675,22 @@ async fn network_control_loop(
                             &ui_notify,
                         );
                         if was_active && active.is_none() {
-                            let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
+                            let cfg_now = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            if cfg_now.audio.audio_cues_enabled && cfg_now.audio.cue_connect_disconnect {
+                                let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::Disconnected));
+                            }
+                            if recording_active {
+                                recording_active = false;
+                                let _ = mixer_tx.send(MixerMessage::StopRecording);
+                                if let Ok(mut s) = snapshot.write() {
+                                    s.recording_active = false;
+                                }
+                            }
                             sync_audio_streams(
-                                audio_preview,
+                                audio_preview || loopback_test,
                                 false,
                                 &mut stream_ctrl,
-                                &audio_cfg,
+                                &cfg_now.audio,
                                 &diagnostics,
                                 &audio_active,
                                 &tx_swap_tx,
@@ -1141,6 +1699,17 @@ async fn network_control_loop(
                                 &snapshot_version,
                                 &ui_notify,
                             );
+                            if let Some(reason) = disconnected_reason
+                                && !user_requested_disconnect
+                                && !matches!(reason, DisconnectReason::Requested | DisconnectReason::Kicked { .. })
+                                && cfg_now.network.auto_reconnect
+                                && last_connect_req.is_some()
+                            {
+                                let delay = cfg_now.network.reconnect_delay_secs.max(1);
+                                reconnect_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(delay));
+                                push_system_log(&snapshot, &format!("Auto-reconnecting in {delay}s..."));
+                                notify_structural(&snapshot_version, &ui_notify);
+                            }
                         }
                     }
                     None => {
@@ -1167,11 +1736,25 @@ async fn network_control_loop(
             }
 
             Some(first_pkt) = tx_opus_rx.recv() => {
-                if let Some(sess) = &active && let Some(vt) = &sess.voice {
-                    vt.send_audio(OutgoingAudio::new(first_pkt.payload, first_pkt.frames_10ms, first_pkt.is_last));
-                    while let Ok(pkt) = tx_opus_rx.try_recv() {
-                        vt.send_audio(OutgoingAudio::new(pkt.payload, pkt.frames_10ms, pkt.is_last));
+                let mut route_pkt = |pkt: TxEncodedPacket| {
+                    if loopback_test {
+                        loopback_seq = loopback_seq.wrapping_add(1);
+                        let _ = mixer_tx.send(MixerMessage::LoopbackPacket {
+                            seq: loopback_seq,
+                            payload: pkt.payload,
+                            is_last: pkt.is_last,
+                        });
+                    } else if let Some(sess) = &active && let Some(vt) = &sess.voice {
+                        let target = if whisper_active.load(Ordering::Relaxed) { 1 } else { 0 };
+                        vt.send_audio(
+                            OutgoingAudio::new(pkt.payload, pkt.frames_10ms, pkt.is_last)
+                                .to_target(target),
+                        );
                     }
+                };
+                route_pkt(first_pkt);
+                while let Ok(pkt) = tx_opus_rx.try_recv() {
+                    route_pkt(pkt);
                 }
             }
 
@@ -1182,18 +1765,83 @@ async fn network_control_loop(
                         let tr = map_transport(st.transport);
                         let rtt = st.rtt.map(|d| d.as_millis() as u32);
                         let loss = st.loss * 100.0;
+                        let whisper_now = whisper_active.load(Ordering::Relaxed);
                         let mut changed = false;
                         if let Ok(mut s) = snapshot.write()
-                            && (s.transport != tr || s.udp_rtt_ms != rtt || (s.packet_loss_pct - loss).abs() > 0.2) {
-                                s.transport = tr;
-                                s.udp_rtt_ms = rtt;
-                                s.packet_loss_pct = loss;
-                                changed = true;
-                            }
+                            && (s.transport != tr
+                                || s.udp_rtt_ms != rtt
+                                || (s.packet_loss_pct - loss).abs() > 0.2
+                                || s.whisper_active != whisper_now)
+                        {
+                            s.transport = tr;
+                            s.udp_rtt_ms = rtt;
+                            s.packet_loss_pct = loss;
+                            s.whisper_active = whisper_now;
+                            changed = true;
+                        }
                         if changed {
                             notify_structural(&snapshot_version, &ui_notify);
                         }
                     }
+            }
+
+            _ = sleep_until_some_instant(reconnect_deadline) => {
+                reconnect_deadline = None;
+                if active.is_none() && !user_requested_disconnect
+                    && let Some(req) = last_connect_req.clone()
+                {
+                    let cfg_now = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    sync_audio_streams(
+                        true,
+                        false,
+                        &mut stream_ctrl,
+                        &cfg_now.audio,
+                        &diagnostics,
+                        &audio_active,
+                        &tx_swap_tx,
+                        &tx_wake,
+                        &mixer_tx,
+                        &snapshot_version,
+                        &ui_notify,
+                    );
+                    let ok = attempt_connect(
+                        req,
+                        &config_dir,
+                        &config,
+                        &snapshot,
+                        &snapshot_version,
+                        &ui_notify,
+                        &mixer_tx,
+                        &mut active,
+                        &mut proto_events,
+                        &mut voice_events,
+                        &mut pending_tofu,
+                        &mut next_prompt_id,
+                        self_muted,
+                        self_deaf,
+                    ).await;
+                    sync_audio_streams(
+                        active.is_some() || audio_preview || loopback_test,
+                        false,
+                        &mut stream_ctrl,
+                        &cfg_now.audio,
+                        &diagnostics,
+                        &audio_active,
+                        &tx_swap_tx,
+                        &tx_wake,
+                        &mixer_tx,
+                        &snapshot_version,
+                        &ui_notify,
+                    );
+                    if ok {
+                        if cfg_now.audio.audio_cues_enabled && cfg_now.audio.cue_connect_disconnect {
+                            let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::Connected));
+                        }
+                    } else if pending_tofu.is_none() && cfg_now.network.auto_reconnect && !user_requested_disconnect {
+                        let delay = cfg_now.network.reconnect_delay_secs.max(1);
+                        reconnect_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(delay));
+                    }
+                }
             }
         }
     }
@@ -1224,6 +1872,13 @@ async fn tick_if_active(interval: &mut tokio::time::Interval, active: bool) -> t
     }
 }
 
+async fn sleep_until_some_instant(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending().await,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn attempt_connect(
     req: PendingConnect,
@@ -1240,7 +1895,7 @@ async fn attempt_connect(
     next_prompt_id: &mut u64,
     self_muted: bool,
     self_deaf: bool,
-) {
+) -> bool {
     if let Ok(mut s) = snapshot.write() {
         s.status = ConnectionStatus::Connecting {
             host: req.host.clone(),
@@ -1256,13 +1911,19 @@ async fn attempt_connect(
     let host_c = req.host.clone();
     let port_c = req.port;
     let once_hash = req.once_trusted_sha256.clone();
+    let seen_cert_slot: Arc<Mutex<Option<ServerCert>>> = Arc::new(Mutex::new(None));
+    let seen_cert_c = Arc::clone(&seen_cert_slot);
+    let cfg_for_verify = cfg_clone.clone();
 
     let verify_cert = Arc::new(move |cert: &ServerCert| -> bool {
+        if let Ok(mut slot) = seen_cert_c.lock() {
+            *slot = Some(cert.clone());
+        }
         if once_hash.as_deref() == Some(cert.sha256_hex.as_str()) {
             return true;
         }
         matches!(
-            check_tofu(&cfg_clone, 0, &host_c, port_c, cert),
+            check_tofu(&cfg_for_verify, 0, &host_c, port_c, cert),
             TofuCheckResult::Trusted
         )
     });
@@ -1282,6 +1943,7 @@ async fn attempt_connect(
         Ok(conn) => {
             let handle = conn.handle;
             let state = handle.state();
+            let seen_cert = seen_cert_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
             sync_server_state(&state, config, snapshot, mixer_tx);
 
             let server_name = state
@@ -1304,8 +1966,16 @@ async fn attempt_connect(
             if self_muted {
                 let _ = handle.set_self_mute(true);
             }
+            send_whisper_target(&handle, &cfg_clone.whisper, &state);
 
-            let voice = match resolve_socket_addr(&req.host, req.port).await {
+            let voice_addr_res = if cfg_clone.network.force_tcp {
+                push_system_log(snapshot, "TCP voice tunnel forced by network settings.");
+                Ok(SocketAddr::from(([127, 0, 0, 1], 1)))
+            } else {
+                resolve_socket_addr(&req.host, req.port).await
+            };
+
+            let voice = match voice_addr_res {
                 Ok(addr) => match VoiceTransport::start(handle.clone(), addr).await {
                     Ok((vt, vev)) => {
                         *voice_events = Some(vev);
@@ -1322,6 +1992,24 @@ async fn attempt_connect(
                 }
             };
 
+            let info_view = ServerInfoView {
+                version: state.server.version.map(|v| v.to_string()),
+                release: state.server.release.clone(),
+                os: state.server.os.clone(),
+                host: req.host.clone(),
+                port: req.port,
+                max_bandwidth_bps: state.server.max_bandwidth,
+                max_users: state.server.max_users,
+                allow_html: state.server.allow_html.unwrap_or(true),
+                max_message_length: state.server.message_length,
+                recording_allowed: state.server.recording_allowed.unwrap_or(true),
+                welcome_text: state.server.welcome_text.as_deref().map(strip_html_basic),
+                cert_sha256: seen_cert.as_ref().map(|c| c.sha256_hex.clone()),
+                cert_sha1: seen_cert.as_ref().map(|c| c.sha1_hex.clone()),
+                cert_issuer: seen_cert.and_then(|c| c.issuer),
+            };
+            let tokens = handle.access_tokens();
+
             if let Ok(mut s) = snapshot.write() {
                 s.status = ConnectionStatus::Connected {
                     host: req.host.clone(),
@@ -1332,11 +2020,19 @@ async fn attempt_connect(
                     .as_ref()
                     .map(|v| map_transport(v.transport()))
                     .unwrap_or(TransportKind::None);
+                s.server_info = Some(info_view);
+                s.root_permissions = state.permissions.get(&0).copied();
+                s.access_tokens = tokens;
+                s.user_stats = None;
+                s.active_acl = None;
+                s.ban_list.clear();
+                s.registered_users.clear();
             }
 
             *proto_events = Some(conn.events);
             *active = Some(ActiveSession { handle, voice });
             notify_structural(snapshot_version, ui_notify);
+            true
         }
         Err(ConnectError::CertificateRejected(cert)) => {
             let pid = *next_prompt_id;
@@ -1369,6 +2065,7 @@ async fn attempt_connect(
             }
             push_system_log(snapshot, "Certificate verification required.");
             notify_structural(snapshot_version, ui_notify);
+            false
         }
         Err(err) => {
             let msg = err.to_string();
@@ -1377,6 +2074,7 @@ async fn attempt_connect(
             }
             push_system_log(snapshot, &format!("Connect failed: {msg}"));
             notify_structural(snapshot_version, ui_notify);
+            false
         }
     }
 }
@@ -1392,9 +2090,11 @@ fn handle_protocol_event(
     snapshot_version: &Arc<AtomicU64>,
     mixer_tx: &Sender<MixerMessage>,
     ui_notify: &UiNotifyCallback,
-) {
+) -> Option<DisconnectReason> {
+    let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
+
     match ev {
-        Event::ChannelUpdated(_) | Event::ChannelRemoved(_) => {
+        Event::ChannelUpdated(_) | Event::ChannelRemoved(_) | Event::PermissionsUpdated { .. } => {
             if let Some(sess) = active {
                 let state = sess.handle.state();
                 sync_server_state(&state, config, snapshot, mixer_tx);
@@ -1409,18 +2109,31 @@ fn handle_protocol_event(
                     change.user.session,
                     change.user.priority_speaker,
                 ));
+                if change.joined
+                    && state.session != Some(change.user.session)
+                    && audio_cfg.audio_cues_enabled
+                    && audio_cfg.cue_user_join_leave
+                {
+                    let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::UserJoin));
+                }
                 notify_structural(snapshot_version, ui_notify);
             }
         }
-        Event::UserRemoved { user, reason, .. } => {
+        Event::UserRemoved { user, reason, ban, .. } => {
             let _ = mixer_tx.send(MixerMessage::RemoveUser(user.session));
             if let Some(sess) = active {
                 let state = sess.handle.state();
                 sync_server_state(&state, config, snapshot, mixer_tx);
             }
-            if let Some(r) = reason {
-                push_system_log(snapshot, &format!("{} left: {r}", user.name));
+            if audio_cfg.audio_cues_enabled && audio_cfg.cue_user_join_leave {
+                let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::UserLeave));
             }
+            let detail = match reason.as_deref() {
+                Some(r) if !r.trim().is_empty() => format!(" ({r})"),
+                _ => String::new(),
+            };
+            let verb = if ban { "was banned" } else { "disconnected" };
+            push_system_log(snapshot, &format!("{} {verb}{detail}", user.name));
             notify_structural(snapshot_version, ui_notify);
         }
         Event::TextMessage(tm) => {
@@ -1431,12 +2144,48 @@ fn handle_protocol_event(
                 .unwrap_or_else(|| "Server".to_owned());
             let text = strip_html_basic(&tm.message);
             if !text.is_empty() {
+                let (own_session, target_mode, target_label) = if let Some(sess) = active {
+                    let st = sess.handle.state();
+                    let (mode, label) = if !tm.target.sessions.is_empty() {
+                        (crate::model::ChatTargetMode::DirectUser, "Direct".to_owned())
+                    } else if let Some(cid) = tm.target.trees.first() {
+                        let ch_name = st
+                            .channels
+                            .get(cid)
+                            .map(|c| c.name.clone())
+                            .unwrap_or_else(|| format!("Channel {cid}"));
+                        (crate::model::ChatTargetMode::Tree, format!("Tree: #{ch_name}"))
+                    } else if let Some(cid) = tm.target.channels.first() {
+                        let ch_name = st
+                            .channels
+                            .get(cid)
+                            .map(|c| c.name.clone())
+                            .unwrap_or_else(|| format!("Channel {cid}"));
+                        (crate::model::ChatTargetMode::Channel, format!("#{ch_name}"))
+                    } else {
+                        (crate::model::ChatTargetMode::System, "Server".to_owned())
+                    };
+                    (st.session, mode, label)
+                } else {
+                    (None, crate::model::ChatTargetMode::System, "Server".to_owned())
+                };
+
+                if tm.actor.is_some()
+                    && tm.actor != own_session
+                    && audio_cfg.audio_cues_enabled
+                    && audio_cfg.cue_text_message
+                {
+                    let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::TextMessage));
+                }
+
                 if let Ok(mut s) = snapshot.write() {
                     s.chat_log.push(ChatEntry {
                         timestamp: now_hms(),
                         sender,
                         text,
                         is_system: tm.actor.is_none(),
+                        target_mode,
+                        target_label,
                     });
                     if s.chat_log.len() > 200 {
                         s.chat_log.remove(0);
@@ -1445,8 +2194,88 @@ fn handle_protocol_event(
                 notify_structural(snapshot_version, ui_notify);
             }
         }
+        Event::Acl(acl) => {
+            let ch_name = active
+                .as_ref()
+                .and_then(|s| s.handle.state().channels.get(&acl.channel_id).map(|c| c.name.clone()))
+                .unwrap_or_else(|| format!("Channel {}", acl.channel_id));
+            let view = convert_proto_acl(&acl, ch_name);
+            if let Ok(mut s) = snapshot.write() {
+                s.active_acl = Some(view);
+            }
+            notify_structural(snapshot_version, ui_notify);
+        }
+        Event::BanList(bans) => {
+            let views: Vec<crate::model::BanView> = bans
+                .iter()
+                .map(|b| crate::model::BanView {
+                    address: b.address.to_string(),
+                    mask: b.mask,
+                    name: b.name.clone().unwrap_or_default(),
+                    hash: b.hash.clone().unwrap_or_default(),
+                    reason: b.reason.clone().unwrap_or_default(),
+                    start: b.start.clone().unwrap_or_default(),
+                    duration: b.duration,
+                })
+                .collect();
+            if let Ok(mut s) = snapshot.write() {
+                s.ban_list = views;
+            }
+            notify_structural(snapshot_version, ui_notify);
+        }
+        Event::UserList(users) => {
+            let views: Vec<crate::model::RegisteredUserView> = users
+                .iter()
+                .map(|u| crate::model::RegisteredUserView {
+                    user_id: u.user_id,
+                    name: u.name.clone().unwrap_or_default(),
+                    last_seen: u
+                        .last_seen
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| format!("{}s unix", d.as_secs()))
+                        .unwrap_or_default(),
+                    last_channel: u.last_channel,
+                })
+                .collect();
+            if let Ok(mut s) = snapshot.write() {
+                s.registered_users = views;
+            }
+            notify_structural(snapshot_version, ui_notify);
+        }
+        Event::UserStats(stats) => {
+            let user_name = stats
+                .session
+                .and_then(|sid| {
+                    snapshot
+                        .read()
+                        .ok()
+                        .and_then(|s| s.users.get(&sid).map(|u| u.name.clone()))
+                })
+                .unwrap_or_default();
+            let view = convert_user_stats(&stats, user_name);
+            if let Ok(mut s) = snapshot.write() {
+                s.user_stats = Some(view);
+            }
+            notify_structural(snapshot_version, ui_notify);
+        }
+        Event::ServerConfigUpdated(info) => {
+            if let Ok(mut s) = snapshot.write()
+                && let Some(si) = s.server_info.as_mut()
+            {
+                si.max_bandwidth_bps = info.max_bandwidth;
+                si.max_users = info.max_users;
+                si.allow_html = info.allow_html.unwrap_or(si.allow_html);
+                si.max_message_length = info.message_length;
+                si.recording_allowed = info.recording_allowed.unwrap_or(si.recording_allowed);
+                if let Some(w) = &info.welcome_text {
+                    si.welcome_text = Some(strip_html_basic(w));
+                }
+            }
+            notify_structural(snapshot_version, ui_notify);
+        }
         Event::PermissionDenied(pd) => {
-            push_system_log(snapshot, &format!("Permission denied: {pd:?}"));
+            let msg = format_permission_denied(&pd);
+            push_system_log(snapshot, &msg);
             notify_structural(snapshot_version, ui_notify);
         }
         Event::CryptSetup(setup) => {
@@ -1462,15 +2291,15 @@ fn handle_protocol_event(
                 }
         }
         Event::Disconnected(reason) => {
-            let msg = match reason {
+            let msg = match &reason {
                 DisconnectReason::Requested => "Disconnected.".to_owned(),
                 DisconnectReason::Closed => "Server closed connection.".to_owned(),
                 DisconnectReason::Timeout => "Connection timed out.".to_owned(),
                 DisconnectReason::Kicked { reason, ban, .. } => {
                     format!(
                         "{}: {}",
-                        if ban { "Banned" } else { "Kicked" },
-                        reason.unwrap_or_default()
+                        if *ban { "Banned" } else { "Kicked" },
+                        reason.as_deref().unwrap_or("")
                     )
                 }
                 DisconnectReason::Error(e) => format!("Connection error: {e}"),
@@ -1483,16 +2312,25 @@ fn handle_protocol_event(
                 s.status = ConnectionStatus::Disconnected;
                 s.own_session = None;
                 s.own_channel_id = None;
+                s.root_permissions = None;
                 s.transport = TransportKind::None;
                 s.udp_rtt_ms = None;
                 s.channels.clear();
                 s.users.clear();
+                s.server_info = None;
+                s.user_stats = None;
+                s.active_acl = None;
+                s.ban_list.clear();
+                s.registered_users.clear();
+                s.access_tokens.clear();
             }
             push_system_log(snapshot, &msg);
             notify_structural(snapshot_version, ui_notify);
+            return Some(reason);
         }
         _ => {}
     }
+    None
 }
 
 fn sync_server_state(
@@ -1502,10 +2340,15 @@ fn sync_server_state(
     mixer_tx: &Sender<MixerMessage>,
 ) {
     let cfg_guard = config.lock().unwrap_or_else(|e| e.into_inner());
+    let own_user = state.own_user();
 
     let mut channels = BTreeMap::new();
     for (&cid, ch) in &state.channels {
         let user_count = state.users.values().filter(|u| u.channel_id == cid).count();
+        let is_listening = own_user.is_some_and(|ou| ou.listening.contains(&cid));
+        let listener_volume = own_user
+            .and_then(|ou| ou.listening_volume.get(&cid).copied())
+            .unwrap_or(1.0);
         channels.insert(
             cid,
             ChannelView {
@@ -1515,6 +2358,12 @@ fn sync_server_state(
                 position: ch.position,
                 temporary: ch.temporary,
                 user_count,
+                description: ch.description.as_deref().map(strip_html_basic),
+                is_listening,
+                listener_volume,
+                max_users: ch.max_users,
+                links: ch.links.iter().copied().collect(),
+                permissions: state.permissions.get(&cid).copied(),
             },
         );
     }
@@ -1538,6 +2387,7 @@ fn sync_server_state(
                 gated_lufs_enabled: saved.gated_lufs_enabled,
             })
             .unwrap_or_default();
+        let local_comment = cfg_guard.local_comments.get(&pref_key).cloned();
 
         let _ = mixer_tx.send(MixerMessage::SetServerPriority(sid, u.priority_speaker));
         let _ = mixer_tx.send(MixerMessage::SetUserPrefs(sid, prefs));
@@ -1558,6 +2408,10 @@ fn sync_server_state(
                 server_priority: u.priority_speaker,
                 recording: u.recording,
                 cert_hash: u.cert_hash.clone(),
+                user_id: u.user_id,
+                comment: u.comment.as_deref().map(strip_html_basic),
+                local_comment,
+                comment_hash: u.comment_hash.as_deref().map(bytes_to_hex),
                 is_speaking: prev.is_some_and(|p| p.is_speaking),
                 rms_db: prev.map_or(-96.0, |p| p.rms_db),
                 lufs_gain_db: prev.map_or(0.0, |p| p.lufs_gain_db),
@@ -1573,9 +2427,289 @@ fn sync_server_state(
     if let Ok(mut s) = snapshot.write() {
         s.own_session = state.session;
         s.own_channel_id = state.own_user().map(|u| u.channel_id);
+        s.root_permissions = state.permissions.get(&0).copied();
         s.channels = channels;
         s.users = users;
     }
+}
+
+fn send_whisper_target(handle: &Handle, whisper: &crate::config::WhisperConfig, state: &ServerState) {
+    use mumble_client_protocol::proto;
+    let target = match whisper.mode {
+        crate::config::WhisperTargetMode::ChannelTree => {
+            let cid = whisper
+                .channel_id
+                .or_else(|| state.own_user().map(|u| u.channel_id))
+                .unwrap_or(0);
+            proto::voice_target::Target {
+                session: Vec::new(),
+                channel_id: Some(cid),
+                group: None,
+                links: Some(whisper.include_linked),
+                children: Some(whisper.include_subchannels),
+            }
+        }
+        crate::config::WhisperTargetMode::Users => proto::voice_target::Target {
+            session: whisper.target_sessions.clone(),
+            channel_id: None,
+            group: None,
+            links: None,
+            children: None,
+        },
+    };
+    let vt = proto::VoiceTarget {
+        id: Some(1),
+        targets: vec![target],
+    };
+    let _ = handle.send_voice_target(&vt);
+}
+
+fn convert_proto_acl(acl: &mumble_client_protocol::proto::Acl, channel_name: String) -> crate::model::AclView {
+    crate::model::AclView {
+        channel_id: acl.channel_id,
+        channel_name,
+        inherit_acls: acl.inherit_acls.unwrap_or(true),
+        groups: acl
+            .groups
+            .iter()
+            .map(|g| crate::model::AclGroupView {
+                name: g.name.clone(),
+                inherited: g.inherited.unwrap_or(false),
+                inherit: g.inherit.unwrap_or(true),
+                inheritable: g.inheritable.unwrap_or(true),
+                add: g.add.clone(),
+                remove: g.remove.clone(),
+                inherited_members: g.inherited_members.clone(),
+            })
+            .collect(),
+        acls: acl
+            .acls
+            .iter()
+            .map(|r| crate::model::AclRuleView {
+                apply_here: r.apply_here.unwrap_or(true),
+                apply_subs: r.apply_subs.unwrap_or(true),
+                inherited: r.inherited.unwrap_or(false),
+                user_id: r.user_id,
+                group: r.group.clone(),
+                grant: r.grant.unwrap_or(0),
+                deny: r.deny.unwrap_or(0),
+            })
+            .collect(),
+    }
+}
+
+fn to_proto_acl(view: &crate::model::AclView) -> mumble_client_protocol::proto::Acl {
+    use mumble_client_protocol::proto;
+    proto::Acl {
+        channel_id: view.channel_id,
+        inherit_acls: Some(view.inherit_acls),
+        groups: view
+            .groups
+            .iter()
+            .filter(|g| !g.inherited)
+            .map(|g| proto::acl::ChanGroup {
+                name: g.name.clone(),
+                inherited: Some(false),
+                inherit: Some(g.inherit),
+                inheritable: Some(g.inheritable),
+                add: g.add.clone(),
+                remove: g.remove.clone(),
+                inherited_members: Vec::new(),
+            })
+            .collect(),
+        acls: view
+            .acls
+            .iter()
+            .filter(|r| !r.inherited)
+            .map(|r| proto::acl::ChanAcl {
+                apply_here: Some(r.apply_here),
+                apply_subs: Some(r.apply_subs),
+                inherited: Some(false),
+                user_id: r.user_id,
+                group: r.group.clone(),
+                grant: Some(r.grant),
+                deny: Some(r.deny),
+            })
+            .collect(),
+        query: Some(false),
+    }
+}
+
+fn convert_user_stats(
+    stats: &mumble_client_protocol::proto::UserStats,
+    name: String,
+) -> crate::model::UserStatsView {
+    let version = stats.version.as_ref().map(|v| {
+        if let Some(rel) = &v.release {
+            rel.clone()
+        } else if let Some(v2) = v.version_v2 {
+            let maj = (v2 >> 48) & 0xFFFF;
+            let min = (v2 >> 32) & 0xFFFF;
+            let pat = (v2 >> 16) & 0xFFFF;
+            format!("{maj}.{min}.{pat}")
+        } else if let Some(v1) = v.version_v1 {
+            let maj = (v1 >> 16) & 0xFFFF;
+            let min = (v1 >> 8) & 0xFF;
+            let pat = v1 & 0xFF;
+            format!("{maj}.{min}.{pat}")
+        } else {
+            "Unknown".to_owned()
+        }
+    });
+    let os = stats.version.as_ref().and_then(|v| {
+        match (v.os.as_deref(), v.os_version.as_deref()) {
+            (Some(o), Some(ov)) if !ov.is_empty() => Some(format!("{o} {ov}")),
+            (Some(o), _) => Some(o.to_owned()),
+            _ => None,
+        }
+    });
+    let address = stats.address.as_deref().and_then(|bytes| {
+        if bytes.len() == 4 {
+            Some(std::net::Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]).to_string())
+        } else if bytes.len() == 16 {
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(bytes);
+            let v6 = std::net::Ipv6Addr::from(arr);
+            Some(v6.to_ipv4_mapped().map_or_else(|| v6.to_string(), |v4| v4.to_string()))
+        } else {
+            None
+        }
+    });
+    let fc = stats.from_client.as_ref();
+    let fs = stats.from_server.as_ref();
+    let cert_sha1_hex = stats
+        .certificates
+        .iter()
+        .map(|der| mumble_client_protocol::cert_hash(der))
+        .collect();
+    crate::model::UserStatsView {
+        session: stats.session.unwrap_or(0),
+        name,
+        version,
+        os,
+        address,
+        opus: stats.opus.unwrap_or(false),
+        strong_certificate: stats.strong_certificate.unwrap_or(false),
+        online_secs: stats.onlinesecs.unwrap_or(0),
+        idle_secs: stats.idlesecs.unwrap_or(0),
+        bandwidth_bps: stats.bandwidth,
+        udp_packets: stats.udp_packets.unwrap_or(0),
+        tcp_packets: stats.tcp_packets.unwrap_or(0),
+        udp_ping_ms: stats.udp_ping_avg,
+        tcp_ping_ms: stats.tcp_ping_avg,
+        from_client_good: fc.and_then(|s| s.good).unwrap_or(0),
+        from_client_late: fc.and_then(|s| s.late).unwrap_or(0),
+        from_client_lost: fc.and_then(|s| s.lost).unwrap_or(0),
+        from_client_resync: fc.and_then(|s| s.resync).unwrap_or(0),
+        from_server_good: fs.and_then(|s| s.good).unwrap_or(0),
+        from_server_late: fs.and_then(|s| s.late).unwrap_or(0),
+        from_server_lost: fs.and_then(|s| s.lost).unwrap_or(0),
+        from_server_resync: fs.and_then(|s| s.resync).unwrap_or(0),
+        cert_sha1_hex,
+    }
+}
+
+fn format_permission_denied(pd: &mumble_client_protocol::PermissionDenied) -> String {
+    let base = match &pd.reason {
+        Some(r) if !r.trim().is_empty() => r.trim().to_owned(),
+        _ => format!("{:?}", pd.kind),
+    };
+    match pd.permission {
+        Some(p) => format!("Permission denied: {base} (mask 0x{p:X})"),
+        None => format!("Permission denied: {base}"),
+    }
+}
+
+async fn ping_servers_task(
+    targets: Vec<(String, u16)>,
+    snapshot: Arc<RwLock<UiSnapshot>>,
+    snapshot_version: Arc<AtomicU64>,
+    ui_notify: UiNotifyCallback,
+) {
+    use mumble_client_protocol::query;
+    for (idx, (host, port)) in targets.into_iter().enumerate() {
+        let key = AppConfig::cert_key(&host, port);
+        let res: Result<crate::model::ServerPingView, String> = async {
+            let addr = resolve_socket_addr(&host, port)
+                .await
+                .map_err(|e| format!("DNS error: {e}"))?;
+            let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+            let sock = tokio::net::UdpSocket::bind(bind_addr)
+                .await
+                .map_err(|e| format!("UDP bind error: {e}"))?;
+            let echo = ((idx as u64).wrapping_add(1)) ^ 0x4D55_4D42_4C45_0000;
+            let mut buf = [0u8; 64];
+
+            let pkt = query::encode_query(echo);
+            let started = std::time::Instant::now();
+            sock.send_to(&pkt, addr)
+                .await
+                .map_err(|e| format!("Send error: {e}"))?;
+
+            let modern_recv =
+                tokio::time::timeout(Duration::from_millis(600), sock.recv_from(&mut buf)).await;
+            let (n, started_rtt) = match modern_recv {
+                Ok(Ok((n, _))) => (n, started),
+                Ok(Err(e)) => return Err(format!("Recv error: {e}")),
+                Err(_) => {
+                    let legacy_pkt = query::encode_legacy_query(echo);
+                    let legacy_started = std::time::Instant::now();
+                    sock.send_to(&legacy_pkt, addr)
+                        .await
+                        .map_err(|e| format!("Send error: {e}"))?;
+                    let (n, _) = tokio::time::timeout(
+                        Duration::from_millis(800),
+                        sock.recv_from(&mut buf),
+                    )
+                    .await
+                    .map_err(|_| "Timeout".to_owned())?
+                    .map_err(|e| format!("Recv error: {e}"))?;
+                    (n, legacy_started)
+                }
+            };
+
+            let rtt_ms = started_rtt.elapsed().as_millis() as u32;
+            let ans = query::decode_answer(&buf[..n])
+                .filter(|a| a.echo == echo)
+                .ok_or_else(|| "Invalid query reply".to_owned())?;
+            Ok(crate::model::ServerPingView {
+                key: key.clone(),
+                online: true,
+                rtt_ms: Some(rtt_ms),
+                users: Some(ans.users),
+                max_users: Some(ans.max_users),
+                version: Some(ans.version.to_string()),
+                error: None,
+            })
+        }
+        .await;
+
+        let entry = match res {
+            Ok(v) => v,
+            Err(err) => crate::model::ServerPingView {
+                key: key.clone(),
+                online: false,
+                rtt_ms: None,
+                users: None,
+                max_users: None,
+                version: None,
+                error: Some(err),
+            },
+        };
+        if let Ok(mut s) = snapshot.write() {
+            s.server_pings.insert(key, entry);
+        }
+        notify_structural(&snapshot_version, &ui_notify);
+    }
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn update_user_pref<F: FnOnce(&mut UserRxPrefs)>(
@@ -1655,6 +2789,8 @@ fn push_system_log(snapshot: &Arc<RwLock<UiSnapshot>>, text: &str) {
             sender: "System".to_owned(),
             text: text.to_owned(),
             is_system: true,
+            target_mode: crate::model::ChatTargetMode::System,
+            target_label: "System".to_owned(),
         });
         if s.chat_log.len() > 200 {
             s.chat_log.remove(0);
@@ -1712,6 +2848,57 @@ mod tests {
         engine.send(CoreCommand::SetAudioPreview(false));
         thread::sleep(Duration::from_millis(60));
         assert!(!engine.is_audio_active());
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headless_core_supports_recording_loopback_and_bookmarks() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("mumble_core_feat_{nonce}"));
+        let mut engine = CoreEngine::start(dir.clone(), Arc::new(|| {}));
+
+        engine.send(CoreCommand::PlayCue(mumble_dsp::CueKind::Connected));
+        engine.send(CoreCommand::SetLoopbackTest(true));
+        thread::sleep(Duration::from_millis(60));
+        assert!(engine.snapshot().loopback_test_active);
+        assert!(engine.is_audio_active());
+
+        engine.send(CoreCommand::StartRecording);
+        thread::sleep(Duration::from_millis(80));
+        let snap = engine.snapshot();
+        assert!(snap.recording_active);
+        let rec_path = snap.recording_path.expect("recording path set");
+        assert!(std::path::Path::new(&rec_path).exists());
+
+        engine.send(CoreCommand::StopRecording);
+        engine.send(CoreCommand::SetLoopbackTest(false));
+        thread::sleep(Duration::from_millis(80));
+        let snap2 = engine.snapshot();
+        assert!(!snap2.recording_active);
+        assert!(!snap2.loopback_test_active);
+        assert!(!engine.is_audio_active());
+
+        engine.update_ui_settings(|cfg| {
+            cfg.upsert_server(SavedServer {
+                name: "Dev".into(),
+                host: "localhost".into(),
+                port: 64738,
+                username: "Tester".into(),
+                password: None,
+                tokens: Vec::new(),
+                auto_connect: false,
+            });
+        });
+        assert_eq!(engine.config_copy().servers.len(), 1);
+        engine.update_ui_settings(|cfg| {
+            cfg.remove_server(0);
+        });
+        assert!(engine.config_copy().servers.is_empty());
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

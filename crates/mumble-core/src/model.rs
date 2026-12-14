@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 
-use mumble_dsp::{AudioDiagnosticsSnapshot, RxNoiseSuppressionMode, UserRxPrefs};
+use mumble_dsp::{AudioDiagnosticsSnapshot, CueKind, RxNoiseSuppressionMode, UserRxPrefs};
 
 use crate::cert::{TofuDecision, TofuPrompt};
-use crate::config::AudioSettings;
+use crate::config::{AudioSettings, NetworkSettings, ShortcutsConfig, WhisperConfig};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionStatus {
@@ -21,7 +21,16 @@ pub enum TransportKind {
     TcpTunnel,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatTargetMode {
+    #[default]
+    Channel,
+    Tree,
+    DirectUser,
+    System,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChannelView {
     pub id: u32,
     pub parent: Option<u32>,
@@ -29,6 +38,12 @@ pub struct ChannelView {
     pub position: i32,
     pub temporary: bool,
     pub user_count: usize,
+    pub description: Option<String>,
+    pub is_listening: bool,
+    pub listener_volume: f32,
+    pub max_users: Option<u32>,
+    pub links: Vec<u32>,
+    pub permissions: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +60,10 @@ pub struct UserView {
     pub server_priority: bool,
     pub recording: bool,
     pub cert_hash: Option<String>,
+    pub user_id: Option<u32>,
+    pub comment: Option<String>,
+    pub local_comment: Option<String>,
+    pub comment_hash: Option<String>,
     // Local audio / DSP state
     pub is_speaking: bool,
     pub rms_db: f32,
@@ -60,6 +79,8 @@ pub struct ChatEntry {
     pub sender: String,
     pub text: String,
     pub is_system: bool,
+    pub target_mode: ChatTargetMode,
+    pub target_label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,11 +96,118 @@ pub struct AudioDeviceList {
     pub outputs: Vec<AudioDeviceInfo>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerInfoView {
+    pub version: Option<String>,
+    pub release: Option<String>,
+    pub os: Option<String>,
+    pub host: String,
+    pub port: u16,
+    pub max_bandwidth_bps: Option<u32>,
+    pub max_users: Option<u32>,
+    pub allow_html: bool,
+    pub max_message_length: Option<u32>,
+    pub recording_allowed: bool,
+    pub welcome_text: Option<String>,
+    pub cert_sha256: Option<String>,
+    pub cert_sha1: Option<String>,
+    pub cert_issuer: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UserStatsView {
+    pub session: u32,
+    pub name: String,
+    pub version: Option<String>,
+    pub os: Option<String>,
+    pub address: Option<String>,
+    pub opus: bool,
+    pub strong_certificate: bool,
+    pub online_secs: u32,
+    pub idle_secs: u32,
+    pub bandwidth_bps: Option<u32>,
+    pub udp_packets: u32,
+    pub tcp_packets: u32,
+    pub udp_ping_ms: Option<f32>,
+    pub tcp_ping_ms: Option<f32>,
+    pub from_client_good: u32,
+    pub from_client_late: u32,
+    pub from_client_lost: u32,
+    pub from_client_resync: u32,
+    pub from_server_good: u32,
+    pub from_server_late: u32,
+    pub from_server_lost: u32,
+    pub from_server_resync: u32,
+    pub cert_sha1_hex: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AclGroupView {
+    pub name: String,
+    pub inherited: bool,
+    pub inherit: bool,
+    pub inheritable: bool,
+    pub add: Vec<u32>,
+    pub remove: Vec<u32>,
+    pub inherited_members: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AclRuleView {
+    pub apply_here: bool,
+    pub apply_subs: bool,
+    pub inherited: bool,
+    pub user_id: Option<u32>,
+    pub group: Option<String>,
+    pub grant: u32,
+    pub deny: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AclView {
+    pub channel_id: u32,
+    pub channel_name: String,
+    pub inherit_acls: bool,
+    pub groups: Vec<AclGroupView>,
+    pub acls: Vec<AclRuleView>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BanView {
+    pub address: String,
+    pub mask: u32,
+    pub name: String,
+    pub hash: String,
+    pub reason: String,
+    pub start: String,
+    pub duration: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RegisteredUserView {
+    pub user_id: u32,
+    pub name: String,
+    pub last_seen: String,
+    pub last_channel: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerPingView {
+    pub key: String,
+    pub online: bool,
+    pub rtt_ms: Option<u32>,
+    pub users: Option<u32>,
+    pub max_users: Option<u32>,
+    pub version: Option<String>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiSnapshot {
     pub status: ConnectionStatus,
     pub own_session: Option<u32>,
     pub own_channel_id: Option<u32>,
+    pub root_permissions: Option<u32>,
     pub self_mute: bool,
     pub self_deaf: bool,
     pub transport: TransportKind,
@@ -92,6 +220,17 @@ pub struct UiSnapshot {
     pub pending_tofu: Option<TofuPrompt>,
     pub audio_settings: AudioSettings,
     pub devices: AudioDeviceList,
+    pub server_info: Option<ServerInfoView>,
+    pub user_stats: Option<UserStatsView>,
+    pub active_acl: Option<AclView>,
+    pub ban_list: Vec<BanView>,
+    pub registered_users: Vec<RegisteredUserView>,
+    pub server_pings: BTreeMap<String, ServerPingView>,
+    pub recording_active: bool,
+    pub recording_path: Option<String>,
+    pub loopback_test_active: bool,
+    pub whisper_active: bool,
+    pub access_tokens: Vec<String>,
 }
 
 impl Default for UiSnapshot {
@@ -100,6 +239,7 @@ impl Default for UiSnapshot {
             status: ConnectionStatus::Disconnected,
             own_session: None,
             own_channel_id: None,
+            root_permissions: None,
             self_mute: false,
             self_deaf: false,
             transport: TransportKind::None,
@@ -112,6 +252,17 @@ impl Default for UiSnapshot {
             pending_tofu: None,
             audio_settings: AudioSettings::default(),
             devices: AudioDeviceList::default(),
+            server_info: None,
+            user_stats: None,
+            active_acl: None,
+            ban_list: Vec::new(),
+            registered_users: Vec::new(),
+            server_pings: BTreeMap::new(),
+            recording_active: false,
+            recording_path: None,
+            loopback_test_active: false,
+            whisper_active: false,
+            access_tokens: Vec::new(),
         }
     }
 }
@@ -213,6 +364,14 @@ pub enum CoreCommand {
         channel_id: Option<u32>,
         message: String,
     },
+    SendTreeText {
+        channel_id: u32,
+        message: String,
+    },
+    SendDirectText {
+        session: u32,
+        message: String,
+    },
     SetSelfMute(bool),
     SetSelfDeaf(bool),
     SetUserVolume {
@@ -238,8 +397,86 @@ pub enum CoreCommand {
     ResetUserLufs {
         session: u32,
     },
+    RequestUserStats {
+        session: u32,
+        stats_only: bool,
+    },
+    RequestBlobs {
+        comment_sessions: Vec<u32>,
+        channel_descriptions: Vec<u32>,
+    },
+    SetOwnComment(String),
+    SetLocalUserComment {
+        key: String,
+        comment: String,
+    },
+    RegisterSelf,
+    RegisterUser(u32),
+    AdminSetUserState {
+        session: u32,
+        mute: Option<bool>,
+        deaf: Option<bool>,
+        suppress: Option<bool>,
+        priority_speaker: Option<bool>,
+    },
+    MoveUser {
+        session: u32,
+        channel_id: u32,
+    },
+    KickBanUser {
+        session: u32,
+        reason: Option<String>,
+        ban: bool,
+    },
+    ListenChannel {
+        channel_id: u32,
+        listen: bool,
+    },
+    SetListenerVolume {
+        channel_id: u32,
+        volume: f32,
+    },
+    CreateChannel {
+        parent: u32,
+        name: String,
+        description: String,
+        temporary: bool,
+        position: i32,
+        max_users: u32,
+    },
+    EditChannel {
+        channel_id: u32,
+        name: Option<String>,
+        description: Option<String>,
+        position: Option<i32>,
+        max_users: Option<u32>,
+        add_links: Vec<u32>,
+        remove_links: Vec<u32>,
+    },
+    RemoveChannel(u32),
+    QueryPermissions(u32),
+    QueryAcl(u32),
+    SendAcl(AclView),
+    QueryBanList,
+    SendBanList(Vec<BanView>),
+    QueryUserList,
+    ChangeRegisteredUser {
+        user_id: u32,
+        name: Option<String>,
+    },
+    SetAccessTokens(Vec<String>),
     UpdateAudioSettings(AudioSettings),
+    UpdateShortcutsConfig(ShortcutsConfig),
+    UpdateWhisperConfig(WhisperConfig),
+    UpdateNetworkConfig(NetworkSettings),
     SetAudioPreview(bool),
+    SetLoopbackTest(bool),
+    StartRecording,
+    StopRecording,
+    PlayCue(CueKind),
+    PingServers(Vec<(String, u16)>),
+    DeleteKnownCert(String),
+    ClearKnownCerts,
     RefreshDevices,
     RespondTofu {
         prompt_id: u64,
@@ -299,6 +536,7 @@ mod tests {
                 position: 0,
                 temporary: false,
                 user_count: 1,
+                ..Default::default()
             },
         );
         snap.channels.insert(
@@ -310,6 +548,7 @@ mod tests {
                 position: 0,
                 temporary: false,
                 user_count: 1,
+                ..Default::default()
             },
         );
         snap.users.insert(
@@ -327,6 +566,10 @@ mod tests {
                 server_priority: false,
                 recording: false,
                 cert_hash: None,
+                user_id: None,
+                comment: None,
+                local_comment: None,
+                comment_hash: None,
                 is_speaking: false,
                 rms_db: -96.0,
                 lufs_gain_db: 0.0,
