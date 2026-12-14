@@ -1,0 +1,622 @@
+#![cfg(windows)]
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+
+use mumble_core::PttKeyBind;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RAWKEYBOARD, RAWMOUSE,
+    RegisterRawInputDevices, RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD,
+    RIM_TYPEMOUSE,
+};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
+    GWLP_USERDATA, HICON, HWND_MESSAGE, ICONINFO, IDC_ARROW, LoadCursorW, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_INPUT, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+};
+use windows::core::{PCWSTR, w};
+
+const WM_APP_TRAY_CALLBACK: u32 = WM_APP + 10;
+const WM_APP_TRAY_SYNC: u32 = WM_APP + 11;
+const WM_APP_TRAY_QUIT: u32 = WM_APP + 12;
+
+const TRAY_ICON_ID: u32 = 1;
+const IDM_SHOW: usize = 1001;
+const IDM_MUTE: usize = 1002;
+const IDM_DEAF: usize = 1003;
+const IDM_EXIT: usize = 1004;
+
+const RI_MOUSE_BUTTON_4_DOWN: u16 = 0x0040;
+const RI_MOUSE_BUTTON_4_UP: u16 = 0x0080;
+const RI_MOUSE_BUTTON_5_DOWN: u16 = 0x0100;
+const RI_MOUSE_BUTTON_5_UP: u16 = 0x0200;
+const RI_KEY_BREAK: u16 = 0x0001;
+const RI_KEY_E0: u16 = 0x0002;
+
+#[repr(C, align(8))]
+struct AlignedRawInputBuf([u8; 64]);
+
+const _: () = assert!(std::mem::size_of::<RAWINPUT>() <= 64);
+const _: () = assert!(std::mem::align_of::<RAWINPUT>() <= 8);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayStatusKind {
+    Disconnected,
+    Connected,
+    Muted,
+    SilentAlert,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    ShowMain,
+    ToggleMute,
+    ToggleDeaf,
+    QuitApp,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TrayDesiredState {
+    status: TrayStatusKind,
+    muted: bool,
+    deaf: bool,
+    tooltip: String,
+    ptt_enabled: bool,
+    ptt_bind: PttKeyBind,
+}
+
+pub type TrayActionCallback = Arc<dyn Fn(TrayAction) + Send + Sync>;
+
+/// Dedicated zero-VRAM `HWND_MESSAGE` tray & conditional Raw Input PTT host.
+/// Communicates strictly via `PostMessageW(hwnd, ...)` — never `PostThreadMessageW`.
+pub struct WinTray {
+    hwnd_raw: AtomicIsize,
+    desired: Arc<Mutex<TrayDesiredState>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl WinTray {
+    pub fn start(
+        ptt_flag: Arc<AtomicBool>,
+        ptt_enabled: bool,
+        ptt_bind: PttKeyBind,
+        on_action: TrayActionCallback,
+    ) -> Result<Self, String> {
+        let desired = Arc::new(Mutex::new(TrayDesiredState {
+            status: TrayStatusKind::Disconnected,
+            muted: false,
+            deaf: false,
+            tooltip: "Mumble Lite — Disconnected".to_owned(),
+            ptt_enabled,
+            ptt_bind,
+        }));
+        let desired_thr = Arc::clone(&desired);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<isize, String>>(1);
+
+        let thread = thread::Builder::new()
+            .name("mumble-tray".to_owned())
+            .spawn(move || {
+                tray_thread_main(ptt_flag, desired_thr, on_action, ready_tx);
+            })
+            .map_err(|e| format!("failed to spawn tray thread: {e}"))?;
+
+        let hwnd_raw = ready_rx
+            .recv()
+            .map_err(|_| "tray thread exited before initializing".to_owned())??;
+
+        Ok(Self {
+            hwnd_raw: AtomicIsize::new(hwnd_raw),
+            desired,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn update_status(
+        &self,
+        status: TrayStatusKind,
+        muted: bool,
+        deaf: bool,
+        tooltip: &str,
+    ) {
+        let changed = {
+            let mut d = self.desired.lock().unwrap_or_else(|e| e.into_inner());
+            if d.status == status && d.muted == muted && d.deaf == deaf && d.tooltip == tooltip {
+                false
+            } else {
+                d.status = status;
+                d.muted = muted;
+                d.deaf = deaf;
+                d.tooltip.clear();
+                d.tooltip.push_str(tooltip);
+                true
+            }
+        };
+        if changed {
+            self.post_msg(WM_APP_TRAY_SYNC);
+        }
+    }
+
+    pub fn update_ptt(&self, enabled: bool, bind: PttKeyBind) {
+        let changed = {
+            let mut d = self.desired.lock().unwrap_or_else(|e| e.into_inner());
+            if d.ptt_enabled == enabled && d.ptt_bind == bind {
+                false
+            } else {
+                d.ptt_enabled = enabled;
+                d.ptt_bind = bind;
+                true
+            }
+        };
+        if changed {
+            self.post_msg(WM_APP_TRAY_SYNC);
+        }
+    }
+
+    fn post_msg(&self, msg: u32) {
+        let raw = self.hwnd_raw.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(raw as *mut _)), msg, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+impl Drop for WinTray {
+    fn drop(&mut self) {
+        let raw = self.hwnd_raw.swap(0, Ordering::AcqRel);
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(raw as *mut _)),
+                    WM_APP_TRAY_QUIT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        if let Some(jh) = self.thread.take() {
+            let _ = jh.join();
+        }
+    }
+}
+
+struct TrayWndData {
+    ptt_flag: Arc<AtomicBool>,
+    desired: Arc<Mutex<TrayDesiredState>>,
+    on_action: TrayActionCallback,
+    icons: [HICON; 4],
+    applied_status: Cell<TrayStatusKind>,
+    applied_muted: Cell<bool>,
+    applied_deaf: Cell<bool>,
+    applied_tip: Mutex<String>,
+    applied_ptt_enabled: Cell<bool>,
+    applied_ptt_bind: Cell<PttKeyBind>,
+}
+
+fn tray_thread_main(
+    ptt_flag: Arc<AtomicBool>,
+    desired: Arc<Mutex<TrayDesiredState>>,
+    on_action: TrayActionCallback,
+    ready_tx: mpsc::SyncSender<Result<isize, String>>,
+) {
+    let hinstance: HINSTANCE = match unsafe { GetModuleHandleW(None) } {
+        Ok(h) => h.into(),
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!("GetModuleHandleW failed: {e}")));
+            return;
+        }
+    };
+
+    let class_name = w!("MumbleLiteSlintTrayHost");
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(tray_wnd_proc),
+        hInstance: hinstance,
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    unsafe {
+        RegisterClassW(&wc);
+    }
+
+    let init_desired = desired.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let icons = [
+        create_status_icon(0x78, 0x82, 0x90), // Disconnected gray
+        create_status_icon(0x2E, 0xA0, 0x43), // Connected green
+        create_status_icon(0xD9, 0x77, 0x06), // Muted amber
+        create_status_icon(0xDC, 0x26, 0x26), // Silent mic alert red
+    ];
+
+    let data = Box::new(TrayWndData {
+        ptt_flag,
+        desired,
+        on_action,
+        icons,
+        applied_status: Cell::new(init_desired.status),
+        applied_muted: Cell::new(init_desired.muted),
+        applied_deaf: Cell::new(init_desired.deaf),
+        applied_tip: Mutex::new(init_desired.tooltip.clone()),
+        applied_ptt_enabled: Cell::new(init_desired.ptt_enabled),
+        applied_ptt_bind: Cell::new(init_desired.ptt_bind),
+    });
+    let data_ptr = Box::into_raw(data);
+
+    let hwnd = match unsafe {
+        CreateWindowExW(
+            Default::default(),
+            class_name,
+            w!("MumbleLiteTrayHost"),
+            Default::default(),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(hinstance),
+            None,
+        )
+    } {
+        Ok(h) => h,
+        Err(e) => {
+            unsafe {
+                let boxed = Box::from_raw(data_ptr);
+                destroy_icons(boxed.icons);
+            }
+            let _ = ready_tx.send(Err(format!("CreateWindowExW(HWND_MESSAGE) failed: {e}")));
+            return;
+        }
+    };
+
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, data_ptr as isize);
+    }
+
+    sync_raw_input_registration(hwnd, init_desired.ptt_enabled, init_desired.ptt_bind);
+
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY_CALLBACK,
+        hIcon: icons[icon_index(init_desired.status)],
+        ..Default::default()
+    };
+    write_tip(&mut nid.szTip, &init_desired.tooltip);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+
+    let _ = ready_tx.send(Ok(hwnd.0 as isize));
+
+    let mut msg = MSG::default();
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    // Ensure clean teardown even if terminated via WM_QUIT externally
+    let _ = sync_raw_input_registration(hwnd, false, PttKeyBind::RightCtrl);
+    let del = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &del);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let _ = DestroyWindow(hwnd);
+        let boxed = Box::from_raw(data_ptr);
+        destroy_icons(boxed.icons);
+    }
+}
+
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayWndData };
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let st = unsafe { &*ptr };
+
+    match msg {
+        WM_INPUT => {
+            if st.applied_ptt_enabled.get() {
+                handle_raw_input(
+                    HRAWINPUT(lparam.0 as *mut _),
+                    st.applied_ptt_bind.get(),
+                    &st.ptt_flag,
+                );
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRAY_CALLBACK => {
+            let ev = (lparam.0 as u32) & 0xFFFF;
+            match ev {
+                WM_LBUTTONDBLCLK | WM_LBUTTONUP => {
+                    (st.on_action)(TrayAction::ShowMain);
+                }
+                WM_RBUTTONUP => {
+                    show_tray_menu(hwnd, st);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRAY_SYNC => {
+            let next = st.desired.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if next.ptt_enabled != st.applied_ptt_enabled.get()
+                || next.ptt_bind != st.applied_ptt_bind.get()
+            {
+                st.applied_ptt_enabled.set(next.ptt_enabled);
+                st.applied_ptt_bind.set(next.ptt_bind);
+                if !next.ptt_enabled {
+                    st.ptt_flag.store(false, Ordering::Relaxed);
+                }
+                sync_raw_input_registration(hwnd, next.ptt_enabled, next.ptt_bind);
+            }
+            st.applied_muted.set(next.muted);
+            st.applied_deaf.set(next.deaf);
+
+            let mut tip_guard = st.applied_tip.lock().unwrap_or_else(|e| e.into_inner());
+            if st.applied_status.get() != next.status || *tip_guard != next.tooltip {
+                st.applied_status.set(next.status);
+                *tip_guard = next.tooltip.clone();
+                let mut nid = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
+                    uID: TRAY_ICON_ID,
+                    uFlags: NIF_ICON | NIF_TIP,
+                    hIcon: st.icons[icon_index(next.status)],
+                    ..Default::default()
+                };
+                write_tip(&mut nid.szTip, &next.tooltip);
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRAY_QUIT => {
+            unsafe {
+                PostQuitMessage(0);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => LRESULT(0),
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn sync_raw_input_registration(hwnd: HWND, enabled: bool, bind: PttKeyBind) -> bool {
+    let want_mouse = enabled && matches!(bind, PttKeyBind::MouseX1 | PttKeyBind::MouseX2);
+    let want_kbd = enabled && !want_mouse;
+
+    let devices = [
+        RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x06, // Keyboard
+            dwFlags: if want_kbd { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+            hwndTarget: if want_kbd { hwnd } else { HWND::default() },
+        },
+        RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x02, // Mouse
+            dwFlags: if want_mouse { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+            hwndTarget: if want_mouse { hwnd } else { HWND::default() },
+        },
+    ];
+    unsafe {
+        RegisterRawInputDevices(&devices, std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_ok()
+    }
+}
+
+fn show_tray_menu(tray_hwnd: HWND, st: &TrayWndData) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let muted = st.applied_muted.get();
+        let deaf = st.applied_deaf.get();
+
+        let _ = AppendMenuW(menu, MF_STRING, IDM_SHOW, w!("Show Mumble Lite"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING | if muted { MF_CHECKED } else { MF_UNCHECKED },
+            IDM_MUTE,
+            w!("Mute Microphone"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING | if deaf { MF_CHECKED } else { MF_UNCHECKED },
+            IDM_DEAF,
+            w!("Deafen Audio"),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Exit"));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(tray_hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            Some(0),
+            tray_hwnd,
+            None,
+        );
+        let _ = PostMessageW(Some(tray_hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+
+        match cmd.0 as usize {
+            IDM_SHOW => (st.on_action)(TrayAction::ShowMain),
+            IDM_MUTE => (st.on_action)(TrayAction::ToggleMute),
+            IDM_DEAF => (st.on_action)(TrayAction::ToggleDeaf),
+            IDM_EXIT => (st.on_action)(TrayAction::QuitApp),
+            _ => {}
+        }
+    }
+}
+
+#[inline]
+fn handle_raw_input(hraw: HRAWINPUT, bind: PttKeyBind, ptt_flag: &AtomicBool) {
+    let mut stack_buf = AlignedRawInputBuf([0u8; 64]);
+    let mut size = stack_buf.0.len() as u32;
+    let hdr_len = std::mem::size_of::<RAWINPUTHEADER>();
+    let hdr_size = hdr_len as u32;
+    let copied = unsafe {
+        GetRawInputData(
+            hraw,
+            RID_INPUT,
+            Some(stack_buf.0.as_mut_ptr() as *mut _),
+            &mut size,
+            hdr_size,
+        )
+    };
+    if copied == u32::MAX || (copied as usize) < hdr_len {
+        return;
+    }
+
+    let raw = unsafe { &*(stack_buf.0.as_ptr() as *const RAWINPUT) };
+    if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
+        if (copied as usize) < hdr_len + std::mem::size_of::<RAWKEYBOARD>() {
+            return;
+        }
+        let kb = unsafe { raw.data.keyboard };
+        let is_up = (kb.Flags & RI_KEY_BREAK) != 0;
+        let is_e0 = (kb.Flags & RI_KEY_E0) != 0;
+        let vkey = kb.VKey;
+
+        let matched = match bind {
+            PttKeyBind::RightCtrl => vkey == 0x11 && is_e0,
+            PttKeyBind::LeftAlt => vkey == 0x12 && !is_e0,
+            PttKeyBind::RightAlt => vkey == 0x12 && is_e0,
+            PttKeyBind::CapsLock => vkey == 0x14,
+            PttKeyBind::KeyV => vkey == 0x56,
+            PttKeyBind::KeyB => vkey == 0x42,
+            PttKeyBind::F1 => vkey == 0x70,
+            PttKeyBind::F2 => vkey == 0x71,
+            PttKeyBind::F3 => vkey == 0x72,
+            PttKeyBind::F4 => vkey == 0x73,
+            PttKeyBind::CustomVk(vk) => vkey == vk,
+            PttKeyBind::MouseX1 | PttKeyBind::MouseX2 => false,
+        };
+        if matched {
+            ptt_flag.store(!is_up, Ordering::Relaxed);
+        }
+    } else if raw.header.dwType == RIM_TYPEMOUSE.0 {
+        if (copied as usize) < hdr_len + std::mem::size_of::<RAWMOUSE>() {
+            return;
+        }
+        let mouse = unsafe { raw.data.mouse };
+        let btn_flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
+        match bind {
+            PttKeyBind::MouseX1 => {
+                if (btn_flags & RI_MOUSE_BUTTON_4_DOWN) != 0 {
+                    ptt_flag.store(true, Ordering::Relaxed);
+                } else if (btn_flags & RI_MOUSE_BUTTON_4_UP) != 0 {
+                    ptt_flag.store(false, Ordering::Relaxed);
+                }
+            }
+            PttKeyBind::MouseX2 => {
+                if (btn_flags & RI_MOUSE_BUTTON_5_DOWN) != 0 {
+                    ptt_flag.store(true, Ordering::Relaxed);
+                } else if (btn_flags & RI_MOUSE_BUTTON_5_UP) != 0 {
+                    ptt_flag.store(false, Ordering::Relaxed);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn icon_index(status: TrayStatusKind) -> usize {
+    match status {
+        TrayStatusKind::Disconnected => 0,
+        TrayStatusKind::Connected => 1,
+        TrayStatusKind::Muted => 2,
+        TrayStatusKind::SilentAlert => 3,
+    }
+}
+
+fn destroy_icons(icons: [HICON; 4]) {
+    for icon in icons {
+        if !icon.is_invalid() {
+            unsafe {
+                let _ = DestroyIcon(icon);
+            }
+        }
+    }
+}
+
+fn write_tip(dst: &mut [u16; 128], text: &str) {
+    dst.fill(0);
+    for (i, unit) in text.encode_utf16().take(127).enumerate() {
+        dst[i] = unit;
+    }
+}
+
+/// Generates a crisp 16x16 32-bpp tray icon purely in memory (no .ico resource needed).
+fn create_status_icon(r: u8, g: u8, b: u8) -> HICON {
+    let mut pixels = [0u32; 16 * 16];
+    let cx = 7.5f32;
+    let cy = 7.5f32;
+    for y in 0..16 {
+        for x in 0..16 {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= 6.2 {
+                let inner = dist <= 4.6;
+                let (cr, cg, cb, ca) = if inner {
+                    (r, g, b, 255)
+                } else {
+                    (245, 247, 250, 255)
+                };
+                let dot = (dx * dx + dy * dy).sqrt() <= 1.8;
+                let (fr, fg, fb) = if dot { (255, 255, 255) } else { (cr, cg, cb) };
+                pixels[y * 16 + x] =
+                    ((ca as u32) << 24) | ((fr as u32) << 16) | ((fg as u32) << 8) | (fb as u32);
+            }
+        }
+    }
+    let mask_bits = [0u8; 16 * 4];
+    unsafe {
+        let color_bmp = CreateBitmap(16, 16, 1, 32, Some(pixels.as_ptr() as *const _));
+        let mask_bmp = CreateBitmap(16, 16, 1, 1, Some(mask_bits.as_ptr() as *const _));
+        let info = ICONINFO {
+            fIcon: true.into(),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let hicon = CreateIconIndirect(&info).unwrap_or_default();
+        let _ = DeleteObject(color_bmp.into());
+        let _ = DeleteObject(mask_bmp.into());
+        hicon
+    }
+}

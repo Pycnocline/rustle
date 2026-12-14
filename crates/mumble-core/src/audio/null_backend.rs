@@ -29,9 +29,9 @@ pub fn start_null_streams(
     diagnostics.set_render_format(48_000, 1);
     diagnostics.set_playback_format(48_000, 2);
 
-    let (_cap_tx, capture_rx) = rtrb::RingBuffer::<f32>::new(48_000);
-    let (_ren_tx, render_rx) = rtrb::RingBuffer::<f32>::new(48_000);
-    let (playback_tx, _play_rx) = rtrb::RingBuffer::<f32>::new(96_000);
+    let (_cap_tx, capture_rx) = rtrb::RingBuffer::<f32>::new(8_192);
+    let (_ren_tx, render_rx) = rtrb::RingBuffer::<f32>::new(8_192);
+    let (playback_tx, _play_rx) = rtrb::RingBuffer::<f32>::new(16_384);
 
     (
         AudioStreamController::new(Arc::new(AtomicBool::new(false)), Vec::new()),

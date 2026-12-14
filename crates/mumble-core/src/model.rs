@@ -239,6 +239,7 @@ pub enum CoreCommand {
         session: u32,
     },
     UpdateAudioSettings(AudioSettings),
+    SetAudioPreview(bool),
     RefreshDevices,
     RespondTofu {
         prompt_id: u64,

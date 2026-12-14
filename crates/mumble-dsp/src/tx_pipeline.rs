@@ -129,41 +129,65 @@ impl TxPipeline {
     ) -> Option<TxEncodedPacket> {
         self.frame_counter = self.frame_counter.wrapping_add(1);
 
-        let produced = self
-            .aec_chain
-            .process_capture_frame(capture_48k_mono, &mut self.processed_10ms)
-            .unwrap_or(false);
+        let ptt_idle = self.config.transmit_mode == TransmitMode::PushToTalk && !ptt_active;
+        if self_muted || ptt_idle {
+            if let Some(diag) = diagnostics {
+                diag.set_tx_state(0.0, false, ptt_active, false);
+            }
+            if self.was_transmitting {
+                self.was_transmitting = false;
+                if self.accum_samples == FRAME_SAMPLES_10MS {
+                    self.frame_20ms_buf[FRAME_SAMPLES_10MS..].fill(0.0);
+                    self.accum_samples = 0;
+                    return self.encode_chunk(2, true);
+                } else {
+                    self.frame_20ms_buf[..FRAME_SAMPLES_10MS].fill(0.0);
+                    self.accum_samples = 0;
+                    return self.encode_chunk(1, true);
+                }
+            }
+            self.accum_samples = 0;
+            return None;
+        }
+
+        let any_frontend = self.config.enable_hpf
+            || self.config.enable_aec3
+            || self.config.enable_ns
+            || self.config.enable_agc2;
+
+        let produced = if any_frontend {
+            self.aec_chain
+                .process_capture_frame(capture_48k_mono, &mut self.processed_10ms)
+                .unwrap_or(false)
+        } else {
+            false
+        };
 
         if !produced {
             self.processed_10ms.copy_from_slice(capture_48k_mono);
         }
 
-        if self.frame_counter.is_multiple_of(10)
+        if any_frontend
+            && self.config.enable_aec3
+            && self.frame_counter.is_multiple_of(10)
             && let Ok(Some(metrics_pkt)) = self.aec_chain.try_pull_metrics()
-                && let Some(diag) = diagnostics {
-                    let m = metrics_pkt.payload();
-                    diag.set_aec_metrics(m.echo_return_loss_enhancement as f32, m.delay_ms);
-                }
+            && let Some(diag) = diagnostics
+        {
+            let m = metrics_pkt.payload();
+            diag.set_aec_metrics(m.echo_return_loss_enhancement as f32, m.delay_ms);
+        }
 
-        let vad_decision = self.vad.process_10ms(&self.processed_10ms);
-
-        let should_tx = if self_muted {
-            false
-        } else {
-            match self.config.transmit_mode {
-                TransmitMode::Vad => vad_decision.gate_open,
-                TransmitMode::PushToTalk => ptt_active,
-                TransmitMode::Continuous => true,
+        let (should_tx, vad_prob, vad_open, vad_just_opened) = match self.config.transmit_mode {
+            TransmitMode::Vad => {
+                let d = self.vad.process_10ms(&self.processed_10ms);
+                (d.gate_open, d.probability, d.gate_open, d.just_opened)
             }
+            TransmitMode::PushToTalk => (ptt_active, if ptt_active { 1.0 } else { 0.0 }, ptt_active, false),
+            TransmitMode::Continuous => (true, 1.0, true, false),
         };
 
         if let Some(diag) = diagnostics {
-            diag.set_tx_state(
-                vad_decision.probability,
-                vad_decision.gate_open,
-                ptt_active,
-                should_tx,
-            );
+            diag.set_tx_state(vad_prob, vad_open, ptt_active, should_tx);
         }
 
         // Transition: Active -> Idle => send remaining / silent terminator frame
@@ -189,7 +213,7 @@ impl TxPipeline {
         if !self.was_transmitting {
             self.was_transmitting = true;
             // On VAD onset, prepend buffered pre-roll frame if available
-            if self.config.transmit_mode == TransmitMode::Vad && vad_decision.just_opened {
+            if self.config.transmit_mode == TransmitMode::Vad && vad_just_opened {
                 let (_p0, p1, count) = self.vad.take_preroll();
                 if count >= 1 && self.accum_samples == 0 {
                     self.frame_20ms_buf[..FRAME_SAMPLES_10MS].copy_from_slice(&p1);
@@ -279,5 +303,28 @@ mod tests {
             .process_capture_10ms(&tone, false, false, Some(&diag))
             .expect("PTT release should emit terminator");
         assert!(term.is_last);
+        assert!(tx.process_capture_10ms(&tone, false, false, Some(&diag)).is_none());
+    }
+
+    #[test]
+    fn tx_pipeline_self_mute_skips_dsp_and_emits_terminator() {
+        let cfg = TxConfig {
+            transmit_mode: TransmitMode::Continuous,
+            ..TxConfig::default()
+        };
+        let mut tx = TxPipeline::new(cfg).unwrap();
+        let diag = AtomicAudioDiagnostics::new();
+        let tone = [0.2f32; FRAME_SAMPLES_10MS];
+
+        assert!(tx.process_capture_10ms(&tone, false, false, Some(&diag)).is_none());
+        assert!(tx.process_capture_10ms(&tone, false, false, Some(&diag)).is_some());
+
+        // Muting mid-stream emits terminator and stops all further processing
+        let term = tx
+            .process_capture_10ms(&tone, false, true, Some(&diag))
+            .expect("mute should emit terminator");
+        assert!(term.is_last);
+        assert!(tx.process_capture_10ms(&tone, false, true, Some(&diag)).is_none());
+        assert!(!diag.snapshot().tx_active);
     }
 }

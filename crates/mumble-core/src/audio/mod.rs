@@ -43,11 +43,12 @@ impl Drop for AudioStreamController {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AudioStreamConfig {
     pub input_device_id: Option<String>,
     pub output_device_id: Option<String>,
     pub loopback_enabled: bool,
+    pub tx_wake: Option<std::thread::Thread>,
 }
 
 pub fn enumerate_audio_devices() -> AudioDeviceList {

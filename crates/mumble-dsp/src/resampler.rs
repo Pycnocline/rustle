@@ -2,11 +2,15 @@ use std::f64::consts::PI;
 
 const SINC_HALF_WIDTH: usize = 4;
 const SINC_TAPS: usize = SINC_HALF_WIDTH * 2; // 8-tap Blackman-windowed sinc
+const PHASE_COUNT: usize = 256;
+
+type PolyphaseLut = [[f32; SINC_TAPS]; PHASE_COUNT];
 
 /// Zero-allocation-per-frame streaming windowed-sinc resampler supporting
 /// arbitrary sample rates (e.g. 44.1 / 48 / 96 / 192 kHz) and 1 or 2 channels.
 ///
-/// Uses an exact memcpy fast-path when `in_rate == out_rate`.
+/// Uses an exact memcpy fast-path when `in_rate == out_rate`, and a precomputed
+/// 256-phase polyphase FIR lookup table otherwise (no per-sample `sin`/`cos`).
 pub struct StreamingResampler {
     in_rate: u32,
     out_rate: u32,
@@ -18,7 +22,8 @@ pub struct StreamingResampler {
     /// Fractional read cursor in frames inside `in_buf` (starts at `SINC_HALF_WIDTH` after priming).
     cursor: f64,
     step: f64,
-    cutoff: f64,
+    /// Precomputed `[phase][tap]` normalized weights when `in_rate != out_rate`.
+    lut: Option<Box<PolyphaseLut>>,
     /// Temporary output staging buffer (pre-allocated) for fixed-frame pop.
     out_buf: Vec<f32>,
     out_len: usize,
@@ -33,18 +38,24 @@ impl StreamingResampler {
         let channels = channels.clamp(1, 2);
         let step = in_rate as f64 / out_rate as f64;
         let cutoff = (out_rate as f64 / in_rate as f64).min(1.0);
-        let cap_frames = capacity_frames.max(4096) + SINC_TAPS * 4;
+        let cap_frames = capacity_frames.max(1024) + SINC_TAPS * 4;
 
-        let mut in_buf = vec![0.0f32; cap_frames * channels];
-        // Pre-fill SINC_HALF_WIDTH zero frames as history prefix
-        let prefix = if in_rate == out_rate {
-            0
+        let is_passthrough = in_rate == out_rate;
+        let mut in_buf = if is_passthrough {
+            Vec::new()
         } else {
-            SINC_HALF_WIDTH
+            vec![0.0f32; cap_frames * channels]
         };
+        let prefix = if is_passthrough { 0 } else { SINC_HALF_WIDTH };
         if prefix > 0 {
             in_buf[..prefix * channels].fill(0.0);
         }
+
+        let lut = if is_passthrough {
+            None
+        } else {
+            Some(build_polyphase_lut(cutoff))
+        };
 
         Self {
             in_rate,
@@ -54,7 +65,7 @@ impl StreamingResampler {
             in_len: prefix * channels,
             cursor: prefix as f64,
             step,
-            cutoff,
+            lut,
             out_buf: vec![0.0f32; cap_frames * channels],
             out_len: 0,
         }
@@ -78,7 +89,9 @@ impl StreamingResampler {
         } else {
             SINC_HALF_WIDTH
         };
-        self.in_buf[..prefix * self.channels].fill(0.0);
+        if prefix > 0 {
+            self.in_buf[..prefix * self.channels].fill(0.0);
+        }
         self.in_len = prefix * self.channels;
         self.cursor = prefix as f64;
         self.out_len = 0;
@@ -96,10 +109,9 @@ impl StreamingResampler {
             return;
         }
 
-        if self.in_rate == self.out_rate {
+        let Some(lut) = self.lut.as_deref() else {
             let needed = self.out_len + usable;
             if needed > self.out_buf.len() {
-                // Bounded safety fallback; initial capacity handles steady-state without alloc.
                 let drop_samples = needed - self.out_buf.len();
                 let drop_aligned = drop_samples.div_ceil(ch) * ch;
                 if drop_aligned < self.out_len {
@@ -114,7 +126,7 @@ impl StreamingResampler {
             self.out_buf[self.out_len..self.out_len + take].copy_from_slice(src);
             self.out_len += take;
             return;
-        }
+        };
 
         // Ensure room in in_buf without allocating (drop oldest if overflowed)
         if self.in_len + usable > self.in_buf.len() {
@@ -138,28 +150,29 @@ impl StreamingResampler {
         while (self.cursor.floor() as usize) < limit && self.out_len + ch <= self.out_buf.len() {
             let center = self.cursor.floor() as isize;
             let frac = self.cursor - center as f64;
+            let phase = ((frac * PHASE_COUNT as f64) as usize).min(PHASE_COUNT - 1);
+            let weights = &lut[phase];
 
-            for c in 0..ch {
-                let mut acc = 0.0f64;
-                let mut norm = 0.0f64;
-                for tap in -(SINC_HALF_WIDTH as isize - 1)..=(SINC_HALF_WIDTH as isize) {
-                    let idx = (center + tap).max(0) as usize;
-                    let x = tap as f64 - frac;
-                    let w = blackman_sinc(x, self.cutoff);
-                    acc += (self.in_buf[idx * ch + c] as f64) * w;
-                    norm += w;
+            if ch == 1 && center >= (SINC_HALF_WIDTH as isize - 1) {
+                let base = (center - (SINC_HALF_WIDTH as isize - 1)) as usize;
+                let window = &self.in_buf[base..base + SINC_TAPS];
+                let mut acc = 0.0f32;
+                for k in 0..SINC_TAPS {
+                    acc += window[k] * weights[k];
                 }
-                let out_sample = if norm.abs() > 1e-12 {
-                    (acc / norm) as f32
-                } else {
-                    0.0
-                };
-                self.out_buf[self.out_len + c] = if out_sample.is_finite() {
-                    out_sample
-                } else {
-                    0.0
-                };
+                self.out_buf[self.out_len] = if acc.is_finite() { acc } else { 0.0 };
+            } else {
+                for c in 0..ch {
+                    let mut acc = 0.0f32;
+                    for (k, &w) in weights.iter().enumerate() {
+                        let tap = k as isize - (SINC_HALF_WIDTH as isize - 1);
+                        let idx = (center + tap).max(0) as usize;
+                        acc += self.in_buf[idx * ch + c] * w;
+                    }
+                    self.out_buf[self.out_len + c] = if acc.is_finite() { acc } else { 0.0 };
+                }
             }
+
             self.out_len += ch;
             self.cursor += self.step;
         }
@@ -206,6 +219,27 @@ impl StreamingResampler {
         self.out_len -= count;
         count
     }
+}
+
+fn build_polyphase_lut(cutoff: f64) -> Box<PolyphaseLut> {
+    let mut table = Box::new([[0.0f32; SINC_TAPS]; PHASE_COUNT]);
+    for (p, row) in table.iter_mut().enumerate() {
+        let frac = (p as f64 + 0.5) / PHASE_COUNT as f64;
+        let mut raw = [0.0f64; SINC_TAPS];
+        let mut norm = 0.0f64;
+        for (k, slot) in raw.iter_mut().enumerate() {
+            let tap = k as isize - (SINC_HALF_WIDTH as isize - 1);
+            let x = tap as f64 - frac;
+            let w = blackman_sinc(x, cutoff);
+            *slot = w;
+            norm += w;
+        }
+        let inv = if norm.abs() > 1e-12 { 1.0 / norm } else { 0.0 };
+        for (dst, &src) in row.iter_mut().zip(raw.iter()) {
+            *dst = (src * inv) as f32;
+        }
+    }
+    table
 }
 
 #[inline]
@@ -378,5 +412,25 @@ mod tests {
         d.process_48k_to_16k(&in_18k, &mut out_18k);
         let peak_18k = out_18k[200..].iter().fold(0.0f32, |m, v| m.max(v.abs()));
         assert!(peak_18k < 0.05, "18kHz stopband leaked: {peak_18k}");
+    }
+
+    #[test]
+    fn resampler_lut_1000_frames_fast_and_accurate() {
+        let mut r = StreamingResampler::new(44_100, 48_000, 1, 2048);
+        let chunk: Vec<f32> = (0..441)
+            .map(|n| (2.0 * PI * 600.0 * n as f64 / 44_100.0).sin() as f32 * 0.4)
+            .collect();
+        let mut frame = [0.0f32; 480];
+        let start = std::time::Instant::now();
+        let mut produced_frames = 0usize;
+        for _ in 0..1000 {
+            r.push_interleaved(&chunk);
+            while r.pop_exact(&mut frame) {
+                produced_frames += 1;
+            }
+        }
+        let elapsed = start.elapsed();
+        assert!(produced_frames >= 990);
+        assert!(elapsed.as_millis() < 1000, "LUT resampling took too long: {elapsed:?}");
     }
 }

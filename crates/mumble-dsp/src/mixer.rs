@@ -44,6 +44,7 @@ pub struct SpatialMixer {
     rendered_scratch: Vec<(u32, bool, bool, [f32; FRAME_SAMPLES_10MS])>,
     active_sessions_scratch: Vec<u32>,
     stale_sessions_scratch: Vec<u32>,
+    tail_ticks_remaining: u8,
 }
 
 impl SpatialMixer {
@@ -65,7 +66,12 @@ impl SpatialMixer {
             rendered_scratch: Vec::with_capacity(32),
             active_sessions_scratch: Vec::with_capacity(32),
             stale_sessions_scratch: Vec::with_capacity(16),
+            tail_ticks_remaining: 0,
         }
+    }
+
+    pub fn has_pending_work(&self) -> bool {
+        !self.tracks.is_empty() || self.tail_ticks_remaining > 0
     }
 
     pub fn update_config(&mut self, config: MixerConfig) {
@@ -125,6 +131,9 @@ impl SpatialMixer {
     /// Mixes all active users into one 10 ms 48 kHz interleaved stereo frame (`960` floats).
     pub fn mix_10ms(&mut self, out_stereo: &mut [f32; FRAME_SAMPLES_20MS]) {
         out_stereo.fill(0.0);
+        if !self.has_pending_work() {
+            return;
+        }
         self.rendered_scratch.clear();
         self.active_sessions_scratch.clear();
         self.stale_sessions_scratch.clear();
@@ -147,11 +156,15 @@ impl SpatialMixer {
         }
 
         if self.config.self_deaf || self.active_sessions_scratch.is_empty() {
-            // Still feed silence through master limiter so delay line clears cleanly
-            self.master_limiter
-                .process_stereo_interleaved_in_place(out_stereo);
+            if self.tail_ticks_remaining > 0 {
+                self.tail_ticks_remaining -= 1;
+                // Drain master lookahead limiter tail cleanly
+                self.master_limiter
+                    .process_stereo_interleaved_in_place(out_stereo);
+            }
             return;
         }
+        self.tail_ticks_remaining = 4;
 
         // Deterministic speaker order for stable spatial panning positions
         self.active_sessions_scratch.sort_unstable();
@@ -309,5 +322,26 @@ mod tests {
 
         // Verify master limiter strictly stays below -1.0 dBTP
         assert!(stereo.iter().all(|s| s.abs() <= LIMITER_CEILING_LINEAR + 1e-6));
+    }
+
+    #[test]
+    fn mixer_has_pending_work_tracks_active_and_drains_cleanly() {
+        let mut mixer = SpatialMixer::new(MixerConfig::default());
+        assert!(!mixer.has_pending_work());
+
+        let mut stereo = [0.0f32; FRAME_SAMPLES_20MS];
+        mixer.mix_10ms(&mut stereo);
+        assert!(stereo.iter().all(|&s| s == 0.0));
+        assert!(!mixer.has_pending_work());
+
+        let pkt = make_opus_packet(400.0);
+        mixer.push_voice_packet(42, 0, pkt, true);
+        assert!(mixer.has_pending_work());
+
+        // Pump active audio and drain past idle eviction + limiter tail
+        for _ in 0..=SpatialMixer::IDLE_EVICT_TICKS + 20 {
+            mixer.mix_10ms(&mut stereo);
+        }
+        assert!(!mixer.has_pending_work());
     }
 }

@@ -1,285 +1,322 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod layout;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use mumble_core::{AppConfig, CoreEngine};
 #[cfg(windows)]
-mod d2d_renderer;
+use mumble_core::{ConfigTransmitMode, ConnectionStatus, CoreCommand};
 #[cfg(windows)]
-mod dialogs;
-#[cfg(windows)]
-mod main_window;
-#[cfg(windows)]
-mod tray_host;
+use mumble_win::win_tray::{TrayAction, TrayStatusKind, WinTray};
+use mumble_win::{
+    AppWindow,
+    app_ui::{UiHostHooks, UiRuntime, bind_app_window},
+    crash_log,
+};
+use slint::ComponentHandle;
 
-#[cfg(not(windows))]
-fn main() {
-    println!("mumble-lite targets Windows (Win32 API + Direct2D + WASAPI).");
-    println!("Build with: cargo build --target x86_64-pc-windows-gnu --bin mumble-lite");
+struct LiveWindow {
+    app: AppWindow,
+    runtime: Rc<UiRuntime>,
 }
 
-#[cfg(windows)]
-fn main() {
-    windows_app::run();
+struct AppController {
+    core: Rc<RefCell<CoreEngine>>,
+    live: RefCell<Option<Rc<LiveWindow>>>,
+    quitting: Cell<bool>,
+    tray_available: bool,
+    #[cfg(windows)]
+    tray: RefCell<Option<WinTray>>,
 }
 
-#[cfg(windows)]
-mod windows_app {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+thread_local! {
+    static UI_CONTROLLER: RefCell<Option<Rc<AppController>>> = const { RefCell::new(None) };
+}
 
-    use mumble_core::{AppConfig, ConnectionStatus, CoreCommand, CoreEngine};
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::System::Threading::GetCurrentThreadId;
-    use windows::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
-    };
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_RETURN};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, MSG, PostMessageW, PostThreadMessageW, SetForegroundWindow,
-        TranslateMessage, WM_KEYDOWN, WM_QUIT,
-    };
+fn with_controller<F: FnOnce(&Rc<AppController>)>(f: F) {
+    let ctrl = UI_CONTROLLER.with(|slot| slot.borrow().clone());
+    if let Some(ctrl) = ctrl {
+        f(&ctrl);
+    }
+}
 
-    use crate::dialogs::{show_connect_dialog, show_settings_dialog, show_tofu_dialog};
-    use crate::main_window::MainWindow;
-    use crate::tray_host::{
-        RawPttConfig, TrayHost, TrayStatusKind, WM_APP_CORE_UPDATE, WM_APP_HIDE_TO_TRAY,
-        WM_APP_OPEN_CONNECT, WM_APP_OPEN_SETTINGS, WM_APP_QUIT_APP, WM_APP_SHOW_MAIN,
-        WM_APP_TOGGLE_DEAF, WM_APP_TOGGLE_MUTE,
-    };
+impl AppController {
+    fn build_hooks(self: &Rc<Self>) -> UiHostHooks {
+        let ctrl_hide = Rc::downgrade(self);
+        let ctrl_quit = Rc::downgrade(self);
+        let ctrl_ptt = Rc::downgrade(self);
 
-    pub fn run() {
-        unsafe {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        UiHostHooks {
+            tray_available: self.tray_available,
+            on_hide_to_tray: Rc::new(move || {
+                let Some(ctrl) = ctrl_hide.upgrade() else { return };
+                ctrl.schedule_hide_to_tray();
+            }),
+            on_quit: Rc::new(move || {
+                let Some(ctrl) = ctrl_quit.upgrade() else { return };
+                ctrl.request_quit();
+            }),
+            on_ptt_changed: Rc::new(move |_enabled, _bind| {
+                #[cfg(windows)]
+                if let Some(ctrl) = ctrl_ptt.upgrade()
+                    && let Some(ref tray) = *ctrl.tray.borrow()
+                {
+                    tray.update_ptt(_enabled, _bind);
+                }
+                #[cfg(not(windows))]
+                let _ = &ctrl_ptt;
+            }),
+        }
+    }
+
+    fn bind_existing_window(self: &Rc<Self>, app: AppWindow) {
+        let hooks = self.build_hooks();
+        let runtime = bind_app_window(&app, Rc::clone(&self.core), hooks);
+        runtime.refresh_from_core(&app);
+        *self.live.borrow_mut() = Some(Rc::new(LiveWindow {
+            app: app.clone_strong(),
+            runtime,
+        }));
+        let _ = app.show();
+    }
+
+    fn ensure_window_visible(self: &Rc<Self>) {
+        if self.quitting.get() {
+            return;
+        }
+        let existing = self.live.borrow().clone();
+        if let Some(live) = existing {
+            let _ = live.app.show();
+            live.runtime.refresh_from_core(&live.app);
+            return;
         }
 
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-            )
-            .try_init();
-
-        let ui_thread_id = unsafe { GetCurrentThreadId() };
-        let ui_hwnd_raw = Arc::new(AtomicIsize::new(0));
-        let hwnd_for_cb = Arc::clone(&ui_hwnd_raw);
-
-        let notify = Arc::new(move || {
-            let raw = hwnd_for_cb.load(Ordering::Acquire);
-            if raw != 0 {
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(raw as *mut _)),
-                        WM_APP_CORE_UPDATE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            } else {
-                unsafe {
-                    let _ = PostThreadMessageW(
-                        ui_thread_id,
-                        WM_APP_CORE_UPDATE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
+        match AppWindow::new() {
+            Ok(app) => {
+                self.bind_existing_window(app);
             }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to recreate Slint AppWindow");
+            }
+        }
+    }
+
+    fn schedule_hide_to_tray(self: &Rc<Self>) {
+        if let Some(live) = self.live.borrow().clone() {
+            let _ = live.app.hide();
+        }
+        let _ = slint::invoke_from_event_loop(|| {
+            with_controller(|ctrl| {
+                ctrl.destroy_live_window();
+            });
         });
+    }
 
-        let config_dir = AppConfig::default_config_dir();
-        let mut core = Arc::new(CoreEngine::start(config_dir, notify));
-        let cfg = core.config_copy();
+    fn destroy_live_window(&self) {
+        if let Some(live) = self.live.borrow_mut().take() {
+            live.runtime.stop_timers_and_preview();
+            let _ = live.app.hide();
+            drop(live);
+        }
+    }
 
-        let minimize_to_tray = Arc::new(AtomicBool::new(cfg.ui.minimize_to_tray));
-        let ptt_bind = Arc::new(RawPttConfig::new(cfg.audio.ptt_key));
+    fn request_quit(&self) {
+        if self.quitting.replace(true) {
+            return;
+        }
+        if let Some(live) = self.live.borrow().clone() {
+            live.runtime.stop_timers_and_preview();
+            let _ = live.app.hide();
+        }
+        let _ = slint::invoke_from_event_loop(|| {
+            with_controller(|ctrl| {
+                ctrl.destroy_live_window();
+            });
+            let _ = slint::quit_event_loop();
+        });
+    }
 
-        let mut tray = TrayHost::create(
-            Arc::clone(core.ptt_flag()),
-            Arc::clone(&ptt_bind),
-            Arc::clone(&ui_hwnd_raw),
-        )
-        .expect("failed to initialize TrayHost & Raw Input");
+    fn on_core_notify(self: &Rc<Self>) {
+        if self.quitting.get() {
+            return;
+        }
+        let (snap, audio_active) = {
+            let c = self.core.borrow();
+            (c.snapshot(), c.is_audio_active())
+        };
 
-        let mut main_win: Option<MainWindow> = MainWindow::create(
-            Arc::clone(&core),
-            Arc::clone(&minimize_to_tray),
-            Arc::clone(&ui_hwnd_raw),
-            ui_thread_id,
-            cfg.ui.window_width,
-            cfg.ui.window_height,
-            cfg.ui.splitter_ratio,
-        )
-        .ok();
-        tray.set_main_window(main_win.as_ref().map(|w| w.hwnd()));
+        if snap.pending_tofu.is_some() && self.live.borrow().is_none() {
+            self.ensure_window_visible();
+        }
 
-        let mut handling_tofu_id: Option<u64> = None;
-        let mut msg = MSG::default();
+        let live_opt = self.live.borrow().clone();
+        if let Some(live) = live_opt {
+            live.runtime.refresh_from_core(&live.app);
+        }
 
-        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-            // Handle Enter in chat input EDIT and global Ctrl+O shortcut cleanly.
-            if msg.message == WM_KEYDOWN
-                && let Some(win) = &main_win {
-                    if msg.wParam.0 == VK_RETURN.0 as usize && msg.hwnd == win.chat_input_hwnd() {
-                        win.send_chat_input();
-                        continue;
-                    }
-                    let ctrl_down = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-                    if ctrl_down && msg.wParam.0 == b'O' as usize {
-                        unsafe {
-                            let _ = PostThreadMessageW(
-                                ui_thread_id,
-                                WM_APP_OPEN_CONNECT,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
-                        continue;
-                    }
-                }
-
-            match msg.message {
-                WM_APP_SHOW_MAIN => {
-                    if main_win.is_none() {
-                        let c = core.config_copy();
-                        if let Ok(win) = MainWindow::create(
-                            Arc::clone(&core),
-                            Arc::clone(&minimize_to_tray),
-                            Arc::clone(&ui_hwnd_raw),
-                            ui_thread_id,
-                            c.ui.window_width,
-                            c.ui.window_height,
-                            c.ui.splitter_ratio,
-                        ) {
-                            tray.set_main_window(Some(win.hwnd()));
-                            main_win = Some(win);
-                        }
-                    }
-                    if let Some(win) = &main_win {
-                        unsafe {
-                            let _ = SetForegroundWindow(win.hwnd());
-                        }
-                    }
-                    continue;
-                }
-                WM_APP_HIDE_TO_TRAY => {
-                    if let Some(win) = main_win.take() {
-                        let ratio = win.splitter_ratio();
-                        core.update_ui_settings(|c| c.ui.splitter_ratio = ratio);
-                        tray.set_main_window(None);
-                        win.destroy_for_tray();
-                    }
-                    continue;
-                }
-                WM_APP_TOGGLE_MUTE => {
-                    let s = core.snapshot();
-                    core.send(CoreCommand::SetSelfMute(!s.self_mute));
-                    continue;
-                }
-                WM_APP_TOGGLE_DEAF => {
-                    let s = core.snapshot();
-                    core.send(CoreCommand::SetSelfDeaf(!s.self_deaf));
-                    continue;
-                }
-                WM_APP_OPEN_CONNECT => {
-                    if let Some(win) = &main_win {
-                        let c = core.config_copy();
-                        if let Some(res) = show_connect_dialog(win.hwnd(), &c) {
-                            core.send(CoreCommand::Connect {
-                                host: res.host,
-                                port: res.port,
-                                username: res.username,
-                                password: res.password,
-                                tokens: Vec::new(),
-                            });
-                        }
-                    }
-                    continue;
-                }
-                WM_APP_OPEN_SETTINGS => {
-                    core.send(CoreCommand::RefreshDevices);
-                    if let Some(win) = &main_win {
-                        let snap = core.snapshot();
-                        let min_tray = minimize_to_tray.load(Ordering::Relaxed);
-                        if let Some((audio, next_min_tray)) =
-                            show_settings_dialog(win.hwnd(), &snap, min_tray)
-                        {
-                            ptt_bind.set(audio.ptt_key);
-                            minimize_to_tray.store(next_min_tray, Ordering::Relaxed);
-                            core.update_ui_settings(|c| c.ui.minimize_to_tray = next_min_tray);
-                            core.send(CoreCommand::UpdateAudioSettings(audio));
-                        }
-                    }
-                    continue;
-                }
-                WM_APP_QUIT_APP => {
-                    break;
-                }
-                WM_APP_CORE_UPDATE => {
-                    // Falls through to sync tray status & pending TOFU prompt below.
-                }
-                _ => {}
-            }
-
-            if msg.message == WM_QUIT {
-                break;
-            }
-
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-
-            // Sync tray icon & check TOFU certificate prompts after core updates.
-            let snap = core.snapshot();
-            let tray_kind = if snap.diagnostics.capture_silent_alert {
-                TrayStatusKind::SilentAlert
-            } else if snap.self_mute || snap.self_deaf {
-                TrayStatusKind::Muted
-            } else if matches!(snap.status, ConnectionStatus::Connected { .. }) {
-                TrayStatusKind::Connected
+        #[cfg(windows)]
+        if let Some(ref tray) = *self.tray.borrow() {
+            let (kind, tooltip) = if audio_active
+                && snap.diagnostics.capture_silent_alert
+                && !snap.self_mute
+                && !snap.self_deaf
+            {
+                (
+                    TrayStatusKind::SilentAlert,
+                    "Mumble Lite — Silent microphone detected!".to_owned(),
+                )
+            } else if snap.self_deaf {
+                (TrayStatusKind::Muted, "Mumble Lite — Deafened".to_owned())
+            } else if snap.self_mute {
+                (TrayStatusKind::Muted, "Mumble Lite — Muted".to_owned())
             } else {
-                TrayStatusKind::Disconnected
-            };
-            let tip = match &snap.status {
-                ConnectionStatus::Connected { server_name, .. } => {
-                    if snap.diagnostics.capture_silent_alert {
-                        format!("Mumble Lite ({server_name}) — MIC SILENT WARNING!")
-                    } else {
-                        format!("Mumble Lite — {server_name}")
-                    }
+                match &snap.status {
+                    ConnectionStatus::Connected { host, port, .. } => (
+                        TrayStatusKind::Connected,
+                        format!("Mumble Lite — Connected ({host}:{port})"),
+                    ),
+                    ConnectionStatus::Connecting { host, port } => (
+                        TrayStatusKind::Disconnected,
+                        format!("Mumble Lite — Connecting ({host}:{port})"),
+                    ),
+                    ConnectionStatus::Error(_) => (
+                        TrayStatusKind::SilentAlert,
+                        "Mumble Lite — Connection Error".to_owned(),
+                    ),
+                    ConnectionStatus::Disconnected => (
+                        TrayStatusKind::Disconnected,
+                        "Mumble Lite — Disconnected".to_owned(),
+                    ),
                 }
-                ConnectionStatus::Connecting { host, port } => {
-                    format!("Mumble Lite — Connecting {host}:{port}")
-                }
-                _ => "Mumble Lite — Disconnected".to_owned(),
             };
-            tray.update_status(tray_kind, snap.self_mute, snap.self_deaf, &tip);
+            tray.update_status(kind, snap.self_mute, snap.self_deaf, &tooltip);
+        }
 
-            if let Some(prompt) = &snap.pending_tofu {
-                if handling_tofu_id != Some(prompt.id) {
-                    handling_tofu_id = Some(prompt.id);
-                    let parent = main_win.as_ref().map(|w| w.hwnd()).unwrap_or_default();
-                    let decision = show_tofu_dialog(parent, prompt);
-                    core.send(CoreCommand::RespondTofu {
-                        prompt_id: prompt.id,
-                        decision,
-                    });
-                }
-            } else {
-                handling_tofu_id = None;
+        #[cfg(not(windows))]
+        let _ = audio_active;
+    }
+
+    #[cfg(windows)]
+    fn handle_tray_action(self: &Rc<Self>, action: TrayAction) {
+        if self.quitting.get() {
+            return;
+        }
+        match action {
+            TrayAction::ShowMain => {
+                self.ensure_window_visible();
+            }
+            TrayAction::ToggleMute => {
+                let c = self.core.borrow();
+                let next = !c.snapshot().self_mute;
+                c.send(CoreCommand::SetSelfMute(next));
+            }
+            TrayAction::ToggleDeaf => {
+                let c = self.core.borrow();
+                let next = !c.snapshot().self_deaf;
+                c.send(CoreCommand::SetSelfDeaf(next));
+            }
+            TrayAction::QuitApp => {
+                self.request_quit();
             }
         }
+    }
+}
 
-        if let Some(win) = main_win.take() {
-            tray.set_main_window(None);
-            win.destroy_for_tray();
-        }
-        drop(tray);
+fn main() {
+    let config_dir = AppConfig::default_config_dir();
+    crash_log::install_crash_handlers(&config_dir);
 
-        if let Some(engine) = Arc::get_mut(&mut core) {
-            engine.shutdown();
-        } else {
-            core.send(CoreCommand::Shutdown);
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
+
+    // Instantiate the initial Slint window before CoreEngine::start so Slint's
+    // event-loop wakeup handle is ready for background engine notifications.
+    let init_app = AppWindow::new().expect("failed to initialize Mumble Lite window");
+
+    let pending_notify = Arc::new(AtomicBool::new(false));
+    let ui_notify = {
+        let pending = Arc::clone(&pending_notify);
+        Arc::new(move || {
+            if !pending.swap(true, Ordering::AcqRel) {
+                let pending_inner = Arc::clone(&pending);
+                if slint::invoke_from_event_loop(move || {
+                    pending_inner.store(false, Ordering::Release);
+                    with_controller(|ctrl| ctrl.on_core_notify());
+                })
+                .is_err()
+                {
+                    pending.store(false, Ordering::Release);
+                }
+            }
+        })
+    };
+
+    let core = Rc::new(RefCell::new(CoreEngine::start(config_dir, ui_notify)));
+
+    #[cfg(windows)]
+    let tray = {
+        let cfg = core.borrow().config_copy();
+        let ptt_enabled = cfg.audio.transmit_mode == ConfigTransmitMode::PushToTalk;
+        let ptt_flag = Arc::clone(core.borrow().ptt_flag());
+        match WinTray::start(
+            ptt_flag,
+            ptt_enabled,
+            cfg.audio.ptt_key,
+            Arc::new(|action| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_controller(|ctrl| ctrl.handle_tray_action(action));
+                });
+            }),
+        ) {
+            Ok(t) => Some(t),
+            Err(err) => {
+                tracing::warn!(error = %err, "tray initialization failed; running without tray");
+                None
+            }
         }
+    };
+
+    #[cfg(windows)]
+    let tray_available = tray.is_some();
+    #[cfg(not(windows))]
+    let tray_available = false;
+
+    let controller = Rc::new(AppController {
+        core: Rc::clone(&core),
+        live: RefCell::new(None),
+        quitting: Cell::new(false),
+        tray_available,
+        #[cfg(windows)]
+        tray: RefCell::new(tray),
+    });
+
+    UI_CONTROLLER.with(|slot| {
+        *slot.borrow_mut() = Some(Rc::clone(&controller));
+    });
+
+    controller.bind_existing_window(init_app);
+
+    if let Err(err) = slint::run_event_loop_until_quit() {
+        tracing::error!(error = %err, "Slint event loop exited with error");
+    }
+
+    controller.destroy_live_window();
+    #[cfg(windows)]
+    {
+        *controller.tray.borrow_mut() = None;
+    }
+    UI_CONTROLLER.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    drop(controller);
+
+    if let Ok(mut c) = core.try_borrow_mut() {
+        c.shutdown();
     }
 }

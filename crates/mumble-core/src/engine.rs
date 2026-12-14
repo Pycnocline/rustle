@@ -1,21 +1,21 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use mumble_client_protocol::{
     ConnectConfig, ConnectError, DisconnectReason, Event, Handle, OutgoingAudio, ServerCert,
     ServerState, TextTarget, Transport, VoiceEvent, VoicePacket, VoiceTransport, connect,
     set_client_release,
 };
 use mumble_dsp::{
-    AtomicAudioDiagnostics, FRAME_SAMPLES_10MS, FRAME_SAMPLES_20MS, INTERNAL_SAMPLE_RATE,
-    MixerConfig, RxTrackTelemetry, SpatialMixer, StreamingResampler, TxConfig, TxEncodedPacket,
-    TxPipeline, UserRxPrefs,
+    AtomicAudioDiagnostics, AudioDiagnosticsSnapshot, FRAME_SAMPLES_10MS, FRAME_SAMPLES_20MS,
+    INTERNAL_SAMPLE_RATE, MixerConfig, RxTrackTelemetry, SpatialMixer, StreamingResampler,
+    TransmitMode, TxConfig, TxEncodedPacket, TxPipeline, UserRxPrefs,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 
@@ -42,6 +42,8 @@ enum MixerMessage {
     SetUserPrefs(u32, UserRxPrefs),
     ResetUserLufs(u32),
     UpdateConfig(MixerConfig),
+    SwapPlayback(Option<rtrb::Producer<f32>>),
+    Shutdown,
 }
 
 #[derive(Clone)]
@@ -60,15 +62,25 @@ struct PendingTofuState {
     connect: PendingConnect,
 }
 
+#[inline]
+fn notify_structural(version: &AtomicU64, ui_notify: &UiNotifyCallback) {
+    version.fetch_add(1, Ordering::Release);
+    (ui_notify)();
+}
+
 /// UI-independent headless Mumble client core:
-/// manages Tokio control/voice transport, TX DSP thread, RX SpatialMixer thread, and WASAPI audio.
+/// manages Tokio control/voice transport, TX DSP thread, RX SpatialMixer thread, and lazy WASAPI audio.
 pub struct CoreEngine {
     config_dir: PathBuf,
     config: Arc<Mutex<AppConfig>>,
     snapshot: Arc<RwLock<UiSnapshot>>,
+    snapshot_version: Arc<AtomicU64>,
     diagnostics: Arc<AtomicAudioDiagnostics>,
     ptt_active: Arc<AtomicBool>,
+    audio_active: Arc<AtomicBool>,
     cmd_tx: tokio_mpsc::UnboundedSender<CoreCommand>,
+    mixer_tx: Sender<MixerMessage>,
+    tx_thread: Option<thread::Thread>,
     ui_notify: UiNotifyCallback,
     threads: Vec<JoinHandle<()>>,
     shutdown: Arc<AtomicBool>,
@@ -76,7 +88,7 @@ pub struct CoreEngine {
 
 impl CoreEngine {
     pub fn start(config_dir: PathBuf, ui_notify: UiNotifyCallback) -> Self {
-        set_client_release("Mumble Lite 0.1");
+        set_client_release("Mumble Lite 0.2");
 
         let config = AppConfig::load_from_dir(&config_dir);
         let devices = enumerate_audio_devices();
@@ -97,30 +109,23 @@ impl CoreEngine {
 
         let config = Arc::new(Mutex::new(config));
         let snapshot = Arc::new(RwLock::new(init_snap));
+        let snapshot_version = Arc::new(AtomicU64::new(1));
         let diagnostics = Arc::new(AtomicAudioDiagnostics::new());
         let ptt_active = Arc::new(AtomicBool::new(false));
+        let audio_active = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
 
-        let (stream_ctrl, stream_ch) = start_audio_streams(
-            AudioStreamConfig {
-                input_device_id: initial_audio.input_device_id.clone(),
-                output_device_id: initial_audio.output_device_id.clone(),
-                loopback_enabled: initial_audio.loopback_aec_enabled,
-            },
-            Arc::clone(&diagnostics),
-        );
-
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel::<CoreCommand>();
-        let (tx_opus_tx, tx_opus_rx) = bounded::<TxEncodedPacket>(64);
+        let (tx_opus_tx, tx_opus_rx) = tokio_mpsc::channel::<TxEncodedPacket>(64);
         let (mixer_tx, mixer_rx) = unbounded::<MixerMessage>();
         let (tx_cfg_tx, tx_cfg_rx) = unbounded::<(TxConfig, bool)>();
         let (tx_swap_tx, tx_swap_rx) =
-            unbounded::<(rtrb::Consumer<f32>, rtrb::Consumer<f32>)>();
-        let (rx_swap_tx, rx_swap_rx) = unbounded::<rtrb::Producer<f32>>();
+            unbounded::<Option<(rtrb::Consumer<f32>, rtrb::Consumer<f32>)>>();
 
         let mut threads = Vec::with_capacity(3);
+        let mut tx_thread: Option<thread::Thread> = None;
 
-        // 1. TX DSP Thread
+        // 1. TX DSP Thread (starts parked with no streams until connected/previewing)
         {
             let diag = Arc::clone(&diagnostics);
             let ptt = Arc::clone(&ptt_active);
@@ -130,8 +135,6 @@ impl CoreEngine {
                 .name("mumble-tx-dsp".to_owned())
                 .spawn(move || {
                     tx_dsp_thread_main(
-                        stream_ch.capture_rx,
-                        stream_ch.render_rx,
                         tx_swap_rx,
                         tx_cfg_rx,
                         tx_opus_tx,
@@ -142,14 +145,16 @@ impl CoreEngine {
                     )
                 })
             {
+                tx_thread = Some(jh.thread().clone());
                 threads.push(jh);
             }
         }
 
-        // 2. RX Spatial Mixer Thread
+        // 2. RX Spatial Mixer Thread (blocks on channel when idle -> 0% CPU)
         {
             let diag = Arc::clone(&diagnostics);
             let snap = Arc::clone(&snapshot);
+            let snap_ver = Arc::clone(&snapshot_version);
             let notify = Arc::clone(&ui_notify);
             let shut = Arc::clone(&shutdown);
             let mixer_cfg = MixerConfig {
@@ -163,11 +168,10 @@ impl CoreEngine {
                 .name("mumble-rx-mixer".to_owned())
                 .spawn(move || {
                     rx_mixer_thread_main(
-                        stream_ch.playback_tx,
-                        rx_swap_rx,
                         mixer_rx,
                         diag,
                         snap,
+                        snap_ver,
                         notify,
                         mixer_cfg,
                         shut,
@@ -178,21 +182,23 @@ impl CoreEngine {
             }
         }
 
-        // 3. Tokio Network & Control Thread
+        // 3. Single-threaded Tokio Network & Control Loop
         {
             let cfg_dir = config_dir.clone();
             let cfg = Arc::clone(&config);
             let snap = Arc::clone(&snapshot);
+            let snap_ver = Arc::clone(&snapshot_version);
             let diag = Arc::clone(&diagnostics);
+            let audio_act = Arc::clone(&audio_active);
             let notify = Arc::clone(&ui_notify);
             let shut = Arc::clone(&shutdown);
+            let mixer_tx_net = mixer_tx.clone();
+            let tx_wake_net = tx_thread.clone();
             if let Ok(jh) = thread::Builder::new()
                 .name("mumble-net".to_owned())
                 .spawn(move || {
-                    let rt = tokio::runtime::Builder::new_multi_thread()
-                        .worker_threads(2)
+                    let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
-                        .thread_name("mumble-tokio")
                         .build()
                         .expect("failed to build Tokio runtime");
 
@@ -200,15 +206,16 @@ impl CoreEngine {
                         cfg_dir,
                         cfg,
                         snap,
+                        snap_ver,
                         diag,
+                        audio_act,
                         notify,
                         cmd_rx,
                         tx_opus_rx,
-                        mixer_tx,
+                        mixer_tx_net,
                         tx_cfg_tx,
                         tx_swap_tx,
-                        rx_swap_tx,
-                        stream_ctrl,
+                        tx_wake_net,
                         shut,
                     ));
                 })
@@ -221,9 +228,13 @@ impl CoreEngine {
             config_dir,
             config,
             snapshot,
+            snapshot_version,
             diagnostics,
             ptt_active,
+            audio_active,
             cmd_tx,
+            mixer_tx,
+            tx_thread,
             ui_notify,
             threads,
             shutdown,
@@ -244,6 +255,18 @@ impl CoreEngine {
         s
     }
 
+    pub fn snapshot_version(&self) -> u64 {
+        self.snapshot_version.load(Ordering::Acquire)
+    }
+
+    pub fn diagnostics_snapshot(&self) -> AudioDiagnosticsSnapshot {
+        self.diagnostics.snapshot()
+    }
+
+    pub fn is_audio_active(&self) -> bool {
+        self.audio_active.load(Ordering::Acquire)
+    }
+
     pub fn diagnostics(&self) -> &Arc<AtomicAudioDiagnostics> {
         &self.diagnostics
     }
@@ -255,8 +278,8 @@ impl CoreEngine {
     pub fn config_copy(&self) -> AppConfig {
         self.config
             .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn update_ui_settings<F: FnOnce(&mut AppConfig)>(&self, f: F) {
@@ -273,6 +296,10 @@ impl CoreEngine {
     pub fn shutdown(&mut self) {
         if !self.shutdown.swap(true, Ordering::AcqRel) {
             let _ = self.cmd_tx.send(CoreCommand::Shutdown);
+            let _ = self.mixer_tx.send(MixerMessage::Shutdown);
+            if let Some(t) = &self.tx_thread {
+                t.unpark();
+            }
         }
         for jh in self.threads.drain(..) {
             let _ = jh.join();
@@ -291,11 +318,9 @@ impl Drop for CoreEngine {
 // =========================================================================
 #[allow(clippy::too_many_arguments)]
 fn tx_dsp_thread_main(
-    mut capture_rx: rtrb::Consumer<f32>,
-    mut render_rx: rtrb::Consumer<f32>,
-    swap_rx: Receiver<(rtrb::Consumer<f32>, rtrb::Consumer<f32>)>,
+    swap_rx: Receiver<Option<(rtrb::Consumer<f32>, rtrb::Consumer<f32>)>>,
     cfg_rx: Receiver<(TxConfig, bool)>,
-    opus_tx: Sender<TxEncodedPacket>,
+    opus_tx: tokio_mpsc::Sender<TxEncodedPacket>,
     diagnostics: Arc<AtomicAudioDiagnostics>,
     ptt_active: Arc<AtomicBool>,
     mut tx_cfg: TxConfig,
@@ -309,20 +334,19 @@ fn tx_dsp_thread_main(
         }
     };
 
+    let mut streams: Option<(rtrb::Consumer<f32>, rtrb::Consumer<f32>)> = None;
     let mut self_muted = false;
     let mut cap_rate = diagnostics.capture_sample_rate();
     let mut ren_rate = diagnostics.render_sample_rate();
-    let mut cap_resampler = StreamingResampler::new(cap_rate, INTERNAL_SAMPLE_RATE, 1, 8192);
-    let mut ren_resampler = StreamingResampler::new(ren_rate, INTERNAL_SAMPLE_RATE, 1, 8192);
+    let mut cap_resampler = StreamingResampler::new(cap_rate, INTERNAL_SAMPLE_RATE, 1, 2048);
+    let mut ren_resampler = StreamingResampler::new(ren_rate, INTERNAL_SAMPLE_RATE, 1, 2048);
 
-    let raw_scratch = [0.0f32; 2048];
     let mut frame_cap = [0.0f32; FRAME_SAMPLES_10MS];
     let mut frame_ren = [0.0f32; FRAME_SAMPLES_10MS];
 
     while !shutdown.load(Ordering::Acquire) {
-        while let Ok((new_cap, new_ren)) = swap_rx.try_recv() {
-            capture_rx = new_cap;
-            render_rx = new_ren;
+        while let Ok(next_streams) = swap_rx.try_recv() {
+            streams = next_streams;
             cap_resampler.reset();
             ren_resampler.reset();
         }
@@ -333,44 +357,59 @@ fn tx_dsp_thread_main(
             pipeline.update_config(tx_cfg);
         }
 
+        let Some((capture_rx, render_rx)) = streams.as_mut() else {
+            // Parked until WASAPI streams start or shutdown arrives (~0% CPU offline)
+            thread::park_timeout(Duration::from_millis(250));
+            continue;
+        };
+
         // Adapt dynamically if WASAPI Automatic Stream Routing changed native device sample rate
         let cur_cap_rate = diagnostics.capture_sample_rate();
         if cur_cap_rate != cap_rate && cur_cap_rate >= 8_000 {
             cap_rate = cur_cap_rate;
-            cap_resampler = StreamingResampler::new(cap_rate, INTERNAL_SAMPLE_RATE, 1, 8192);
+            cap_resampler = StreamingResampler::new(cap_rate, INTERNAL_SAMPLE_RATE, 1, 2048);
         }
         let cur_ren_rate = diagnostics.render_sample_rate();
         if cur_ren_rate != ren_rate && cur_ren_rate >= 8_000 {
             ren_rate = cur_ren_rate;
-            ren_resampler = StreamingResampler::new(ren_rate, INTERNAL_SAMPLE_RATE, 1, 8192);
+            ren_resampler = StreamingResampler::new(ren_rate, INTERNAL_SAMPLE_RATE, 1, 2048);
         }
 
-        // Drain loopback render reference first
-        let ren_avail = render_rx.slots().min(raw_scratch.len());
+        let ptt_down = ptt_active.load(Ordering::Relaxed);
+        let ptt_idle = tx_cfg.transmit_mode == TransmitMode::PushToTalk && !ptt_down;
+
+        // Drain loopback render reference (only resample/feed AEC3 when TX pipeline actually runs it)
+        let ren_avail = render_rx.slots().min(2048);
         if ren_avail > 0
-            && let Ok(chunk) = render_rx.read_chunk(ren_avail) {
+            && let Ok(chunk) = render_rx.read_chunk(ren_avail)
+        {
+            if tx_cfg.enable_aec3 && !self_muted && !ptt_idle {
                 let (s1, s2) = chunk.as_slices();
                 ren_resampler.push_interleaved(s1);
                 if !s2.is_empty() {
                     ren_resampler.push_interleaved(s2);
                 }
-                chunk.commit_all();
+            } else {
+                ren_resampler.reset();
             }
+            chunk.commit_all();
+        }
         while ren_resampler.pop_exact(&mut frame_ren) {
             pipeline.feed_render_10ms(&frame_ren);
         }
 
         // Drain capture microphone input
-        let cap_avail = capture_rx.slots().min(raw_scratch.len());
+        let cap_avail = capture_rx.slots().min(2048);
         if cap_avail > 0
-            && let Ok(chunk) = capture_rx.read_chunk(cap_avail) {
-                let (s1, s2) = chunk.as_slices();
-                cap_resampler.push_interleaved(s1);
-                if !s2.is_empty() {
-                    cap_resampler.push_interleaved(s2);
-                }
-                chunk.commit_all();
+            && let Ok(chunk) = capture_rx.read_chunk(cap_avail)
+        {
+            let (s1, s2) = chunk.as_slices();
+            cap_resampler.push_interleaved(s1);
+            if !s2.is_empty() {
+                cap_resampler.push_interleaved(s2);
             }
+            chunk.commit_all();
+        }
 
         let mut processed_any = false;
         while cap_resampler.pop_exact(&mut frame_cap) {
@@ -384,7 +423,8 @@ fn tx_dsp_thread_main(
         }
 
         if !processed_any {
-            thread::sleep(Duration::from_millis(2));
+            // Unparked immediately by WASAPI capture thread on incoming frames
+            thread::park_timeout(Duration::from_millis(15));
         }
     }
 }
@@ -392,63 +432,106 @@ fn tx_dsp_thread_main(
 // =========================================================================
 // RX Spatial Mixer Thread
 // =========================================================================
+fn apply_mixer_message(
+    msg: MixerMessage,
+    mixer: &mut SpatialMixer,
+    playback_tx: &mut Option<rtrb::Producer<f32>>,
+    out_resampler: &mut StreamingResampler,
+    telemetry_scratch: &mut Vec<RxTrackTelemetry>,
+) -> bool {
+    match msg {
+        MixerMessage::Packet(pkt) => {
+            mixer.push_voice_packet(pkt.session, pkt.seq, pkt.payload, pkt.is_last);
+        }
+        MixerMessage::RemoveUser(sid) => mixer.remove_user(sid),
+        MixerMessage::ClearAllTracks => {
+            telemetry_scratch.clear();
+            mixer.collect_telemetry(telemetry_scratch);
+            let sids: Vec<u32> = telemetry_scratch.iter().map(|t| t.session_id).collect();
+            for sid in sids {
+                mixer.remove_user(sid);
+            }
+        }
+        MixerMessage::SetServerPriority(sid, p) => mixer.set_server_priority(sid, p),
+        MixerMessage::SetUserPrefs(sid, prefs) => mixer.set_user_prefs(sid, prefs),
+        MixerMessage::ResetUserLufs(sid) => mixer.reset_user_lufs(sid),
+        MixerMessage::UpdateConfig(cfg) => mixer.update_config(cfg),
+        MixerMessage::SwapPlayback(next) => {
+            *playback_tx = next;
+            out_resampler.reset();
+        }
+        MixerMessage::Shutdown => return false,
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rx_mixer_thread_main(
-    mut playback_tx: rtrb::Producer<f32>,
-    swap_rx: Receiver<rtrb::Producer<f32>>,
     msg_rx: Receiver<MixerMessage>,
     diagnostics: Arc<AtomicAudioDiagnostics>,
     snapshot: Arc<RwLock<UiSnapshot>>,
+    snapshot_version: Arc<AtomicU64>,
     ui_notify: UiNotifyCallback,
     initial_cfg: MixerConfig,
     shutdown: Arc<AtomicBool>,
 ) {
     let mut mixer = SpatialMixer::new(initial_cfg);
+    let mut playback_tx: Option<rtrb::Producer<f32>> = None;
     let mut play_rate = diagnostics.playback_sample_rate();
-    let mut out_resampler = StreamingResampler::new(INTERNAL_SAMPLE_RATE, play_rate, 2, 16_384);
+    let mut out_resampler = StreamingResampler::new(INTERNAL_SAMPLE_RATE, play_rate, 2, 2048);
 
     let mut stereo_48k = [0.0f32; FRAME_SAMPLES_20MS];
     let mut out_scratch = [0.0f32; 4096];
     let mut telemetry_scratch: Vec<RxTrackTelemetry> = Vec::with_capacity(32);
     let mut tick_count: u64 = 0;
-    let mut next_tick = Instant::now();
 
     while !shutdown.load(Ordering::Acquire) {
-        while let Ok(new_play) = swap_rx.try_recv() {
-            playback_tx = new_play;
-            out_resampler.reset();
+        if playback_tx.is_none() || !mixer.has_pending_work() {
+            match msg_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(msg) => {
+                    if !apply_mixer_message(
+                        msg,
+                        &mut mixer,
+                        &mut playback_tx,
+                        &mut out_resampler,
+                        &mut telemetry_scratch,
+                    ) {
+                        break;
+                    }
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        while let Ok(msg) = msg_rx.try_recv() {
+            if !apply_mixer_message(
+                msg,
+                &mut mixer,
+                &mut playback_tx,
+                &mut out_resampler,
+                &mut telemetry_scratch,
+            ) {
+                return;
+            }
         }
 
         let cur_play_rate = diagnostics.playback_sample_rate();
         if cur_play_rate != play_rate && cur_play_rate >= 8_000 {
             play_rate = cur_play_rate;
-            out_resampler = StreamingResampler::new(INTERNAL_SAMPLE_RATE, play_rate, 2, 16_384);
+            out_resampler = StreamingResampler::new(INTERNAL_SAMPLE_RATE, play_rate, 2, 2048);
         }
 
-        while let Ok(msg) = msg_rx.try_recv() {
-            match msg {
-                MixerMessage::Packet(pkt) => {
-                    mixer.push_voice_packet(pkt.session, pkt.seq, pkt.payload, pkt.is_last);
-                }
-                MixerMessage::RemoveUser(sid) => mixer.remove_user(sid),
-                MixerMessage::ClearAllTracks => {
-                    telemetry_scratch.clear();
-                    mixer.collect_telemetry(&mut telemetry_scratch);
-                    let sids: Vec<u32> = telemetry_scratch.iter().map(|t| t.session_id).collect();
-                    for sid in sids {
-                        mixer.remove_user(sid);
-                    }
-                }
-                MixerMessage::SetServerPriority(sid, p) => mixer.set_server_priority(sid, p),
-                MixerMessage::SetUserPrefs(sid, prefs) => mixer.set_user_prefs(sid, prefs),
-                MixerMessage::ResetUserLufs(sid) => mixer.reset_user_lufs(sid),
-                MixerMessage::UpdateConfig(cfg) => mixer.update_config(cfg),
-            }
+        let Some(play_tx) = playback_tx.as_mut() else {
+            continue;
+        };
+        if !mixer.has_pending_work() {
+            continue;
         }
 
-        // Keep ~30 ms target fill in playback rtrb (30ms * play_rate * 2ch / 1000)
+        // Keep ~35 ms target fill in playback rtrb
         let target_buffer_samples = ((play_rate as usize * 35) / 1000) * 2;
-        let current_queued = playback_tx.buffer().capacity().saturating_sub(playback_tx.slots());
+        let current_queued = play_tx.buffer().capacity().saturating_sub(play_tx.slots());
 
         if current_queued < target_buffer_samples {
             mixer.mix_10ms(&mut stereo_48k);
@@ -457,27 +540,30 @@ fn rx_mixer_thread_main(
             out_resampler.push_interleaved(&stereo_48k);
             let popped = out_resampler.pop_available(&mut out_scratch);
             if popped > 0 {
-                let writable = popped.min(playback_tx.slots());
+                let writable = popped.min(play_tx.slots());
                 let aligned = (writable / 2) * 2;
                 if aligned > 0
-                    && let Ok(mut chunk) = playback_tx.write_chunk(aligned) {
-                        let (s1, s2) = chunk.as_mut_slices();
-                        let n1 = s1.len();
-                        s1.copy_from_slice(&out_scratch[..n1]);
-                        if !s2.is_empty() {
-                            s2.copy_from_slice(&out_scratch[n1..aligned]);
-                        }
-                        chunk.commit_all();
+                    && let Ok(mut chunk) = play_tx.write_chunk(aligned)
+                {
+                    let (s1, s2) = chunk.as_mut_slices();
+                    let n1 = s1.len();
+                    s1.copy_from_slice(&out_scratch[..n1]);
+                    if !s2.is_empty() {
+                        s2.copy_from_slice(&out_scratch[n1..aligned]);
                     }
+                    chunk.commit_all();
+                }
             }
 
             tick_count = tick_count.wrapping_add(1);
-            if tick_count.is_multiple_of(5) {
+            if tick_count.is_multiple_of(5) || !mixer.has_pending_work() {
                 mixer.collect_telemetry(&mut telemetry_scratch);
                 let mut changed = false;
                 if let Ok(mut snap) = snapshot.write() {
                     for u in snap.users.values_mut() {
-                        if let Some(t) = telemetry_scratch.iter().find(|t| t.session_id == u.session) {
+                        if let Some(t) =
+                            telemetry_scratch.iter().find(|t| t.session_id == u.session)
+                        {
                             if u.is_speaking != t.is_speaking
                                 || (u.lufs_gain_db - t.lufs_gain_db).abs() > 0.2
                                 || u.ns_suspended != t.ns_suspended
@@ -497,15 +583,11 @@ fn rx_mixer_thread_main(
                     }
                 }
                 if changed {
-                    (ui_notify)();
+                    notify_structural(&snapshot_version, &ui_notify);
                 }
             }
         } else {
-            let now = Instant::now();
-            if next_tick <= now {
-                next_tick = now + Duration::from_millis(5);
-            }
-            thread::sleep(Duration::from_millis(4));
+            thread::sleep(Duration::from_millis(5));
         }
     }
 }
@@ -519,19 +601,77 @@ struct ActiveSession {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn sync_audio_streams(
+    want_audio: bool,
+    force_restart: bool,
+    stream_ctrl: &mut Option<AudioStreamController>,
+    audio: &AudioSettings,
+    diagnostics: &Arc<AtomicAudioDiagnostics>,
+    audio_active: &Arc<AtomicBool>,
+    tx_swap_tx: &Sender<Option<(rtrb::Consumer<f32>, rtrb::Consumer<f32>)>>,
+    tx_wake: &Option<thread::Thread>,
+    mixer_tx: &Sender<MixerMessage>,
+    snapshot_version: &Arc<AtomicU64>,
+    ui_notify: &UiNotifyCallback,
+) {
+    if want_audio && (stream_ctrl.is_none() || force_restart) {
+        if let Some(mut old) = stream_ctrl.take() {
+            let _ = tx_swap_tx.send(None);
+            if let Some(t) = tx_wake {
+                t.unpark();
+            }
+            let _ = mixer_tx.send(MixerMessage::SwapPlayback(None));
+            old.shutdown_and_join();
+        }
+        let (new_ctrl, new_ch) = start_audio_streams(
+            AudioStreamConfig {
+                input_device_id: audio.input_device_id.clone(),
+                output_device_id: audio.output_device_id.clone(),
+                loopback_enabled: audio.enable_aec3 && audio.loopback_aec_enabled,
+                tx_wake: tx_wake.clone(),
+            },
+            Arc::clone(diagnostics),
+        );
+        let _ = tx_swap_tx.send(Some((new_ch.capture_rx, new_ch.render_rx)));
+        if let Some(t) = tx_wake {
+            t.unpark();
+        }
+        let _ = mixer_tx.send(MixerMessage::SwapPlayback(Some(new_ch.playback_tx)));
+        *stream_ctrl = Some(new_ctrl);
+        if !audio_active.swap(true, Ordering::AcqRel) {
+            notify_structural(snapshot_version, ui_notify);
+        }
+    } else if !want_audio && stream_ctrl.is_some() {
+        let _ = tx_swap_tx.send(None);
+        if let Some(t) = tx_wake {
+            t.unpark();
+        }
+        let _ = mixer_tx.send(MixerMessage::SwapPlayback(None));
+        if let Some(mut old) = stream_ctrl.take() {
+            old.shutdown_and_join();
+        }
+        diagnostics.reset_silent_monitor();
+        diagnostics.set_tx_state(0.0, false, false, false);
+        audio_active.store(false, Ordering::Release);
+        notify_structural(snapshot_version, ui_notify);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn network_control_loop(
     config_dir: PathBuf,
     config: Arc<Mutex<AppConfig>>,
     snapshot: Arc<RwLock<UiSnapshot>>,
+    snapshot_version: Arc<AtomicU64>,
     diagnostics: Arc<AtomicAudioDiagnostics>,
+    audio_active: Arc<AtomicBool>,
     ui_notify: UiNotifyCallback,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<CoreCommand>,
-    tx_opus_rx: Receiver<TxEncodedPacket>,
+    mut tx_opus_rx: tokio_mpsc::Receiver<TxEncodedPacket>,
     mixer_tx: Sender<MixerMessage>,
     tx_cfg_tx: Sender<(TxConfig, bool)>,
-    tx_swap_tx: Sender<(rtrb::Consumer<f32>, rtrb::Consumer<f32>)>,
-    rx_swap_tx: Sender<rtrb::Producer<f32>>,
-    mut stream_ctrl: AudioStreamController,
+    tx_swap_tx: Sender<Option<(rtrb::Consumer<f32>, rtrb::Consumer<f32>)>>,
+    tx_wake: Option<thread::Thread>,
     shutdown: Arc<AtomicBool>,
 ) {
     let mut active: Option<ActiveSession> = None;
@@ -541,9 +681,11 @@ async fn network_control_loop(
     let mut next_prompt_id: u64 = 1;
     let mut self_muted = false;
     let mut self_deaf = false;
+    let mut audio_preview = false;
+    let mut stream_ctrl: Option<AudioStreamController> = None;
 
-    let mut stats_interval = tokio::time::interval(Duration::from_millis(350));
-    let mut tx_pump_interval = tokio::time::interval(Duration::from_millis(5));
+    let mut stats_interval = tokio::time::interval(Duration::from_millis(1000));
+    stats_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         if shutdown.load(Ordering::Acquire) {
@@ -568,8 +710,8 @@ async fn network_control_loop(
                         voice_events = None;
                         let _ = mixer_tx.send(MixerMessage::ClearAllTracks);
 
-                        {
-                            let mut cfg = config.lock().unwrap();
+                        let audio_cfg = {
+                            let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
                             cfg.last_host = host.clone();
                             cfg.last_port = port;
                             cfg.last_username = username.clone();
@@ -585,7 +727,22 @@ async fn network_control_loop(
                                 cfg.servers.truncate(16);
                             }
                             let _ = cfg.save_to_dir(&config_dir);
-                        }
+                            cfg.audio.clone()
+                        };
+
+                        sync_audio_streams(
+                            true,
+                            false,
+                            &mut stream_ctrl,
+                            &audio_cfg,
+                            &diagnostics,
+                            &audio_active,
+                            &tx_swap_tx,
+                            &tx_wake,
+                            &mixer_tx,
+                            &snapshot_version,
+                            &ui_notify,
+                        );
 
                         let req = PendingConnect {
                             host,
@@ -600,6 +757,7 @@ async fn network_control_loop(
                             &config_dir,
                             &config,
                             &snapshot,
+                            &snapshot_version,
                             &ui_notify,
                             &mixer_tx,
                             &mut active,
@@ -610,6 +768,20 @@ async fn network_control_loop(
                             self_muted,
                             self_deaf,
                         ).await;
+
+                        sync_audio_streams(
+                            active.is_some() || audio_preview,
+                            false,
+                            &mut stream_ctrl,
+                            &audio_cfg,
+                            &diagnostics,
+                            &audio_active,
+                            &tx_swap_tx,
+                            &tx_wake,
+                            &mixer_tx,
+                            &snapshot_version,
+                            &ui_notify,
+                        );
                     }
                     CoreCommand::Disconnect => {
                         if let Some(sess) = active.take() {
@@ -627,8 +799,22 @@ async fn network_control_loop(
                             s.channels.clear();
                             s.users.clear();
                         }
+                        let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
+                        sync_audio_streams(
+                            audio_preview,
+                            false,
+                            &mut stream_ctrl,
+                            &audio_cfg,
+                            &diagnostics,
+                            &audio_active,
+                            &tx_swap_tx,
+                            &tx_wake,
+                            &mixer_tx,
+                            &snapshot_version,
+                            &ui_notify,
+                        );
                         push_system_log(&snapshot, "Disconnected.");
-                        (ui_notify)();
+                        notify_structural(&snapshot_version, &ui_notify);
                     }
                     CoreCommand::JoinChannel(channel_id) => {
                         if let Some(sess) = &active {
@@ -643,7 +829,11 @@ async fn network_control_loop(
                                     snapshot.read().ok().and_then(|s| s.own_channel_id).unwrap_or(0)
                                 });
                                 if sess.handle.send_text(&TextTarget::channel(target_ch), trimmed).is_ok() {
-                                    let own_name = config.lock().map(|c| c.last_username.clone()).unwrap_or_else(|_| "Me".into());
+                                    let own_name = config
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .last_username
+                                        .clone();
                                     if let Ok(mut s) = snapshot.write() {
                                         s.chat_log.push(ChatEntry {
                                             timestamp: now_hms(),
@@ -655,7 +845,7 @@ async fn network_control_loop(
                                             s.chat_log.remove(0);
                                         }
                                     }
-                                    (ui_notify)();
+                                    notify_structural(&snapshot_version, &ui_notify);
                                 }
                             }
                     }
@@ -670,14 +860,17 @@ async fn network_control_loop(
                         if let Some(sess) = &active {
                             let _ = sess.handle.set_self_mute(self_muted);
                         }
-                        let audio_cfg = config.lock().unwrap().audio.clone();
+                        let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
                         let _ = tx_cfg_tx.send((audio_cfg.to_tx_config(), self_muted));
+                        if let Some(t) = &tx_wake {
+                            t.unpark();
+                        }
                         let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(&audio_cfg, self_deaf)));
                         if let Ok(mut s) = snapshot.write() {
                             s.self_mute = self_muted;
                             s.self_deaf = self_deaf;
                         }
-                        (ui_notify)();
+                        notify_structural(&snapshot_version, &ui_notify);
                     }
                     CoreCommand::SetSelfDeaf(deaf) => {
                         self_deaf = deaf;
@@ -688,88 +881,114 @@ async fn network_control_loop(
                             let _ = sess.handle.set_self_deaf(self_deaf);
                             let _ = sess.handle.set_self_mute(self_muted);
                         }
-                        let audio_cfg = config.lock().unwrap().audio.clone();
+                        let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
                         let _ = tx_cfg_tx.send((audio_cfg.to_tx_config(), self_muted));
+                        if let Some(t) = &tx_wake {
+                            t.unpark();
+                        }
                         let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(&audio_cfg, self_deaf)));
                         if let Ok(mut s) = snapshot.write() {
                             s.self_mute = self_muted;
                             s.self_deaf = self_deaf;
                         }
-                        (ui_notify)();
+                        notify_structural(&snapshot_version, &ui_notify);
                     }
                     CoreCommand::SetUserVolume { session, volume } => {
                         update_user_pref(session, &config_dir, &config, &snapshot, &mixer_tx, |p| {
                             p.volume = volume.clamp(0.0, 2.5);
                         });
-                        (ui_notify)();
+                        notify_structural(&snapshot_version, &ui_notify);
                     }
                     CoreCommand::SetUserLocalMute { session, muted } => {
                         update_user_pref(session, &config_dir, &config, &snapshot, &mixer_tx, |p| {
                             p.local_mute = muted;
                         });
-                        (ui_notify)();
+                        notify_structural(&snapshot_version, &ui_notify);
                     }
                     CoreCommand::SetUserLocalPriority { session, priority } => {
                         update_user_pref(session, &config_dir, &config, &snapshot, &mixer_tx, |p| {
                             p.local_priority = priority;
                         });
-                        (ui_notify)();
+                        notify_structural(&snapshot_version, &ui_notify);
                     }
                     CoreCommand::SetUserNsMode { session, mode } => {
                         update_user_pref(session, &config_dir, &config, &snapshot, &mixer_tx, |p| {
                             p.ns_mode = mode;
                         });
-                        (ui_notify)();
+                        notify_structural(&snapshot_version, &ui_notify);
                     }
                     CoreCommand::SetUserGatedLufs { session, enabled } => {
                         update_user_pref(session, &config_dir, &config, &snapshot, &mixer_tx, |p| {
                             p.gated_lufs_enabled = enabled;
                         });
-                        (ui_notify)();
+                        notify_structural(&snapshot_version, &ui_notify);
                     }
                     CoreCommand::ResetUserLufs { session } => {
                         let _ = mixer_tx.send(MixerMessage::ResetUserLufs(session));
                     }
                     CoreCommand::UpdateAudioSettings(new_audio) => {
-                        let old_audio = config.lock().unwrap().audio.clone();
+                        let old_audio = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
                         let need_stream_restart = old_audio.input_device_id != new_audio.input_device_id
                             || old_audio.output_device_id != new_audio.output_device_id
+                            || old_audio.enable_aec3 != new_audio.enable_aec3
                             || old_audio.loopback_aec_enabled != new_audio.loopback_aec_enabled;
 
                         {
-                            let mut cfg = config.lock().unwrap();
+                            let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
                             cfg.audio = new_audio.clone();
                             let _ = cfg.save_to_dir(&config_dir);
                         }
                         let _ = tx_cfg_tx.send((new_audio.to_tx_config(), self_muted));
+                        if let Some(t) = &tx_wake {
+                            t.unpark();
+                        }
                         let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(&new_audio, self_deaf)));
 
-                        if need_stream_restart {
-                            stream_ctrl.shutdown_and_join();
-                            let (new_ctrl, new_ch) = start_audio_streams(
-                                AudioStreamConfig {
-                                    input_device_id: new_audio.input_device_id.clone(),
-                                    output_device_id: new_audio.output_device_id.clone(),
-                                    loopback_enabled: new_audio.loopback_aec_enabled,
-                                },
-                                Arc::clone(&diagnostics),
+                        let want_audio = active.is_some() || audio_preview;
+                        if stream_ctrl.is_some() && need_stream_restart {
+                            sync_audio_streams(
+                                want_audio,
+                                true,
+                                &mut stream_ctrl,
+                                &new_audio,
+                                &diagnostics,
+                                &audio_active,
+                                &tx_swap_tx,
+                                &tx_wake,
+                                &mixer_tx,
+                                &snapshot_version,
+                                &ui_notify,
                             );
-                            stream_ctrl = new_ctrl;
-                            let _ = tx_swap_tx.send((new_ch.capture_rx, new_ch.render_rx));
-                            let _ = rx_swap_tx.send(new_ch.playback_tx);
                         }
 
                         if let Ok(mut s) = snapshot.write() {
                             s.audio_settings = new_audio;
                         }
-                        (ui_notify)();
+                        notify_structural(&snapshot_version, &ui_notify);
+                    }
+                    CoreCommand::SetAudioPreview(preview) => {
+                        audio_preview = preview;
+                        let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
+                        sync_audio_streams(
+                            active.is_some() || audio_preview,
+                            false,
+                            &mut stream_ctrl,
+                            &audio_cfg,
+                            &diagnostics,
+                            &audio_active,
+                            &tx_swap_tx,
+                            &tx_wake,
+                            &mixer_tx,
+                            &snapshot_version,
+                            &ui_notify,
+                        );
                     }
                     CoreCommand::RefreshDevices => {
                         let devs = enumerate_audio_devices();
                         if let Ok(mut s) = snapshot.write() {
                             s.devices = devs;
                         }
-                        (ui_notify)();
+                        notify_structural(&snapshot_version, &ui_notify);
                     }
                     CoreCommand::RespondTofu { prompt_id, decision } => {
                         if let Some(pending) = pending_tofu.take()
@@ -777,26 +996,41 @@ async fn network_control_loop(
                                 if let Ok(mut s) = snapshot.write() {
                                     s.pending_tofu = None;
                                 }
+                                let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
                                 match decision {
                                     TofuDecision::Reject => {
                                         if let Ok(mut s) = snapshot.write() {
                                             s.status = ConnectionStatus::Disconnected;
                                         }
                                         push_system_log(&snapshot, "Certificate rejected by user.");
-                                        (ui_notify)();
+                                        notify_structural(&snapshot_version, &ui_notify);
                                     }
                                     TofuDecision::TrustAndPin => {
                                         {
-                                            let mut cfg = config.lock().unwrap();
+                                            let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
                                             let key = AppConfig::cert_key(&pending.connect.host, pending.connect.port);
                                             cfg.known_certs.insert(key, pinned_from_cert(&pending.cert));
                                             let _ = cfg.save_to_dir(&config_dir);
                                         }
+                                        sync_audio_streams(
+                                            true,
+                                            false,
+                                            &mut stream_ctrl,
+                                            &audio_cfg,
+                                            &diagnostics,
+                                            &audio_active,
+                                            &tx_swap_tx,
+                                            &tx_wake,
+                                            &mixer_tx,
+                                            &snapshot_version,
+                                            &ui_notify,
+                                        );
                                         attempt_connect(
                                             pending.connect,
                                             &config_dir,
                                             &config,
                                             &snapshot,
+                                            &snapshot_version,
                                             &ui_notify,
                                             &mixer_tx,
                                             &mut active,
@@ -807,15 +1041,42 @@ async fn network_control_loop(
                                             self_muted,
                                             self_deaf,
                                         ).await;
+                                        sync_audio_streams(
+                                            active.is_some() || audio_preview,
+                                            false,
+                                            &mut stream_ctrl,
+                                            &audio_cfg,
+                                            &diagnostics,
+                                            &audio_active,
+                                            &tx_swap_tx,
+                                            &tx_wake,
+                                            &mixer_tx,
+                                            &snapshot_version,
+                                            &ui_notify,
+                                        );
                                     }
                                     TofuDecision::TrustOnce => {
                                         let mut req = pending.connect;
                                         req.once_trusted_sha256 = Some(pending.cert.sha256_hex.clone());
+                                        sync_audio_streams(
+                                            true,
+                                            false,
+                                            &mut stream_ctrl,
+                                            &audio_cfg,
+                                            &diagnostics,
+                                            &audio_active,
+                                            &tx_swap_tx,
+                                            &tx_wake,
+                                            &mixer_tx,
+                                            &snapshot_version,
+                                            &ui_notify,
+                                        );
                                         attempt_connect(
                                             req,
                                             &config_dir,
                                             &config,
                                             &snapshot,
+                                            &snapshot_version,
                                             &ui_notify,
                                             &mixer_tx,
                                             &mut active,
@@ -826,6 +1087,19 @@ async fn network_control_loop(
                                             self_muted,
                                             self_deaf,
                                         ).await;
+                                        sync_audio_streams(
+                                            active.is_some() || audio_preview,
+                                            false,
+                                            &mut stream_ctrl,
+                                            &audio_cfg,
+                                            &diagnostics,
+                                            &audio_active,
+                                            &tx_swap_tx,
+                                            &tx_wake,
+                                            &mixer_tx,
+                                            &snapshot_version,
+                                            &ui_notify,
+                                        );
                                     }
                                 }
                             }
@@ -836,6 +1110,7 @@ async fn network_control_loop(
             maybe_ev = recv_opt(&mut proto_events) => {
                 match maybe_ev {
                     Some(ev) => {
+                        let was_active = active.is_some();
                         handle_protocol_event(
                             ev,
                             &mut active,
@@ -843,9 +1118,26 @@ async fn network_control_loop(
                             &mut voice_events,
                             &config,
                             &snapshot,
+                            &snapshot_version,
                             &mixer_tx,
                             &ui_notify,
                         );
+                        if was_active && active.is_none() {
+                            let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
+                            sync_audio_streams(
+                                audio_preview,
+                                false,
+                                &mut stream_ctrl,
+                                &audio_cfg,
+                                &diagnostics,
+                                &audio_active,
+                                &tx_swap_tx,
+                                &tx_wake,
+                                &mixer_tx,
+                                &snapshot_version,
+                                &ui_notify,
+                            );
+                        }
                     }
                     None => {
                         proto_events = None;
@@ -862,7 +1154,7 @@ async fn network_control_loop(
                         if let Ok(mut s) = snapshot.write() {
                             s.transport = map_transport(tr);
                         }
-                        (ui_notify)();
+                        notify_structural(&snapshot_version, &ui_notify);
                     }
                     None => {
                         voice_events = None;
@@ -870,34 +1162,47 @@ async fn network_control_loop(
                 }
             }
 
-            _ = tx_pump_interval.tick() => {
-                while let Ok(pkt) = tx_opus_rx.try_recv() {
-                    if let Some(sess) = &active
-                        && let Some(vt) = &sess.voice {
-                            vt.send_audio(OutgoingAudio::new(pkt.payload, pkt.frames_10ms, pkt.is_last));
-                        }
+            Some(first_pkt) = tx_opus_rx.recv() => {
+                if let Some(sess) = &active && let Some(vt) = &sess.voice {
+                    vt.send_audio(OutgoingAudio::new(first_pkt.payload, first_pkt.frames_10ms, first_pkt.is_last));
+                    while let Ok(pkt) = tx_opus_rx.try_recv() {
+                        vt.send_audio(OutgoingAudio::new(pkt.payload, pkt.frames_10ms, pkt.is_last));
+                    }
                 }
             }
 
-            _ = stats_interval.tick() => {
+            _ = tick_if_active(&mut stats_interval, active.is_some()) => {
                 if let Some(sess) = &active
                     && let Some(vt) = &sess.voice {
                         let st = vt.stats();
                         let tr = map_transport(st.transport);
                         let rtt = st.rtt.map(|d| d.as_millis() as u32);
                         let loss = st.loss * 100.0;
+                        let mut changed = false;
                         if let Ok(mut s) = snapshot.write()
                             && (s.transport != tr || s.udp_rtt_ms != rtt || (s.packet_loss_pct - loss).abs() > 0.2) {
                                 s.transport = tr;
                                 s.udp_rtt_ms = rtt;
                                 s.packet_loss_pct = loss;
+                                changed = true;
                             }
+                        if changed {
+                            notify_structural(&snapshot_version, &ui_notify);
+                        }
                     }
             }
         }
     }
 
-    stream_ctrl.shutdown_and_join();
+    if let Some(mut ctrl) = stream_ctrl.take() {
+        let _ = tx_swap_tx.send(None);
+        if let Some(t) = &tx_wake {
+            t.unpark();
+        }
+        let _ = mixer_tx.send(MixerMessage::SwapPlayback(None));
+        ctrl.shutdown_and_join();
+    }
+    audio_active.store(false, Ordering::Release);
 }
 
 async fn recv_opt<T>(rx: &mut Option<tokio_mpsc::UnboundedReceiver<T>>) -> Option<T> {
@@ -907,12 +1212,21 @@ async fn recv_opt<T>(rx: &mut Option<tokio_mpsc::UnboundedReceiver<T>>) -> Optio
     }
 }
 
+async fn tick_if_active(interval: &mut tokio::time::Interval, active: bool) -> tokio::time::Instant {
+    if active {
+        interval.tick().await
+    } else {
+        std::future::pending().await
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn attempt_connect(
     req: PendingConnect,
     config_dir: &Path,
     config: &Arc<Mutex<AppConfig>>,
     snapshot: &Arc<RwLock<UiSnapshot>>,
+    snapshot_version: &Arc<AtomicU64>,
     ui_notify: &UiNotifyCallback,
     mixer_tx: &Sender<MixerMessage>,
     active: &mut Option<ActiveSession>,
@@ -931,10 +1245,10 @@ async fn attempt_connect(
         s.pending_tofu = None;
     }
     push_system_log(snapshot, &format!("Connecting to {}:{}...", req.host, req.port));
-    (ui_notify)();
+    notify_structural(snapshot_version, ui_notify);
 
     let identity = load_or_generate_identity(config_dir);
-    let cfg_clone = config.lock().unwrap().clone();
+    let cfg_clone = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let host_c = req.host.clone();
     let port_c = req.port;
     let once_hash = req.once_trusted_sha256.clone();
@@ -1018,13 +1332,13 @@ async fn attempt_connect(
 
             *proto_events = Some(conn.events);
             *active = Some(ActiveSession { handle, voice });
-            (ui_notify)();
+            notify_structural(snapshot_version, ui_notify);
         }
         Err(ConnectError::CertificateRejected(cert)) => {
             let pid = *next_prompt_id;
             *next_prompt_id += 1;
 
-            let cfg_snap = config.lock().unwrap().clone();
+            let cfg_snap = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let prompt = match check_tofu(&cfg_snap, pid, &req.host, req.port, &cert) {
                 TofuCheckResult::NeedsPrompt(p) => *p,
                 TofuCheckResult::Trusted => TofuPrompt {
@@ -1050,7 +1364,7 @@ async fn attempt_connect(
                 s.pending_tofu = Some(prompt);
             }
             push_system_log(snapshot, "Certificate verification required.");
-            (ui_notify)();
+            notify_structural(snapshot_version, ui_notify);
         }
         Err(err) => {
             let msg = err.to_string();
@@ -1058,7 +1372,7 @@ async fn attempt_connect(
                 s.status = ConnectionStatus::Error(msg.clone());
             }
             push_system_log(snapshot, &format!("Connect failed: {msg}"));
-            (ui_notify)();
+            notify_structural(snapshot_version, ui_notify);
         }
     }
 }
@@ -1071,6 +1385,7 @@ fn handle_protocol_event(
     voice_events: &mut Option<tokio_mpsc::UnboundedReceiver<VoiceEvent>>,
     config: &Arc<Mutex<AppConfig>>,
     snapshot: &Arc<RwLock<UiSnapshot>>,
+    snapshot_version: &Arc<AtomicU64>,
     mixer_tx: &Sender<MixerMessage>,
     ui_notify: &UiNotifyCallback,
 ) {
@@ -1079,7 +1394,7 @@ fn handle_protocol_event(
             if let Some(sess) = active {
                 let state = sess.handle.state();
                 sync_server_state(&state, config, snapshot, mixer_tx);
-                (ui_notify)();
+                notify_structural(snapshot_version, ui_notify);
             }
         }
         Event::UserUpdated(change) => {
@@ -1090,7 +1405,7 @@ fn handle_protocol_event(
                     change.user.session,
                     change.user.priority_speaker,
                 ));
-                (ui_notify)();
+                notify_structural(snapshot_version, ui_notify);
             }
         }
         Event::UserRemoved { user, reason, .. } => {
@@ -1102,7 +1417,7 @@ fn handle_protocol_event(
             if let Some(r) = reason {
                 push_system_log(snapshot, &format!("{} left: {r}", user.name));
             }
-            (ui_notify)();
+            notify_structural(snapshot_version, ui_notify);
         }
         Event::TextMessage(tm) => {
             let sender = tm
@@ -1123,12 +1438,12 @@ fn handle_protocol_event(
                         s.chat_log.remove(0);
                     }
                 }
-                (ui_notify)();
+                notify_structural(snapshot_version, ui_notify);
             }
         }
         Event::PermissionDenied(pd) => {
             push_system_log(snapshot, &format!("Permission denied: {pd:?}"));
-            (ui_notify)();
+            notify_structural(snapshot_version, ui_notify);
         }
         Event::CryptSetup(setup) => {
             if let Some(sess) = active
@@ -1170,7 +1485,7 @@ fn handle_protocol_event(
                 s.users.clear();
             }
             push_system_log(snapshot, &msg);
-            (ui_notify)();
+            notify_structural(snapshot_version, ui_notify);
         }
         _ => {}
     }
@@ -1182,7 +1497,7 @@ fn sync_server_state(
     snapshot: &Arc<RwLock<UiSnapshot>>,
     mixer_tx: &Sender<MixerMessage>,
 ) {
-    let cfg_guard = config.lock().unwrap();
+    let cfg_guard = config.lock().unwrap_or_else(|e| e.into_inner());
 
     let mut channels = BTreeMap::new();
     for (&cid, ch) in &state.channels {
@@ -1376,11 +1691,23 @@ mod tests {
             }),
         );
 
+        assert!(!engine.is_audio_active());
+        let v0 = engine.snapshot_version();
+
         engine.send(CoreCommand::SetSelfMute(true));
         thread::sleep(Duration::from_millis(60));
         let snap = engine.snapshot();
         assert!(snap.self_mute);
         assert!(calls.load(Ordering::Relaxed) >= 1);
+        assert!(engine.snapshot_version() > v0);
+
+        engine.send(CoreCommand::SetAudioPreview(true));
+        thread::sleep(Duration::from_millis(60));
+        assert!(engine.is_audio_active());
+
+        engine.send(CoreCommand::SetAudioPreview(false));
+        thread::sleep(Duration::from_millis(60));
+        assert!(!engine.is_audio_active());
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

@@ -6,7 +6,7 @@ use std::time::Duration;
 use mumble_dsp::AtomicAudioDiagnostics;
 use wasapi::{
     AudioClient, AudioClientProperties, DeviceCollection, DeviceEnumerator, Direction, SampleType,
-    StreamCategory, StreamMode, WaveFormat, initialize_mta,
+    StreamCategory, StreamMode, WasapiError, WaveFormat, initialize_mta,
 };
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::{
@@ -112,10 +112,10 @@ pub fn start_wasapi_streams(
     diagnostics: Arc<AtomicAudioDiagnostics>,
 ) -> (AudioStreamController, AudioStreamChannels) {
     let shutdown = Arc::new(AtomicBool::new(false));
-    // Generous SPSC ring buffers (~1.5s @ 48-96 kHz) allocated once up front.
-    let (cap_tx, capture_rx) = rtrb::RingBuffer::<f32>::new(131_072);
-    let (ren_tx, render_rx) = rtrb::RingBuffer::<f32>::new(131_072);
-    let (playback_tx, play_rx) = rtrb::RingBuffer::<f32>::new(262_144);
+    // Compact SPSC ring buffers (~170 ms @ 48 kHz mono/stereo, ~128 KB total) allocated once up front.
+    let (cap_tx, capture_rx) = rtrb::RingBuffer::<f32>::new(8_192);
+    let (ren_tx, render_rx) = rtrb::RingBuffer::<f32>::new(8_192);
+    let (playback_tx, play_rx) = rtrb::RingBuffer::<f32>::new(16_384);
 
     let mut threads = Vec::with_capacity(3);
 
@@ -123,9 +123,10 @@ pub fn start_wasapi_streams(
         let shutdown_c = Arc::clone(&shutdown);
         let diag_c = Arc::clone(&diagnostics);
         let dev_id = cfg.input_device_id.clone();
+        let tx_wake = cfg.tx_wake.clone();
         if let Ok(jh) = thread::Builder::new()
             .name("wasapi-capture".to_owned())
-            .spawn(move || capture_thread_main(dev_id, cap_tx, diag_c, shutdown_c))
+            .spawn(move || capture_thread_main(dev_id, cap_tx, diag_c, tx_wake, shutdown_c))
         {
             threads.push(jh);
         }
@@ -190,15 +191,20 @@ fn capture_thread_main(
     device_id: Option<String>,
     mut prod: rtrb::Producer<f32>,
     diagnostics: Arc<AtomicAudioDiagnostics>,
+    tx_wake: Option<thread::Thread>,
     shutdown: Arc<AtomicBool>,
 ) {
     let _ = initialize_mta();
     let _mmcss = MmcssProAudioGuard::enter();
 
     while !shutdown.load(Ordering::Acquire) {
-        if let Err(err) =
-            run_capture_session(device_id.as_deref(), &mut prod, &diagnostics, &shutdown)
-        {
+        if let Err(err) = run_capture_session(
+            device_id.as_deref(),
+            &mut prod,
+            &diagnostics,
+            tx_wake.as_ref(),
+            &shutdown,
+        ) {
             tracing::warn!("WASAPI capture session ended: {err}");
             if !shutdown.load(Ordering::Acquire) {
                 thread::sleep(Duration::from_millis(250));
@@ -211,6 +217,7 @@ fn run_capture_session(
     device_id: Option<&str>,
     prod: &mut rtrb::Producer<f32>,
     diagnostics: &AtomicAudioDiagnostics,
+    tx_wake: Option<&thread::Thread>,
     shutdown: &AtomicBool,
 ) -> Result<(), String> {
     let mut client = open_client_for_device(device_id, Direction::Capture)?;
@@ -249,7 +256,7 @@ fn run_capture_session(
     diagnostics.set_capture_format(info.sample_rate, info.channels as u16);
 
     // Pre-allocate ALL scratch buffers BEFORE entering the real-time audio loop.
-    let cap_capacity_frames = buf_frames.max(4096) * 2;
+    let cap_capacity_frames = buf_frames.max(2048) * 2;
     let mut raw_buf = vec![0u8; cap_capacity_frames * info.block_align];
     let mut mono_buf = vec![0.0f32; cap_capacity_frames];
 
@@ -259,16 +266,15 @@ fn run_capture_session(
 
     let mut result = Ok(());
     while !shutdown.load(Ordering::Acquire) {
-        if let Err(err) = h_event.wait_for_event(50) {
-            // Timeout can happen legitimately on quiet/paused virtual devices; only fail on real error
-            let msg = err.to_string();
-            if !msg.contains("Timeout") && !msg.contains("WAIT_TIMEOUT") {
-                result = Err(format!("capture wait_for_event failed: {err}"));
-                break;
-            }
+        if let Err(err) = h_event.wait_for_event(50)
+            && !matches!(err, WasapiError::EventTimeout)
+        {
+            result = Err(format!("capture wait_for_event failed: {err}"));
+            break;
         }
 
         // Drain all ready packets with ZERO allocation, ZERO Mutex, ZERO I/O.
+        let mut pushed_any = false;
         loop {
             match cap_client.read_from_device(&mut raw_buf) {
                 Ok((0, _)) => break,
@@ -286,12 +292,16 @@ fn run_capture_session(
                     );
                     diagnostics.observe_capture_samples(&mono_buf[..frames], buf_info.flags.silent);
                     push_rtrb_slice(prod, &mono_buf[..frames], Some(diagnostics), true);
+                    pushed_any = true;
                 }
                 Err(e) => {
                     result = Err(format!("read_from_device failed: {e}"));
                     break;
                 }
             }
+        }
+        if pushed_any && let Some(t) = tx_wake {
+            t.unpark();
         }
         if result.is_err() {
             break;
@@ -361,7 +371,7 @@ fn run_loopback_session(
 
     diagnostics.set_render_format(info.sample_rate, info.channels as u16);
 
-    let cap_capacity_frames = buf_frames.max(4096) * 2;
+    let cap_capacity_frames = buf_frames.max(2048) * 2;
     let mut raw_buf = vec![0u8; cap_capacity_frames * info.block_align];
     let mut mono_buf = vec![0.0f32; cap_capacity_frames];
     let silence_10ms_len = ((info.sample_rate as usize) / 100).clamp(80, cap_capacity_frames);
@@ -373,14 +383,14 @@ fn run_loopback_session(
     let mut result = Ok(());
     while !shutdown.load(Ordering::Acquire) {
         let mut got_packet = false;
-        let wait_res = h_event.wait_for_event(10);
-        if let Err(err) = &wait_res {
-            let msg = err.to_string();
-            if !msg.contains("Timeout") && !msg.contains("WAIT_TIMEOUT") {
+        let timed_out = match h_event.wait_for_event(20) {
+            Ok(()) => false,
+            Err(WasapiError::EventTimeout) => true,
+            Err(err) => {
                 result = Err(format!("loopback wait_for_event failed: {err}"));
                 break;
             }
-        }
+        };
 
         loop {
             match cap_client.read_from_device(&mut raw_buf) {
@@ -412,7 +422,7 @@ fn run_loopback_session(
         }
 
         // When no system audio is playing, feed silence frames so AEC3 render clock stays aligned.
-        if !got_packet && wait_res.is_err() {
+        if !got_packet && timed_out {
             mono_buf[..silence_10ms_len].fill(0.0);
             push_rtrb_slice(prod, &mono_buf[..silence_10ms_len], None, false);
         }
@@ -488,7 +498,7 @@ fn run_playback_session(
     diagnostics.set_playback_format(info.sample_rate, info.channels as u16);
 
     // Pre-allocate ALL playback scratch buffers before entering RT loop.
-    let cap_frames = buf_frames.max(4096) * 2;
+    let cap_frames = buf_frames.max(2048) * 2;
     let mut stereo_in = vec![0.0f32; cap_frames * 2];
     let mut out_bytes = vec![0u8; cap_frames * info.block_align];
 
@@ -508,12 +518,11 @@ fn run_playback_session(
 
     let mut result = Ok(());
     while !shutdown.load(Ordering::Acquire) {
-        if let Err(err) = h_event.wait_for_event(50) {
-            let msg = err.to_string();
-            if !msg.contains("Timeout") && !msg.contains("WAIT_TIMEOUT") {
-                result = Err(format!("playback wait_for_event failed: {err}"));
-                break;
-            }
+        if let Err(err) = h_event.wait_for_event(50)
+            && !matches!(err, WasapiError::EventTimeout)
+        {
+            result = Err(format!("playback wait_for_event failed: {err}"));
+            break;
         }
 
         let avail = match client.get_available_space_in_frames() {
@@ -527,18 +536,25 @@ fn run_playback_session(
             continue;
         }
 
+        let out_byte_len = avail * info.block_align;
         let needed_stereo = avail * 2;
         let read_samples = pop_rtrb_slice(cons, &mut stereo_in[..needed_stereo]);
-        if read_samples > 0 && read_samples < needed_stereo {
-            // Partial frame underrun while audio was actively playing
-            diagnostics.inc_playback_xrun();
-        }
-        if read_samples < needed_stereo {
-            stereo_in[read_samples..needed_stereo].fill(0.0);
-        }
 
-        let out_byte_len = avail * info.block_align;
-        encode_stereo_f32_to_pcm(&stereo_in[..needed_stereo], info, &mut out_bytes[..out_byte_len]);
+        if read_samples == 0 {
+            // Fast-path: zero output bytes directly without float->PCM conversion loops
+            out_bytes[..out_byte_len].fill(0);
+        } else {
+            if read_samples < needed_stereo {
+                // Partial frame underrun while audio was actively playing
+                diagnostics.inc_playback_xrun();
+                stereo_in[read_samples..needed_stereo].fill(0.0);
+            }
+            encode_stereo_f32_to_pcm(
+                &stereo_in[..needed_stereo],
+                info,
+                &mut out_bytes[..out_byte_len],
+            );
+        }
 
         if let Err(e) = render_client.write_to_device(&out_bytes[..out_byte_len], None) {
             result = Err(format!("write_to_device failed: {e}"));

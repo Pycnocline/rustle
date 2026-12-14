@@ -72,7 +72,7 @@ mod imp {
             let mut enc = OpusEncoder::new(INTERNAL_SAMPLE_RATE as i32, 1, Application::Voip)
                 .map_err(|e| CodecError::Init(format!("{e:?}")))?;
             enc.bitrate_bps = bitrate_bps.clamp(12_000, 128_000);
-            enc.complexity = 10;
+            enc.complexity = 5;
             enc.use_inband_fec = true;
             enc.packet_loss_perc = 5;
             enc.use_dtx = false;
