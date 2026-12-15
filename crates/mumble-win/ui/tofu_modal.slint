@@ -1,110 +1,174 @@
-import {
-    Button,
-    ScrollView,
-} from "std-widgets.slint";
-import { ModalCloseBtn } from "common.slint";
+import { Button } from "std-widgets.slint";
+import { I18n, ModalBackdrop, ModalCloseBtn, SectionLabel, Theme } from "common.slint";
+import { VectorIcon } from "icons.slint";
 
 export component TofuModal inherits Rectangle {
-    in property <length> host-width: 880px;
-    in property <length> host-height: 560px;
+    in property <length> host-width: 960px;
+    in property <length> host-height: 620px;
 
-    in property <bool> tofu-mismatch: false;
-    in property <string> tofu-header: "";
-    in property <string> tofu-issuer: "";
-    in property <string> tofu-validity: "";
-    in property <string> tofu-sha1: "";
-    in property <string> tofu-sha256: "";
+    in property <int> prompt-id: 0;
+    in property <bool> mismatch: false;
+    in property <string> header: "";
+    in property <string> issuer: "";
+    in property <string> validity: "";
+    in property <string> sha1: "";
+    in property <string> sha256: "";
 
-    callback respond(int);
+    callback accept-once(int);
+    callback trust-forever(int);
+    callback reject-cert(int);
 
-    width: min(500px, host-width - 28px);
-    height: min(400px, host-height - 28px);
-    x: (host-width - self.width) / 2;
-    y: (host-height - self.height) / 2;
-    border-radius: 8px;
-    background: #ffffff;
-    border-width: 1px;
-    border-color: #cbd5e1;
-    clip: true;
+    width: 100%;
+    height: 100%;
+    background: transparent;
 
-    VerticalLayout {
-        spacing: 0px;
+    ModalBackdrop { }
 
-        HorizontalLayout {
-            height: 42px;
-            padding-left: 14px;
-            padding-right: 10px;
-            Text {
-                horizontal-stretch: 1;
-                text: "Certificate Verification (TOFU)";
-                font-size: 14px;
-                font-weight: 600;
-                color: #1f2328;
-                vertical-alignment: center;
+    Rectangle {
+        width: min(500px, host-width - 28px);
+        height: min(370px, host-height - 28px);
+        x: (host-width - self.width) / 2;
+        y: (host-height - self.height) / 2;
+        border-radius: 10px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: root.mismatch ? Theme.danger-border : Theme.border;
+        clip: true;
+
+        VerticalLayout {
+            spacing: 0px;
+
+            // Header
+            Rectangle {
+                height: 44px;
+                background: root.mismatch ? Theme.danger-soft : Theme.surface-alt;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 10px;
+                    spacing: 8px;
+
+                    VectorIcon {
+                        y: (parent.height - self.height) / 2;
+                        name: "shield";
+                        icon-size: 16px;
+                        icon-color: root.mismatch ? Theme.danger : Theme.accent;
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.mismatch
+                            ? (I18n.zh ? "警告：服务器证书指纹已变更" : "Warning: Server Certificate Changed")
+                            : (I18n.zh ? "信任服务器 TLS 证书 (TOFU)" : "Verify Server Certificate (TOFU)");
+                        font-size: 14px;
+                        font-weight: 700;
+                        color: root.mismatch ? Theme.danger : Theme.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        ModalCloseBtn { clicked => { root.reject-cert(root.prompt-id); } }
+                    }
+                }
             }
-            VerticalLayout {
-                alignment: center;
-                ModalCloseBtn { clicked => { root.respond(0); } }
-            }
-        }
-        Rectangle { height: 1px; background: #e2e8f0; }
+            Rectangle { height: 1px; background: Theme.border; }
 
-        tofu-scroll := ScrollView {
-            vertical-stretch: 1;
-            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-            content-width: self.visible-width;
-
+            // Content
             VerticalLayout {
-                x: 0px;
-                width: max(40px, tofu-scroll.visible-width - 14px);
+                vertical-stretch: 1;
                 padding: 14px;
-                spacing: 8px;
-                alignment: start;
+                spacing: 10px;
+
+                Text {
+                    width: 100%;
+                    text: root.header;
+                    font-size: 12px;
+                    font-weight: 500;
+                    color: root.mismatch ? Theme.danger : Theme.text;
+                    wrap: word-wrap;
+                }
 
                 Rectangle {
-                    width: 100%;
-                    border-radius: 4px;
-                    background: root.tofu-mismatch ? #fee2e2 : #fef3c7;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    background: Theme.surface-alt;
+
                     VerticalLayout {
-                        padding: 8px;
+                        padding: 10px;
+                        spacing: 5px;
+
+                        SectionLabel {
+                            text: I18n.zh ? "证书指纹与签发信息" : "CERTIFICATE FINGERPRINTS & ISSUER";
+                        }
                         Text {
                             width: 100%;
-                            text: root.tofu-header;
-                            font-size: 12.5px;
-                            font-weight: 600;
-                            color: root.tofu-mismatch ? #991b1b : #92400e;
+                            text: (I18n.zh ? "签发者: " : "Issuer: ") + root.issuer;
+                            font-size: 11.5px;
+                            color: Theme.text;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            width: 100%;
+                            text: (I18n.zh ? "有效期: " : "Valid: ") + root.validity;
+                            font-size: 11px;
+                            color: Theme.text-muted;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            width: 100%;
+                            text: "SHA-1: " + root.sha1;
+                            font-size: 10.5px;
+                            color: Theme.text;
+                            wrap: char-wrap;
+                        }
+                        Text {
+                            width: 100%;
+                            text: "SHA-256: " + root.sha256;
+                            font-size: 10.5px;
+                            color: Theme.text;
                             wrap: char-wrap;
                         }
                     }
                 }
-
-                Text { width: 100%; text: "Issuer: " + root.tofu-issuer; font-size: 12px; color: #374151; wrap: word-wrap; }
-                Text { width: 100%; text: "Valid: " + root.tofu-validity; font-size: 12px; color: #374151; wrap: word-wrap; }
-                Text { width: 100%; text: "SHA-1: " + root.tofu-sha1; font-size: 11.5px; color: #1f2328; wrap: char-wrap; }
-                Text { width: 100%; text: "SHA-256: " + root.tofu-sha256; font-size: 11.5px; color: #1f2328; wrap: char-wrap; }
             }
-        }
 
-        Rectangle { height: 1px; background: #d5dce6; }
+            Rectangle { height: 1px; background: Theme.border; }
 
-        HorizontalLayout {
-            height: 48px;
-            padding-left: 14px;
-            padding-right: 14px;
-            spacing: 8px;
-            alignment: end;
+            // Footer
+            Rectangle {
+                height: 48px;
+                background: Theme.surface-alt;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 8px;
+                    alignment: end;
 
-            VerticalLayout {
-                alignment: center;
-                Button { text: "Reject"; clicked => { root.respond(0); } }
-            }
-            VerticalLayout {
-                alignment: center;
-                Button { text: "Trust Once"; clicked => { root.respond(1); } }
-            }
-            VerticalLayout {
-                alignment: center;
-                Button { text: "Trust & Pin"; primary: true; clicked => { root.respond(2); } }
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: I18n.zh ? "拒绝并断开" : "Reject & Disconnect";
+                            clicked => { root.reject-cert(root.prompt-id); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: I18n.zh ? "仅本次信任" : "Accept Once";
+                            clicked => { root.accept-once(root.prompt-id); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: I18n.zh ? "永久固定信任" : "Trust Forever";
+                            primary: true;
+                            clicked => { root.trust-forever(root.prompt-id); }
+                        }
+                    }
+                }
             }
         }
     }

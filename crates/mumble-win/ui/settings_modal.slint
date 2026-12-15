@@ -6,85 +6,110 @@ import {
     ScrollView,
 } from "std-widgets.slint";
 import {
+    AvatarThumb,
+    I18n,
     KnownCertModel,
+    ModalBackdrop,
     ModalCloseBtn,
     SectionLabel,
     TabChip,
+    Theme,
 } from "common.slint";
+import { VectorIcon } from "icons.slint";
 
 export component SettingsModal inherits Rectangle {
-    in property <length> host-width: 880px;
-    in property <length> host-height: 560px;
+    in property <length> host-width: 960px;
+    in property <length> host-height: 620px;
 
-    in-out property <int> set-tab: 0; // 0=Audio, 1=DSP&Cues, 2=Hotkeys&Whisper, 3=Network&Certs
+    in-out property <int> set-tab: 0; // 0=Audio, 1=DSP & Comfort, 2=Shortcuts & UI, 3=Avatar & Net/Certs
 
-    // Tab 0: Audio Devices & Test
-    in property <[string]> in-device-names: ["Default Device (Automatic Stream Routing)"];
-    in property <[string]> out-device-names: ["Default Device (Automatic Stream Routing)"];
-    in-out property <int> set-in-dev-idx: 0;
-    in-out property <string> set-in-dev-val: "Default Device (Automatic Stream Routing)";
-    in-out property <int> set-out-dev-idx: 0;
-    in-out property <string> set-out-dev-val: "Default Device (Automatic Stream Routing)";
-    in-out property <int> set-tx-mode-idx: 0;
-    in-out property <string> set-tx-mode-val: "Earshot 2.0 AI VAD (Zero-Calibration)";
-    in property <[string]> ptt-key-names: ["Right Ctrl"];
+    // Tab 0: Audio
+    in property <[string]> set-in-devices: ["System Default"];
+    in-out property <int> set-in-idx: 0;
+    in-out property <string> set-in-val: "System Default";
+    in property <[string]> set-out-devices: ["System Default"];
+    in-out property <int> set-out-idx: 0;
+    in-out property <string> set-out-val: "System Default";
+    in property <[string]> set-tx-modes: ["Push-to-Talk", "Neural VAD", "Continuous"];
+    in-out property <int> set-tx-idx: 1;
+    in-out property <string> set-tx-val: "Neural VAD";
+    in property <[string]> set-ptt-options: ["Left Ctrl", "Right Ctrl", "Right Alt", "Caps Lock", "F9", "Mouse 4", "Mouse 5", "Space", "V"];
     in-out property <int> set-ptt-idx: 0;
-    in-out property <string> set-ptt-val: "Right Ctrl";
+    in-out property <string> set-ptt-val: "Left Ctrl";
+    in property <[string]> set-vad-options: ["Sensitive", "Balanced", "Strict"];
     in-out property <int> set-vad-idx: 1;
-    in-out property <string> set-vad-val: "Normal (0.50)";
+    in-out property <string> set-vad-val: "Balanced";
+    in property <[string]> set-bitrate-options: ["24 kbps (Voice)", "40 kbps (Default)", "48 kbps (Music)", "72 kbps (High)"];
     in-out property <int> set-bitrate-idx: 1;
-    in-out property <string> set-bitrate-val: "40 kbps (Balanced)";
-    in-out property <int> set-master-vol-idx: 2;
-    in-out property <string> set-master-vol-val: "100%";
-    in-out property <bool> set-mic-preview: false;
-    in-out property <bool> set-loopback-test: false;
+    in-out property <string> set-bitrate-val: "40 kbps (Default)";
+    in-out property <int> set-mic-gain-idx: 1;
+    in-out property <string> set-mic-gain-val: "0 dB";
+    in property <bool> set-mic-preview: false;
+    in property <bool> set-loopback-test: false;
 
-    // Tab 1: DSP & Audio Cues
-    in-out property <bool> set-hpf: true;
+    // Tab 1: DSP & High-Comfort Audio
     in-out property <bool> set-aec: true;
-    in-out property <bool> set-ns: true;
+    in-out property <bool> set-tx-ns: true;
     in-out property <bool> set-agc: true;
-    in-out property <bool> set-pan: true;
-    in-out property <int> set-lufs-idx: 1;
-    in-out property <string> set-lufs-val: "-20 LUFS";
-    in-out property <int> set-duck-idx: 1;
-    in-out property <string> set-duck-val: "-7 dB";
-    in-out property <bool> set-cues-enabled: true;
-    in-out property <bool> set-cue-ptt: true;
-    in-out property <bool> set-cue-mute: true;
-    in-out property <bool> set-cue-conn: true;
-    in-out property <bool> set-cue-user: true;
-    in-out property <bool> set-cue-msg: true;
+    in-out property <bool> set-hpf: true;
+    in-out property <bool> set-rx-lufs: true;
+    in-out property <int> set-lufs-floor-idx: 1;
+    in-out property <string> set-lufs-floor-val: "-24 LUFS";
+    in-out property <int> set-lufs-ceil-idx: 2;
+    in-out property <string> set-lufs-ceil-val: "-12 LUFS";
+    in-out property <int> set-lufs-boost-idx: 1;
+    in-out property <string> set-lufs-boost-val: "+12 dB";
+    in-out property <int> set-lufs-speed-idx: 1;
+    in-out property <string> set-lufs-speed-val: "Balanced";
+    in-out property <int> set-tx-duck-idx: 0;
+    in-out property <string> set-tx-duck-val: "Off";
+    in-out property <int> set-limiter-ceil-idx: 0;
+    in-out property <string> set-limiter-ceil-val: "-1 dBTP";
+    in-out property <int> set-eq-idx: 0;
+    in-out property <string> set-eq-val: "Flat";
+    in-out property <bool> set-spatial: true;
+    in-out property <bool> set-ducking: true;
+    in-out property <bool> set-cues: true;
 
-    // Tab 2: Hotkeys, Whisper & Interface
-    in property <[string]> shortcut-key-names: ["None"];
+    // Tab 2: Hotkeys, Whisper & Appearance
+    in property <[string]> shortcut-key-names: ["Disabled", "F9", "F10", "F11", "Pause", "Mouse 4", "Mouse 5"];
     in-out property <int> set-hk-mute-idx: 0;
-    in-out property <string> set-hk-mute-val: "None";
+    in-out property <string> set-hk-mute-val: "Disabled";
     in-out property <int> set-hk-deaf-idx: 0;
-    in-out property <string> set-hk-deaf-val: "None";
+    in-out property <string> set-hk-deaf-val: "Disabled";
     in-out property <int> set-hk-whisper-idx: 0;
-    in-out property <string> set-hk-whisper-val: "None";
+    in-out property <string> set-hk-whisper-val: "Disabled";
+    in-out property <int> set-hk-ptm-idx: 0;
+    in-out property <string> set-hk-ptm-val: "Disabled";
+    in-out property <int> set-hk-rec-idx: 0;
+    in-out property <string> set-hk-rec-val: "Disabled";
     in-out property <int> set-wh-mode-idx: 0;
     in-out property <string> set-wh-mode-val: "Channel Tree";
-    in property <[string]> whisper-channel-names: ["Own Current Channel"];
+    in property <[string]> whisper-channel-names: [];
     in-out property <int> set-wh-ch-idx: 0;
-    in-out property <string> set-wh-ch-val: "Own Current Channel";
+    in-out property <string> set-wh-ch-val: "";
     in-out property <bool> set-wh-subs: true;
     in-out property <bool> set-wh-links: false;
     in-out property <string> set-wh-sessions: "";
+    in-out property <bool> set-theme-dark: false;
+    in-out property <bool> set-lang-zh: true;
     in-out property <bool> set-minimize-tray: true;
     in-out property <bool> set-show-user-count: true;
     in-out property <string> set-recording-dir: "";
 
-    // Tab 3: Network & Certificates
+    // Tab 3: Avatar, Network & Certs
+    in property <image> set-own-avatar;
+    in property <bool> set-has-own-avatar: false;
+    in property <string> set-own-initial: "M";
+    in property <int> set-own-avatar-kb: 0;
     in-out property <bool> set-force-tcp: false;
     in-out property <bool> set-auto-reconnect: true;
     in-out property <bool> set-auto-connect-startup: false;
-    in-out property <string> set-reconnect-secs: "3";
+    in-out property <string> set-reconnect-secs: "5";
     in property <string> cert-path: "";
     in property <string> cert-sha1: "";
     in property <string> cert-sha256: "";
-    in-out property <string> cert-status: "";
+    in property <string> cert-status: "";
     in property <[KnownCertModel]> known-certs: [];
 
     callback close-clicked();
@@ -92,451 +117,595 @@ export component SettingsModal inherits Rectangle {
     callback toggle-mic-preview(bool);
     callback toggle-loopback-test(bool);
     callback test-cue-clicked();
+    callback theme-preview-toggled(bool);
+    callback lang-preview-toggled(bool);
+    callback pick-own-avatar();
+    callback clear-own-avatar();
     callback regenerate-client-cert();
     callback delete-known-cert(string);
     callback clear-known-certs();
 
-    width: min(580px, host-width - 28px);
-    height: min(500px, host-height - 28px);
-    x: (host-width - self.width) / 2;
-    y: (host-height - self.height) / 2;
-    border-radius: 8px;
-    background: #ffffff;
-    border-width: 1px;
-    border-color: #cbd5e1;
-    clip: true;
+    width: 100%;
+    height: 100%;
+    background: transparent;
 
-    VerticalLayout {
-        spacing: 0px;
+    ModalBackdrop { }
 
-        // Header
-        HorizontalLayout {
-            height: 42px;
-            padding-left: 14px;
-            padding-right: 10px;
-            Text {
-                horizontal-stretch: 1;
-                text: "Settings";
-                font-size: 14px;
-                font-weight: 600;
-                color: #1f2328;
-                vertical-alignment: center;
-            }
-            VerticalLayout {
-                alignment: center;
-                ModalCloseBtn { clicked => { root.close-clicked(); } }
-            }
-        }
-        Rectangle { height: 1px; background: #e2e8f0; }
+    Rectangle {
+        width: min(630px, host-width - 28px);
+        height: min(515px, host-height - 28px);
+        x: (host-width - self.width) / 2;
+        y: (host-height - self.height) / 2;
+        border-radius: 10px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        clip: true;
 
-        // Tab Bar
-        Rectangle {
-            height: 36px;
-            background: #f8fafc;
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                spacing: 6px;
-                alignment: start;
+        VerticalLayout {
+            spacing: 0px;
 
-                VerticalLayout {
-                    alignment: center;
-                    TabChip { text: "Audio"; active: root.set-tab == 0; clicked => { root.set-tab = 0; } }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    TabChip { text: "DSP & Cues"; active: root.set-tab == 1; clicked => { root.set-tab = 1; } }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    TabChip { text: "Hotkeys & Whisper"; active: root.set-tab == 2; clicked => { root.set-tab = 2; } }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    TabChip { text: "Network & Certs"; active: root.set-tab == 3; clicked => { root.set-tab = 3; } }
+            // Header
+            Rectangle {
+                height: 44px;
+                background: Theme.surface-alt;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    VectorIcon {
+                        y: (parent.height - self.height) / 2;
+                        name: "settings";
+                        icon-size: 16px;
+                        icon-color: Theme.accent;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: I18n.zh ? "客户端设置" : "Settings";
+                        font-size: 14px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ModalCloseBtn { clicked => { root.close-clicked(); } }
+                    }
                 }
             }
-        }
-        Rectangle { height: 1px; background: #e2e8f0; }
+            Rectangle { height: 1px; background: Theme.border; }
 
-        settings-scroll := ScrollView {
-            vertical-stretch: 1;
-            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-            content-width: self.visible-width;
+            // Tab Bar
+            Rectangle {
+                height: 40px;
+                background: Theme.surface;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 6px;
+                    alignment: start;
 
-            VerticalLayout {
-                x: 0px;
-                width: max(40px, settings-scroll.visible-width - 14px);
-                padding: 14px;
-                spacing: 10px;
-                alignment: start;
-
-                // ---- TAB 0: AUDIO ----
-                if root.set-tab == 0 : VerticalLayout {
-                    spacing: 9px;
-
-                    SectionLabel { text: "AUDIO DEVICES & CODEC"; }
-
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Text { width: 126px; text: "Input Device:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            model: root.in-device-names;
-                            current-index <=> root.set-in-dev-idx;
-                            current-value <=> root.set-in-dev-val;
-                        }
+                    VerticalLayout {
+                        alignment: center;
+                        TabChip { text: I18n.zh ? "音频设备" : "Audio"; selected: root.set-tab == 0; clicked => { root.set-tab = 0; } }
                     }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Text { width: 126px; text: "Output Device:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            model: root.out-device-names;
-                            current-index <=> root.set-out-dev-idx;
-                            current-value <=> root.set-out-dev-val;
-                        }
+                    VerticalLayout {
+                        alignment: center;
+                        TabChip { text: I18n.zh ? "舒适音频与 DSP" : "DSP & Comfort"; selected: root.set-tab == 1; clicked => { root.set-tab = 1; } }
                     }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Text { width: 126px; text: "Transmit Mode:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            model: [
-                                "Earshot 2.0 AI VAD (Zero-Calibration)",
-                                "Push-To-Talk (Windows Raw Input)",
-                                "Continuous",
-                            ];
-                            current-index <=> root.set-tx-mode-idx;
-                            current-value <=> root.set-tx-mode-val;
-                        }
+                    VerticalLayout {
+                        alignment: center;
+                        TabChip { text: I18n.zh ? "快捷键与外观" : "Hotkeys & UI"; selected: root.set-tab == 2; clicked => { root.set-tab = 2; } }
                     }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Text { width: 126px; text: "PTT Key / Mouse:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            model: root.ptt-key-names;
-                            current-index <=> root.set-ptt-idx;
-                            current-value <=> root.set-ptt-val;
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Text { width: 126px; text: "VAD Sensitivity:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            model: ["Low (0.35)", "Normal (0.50)", "Strict (0.65)", "Very Strict (0.80)"];
-                            current-index <=> root.set-vad-idx;
-                            current-value <=> root.set-vad-val;
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Text { width: 126px; text: "Opus Bitrate:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            model: ["24 kbps (Low BW)", "40 kbps (Balanced)", "64 kbps (High)", "96 kbps (Studio)"];
-                            current-index <=> root.set-bitrate-idx;
-                            current-value <=> root.set-bitrate-val;
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Text { width: 126px; text: "Master Volume:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            model: ["50%", "75%", "100%", "125%", "150%", "200%"];
-                            current-index <=> root.set-master-vol-idx;
-                            current-value <=> root.set-master-vol-val;
-                        }
-                    }
-
-                    Rectangle { height: 1px; background: #edf2f7; }
-                    SectionLabel { text: "DIAGNOSTIC & SELF-MONITORING"; }
-
-                    CheckBox {
-                        text: "Live Mic Preview (activate capture while offline to inspect meter)";
-                        checked <=> root.set-mic-preview;
-                        toggled => { root.toggle-mic-preview(self.checked); }
-                    }
-                    CheckBox {
-                        text: "Audio Loopback Test (hear your processed Opus voice locally)";
-                        checked <=> root.set-loopback-test;
-                        toggled => { root.toggle-loopback-test(self.checked); }
+                    VerticalLayout {
+                        alignment: center;
+                        TabChip { text: I18n.zh ? "头像与网络证书" : "Profile & Net"; selected: root.set-tab == 3; clicked => { root.set-tab = 3; } }
                     }
                 }
+            }
+            Rectangle { height: 1px; background: Theme.border-subtle; }
 
-                // ---- TAB 1: DSP & AUDIO CUES ----
-                if root.set-tab == 1 : VerticalLayout {
-                    spacing: 9px;
+            set-scroll := ScrollView {
+                vertical-stretch: 1;
+                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                content-width: self.visible-width;
 
-                    SectionLabel { text: "TRANSMIT & MIXER DSP"; }
+                VerticalLayout {
+                    x: 0px;
+                    width: max(60px, set-scroll.visible-width - 14px);
+                    padding: 14px;
+                    spacing: 10px;
+                    alignment: start;
 
-                    GridLayout {
-                        spacing-horizontal: 12px;
-                        spacing-vertical: 6px;
-                        Row {
-                            CheckBox { text: "High-Pass Filter (HPF)"; checked <=> root.set-hpf; }
-                            CheckBox { text: "AEC3 + Loopback Echo Cancel"; checked <=> root.set-aec; }
-                        }
-                        Row {
-                            CheckBox { text: "TX WebRTC Noise Suppress"; checked <=> root.set-ns; }
-                            CheckBox { text: "TX AGC2 Leveling"; checked <=> root.set-agc; }
-                        }
-                        Row {
-                            CheckBox { text: "Multi-User Stereo Pan (±20%)"; checked <=> root.set-pan; }
-                            Rectangle { }
-                        }
-                    }
+                    // ---- TAB 0: AUDIO DEVICES & TX ----
+                    if root.set-tab == 0 : VerticalLayout {
+                        spacing: 9px;
 
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Text { width: 126px; text: "Gated LUFS Target:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            model: ["-23 LUFS", "-20 LUFS", "-18 LUFS", "-16 LUFS"];
-                            current-index <=> root.set-lufs-idx;
-                            current-value <=> root.set-lufs-val;
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Text { width: 126px; text: "Priority Ducking:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            model: ["-6 dB", "-7 dB", "-8 dB"];
-                            current-index <=> root.set-duck-idx;
-                            current-value <=> root.set-duck-val;
-                        }
-                    }
+                        SectionLabel { text: I18n.zh ? "WASAPI 音频输入与输出设备" : "AUDIO INPUT & OUTPUT"; }
 
-                    Rectangle { height: 1px; background: #edf2f7; }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        SectionLabel { horizontal-stretch: 1; text: "AUDIO CUES (ZERO-ALLOC SYNTHESIZED TONES)"; vertical-alignment: center; }
-                        Button { text: "Test Cue"; clicked => { root.test-cue-clicked(); } }
-                    }
-
-                    CheckBox { text: "Enable Audio Cues"; checked <=> root.set-cues-enabled; }
-                    GridLayout {
-                        spacing-horizontal: 12px;
-                        spacing-vertical: 6px;
-                        Row {
-                            CheckBox { text: "PTT Press / Release Beep"; checked <=> root.set-cue-ptt; }
-                            CheckBox { text: "Mute / Deafen / Recording"; checked <=> root.set-cue-mute; }
-                        }
-                        Row {
-                            CheckBox { text: "Connect / Disconnect"; checked <=> root.set-cue-conn; }
-                            CheckBox { text: "User Join / Leave Channel"; checked <=> root.set-cue-user; }
-                        }
-                        Row {
-                            CheckBox { text: "Incoming Text Message"; checked <=> root.set-cue-msg; }
-                            Rectangle { }
-                        }
-                    }
-                }
-
-                // ---- TAB 2: HOTKEYS, WHISPER & INTERFACE ----
-                if root.set-tab == 2 : VerticalLayout {
-                    spacing: 9px;
-
-                    SectionLabel { text: "GLOBAL SHORTCUTS (WINDOWS RAW INPUT)"; }
-
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Text { width: 126px; text: "Toggle Mute:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            model: root.shortcut-key-names;
-                            current-index <=> root.set-hk-mute-idx;
-                            current-value <=> root.set-hk-mute-val;
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Text { width: 126px; text: "Toggle Deafen:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            model: root.shortcut-key-names;
-                            current-index <=> root.set-hk-deaf-idx;
-                            current-value <=> root.set-hk-deaf-val;
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Text { width: 126px; text: "Push-to-Whisper:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            model: root.shortcut-key-names;
-                            current-index <=> root.set-hk-whisper-idx;
-                            current-value <=> root.set-hk-whisper-val;
-                        }
-                    }
-
-                    Rectangle { height: 1px; background: #edf2f7; }
-                    SectionLabel { text: "WHISPER TARGET (VOICE TARGET #1)"; }
-
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Text { width: 126px; text: "Whisper Mode:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            model: ["Channel Tree", "User Sessions"];
-                            current-index <=> root.set-wh-mode-idx;
-                            current-value <=> root.set-wh-mode-val;
-                        }
-                    }
-                    if root.set-wh-mode-idx == 0 : HorizontalLayout {
-                        spacing: 10px;
-                        Text { width: 126px; text: "Target Channel:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            model: root.whisper-channel-names;
-                            current-index <=> root.set-wh-ch-idx;
-                            current-value <=> root.set-wh-ch-val;
-                        }
-                    }
-                    if root.set-wh-mode-idx == 0 : HorizontalLayout {
-                        spacing: 14px;
-                        CheckBox { text: "Include Subchannels"; checked <=> root.set-wh-subs; }
-                        CheckBox { text: "Include Linked Channels"; checked <=> root.set-wh-links; }
-                    }
-                    if root.set-wh-mode-idx == 1 : HorizontalLayout {
-                        spacing: 10px;
-                        Text { width: 126px; text: "Session IDs (CSV):"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        LineEdit {
-                            horizontal-stretch: 1;
-                            text <=> root.set-wh-sessions;
-                            placeholder-text: "e.g. 12, 15, 21";
-                        }
-                    }
-
-                    Rectangle { height: 1px; background: #edf2f7; }
-                    SectionLabel { text: "INTERFACE & RECORDING"; }
-
-                    HorizontalLayout {
-                        spacing: 14px;
-                        CheckBox { text: "Minimize to Tray (Zero VRAM)"; checked <=> root.set-minimize-tray; }
-                        CheckBox { text: "Show User Count on Channels"; checked <=> root.set-show-user-count; }
-                    }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Text { width: 126px; text: "Recording Dir:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        LineEdit {
-                            horizontal-stretch: 1;
-                            text <=> root.set-recording-dir;
-                            placeholder-text: "Default (config/recordings)";
-                        }
-                    }
-                }
-
-                // ---- TAB 3: NETWORK & CERTIFICATES ----
-                if root.set-tab == 3 : VerticalLayout {
-                    spacing: 9px;
-
-                    SectionLabel { text: "NETWORK & RECONNECT"; }
-
-                    GridLayout {
-                        spacing-horizontal: 12px;
-                        spacing-vertical: 6px;
-                        Row {
-                            CheckBox { text: "Force TCP Voice Tunnel (disable UDP)"; checked <=> root.set-force-tcp; }
-                            CheckBox { text: "Auto-Reconnect on Drop"; checked <=> root.set-auto-reconnect; }
-                        }
-                        Row {
-                            CheckBox { text: "Auto-Connect Bookmark on Startup"; checked <=> root.set-auto-connect-startup; }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                Text { text: "Retry Delay (s):"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                                LineEdit { width: 60px; text <=> root.set-reconnect-secs; }
-                            }
-                        }
-                    }
-
-                    Rectangle { height: 1px; background: #edf2f7; }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        SectionLabel { horizontal-stretch: 1; text: "CLIENT IDENTITY CERTIFICATE (P-256 / PKCS#8)"; vertical-alignment: center; }
-                        Button { text: "Regenerate Cert"; clicked => { root.regenerate-client-cert(); } }
-                    }
-
-                    Rectangle {
-                        border-radius: 5px;
-                        border-width: 1px;
-                        border-color: #e2e8f0;
-                        background: #f8fafc;
-                        VerticalLayout {
-                            padding: 8px;
-                            spacing: 3px;
-                            Text { width: 100%; text: "Path: " + root.cert-path; font-size: 11px; color: #475569; wrap: char-wrap; }
-                            Text { width: 100%; text: "SHA-1: " + root.cert-sha1; font-size: 11px; color: #1f2328; wrap: char-wrap; }
-                            Text { width: 100%; text: "SHA-256: " + root.cert-sha256; font-size: 11px; color: #1f2328; wrap: char-wrap; }
-                            if root.cert-status != "" : Text {
-                                width: 100%;
-                                text: root.cert-status;
-                                font-size: 11px;
-                                font-weight: 600;
-                                color: #166534;
-                                wrap: word-wrap;
-                            }
-                        }
-                    }
-
-                    Rectangle { height: 1px; background: #edf2f7; }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        SectionLabel { horizontal-stretch: 1; text: "TRUSTED SERVER CERTIFICATES (TOFU)"; vertical-alignment: center; }
-                        Button { text: "Clear All"; clicked => { root.clear-known-certs(); } }
-                    }
-
-                    if root.known-certs.length == 0 : Text {
-                        text: "No pinned server certificates stored.";
-                        font-size: 11.5px;
-                        color: #64748b;
-                    }
-
-                    for cert in root.known-certs : Rectangle {
-                        border-radius: 4px;
-                        border-width: 1px;
-                        border-color: #e2e8f0;
-                        background: #ffffff;
                         HorizontalLayout {
-                            padding: 7px;
-                            spacing: 8px;
-                            VerticalLayout {
+                            spacing: 10px;
+                            Text { width: 130px; text: I18n.zh ? "输入麦克风:" : "Input Device:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                            ComboBox {
                                 horizontal-stretch: 1;
-                                spacing: 2px;
-                                Text { text: cert.key; font-size: 11.5px; font-weight: 600; color: #1f2328; overflow: elide; }
-                                Text { text: cert.sha256-short + (cert.issuer != "" ? " · " + cert.issuer : ""); font-size: 10.5px; color: #64748b; overflow: elide; }
+                                model: root.set-in-devices;
+                                current-index <=> root.set-in-idx;
+                                current-value <=> root.set-in-val;
                             }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { width: 130px; text: I18n.zh ? "输出扬声器:" : "Output Device:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                            ComboBox {
+                                horizontal-stretch: 1;
+                                model: root.set-out-devices;
+                                current-index <=> root.set-out-idx;
+                                current-value <=> root.set-out-val;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { width: 130px; text: I18n.zh ? "发送触发模式:" : "Transmit Mode:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                            ComboBox {
+                                horizontal-stretch: 1;
+                                model: root.set-tx-modes;
+                                current-index <=> root.set-tx-idx;
+                                current-value <=> root.set-tx-val;
+                            }
+                        }
+                        if root.set-tx-idx == 0 : HorizontalLayout {
+                            spacing: 10px;
+                            Text { width: 130px; text: I18n.zh ? "按键说话热键:" : "PTT Key (RawInput):"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                            ComboBox {
+                                horizontal-stretch: 1;
+                                model: root.set-ptt-options;
+                                current-index <=> root.set-ptt-idx;
+                                current-value <=> root.set-ptt-val;
+                            }
+                        }
+                        if root.set-tx-idx == 1 : HorizontalLayout {
+                            spacing: 10px;
+                            Text { width: 130px; text: I18n.zh ? "免校准 VAD 灵敏度:" : "VAD Sensitivity:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                            ComboBox {
+                                horizontal-stretch: 1;
+                                model: root.set-vad-options;
+                                current-index <=> root.set-vad-idx;
+                                current-value <=> root.set-vad-val;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { width: 130px; text: I18n.zh ? "Opus 编码码率:" : "Opus Bitrate:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                            ComboBox {
+                                horizontal-stretch: 1;
+                                model: root.set-bitrate-options;
+                                current-index <=> root.set-bitrate-idx;
+                                current-value <=> root.set-bitrate-val;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { width: 130px; text: I18n.zh ? "麦克风前级增益:" : "Mic Pre-Gain:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                            ComboBox {
+                                horizontal-stretch: 1;
+                                model: ["-6 dB", "0 dB", "+6 dB", "+12 dB", "+18 dB"];
+                                current-index <=> root.set-mic-gain-idx;
+                                current-value <=> root.set-mic-gain-val;
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+                        SectionLabel { text: I18n.zh ? "实时试麦与环回测试" : "SELF-DIAGNOSTICS"; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            Button {
+                                text: root.set-mic-preview
+                                    ? (I18n.zh ? "停止电平预览" : "Stop Mic Meter")
+                                    : (I18n.zh ? "开始实时电平预览" : "Start Mic Meter");
+                                clicked => { root.toggle-mic-preview(!root.set-mic-preview); }
+                            }
+                            Button {
+                                text: root.set-loopback-test
+                                    ? (I18n.zh ? "停止本地回放监听" : "Stop Loopback Test")
+                                    : (I18n.zh ? "开启本地回放监听" : "Loopback Hear-Self");
+                                clicked => { root.toggle-loopback-test(!root.set-loopback-test); }
+                            }
+                            Button {
+                                text: I18n.zh ? "测试提示音" : "Test Cue";
+                                clicked => { root.test-cue-clicked(); }
+                            }
+                        }
+                    }
+
+                    // ---- TAB 1: HIGH-COMFORT AUDIO & DSP ----
+                    if root.set-tab == 1 : VerticalLayout {
+                        spacing: 9px;
+
+                        SectionLabel { text: I18n.zh ? "发送端语音前端 (TX DSP)" : "TX FRONT-END DSP"; }
+                        GridLayout {
+                            spacing-horizontal: 12px;
+                            spacing-vertical: 5px;
+                            Row {
+                                CheckBox { text: I18n.zh ? "AEC3 声学回声消除" : "AEC3 Echo Canceller"; checked <=> root.set-aec; }
+                                CheckBox { text: I18n.zh ? "轻量语音降噪 (NS)" : "Light TX Noise Suppression"; checked <=> root.set-tx-ns; }
+                            }
+                            Row {
+                                CheckBox { text: I18n.zh ? "TX 自动增益稳态 (AGC)" : "TX Auto Gain Control (AGC)"; checked <=> root.set-agc; }
+                                CheckBox { text: I18n.zh ? "提示音效 (入离/静音提示)" : "Audio Cue Chimes"; checked <=> root.set-cues; }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+                        SectionLabel { text: I18n.zh ? "舒适音量区间自动平衡 (COMFORT AUTO-LEVEL)" : "COMFORT LOUDNESS WINDOW AUTO-LEVEL"; }
+
+                        CheckBox {
+                            text: I18n.zh
+                                ? "自动把他人音量平滑调节至舒适区间（保留正常语调动态）"
+                                : "Auto-level other users smoothly into comfort window (Gated LUFS)";
+                            checked <=> root.set-rx-lufs;
+                        }
+
+                        GridLayout {
+                            spacing-horizontal: 10px;
+                            spacing-vertical: 6px;
+                            Row {
+                                Text { width: 112px; text: I18n.zh ? "舒适下限:" : "Comfort Floor:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: ["-28 LUFS", "-24 LUFS", "-20 LUFS", "-16 LUFS"];
+                                    current-index <=> root.set-lufs-floor-idx;
+                                    current-value <=> root.set-lufs-floor-val;
+                                }
+                                Text { width: 112px; text: I18n.zh ? "舒适上限:" : "Comfort Ceiling:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: ["-16 LUFS", "-14 LUFS", "-12 LUFS", "-10 LUFS"];
+                                    current-index <=> root.set-lufs-ceil-idx;
+                                    current-value <=> root.set-lufs-ceil-val;
+                                }
+                            }
+                            Row {
+                                Text { text: I18n.zh ? "最大提声上限:" : "Max Boost Cap:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: ["+6 dB", "+12 dB", "+18 dB"];
+                                    current-index <=> root.set-lufs-boost-idx;
+                                    current-value <=> root.set-lufs-boost-val;
+                                }
+                                Text { text: I18n.zh ? "跟随调节速度:" : "Track Speed:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: ["Slow", "Balanced", "Fast"];
+                                    current-index <=> root.set-lufs-speed-idx;
+                                    current-value <=> root.set-lufs-speed-val;
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+                        SectionLabel { text: I18n.zh ? "多人听感增强与防炸麦 (RX COMFORT)" : "LISTENING COMFORT & PROTECTION"; }
+
+                        GridLayout {
+                            spacing-horizontal: 10px;
+                            spacing-vertical: 6px;
+                            Row {
+                                Text { width: 112px; text: I18n.zh ? "防炸麦限幅上限:" : "Limiter Ceiling:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: ["-1 dBTP", "-3 dBTP", "-6 dBTP"];
+                                    current-index <=> root.set-limiter-ceil-idx;
+                                    current-value <=> root.set-limiter-ceil-val;
+                                }
+                                Text { width: 112px; text: I18n.zh ? "人声听感 EQ:" : "Voice Comfort EQ:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: ["Flat", "Voice Clarity", "Warm Soft"];
+                                    current-index <=> root.set-eq-idx;
+                                    current-value <=> root.set-eq-val;
+                                }
+                            }
+                            Row {
+                                Text { text: I18n.zh ? "自己说话闪避队友:" : "Self-TX Ducking:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: ["Off", "-6 dB", "-10 dB", "-14 dB"];
+                                    current-index <=> root.set-tx-duck-idx;
+                                    current-value <=> root.set-tx-duck-val;
+                                }
+                                Text { text: ""; }
+                                CheckBox { text: I18n.zh ? "TX 高通低切 (HPF)" : "High-Pass Filter (HPF)"; checked <=> root.set-hpf; }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 14px;
+                            CheckBox { text: I18n.zh ? "多人微声像分离 (±22%)" : "Spatial Separation (±22%)"; checked <=> root.set-spatial; }
+                            CheckBox { text: I18n.zh ? "优先发言人智能压低他人" : "Priority Smart Ducking"; checked <=> root.set-ducking; }
+                        }
+                    }
+
+                    // ---- TAB 2: SHORTCUTS, WHISPER & APPEARANCE ----
+                    if root.set-tab == 2 : VerticalLayout {
+                        spacing: 9px;
+
+                        SectionLabel { text: I18n.zh ? "全局快捷键 (WINDOWS RAW INPUT)" : "GLOBAL HOTKEYS (RAW INPUT)"; }
+
+                        GridLayout {
+                            spacing-horizontal: 10px;
+                            spacing-vertical: 6px;
+                            Row {
+                                Text { width: 118px; text: I18n.zh ? "静音麦克风:" : "Toggle Mute:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox { horizontal-stretch: 1; model: root.shortcut-key-names; current-index <=> root.set-hk-mute-idx; current-value <=> root.set-hk-mute-val; }
+                                Text { width: 118px; text: I18n.zh ? "闭麦 (停止收听):" : "Toggle Deafen:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox { horizontal-stretch: 1; model: root.shortcut-key-names; current-index <=> root.set-hk-deaf-idx; current-value <=> root.set-hk-deaf-val; }
+                            }
+                            Row {
+                                Text { text: I18n.zh ? "按住耳语:" : "Push-to-Whisper:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox { horizontal-stretch: 1; model: root.shortcut-key-names; current-index <=> root.set-hk-whisper-idx; current-value <=> root.set-hk-whisper-val; }
+                                Text { text: I18n.zh ? "按住静音 (PTM):" : "Push-to-Mute:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox { horizontal-stretch: 1; model: root.shortcut-key-names; current-index <=> root.set-hk-ptm-idx; current-value <=> root.set-hk-ptm-val; }
+                            }
+                            Row {
+                                Text { text: I18n.zh ? "切换本地录音:" : "Toggle Record:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox { horizontal-stretch: 1; model: root.shortcut-key-names; current-index <=> root.set-hk-rec-idx; current-value <=> root.set-hk-rec-val; }
+                                Text { text: ""; }
+                                Text { text: ""; }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+                        SectionLabel { text: I18n.zh ? "耳语路由配置 (VOICE TARGET #1)" : "WHISPER TARGET (VOICE TARGET #1)"; }
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { width: 120px; text: I18n.zh ? "耳语模式:" : "Whisper Mode:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                            ComboBox {
+                                horizontal-stretch: 1;
+                                model: ["Channel Tree", "User Sessions"];
+                                current-index <=> root.set-wh-mode-idx;
+                                current-value <=> root.set-wh-mode-val;
+                            }
+                        }
+                        if root.set-wh-mode-idx == 0 : HorizontalLayout {
+                            spacing: 10px;
+                            Text { width: 120px; text: I18n.zh ? "目标频道:" : "Target Channel:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                            ComboBox {
+                                horizontal-stretch: 1;
+                                model: root.whisper-channel-names;
+                                current-index <=> root.set-wh-ch-idx;
+                                current-value <=> root.set-wh-ch-val;
+                            }
+                        }
+                        if root.set-wh-mode-idx == 0 : HorizontalLayout {
+                            spacing: 14px;
+                            CheckBox { text: I18n.zh ? "包含子频道" : "Include Subchannels"; checked <=> root.set-wh-subs; }
+                            CheckBox { text: I18n.zh ? "包含链接频道" : "Include Linked Channels"; checked <=> root.set-wh-links; }
+                        }
+                        if root.set-wh-mode-idx == 1 : HorizontalLayout {
+                            spacing: 10px;
+                            Text { width: 120px; text: I18n.zh ? "目标 Session ID:" : "Session IDs (CSV):"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                            LineEdit { horizontal-stretch: 1; text <=> root.set-wh-sessions; placeholder-text: "e.g. 12, 15, 21"; }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+                        SectionLabel { text: I18n.zh ? "外观主题、语言与系统集成" : "APPEARANCE, LANGUAGE & SYSTEM"; }
+
+                        GridLayout {
+                            spacing-horizontal: 12px;
+                            spacing-vertical: 6px;
+                            Row {
+                                CheckBox {
+                                    text: I18n.zh ? "启用深色主题 (Dark Mode)" : "Dark Mode";
+                                    checked <=> root.set-theme-dark;
+                                    toggled => { root.theme-preview-toggled(self.checked); }
+                                }
+                                CheckBox {
+                                    text: I18n.zh ? "简体中文界面 (关闭则切换为 English)" : "Chinese UI (Uncheck for English)";
+                                    checked <=> root.set-lang-zh;
+                                    toggled => { root.lang-preview-toggled(self.checked); }
+                                }
+                            }
+                            Row {
+                                CheckBox { text: I18n.zh ? "隐藏到托盘 (零显存挂机)" : "Minimize to Tray (0 MB VRAM)"; checked <=> root.set-minimize-tray; }
+                                CheckBox { text: I18n.zh ? "频道名旁显示在线人数" : "Show User Count on Channels"; checked <=> root.set-show-user-count; }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { width: 120px; text: I18n.zh ? "录音保存目录:" : "Recording Dir:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text <=> root.set-recording-dir;
+                                placeholder-text: I18n.zh ? "默认 (config/recordings)" : "Default (config/recordings)";
+                            }
+                        }
+                    }
+
+                    // ---- TAB 3: PROFILE AVATAR, NETWORK & CERTS ----
+                    if root.set-tab == 3 : VerticalLayout {
+                        spacing: 9px;
+
+                        SectionLabel { text: I18n.zh ? "个人头像 (MUMBLE PROFILE AVATAR)" : "OWN AVATAR (UPLOAD TO SERVER)"; }
+                        Rectangle {
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: Theme.surface-alt;
+                            HorizontalLayout {
+                                padding: 10px;
+                                spacing: 12px;
+
+                                AvatarThumb {
+                                    y: (parent.height - self.height) / 2;
+                                    thumb-size: 48px;
+                                    avatar: root.set-own-avatar;
+                                    has-avatar: root.set-has-own-avatar;
+                                    initial: root.set-own-initial;
+                                    is-self: true;
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 3px;
+                                    Text {
+                                        text: root.set-has-own-avatar
+                                            ? ((I18n.zh ? "已设置头像 (" : "Avatar loaded (") + root.set-own-avatar-kb + " KB)")
+                                            : (I18n.zh ? "未设置头像，将显示首字母圆形徽标" : "No avatar set (showing initial badge)");
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: Theme.text;
+                                    }
+                                    Text {
+                                        text: I18n.zh ? "自动缩放并压缩为 ≤ 128 KB PNG 同步至服务器" : "Auto-resized to PNG (<= 128 KB) and synced on connect";
+                                        font-size: 10.5px;
+                                        color: Theme.text-muted;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Button {
+                                            text: I18n.zh ? "选择图片..." : "Choose Image...";
+                                            primary: true;
+                                            clicked => { root.pick-own-avatar(); }
+                                        }
+                                    }
+                                    if root.set-has-own-avatar : VerticalLayout {
+                                        alignment: center;
+                                        Button {
+                                            text: I18n.zh ? "清除" : "Clear";
+                                            clicked => { root.clear-own-avatar(); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+                        SectionLabel { text: I18n.zh ? "网络传输与自动重连" : "NETWORK & RECONNECT"; }
+                        GridLayout {
+                            spacing-horizontal: 12px;
+                            spacing-vertical: 6px;
+                            Row {
+                                CheckBox { text: I18n.zh ? "强制走 TCP 语音隧道 (禁用 UDP)" : "Force TCP Voice Tunnel (disable UDP)"; checked <=> root.set-force-tcp; }
+                                CheckBox { text: I18n.zh ? "断线自动重连" : "Auto-Reconnect on Drop"; checked <=> root.set-auto-reconnect; }
+                            }
+                            Row {
+                                CheckBox { text: I18n.zh ? "启动时自动连接首个书签" : "Auto-Connect Bookmark on Startup"; checked <=> root.set-auto-connect-startup; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Text { text: I18n.zh ? "重连延迟 (秒):" : "Retry Delay (s):"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                                    LineEdit { width: 60px; text <=> root.set-reconnect-secs; }
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            SectionLabel {
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                                text: I18n.zh ? "客户端身份证书 (P-256 / PKCS#8)" : "CLIENT IDENTITY CERTIFICATE (P-256 / PKCS#8)";
+                            }
+                            Button { text: I18n.zh ? "重新生成证书" : "Regenerate Cert"; clicked => { root.regenerate-client-cert(); } }
+                        }
+
+                        Rectangle {
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: Theme.surface-alt;
                             VerticalLayout {
-                                alignment: center;
-                                Button { text: "Remove"; clicked => { root.delete-known-cert(cert.key); } }
+                                padding: 8px;
+                                spacing: 3px;
+                                Text { width: 100%; text: "Path: " + root.cert-path; font-size: 10.5px; color: Theme.text-muted; wrap: char-wrap; }
+                                Text { width: 100%; text: "SHA-1: " + root.cert-sha1; font-size: 10.5px; color: Theme.text; wrap: char-wrap; }
+                                Text { width: 100%; text: "SHA-256: " + root.cert-sha256; font-size: 10.5px; color: Theme.text; wrap: char-wrap; }
+                                if root.cert-status != "" : Text {
+                                    width: 100%;
+                                    text: root.cert-status;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: Theme.ok;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            SectionLabel {
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                                text: I18n.zh ? "已信任服务器证书指纹 (TOFU)" : "TRUSTED SERVER CERTIFICATES (TOFU)";
+                            }
+                            Button { text: I18n.zh ? "全部清除" : "Clear All"; clicked => { root.clear-known-certs(); } }
+                        }
+
+                        if root.known-certs.length == 0 : Text {
+                            text: I18n.zh ? "尚未固定任何服务器证书。" : "No pinned server certificates stored.";
+                            font-size: 11.5px;
+                            color: Theme.text-muted;
+                        }
+
+                        for cert in root.known-certs : Rectangle {
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: Theme.surface-alt;
+                            HorizontalLayout {
+                                padding: 7px;
+                                spacing: 8px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text { text: cert.key; font-size: 11.5px; font-weight: 700; color: Theme.text; overflow: elide; }
+                                    Text { text: cert.sha256-short + (cert.issuer != "" ? " · " + cert.issuer : ""); font-size: 10.5px; color: Theme.text-muted; overflow: elide; }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Button { text: I18n.zh ? "移除" : "Remove"; clicked => { root.delete-known-cert(cert.key); } }
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        Rectangle { height: 1px; background: #d5dce6; }
+            Rectangle { height: 1px; background: Theme.border; }
 
-        // Footer
-        HorizontalLayout {
-            height: 48px;
-            padding-left: 14px;
-            padding-right: 14px;
-            spacing: 8px;
-            alignment: end;
+            // Footer
+            Rectangle {
+                height: 48px;
+                background: Theme.surface-alt;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 8px;
+                    alignment: end;
 
-            VerticalLayout {
-                alignment: center;
-                Button { text: "Cancel"; clicked => { root.close-clicked(); } }
-            }
-            VerticalLayout {
-                alignment: center;
-                Button { text: "Save & Apply"; primary: true; clicked => { root.save-clicked(); } }
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: I18n.zh ? "取消" : "Cancel";
+                            clicked => { root.close-clicked(); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: I18n.zh ? "保存并生效" : "Save & Apply";
+                            primary: true;
+                            clicked => { root.save-clicked(); }
+                        }
+                    }
+                }
             }
         }
     }

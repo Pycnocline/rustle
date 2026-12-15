@@ -1,182 +1,171 @@
-import {
-    Button,
-    LineEdit,
-    Palette,
-    ScrollView,
-} from "std-widgets.slint";
+import { Button, LineEdit, Palette, ScrollView } from "std-widgets.slint";
 import {
     AclRuleModel,
+    AvatarThumb,
     BanEntryModel,
-    ChatEntryModel,
+    BookmarkRowModel,
+    ChatRowModel,
+    ContextActionRowModel,
+    ContextMenuItemModel,
+    I18n,
+    IconBtn,
     KnownCertModel,
-    ModalBackdrop,
     RegisteredUserModel,
-    ServerBookmarkModel,
+    Theme,
     ToolbarChip,
     TreeRowModel,
 } from "common.slint";
+import { VectorIcon } from "icons.slint";
+import { ContextMenu } from "context_menu.slint";
 import { ConnectModal } from "connect_modal.slint";
 import { SettingsModal } from "settings_modal.slint";
-import { UserModal } from "user_modal.slint";
-import { ChannelModal } from "channel_modal.slint";
 import { ServerModal } from "server_modal.slint";
+import { ChannelModal } from "channel_modal.slint";
+import { UserModal } from "user_modal.slint";
 import { TofuModal } from "tofu_modal.slint";
 
 export {
+    I18n,
+    Palette,
+    Theme,
+    TreeRowModel,
+    ChatRowModel,
+    BookmarkRowModel,
+    ContextMenuItemModel,
     AclRuleModel,
     BanEntryModel,
-    ChatEntryModel,
-    KnownCertModel,
     RegisteredUserModel,
-    ServerBookmarkModel,
-    TreeRowModel,
-} from "common.slint";
+    ContextActionRowModel,
+    KnownCertModel,
+}
 
 export component AppWindow inherits Window {
-    title: "Mumble Lite";
-    preferred-width: 880px;
-    preferred-height: 560px;
+    title: I18n.zh ? "Mumble Lite · 极简低占用语音" : "Mumble Lite";
     min-width: 560px;
-    min-height: 400px;
-    background: #f4f6f9;
+    min-height: 440px;
+    preferred-width: 960px;
+    preferred-height: 620px;
+    background: Theme.bg;
 
-    init => {
-        Palette.color-scheme = ColorScheme.light;
+    property <bool> wide: root.width >= 720px;
+
+    // ---- Global Navigation / Status ----
+    in-out property <string> active-modal: ""; // "", "connect", "settings", "server", "channel-menu", "user-menu", "tofu"
+    in property <bool> tray-available: true;
+    in property <bool> connected: false;
+    in property <string> status-text: I18n.zh ? "未连接" : "Disconnected";
+    in property <int> status-tone: 0; // 0=neutral, 1=ok, 2=warn, 3=danger
+    in property <string> server-summary: "";
+    in-out property <string> hover-hint: "";
+
+    public function apply-theme(dark: bool) {
+        Theme.dark = dark;
+        root.set-theme-dark = dark;
+        Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light;
     }
 
-    // Main connection & toolbar state
-    in property <bool> is-connected: false;
-    in property <bool> is-connecting: false;
-    in property <bool> self-mute: false;
-    in property <bool> self-deaf: false;
-    in property <bool> recording-active: false;
-    in property <bool> whisper-active: false;
-    in property <bool> tray-available: false;
-    in property <string> status-text: "Offline";
-    in property <int> status-kind: 0; // 0 = idle, 1 = connected, 2 = error
+    public function apply-language(zh: bool) {
+        I18n.zh = zh;
+        root.set-lang-zh = zh;
+    }
 
-    // Channel tree & chat
+    // ---- Own Avatar / Profile ----
+    in property <image> own-avatar;
+    in property <bool> has-own-avatar: false;
+    in property <int> own-avatar-kb: 0;
+    in property <string> self-initial: "M";
+
+    // ---- Left Channel & User Tree ----
     in-out property <string> tree-filter: "";
     in property <[TreeRowModel]> tree-rows: [];
-    in property <[ChatEntryModel]> chat-entries: [];
-    in-out property <string> chat-target-label: "To: Current Channel";
-    in-out property <int> chat-target-kind: 0; // 0 = channel, 1 = tree, 2 = direct
+    in property <string> channel-desc-preview: "";
 
-    // Bottom diagnostics & meter bar
-    in property <float> meter-rms-norm: 0.0;
-    in property <float> meter-peak-norm: 0.0;
+    // ---- Right Chat Feed ----
+    in property <string> chat-target-label: I18n.zh ? "当前频道" : "Channel";
+    in property <string> chat-target-sublabel: "";
+    in property <int> chat-target-mode: 0; // 0=channel, 1=tree, 2=dm
+    in property <[ChatRowModel]> chat-rows: [];
+    in-out property <string> chat-draft: "";
+
+    // ---- Bottom Audio Dock & Multi-Zone Meter ----
+    in-out property <bool> self-muted: false;
+    in-out property <bool> self-deafened: false;
+    in-out property <bool> recording: false;
+    in-out property <bool> whisper-active: false;
+    in property <string> whisper-summary: "";
     in property <bool> tx-active: false;
-    in property <string> diag-line: "Idle | Standby (0% Audio CPU)";
-    in property <bool> silent-alert: false;
+    in property <float> level-norm: 0.0;
+    in property <float> peak-norm: 0.0;
+    in property <string> level-db-text: "-60 dB";
+    in property <string> tx-mode-badge: "VAD";
+    in property <int> meter-zone: 0; // 0=green, 1=amber, 2=red, 3=muted
+    in property <string> diag-text: "";
+    in property <bool> silent-mic-alert: false;
+    in property <string> silent-mic-reason: "";
 
-    // Active modal overlay: "", "connect", "settings", "user-menu", "channel-menu", "server-hub", "tofu"
-    in-out property <string> active-modal: "";
+    // ---- Floating Context Menu ----
+    in-out property <bool> ctx-menu-open: false;
+    in-out property <length> ctx-menu-x: 40px;
+    in-out property <length> ctx-menu-y: 40px;
+    in-out property <string> ctx-menu-title: "";
+    in-out property <[ContextMenuItemModel]> ctx-menu-items: [];
 
-    // Connect modal fields
-    in property <[ServerBookmarkModel]> bookmarks: [];
+    // ---- Connect Modal Props ----
     in-out property <string> conn-name: "";
-    in-out property <string> conn-host: "127.0.0.1";
-    in-out property <string> conn-port: "64738";
-    in-out property <string> conn-username: "MumbleUser";
-    in-out property <string> conn-password: "";
-    in-out property <string> conn-tokens: "";
+    in-out property <string> server-host: "127.0.0.1";
+    in-out property <string> server-port: "64738";
+    in-out property <string> server-user: "mumble-lite";
+    in-out property <string> server-pass: "";
+    in-out property <string> server-tokens: "";
+    in-out property <string> server-channel: "";
     in-out property <bool> conn-auto-connect: false;
-    in-out property <string> conn-error: "";
+    in-out property <string> connect-error: "";
+    in property <string> connect-url-preview: "";
+    in property <[BookmarkRowModel]> bookmarks: [];
 
-    // Settings modal fields
-    in-out property <int> set-tab: 0;
-    in property <[string]> in-device-names: ["Default Device (Automatic Stream Routing)"];
-    in property <[string]> out-device-names: ["Default Device (Automatic Stream Routing)"];
-    in-out property <int> set-in-dev-idx: 0;
-    in-out property <string> set-in-dev-val: "Default Device (Automatic Stream Routing)";
-    in-out property <int> set-out-dev-idx: 0;
-    in-out property <string> set-out-dev-val: "Default Device (Automatic Stream Routing)";
-    in-out property <int> set-tx-mode-idx: 0;
-    in-out property <string> set-tx-mode-val: "Earshot 2.0 AI VAD (Zero-Calibration)";
-    in property <[string]> ptt-key-names: ["Right Ctrl"];
-    in-out property <int> set-ptt-idx: 0;
-    in-out property <string> set-ptt-val: "Right Ctrl";
-    in-out property <int> set-vad-idx: 1;
-    in-out property <string> set-vad-val: "Normal (0.50)";
-    in-out property <int> set-bitrate-idx: 1;
-    in-out property <string> set-bitrate-val: "40 kbps (Balanced)";
-    in-out property <int> set-master-vol-idx: 2;
-    in-out property <string> set-master-vol-val: "100%";
-    in-out property <bool> set-mic-preview: false;
-    in-out property <bool> set-loopback-test: false;
+    // ---- TOFU Modal Props ----
+    in property <int> tofu-prompt-id: 0;
+    in property <bool> tofu-mismatch: false;
+    in property <string> tofu-header: "";
+    in property <string> tofu-issuer: "";
+    in property <string> tofu-validity: "";
+    in property <string> tofu-sha1: "";
+    in property <string> tofu-sha256: "";
 
-    in-out property <bool> set-hpf: true;
-    in-out property <bool> set-aec: true;
-    in-out property <bool> set-ns: true;
-    in-out property <bool> set-agc: true;
-    in-out property <bool> set-pan: true;
-    in-out property <int> set-lufs-idx: 1;
-    in-out property <string> set-lufs-val: "-20 LUFS";
-    in-out property <int> set-duck-idx: 1;
-    in-out property <string> set-duck-val: "-7 dB";
-    in-out property <bool> set-cues-enabled: true;
-    in-out property <bool> set-cue-ptt: true;
-    in-out property <bool> set-cue-mute: true;
-    in-out property <bool> set-cue-conn: true;
-    in-out property <bool> set-cue-user: true;
-    in-out property <bool> set-cue-msg: true;
-
-    in property <[string]> shortcut-key-names: ["None"];
-    in-out property <int> set-hk-mute-idx: 0;
-    in-out property <string> set-hk-mute-val: "None";
-    in-out property <int> set-hk-deaf-idx: 0;
-    in-out property <string> set-hk-deaf-val: "None";
-    in-out property <int> set-hk-whisper-idx: 0;
-    in-out property <string> set-hk-whisper-val: "None";
-    in-out property <int> set-wh-mode-idx: 0;
-    in-out property <string> set-wh-mode-val: "Channel Tree";
-    in property <[string]> whisper-channel-names: ["Own Current Channel"];
-    in-out property <int> set-wh-ch-idx: 0;
-    in-out property <string> set-wh-ch-val: "Own Current Channel";
-    in-out property <bool> set-wh-subs: true;
-    in-out property <bool> set-wh-links: false;
-    in-out property <string> set-wh-sessions: "";
-    in-out property <bool> set-minimize-tray: true;
-    in-out property <bool> set-show-user-count: true;
-    in-out property <string> set-recording-dir: "";
-
-    in-out property <bool> set-force-tcp: false;
-    in-out property <bool> set-auto-reconnect: true;
-    in-out property <bool> set-auto-connect-startup: false;
-    in-out property <string> set-reconnect-secs: "3";
-    in property <string> cert-path: "";
-    in property <string> cert-sha1: "";
-    in property <string> cert-sha256: "";
-    in-out property <string> cert-status: "";
-    in property <[KnownCertModel]> known-certs: [];
-
-    // User modal fields
+    // ---- User Modal Props ----
     in-out property <int> um-tab: 0;
-    in-out property <int> um-session: 0;
+    in property <int> um-session: 0;
     in property <string> um-name: "";
-    in property <bool> um-is-self: false;
-    in property <bool> um-registered: false;
-    in-out property <bool> um-local-mute: false;
+    in property <string> um-initial: "?";
+    in property <image> um-avatar;
+    in property <bool> um-has-avatar: false;
+    in property <string> um-badges: "";
+    in property <string> um-telemetry: "";
+    in property <string> um-comment: "";
+    in property <string> um-stats-summary: "";
+    in-out property <bool> um-local-muted: false;
+    in-out property <bool> um-ignore-messages: false;
     in-out property <bool> um-priority: false;
     in-out property <bool> um-gated-lufs: true;
-    in-out property <int> um-vol-idx: 2;
-    in-out property <string> um-vol-val: "100%";
+    in-out property <bool> um-in-comfort-window: false;
+    in-out property <bool> um-mic-duck: false;
+    in-out property <float> um-volume-pct: 100.0;
+    in property <[string]> um-ns-modes: ["Off", "Light WebRTC", "DeepFilter3"];
     in-out property <int> um-ns-idx: 0;
     in-out property <string> um-ns-val: "Off";
-    in property <string> um-telemetry: "";
-    in property <string> um-stats-summary: "";
-    in-out property <string> um-remote-comment: "";
     in-out property <string> um-local-comment: "";
-    in-out property <bool> um-srv-mute: false;
-    in-out property <bool> um-srv-deaf: false;
-    in-out property <bool> um-srv-suppress: false;
-    in-out property <bool> um-srv-priority: false;
+    in property <bool> um-is-self: false;
+    in property <bool> um-registered: false;
+    in-out property <bool> um-server-muted: false;
+    in-out property <bool> um-server-deafened: false;
+    in-out property <bool> um-server-suppress: false;
+    in-out property <bool> um-server-priority: false;
     in property <[string]> um-channel-names: [];
     in-out property <int> um-move-ch-idx: 0;
     in-out property <string> um-move-ch-val: "";
     in-out property <string> um-kick-reason: "";
 
-    // Channel modal fields
+    // ---- Channel Modal Props ----
     in-out property <int> cm-tab: 0;
     in-out property <int> cm-id: 0;
     in property <string> cm-name: "";
@@ -209,232 +198,468 @@ export component AppWindow inherits Window {
     in-out property <bool> acl-perm-listen: false;
     in-out property <bool> acl-perm-write: false;
 
-    // Server Hub modal fields
+    // ---- Server Hub Modal Props ----
     in-out property <int> sh-tab: 0;
     in property <string> server-info-text: "";
     in-out property <string> sh-own-comment: "";
-    in property <[string]> access-tokens: [];
     in-out property <string> sh-new-token: "";
+    in property <[string]> access-tokens: [];
     in property <[BanEntryModel]> ban-entries: [];
+    in-out property <string> sh-ban-name: "";
+    in-out property <string> sh-ban-addr: "";
+    in-out property <string> sh-ban-mask: "32";
+    in-out property <string> sh-ban-reason: "";
+    in-out property <string> sh-ban-mins: "0";
     in property <[RegisteredUserModel]> registered-users: [];
-    in-out property <string> sh-reg-uid: "";
-    in-out property <string> sh-reg-name: "";
+    in-out property <int> sh-reg-rename-idx: -1;
+    in-out property <string> sh-reg-rename-name: "";
+    in property <[ContextActionRowModel]> context-actions: [];
 
-    // TOFU modal fields
-    in property <int> tofu-prompt-id: 0;
-    in property <bool> tofu-mismatch: false;
-    in property <string> tofu-header: "";
-    in property <string> tofu-issuer: "";
-    in property <string> tofu-validity: "";
-    in property <string> tofu-sha1: "";
-    in property <string> tofu-sha256: "";
+    // ---- Settings Modal Props ----
+    in-out property <int> set-tab: 0;
+    in property <[string]> set-in-devices: ["System Default"];
+    in-out property <int> set-in-idx: 0;
+    in-out property <string> set-in-val: "System Default";
+    in property <[string]> set-out-devices: ["System Default"];
+    in-out property <int> set-out-idx: 0;
+    in-out property <string> set-out-val: "System Default";
+    in property <[string]> set-tx-modes: ["Push-to-Talk", "Neural VAD", "Continuous"];
+    in-out property <int> set-tx-idx: 1;
+    in-out property <string> set-tx-val: "Neural VAD";
+    in property <[string]> set-ptt-options: ["Left Ctrl", "Right Ctrl", "Right Alt", "Caps Lock", "F9", "Mouse 4", "Mouse 5", "Space", "V"];
+    in-out property <int> set-ptt-idx: 0;
+    in-out property <string> set-ptt-val: "Left Ctrl";
+    in property <[string]> set-vad-options: ["Sensitive", "Balanced", "Strict"];
+    in-out property <int> set-vad-idx: 1;
+    in-out property <string> set-vad-val: "Balanced";
+    in property <[string]> set-bitrate-options: ["24 kbps (Voice)", "40 kbps (Default)", "48 kbps (Music)", "72 kbps (High)"];
+    in-out property <int> set-bitrate-idx: 1;
+    in-out property <string> set-bitrate-val: "40 kbps (Default)";
+    in-out property <int> set-mic-gain-idx: 1;
+    in-out property <string> set-mic-gain-val: "0 dB";
+    in property <bool> set-mic-preview: false;
+    in property <bool> set-loopback-test: false;
+    in-out property <bool> set-aec: true;
+    in-out property <bool> set-tx-ns: true;
+    in-out property <bool> set-agc: true;
+    in-out property <bool> set-hpf: true;
+    in-out property <bool> set-rx-lufs: true;
+    in-out property <int> set-lufs-floor-idx: 1;
+    in-out property <string> set-lufs-floor-val: "-24 LUFS";
+    in-out property <int> set-lufs-ceil-idx: 2;
+    in-out property <string> set-lufs-ceil-val: "-12 LUFS";
+    in-out property <int> set-lufs-boost-idx: 1;
+    in-out property <string> set-lufs-boost-val: "+12 dB";
+    in-out property <int> set-lufs-speed-idx: 1;
+    in-out property <string> set-lufs-speed-val: "Balanced";
+    in-out property <int> set-tx-duck-idx: 0;
+    in-out property <string> set-tx-duck-val: "Off";
+    in-out property <int> set-limiter-ceil-idx: 0;
+    in-out property <string> set-limiter-ceil-val: "-1 dBTP";
+    in-out property <int> set-eq-idx: 0;
+    in-out property <string> set-eq-val: "Flat";
+    in-out property <bool> set-spatial: true;
+    in-out property <bool> set-ducking: true;
+    in-out property <bool> set-cues: true;
+    in property <[string]> shortcut-key-names: ["Disabled", "F9", "F10", "F11", "Pause", "Mouse 4", "Mouse 5"];
+    in-out property <int> set-hk-mute-idx: 0;
+    in-out property <string> set-hk-mute-val: "Disabled";
+    in-out property <int> set-hk-deaf-idx: 0;
+    in-out property <string> set-hk-deaf-val: "Disabled";
+    in-out property <int> set-hk-whisper-idx: 0;
+    in-out property <string> set-hk-whisper-val: "Disabled";
+    in-out property <int> set-hk-ptm-idx: 0;
+    in-out property <string> set-hk-ptm-val: "Disabled";
+    in-out property <int> set-hk-rec-idx: 0;
+    in-out property <string> set-hk-rec-val: "Disabled";
+    in-out property <int> set-wh-mode-idx: 0;
+    in-out property <string> set-wh-mode-val: "Channel Tree";
+    in property <[string]> whisper-channel-names: [];
+    in-out property <int> set-wh-ch-idx: 0;
+    in-out property <string> set-wh-ch-val: "";
+    in-out property <bool> set-wh-subs: true;
+    in-out property <bool> set-wh-links: false;
+    in-out property <string> set-wh-sessions: "";
+    in-out property <bool> set-theme-dark: false;
+    in-out property <bool> set-lang-zh: true;
+    in-out property <bool> set-minimize-tray: true;
+    in-out property <bool> set-show-user-count: true;
+    in-out property <string> set-recording-dir: "";
+    in-out property <bool> set-force-tcp: false;
+    in-out property <bool> set-auto-reconnect: true;
+    in-out property <bool> set-auto-connect-startup: false;
+    in-out property <string> set-reconnect-secs: "5";
+    in property <string> cert-path: "";
+    in property <string> cert-sha1: "";
+    in property <string> cert-sha256: "";
+    in property <string> cert-status: "";
+    in property <[KnownCertModel]> known-certs: [];
 
-    // Callbacks: Toolbar & Main
-    callback toolbar-connect-clicked();
-    callback toolbar-mute-clicked();
-    callback toolbar-deaf-clicked();
-    callback toolbar-record-clicked();
-    callback toolbar-server-clicked();
-    callback toolbar-settings-clicked();
-    callback toolbar-tray-clicked();
-    callback tree-filter-changed(string);
-    callback toggle-channel-collapse(int);
-    callback select-tree-row(bool, int);
-    callback join-channel(int);
-    callback open-user-menu(int);
-    callback open-channel-menu(int);
-    callback set-chat-target-mode(int);
-    callback send-chat(string);
+    // ---- Callbacks ----
     callback close-modal();
+    callback open-connect();
+    callback disconnect-clicked();
+    callback open-settings();
+    callback open-server-hub();
+    callback minimize-to-tray();
+    callback theme-toggled(bool);
+    callback language-toggled(bool);
 
-    // Callbacks: Connect Modal
-    callback ping-all-bookmarks();
-    callback select-bookmark(int);
-    callback connect-bookmark(int);
-    callback delete-bookmark(int);
-    callback save-bookmark();
-    callback submit-connect(string, string, string, string);
+    callback tree-filter-changed(string);
+    callback tree-row-clicked(bool, int);
+    callback tree-row-double-clicked(bool, int);
+    callback tree-row-expand-toggled(int);
+    callback tree-row-context-requested(bool, int, length, length);
+    callback expand-all-channels();
+    callback collapse-all-channels();
+    callback context-menu-action(string);
+    callback context-menu-closed();
 
-    // Callbacks: Settings Modal
-    callback submit-settings();
-    callback toggle-mic-preview(bool);
-    callback toggle-loopback-test(bool);
-    callback test-cue-clicked();
-    callback regenerate-client-cert();
-    callback delete-known-cert(string);
-    callback clear-known-certs();
+    callback toggle-mute();
+    callback toggle-deaf();
+    callback toggle-record();
+    callback toggle-whisper();
 
-    // Callbacks: TOFU Modal
-    callback respond-tofu(int);
+    callback set-chat-mode(int);
+    callback exit-dm-chat();
+    callback clear-chat-clicked();
+    callback chat-sender-clicked(int);
+    callback chat-link-clicked(string);
+    callback send-chat(string);
 
-    // Callbacks: User Modal
-    callback apply-user-prefs();
+    // Connect modal callbacks
+    callback connect-submitted(string, string, string, string, string, string);
+    callback save-bookmark-clicked(string, string, string, string, string, string, bool);
+    callback bookmark-fill-clicked(int);
+    callback bookmark-connect-clicked(int);
+    callback bookmark-delete-clicked(int);
+    callback bookmark-context-requested(int, length, length);
+    callback ping-bookmarks-clicked();
+
+    // TOFU callbacks
+    callback accept-tofu-once(int);
+    callback trust-tofu-forever(int);
+    callback reject-tofu-cert(int);
+
+    // User modal callbacks
+    callback apply-user-prefs(int, bool, float, int, bool, bool, bool);
     callback reset-user-lufs(int);
-    callback refresh-user-stats(int);
-    callback save-own-comment(string);
     callback save-local-comment(int, string);
-    callback start-dm(int);
-    callback register-self();
-    callback register-user(int);
-    callback apply-admin-user-state();
+    callback send-dm-target(int);
+    callback refresh-user-stats(int);
+    callback kick-user(int, string);
+    callback ban-user(int, string);
+    callback apply-admin-user-state(int, bool, bool, bool, bool);
     callback move-user-to-channel(int, int);
-    callback kick-ban-user(int, string, bool);
+    callback register-other-user(int);
 
-    // Callbacks: Channel Modal
+    // Channel modal callbacks
+    callback join-channel-clicked(int);
     callback toggle-listen-channel(int, bool);
     callback set-listener-volume(int, int);
     callback set-chat-tree(int);
     callback set-whisper-channel(int);
     callback link-channel(int, int, bool);
-    callback remove-channel(int);
+    callback remove-channel-clicked(int);
     callback submit-channel-edit();
     callback refresh-acl(int);
     callback remove-acl-rule(int);
     callback add-acl-rule(bool);
-    callback save-acl();
+    callback save-acl-clicked();
 
-    // Callbacks: Server Modal
+    // Server hub callbacks
+    callback save-own-comment(string);
+    callback register-self();
     callback add-access-token(string);
     callback remove-access-token(int);
+    callback sync-access-tokens();
     callback refresh-ban-list();
-    callback remove-ban-entry(int);
+    callback remove-ban-at(int);
+    callback add-ban-clicked(string, string, string, string, string);
     callback save-ban-list();
-    callback refresh-user-list();
-    callback select-registered-user(int, string);
-    callback rename-registered-user(string, string);
-    callback unregister-user(string);
+    callback refresh-registered-users();
+    callback rename-registered-user(int, string);
+    callback delete-registered-user(int);
+    callback trigger-context-action(string);
 
-    public function submit-connect-now() {
-        root.submit-connect(root.conn-host, root.conn-port, root.conn-username, root.conn-password);
-    }
+    // Settings callbacks
+    callback save-settings-clicked();
+    callback toggle-mic-preview(bool);
+    callback toggle-loopback-test(bool);
+    callback test-cue-clicked();
+    callback pick-own-avatar();
+    callback clear-own-avatar();
+    callback regenerate-client-cert();
+    callback delete-known-cert(string);
+    callback clear-known-certs();
 
-    VerticalLayout {
+    forward-focus: root-keys;
+    root-keys := FocusScope {
         x: 0px;
         y: 0px;
         width: 100%;
         height: 100%;
-        spacing: 0px;
-
-        // 1. Top Minimalist Toolbar
-        Rectangle {
-            vertical-stretch: 0;
-            height: 40px;
-            background: #eef1f6;
-
-            HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 10px;
-                spacing: 5px;
-                alignment: stretch;
-
-                VerticalLayout {
-                    alignment: center;
-                    ToolbarChip {
-                        text: root.is-connected || root.is-connecting ? "Disconnect" : "Connect";
-                        tone: root.is-connected ? 1 : 0;
-                        clicked => { root.toolbar-connect-clicked(); }
-                    }
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                if (root.ctx-menu-open) {
+                    root.ctx-menu-open = false;
+                    root.context-menu-closed();
+                    return accept;
                 }
-                VerticalLayout {
-                    alignment: center;
-                    ToolbarChip {
-                        text: "Mute";
-                        tone: root.self-mute ? 2 : 0;
-                        clicked => { root.toolbar-mute-clicked(); }
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    ToolbarChip {
-                        text: "Deafen";
-                        tone: root.self-deaf ? 2 : 0;
-                        clicked => { root.toolbar-deaf-clicked(); }
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    ToolbarChip {
-                        text: root.recording-active ? "● Rec" : "Rec";
-                        tone: root.recording-active ? 2 : 0;
-                        clicked => { root.toolbar-record-clicked(); }
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    ToolbarChip {
-                        text: "Server";
-                        chip-enabled: root.is-connected;
-                        tone: 0;
-                        clicked => { root.toolbar-server-clicked(); }
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    ToolbarChip {
-                        text: "Settings";
-                        tone: 0;
-                        clicked => { root.toolbar-settings-clicked(); }
-                    }
-                }
-                if root.tray-available : VerticalLayout {
-                    alignment: center;
-                    ToolbarChip {
-                        text: "To Tray";
-                        tone: 0;
-                        clicked => { root.toolbar-tray-clicked(); }
-                    }
-                }
-
-                Text {
-                    horizontal-stretch: 1;
-                    text: root.whisper-active ? "[WHISPER] " + root.status-text : root.status-text;
-                    font-size: 12px;
-                    font-weight: root.status-kind == 1 || root.whisper-active ? 600 : 400;
-                    color: root.whisper-active ? #b45309 : root.status-kind == 1 ? #166534 : root.status-kind == 2 ? #b91c1c : #57606a;
-                    horizontal-alignment: right;
-                    vertical-alignment: center;
-                    overflow: elide;
+                if (root.active-modal != "") {
+                    root.close-modal();
+                    return accept;
                 }
             }
+            reject
+        }
 
-            Rectangle {
-                y: parent.height - 1px;
-                height: 1px;
-                width: 100%;
-                background: #d5dce6;
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+        padding: 0px;
+        spacing: 0px;
+
+        // ============================================================
+        // 1. UNIFIED TOP ACTION BAR
+        // ============================================================
+        Rectangle {
+            height: 44px;
+            background: Theme.surface;
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 6px;
+
+                ToolbarChip {
+                    y: (parent.height - self.height) / 2;
+                    icon-name: "connect";
+                    text: root.connected
+                        ? (root.wide ? (I18n.zh ? "切换" : "Switch") : "")
+                        : (I18n.zh ? "连接" : "Connect");
+                    active: !root.connected;
+                    tone: root.connected ? 1 : 4;
+                    clicked => { root.open-connect(); }
+                    hover-changed(h) => {
+                        root.hover-hint = h
+                            ? (I18n.zh ? "连接服务器、管理书签与 mumble:// 地址" : "Connect to a server, manage bookmarks or mumble:// URLs")
+                            : "";
+                    }
+                }
+
+                if root.connected : ToolbarChip {
+                    y: (parent.height - self.height) / 2;
+                    icon-name: "close";
+                    text: root.wide ? (I18n.zh ? "断开" : "Disconnect") : "";
+                    tone: 3;
+                    active: false;
+                    clicked => { root.disconnect-clicked(); }
+                    hover-changed(h) => {
+                        root.hover-hint = h
+                            ? (I18n.zh ? "断开当前语音服务器连接" : "Disconnect from current voice server")
+                            : "";
+                    }
+                }
+
+                ToolbarChip {
+                    y: (parent.height - self.height) / 2;
+                    icon-name: "server";
+                    text: root.wide ? (I18n.zh ? "服务器" : "Server") : "";
+                    disabled: !root.connected;
+                    clicked => { root.open-server-hub(); }
+                    hover-changed(h) => {
+                        root.hover-hint = h
+                            ? (I18n.zh ? "服务器详情、访问令牌、封禁、注册用户与扩展菜单" : "Server details, access tokens, bans, registered users & server actions")
+                            : "";
+                    }
+                }
+
+                ToolbarChip {
+                    y: (parent.height - self.height) / 2;
+                    icon-name: "settings";
+                    text: root.wide ? (I18n.zh ? "设置" : "Settings") : "";
+                    clicked => { root.open-settings(); }
+                    hover-changed(h) => {
+                        root.hover-hint = h
+                            ? (I18n.zh ? "音频设备、舒适自动电平 DSP、快捷键、头像与外观设置" : "Audio devices, Comfort Auto-Level DSP, shortcuts, avatar & appearance")
+                            : "";
+                    }
+                }
+
+                // Connection status pill
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 60px;
+                    clip: true;
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    background:
+                        root.status-tone == 1 ? Theme.ok-soft :
+                        (root.status-tone == 2 ? Theme.warn-soft :
+                        (root.status-tone == 3 ? Theme.danger-soft : Theme.surface-alt));
+                    border-color:
+                        root.status-tone == 1 ? Theme.ok-border :
+                        (root.status-tone == 2 ? Theme.warn-border :
+                        (root.status-tone == 3 ? Theme.danger-border : Theme.border));
+
+                    HorizontalLayout {
+                        padding-left: 9px;
+                        padding-right: 9px;
+                        spacing: 6px;
+
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 4px;
+                            background:
+                                root.status-tone == 1 ? Theme.ok :
+                                (root.status-tone == 2 ? Theme.warn :
+                                (root.status-tone == 3 ? Theme.danger : Theme.text-subtle));
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: root.server-summary != ""
+                                ? (root.status-text + " · " + root.server-summary)
+                                : root.status-text;
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            color:
+                                root.status-tone == 1 ? Theme.ok :
+                                (root.status-tone == 2 ? Theme.warn :
+                                (root.status-tone == 3 ? Theme.danger : Theme.text-muted));
+                        }
+                    }
+                }
+
+                // Dark / Light Mode toggle
+                IconBtn {
+                    y: (parent.height - self.height) / 2;
+                    icon-name: Theme.dark ? "sun" : "moon";
+                    active: Theme.dark;
+                    clicked => {
+                        root.apply-theme(!Theme.dark);
+                        root.theme-toggled(Theme.dark);
+                    }
+                    hover-changed(h) => {
+                        root.hover-hint = h
+                            ? (Theme.dark
+                                ? (I18n.zh ? "切换到浅色主题" : "Switch to Light theme")
+                                : (I18n.zh ? "切换到深色主题" : "Switch to Dark theme"))
+                            : "";
+                    }
+                }
+
+                // Language ZH / EN toggle
+                IconBtn {
+                    y: (parent.height - self.height) / 2;
+                    icon-name: "globe";
+                    label: I18n.zh ? "中" : "EN";
+                    clicked => {
+                        root.apply-language(!I18n.zh);
+                        root.language-toggled(I18n.zh);
+                    }
+                    hover-changed(h) => {
+                        root.hover-hint = h
+                            ? (I18n.zh ? "切换界面语言 (中文 / English)" : "Switch UI language (中文 / English)")
+                            : "";
+                    }
+                }
+
+                // Minimize to system tray (zero GPU VRAM)
+                if root.tray-available : IconBtn {
+                    y: (parent.height - self.height) / 2;
+                    icon-name: "tray";
+                    label: root.wide ? (I18n.zh ? "托盘" : "Tray") : "";
+                    clicked => { root.minimize-to-tray(); }
+                    hover-changed(h) => {
+                        root.hover-hint = h
+                            ? (I18n.zh ? "最小化到系统托盘（销毁窗口释放显存，音频保持运行）" : "Hide to tray (destroys window surface for 0 MB VRAM while audio runs)")
+                            : "";
+                    }
+                }
             }
         }
 
-        // 2. Main Split Body (Channel Tree + Chat Log)
+        Rectangle { height: 1px; background: Theme.border; }
+
+        // ============================================================
+        // 2. SPLIT CONTENT: CHANNEL TREE (LEFT) + CHAT FEED (RIGHT)
+        // ============================================================
         HorizontalLayout {
             vertical-stretch: 1;
             spacing: 0px;
 
-            // Left Channel Tree
+            // ---- LEFT: CHANNELS & USERS ----
             Rectangle {
-                horizontal-stretch: 36;
-                min-width: 185px;
-                max-width: 340px;
-                background: #ffffff;
+                width: clamp(root.width * 0.37, 220px, 370px);
+                background: Theme.surface;
 
                 VerticalLayout {
+                    padding: 0px;
                     spacing: 0px;
 
-                    // Tree search box
+                    // Tree filter & expand/collapse toolbar
                     Rectangle {
-                        height: 36px;
-                        background: #f8fafc;
+                        height: 38px;
+                        background: Theme.surface-alt;
+
                         HorizontalLayout {
-                            padding: 4px;
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 5px;
+
                             LineEdit {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                height: 26px;
+                                y: (parent.height - self.height) / 2;
+                                font-size: 12px;
                                 text <=> root.tree-filter;
-                                placeholder-text: "Filter channels / users...";
+                                placeholder-text: I18n.zh ? "筛选频道或用户..." : "Filter channels/users...";
                                 edited(txt) => { root.tree-filter-changed(txt); }
+                            }
+
+                            IconBtn {
+                                y: (parent.height - self.height) / 2;
+                                btn-height: 26px;
+                                icon-size: 14px;
+                                icon-name: "expand-all";
+                                clicked => { root.expand-all-channels(); }
+                                hover-changed(h) => {
+                                    root.hover-hint = h
+                                        ? (I18n.zh ? "展开全部频道" : "Expand all channels")
+                                        : "";
+                                }
+                            }
+
+                            IconBtn {
+                                y: (parent.height - self.height) / 2;
+                                btn-height: 26px;
+                                icon-size: 14px;
+                                icon-name: "collapse-all";
+                                clicked => { root.collapse-all-channels(); }
+                                hover-changed(h) => {
+                                    root.hover-hint = h
+                                        ? (I18n.zh ? "收起全部频道" : "Collapse all channels")
+                                        : "";
+                                }
                             }
                         }
                     }
-                    Rectangle { height: 1px; background: #e2e8f0; }
 
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    // Tree scroll list
                     tree-scroll := ScrollView {
                         vertical-stretch: 1;
                         horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
@@ -442,122 +667,223 @@ export component AppWindow inherits Window {
 
                         VerticalLayout {
                             x: 0px;
-                            width: max(40px, tree-scroll.visible-width - 14px);
-                            padding: 4px;
+                            width: max(120px, tree-scroll.visible-width - 4px);
+                            padding-top: 4px;
+                            padding-bottom: 4px;
                             spacing: 1px;
                             alignment: start;
 
-                            if root.tree-rows.length == 0 : Text {
-                                text: root.is-connected ? "No matching channels or users" : "Not connected to a server.";
-                                font-size: 12px;
-                                color: #6e7781;
-                                wrap: word-wrap;
-                            }
-
                             for row in root.tree-rows : Rectangle {
-                                height: 25px;
-                                border-radius: 3px;
-                                background: row.selected ? #e8f0fe : row-ta.has-hover ? #f4f6fa : transparent;
+                                height: row.is-channel ? 28px : 31px;
+                                background: row.selected
+                                    ? Theme.surface-selected
+                                    : (row-ta.has-hover ? Theme.surface-hover : transparent);
+
+                                // 3px left accent indicator on selected row
+                                Rectangle {
+                                    x: 0px;
+                                    y: 3px;
+                                    width: 3px;
+                                    height: parent.height - 6px;
+                                    border-radius: 1.5px;
+                                    background: row.selected ? Theme.accent : transparent;
+                                }
 
                                 row-ta := TouchArea {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: 100%;
+                                    height: 100%;
+                                    mouse-cursor: pointer;
+                                    changed has-hover => {
+                                        root.hover-hint = self.has-hover ? row.hover-tip : "";
+                                    }
                                     clicked => {
-                                        root.select-tree-row(row.is-channel, row.id);
+                                        root.tree-row-clicked(row.is-channel, row.id);
                                     }
                                     double-clicked => {
-                                        if (row.is-channel) {
-                                            root.join-channel(row.id);
-                                        } else {
-                                            root.open-user-menu(row.id);
-                                        }
+                                        root.tree-row-double-clicked(row.is-channel, row.id);
                                     }
                                     pointer-event(ev) => {
-                                        if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.right) {
-                                            root.select-tree-row(row.is-channel, row.id);
-                                            if (row.is-channel) {
-                                                root.open-channel-menu(row.id);
-                                            } else {
-                                                root.open-user-menu(row.id);
-                                            }
+                                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                            root.tree-row-context-requested(
+                                                row.is-channel,
+                                                row.id,
+                                                self.absolute-position.x + self.mouse-x,
+                                                self.absolute-position.y + self.mouse-y
+                                            );
                                         }
                                     }
                                 }
 
+                                // Row content layout
                                 HorizontalLayout {
-                                    padding-left: 6px + row.depth * 14px;
-                                    padding-right: 4px;
-                                    spacing: 4px;
-                                    alignment: stretch;
+                                    padding-left: 6px;
+                                    padding-right: 6px;
+                                    spacing: 5px;
 
+                                    if row.indent-px > 0px : Rectangle {
+                                        width: row.indent-px;
+                                    }
+
+                                    // Channel disclosure chevron
                                     if row.is-channel : Rectangle {
-                                        width: 14px;
-                                        Text {
-                                            text: row.has-children ? (row.collapsed ? "▸" : "▾") : "";
-                                            font-size: 11px;
-                                            color: #6e7781;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
+                                        width: 16px;
+                                        height: 22px;
+                                        y: (parent.height - self.height) / 2;
+                                        background: transparent;
+
+                                        if row.has-children : VectorIcon {
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            name: row.expanded ? "chevron-down" : "chevron-right";
+                                            icon-size: 13px;
+                                            icon-color: Theme.text-muted;
                                         }
+
                                         TouchArea {
                                             enabled: row.has-children;
-                                            clicked => { root.toggle-channel-collapse(row.id); }
+                                            mouse-cursor: row.has-children ? pointer : default;
+                                            clicked => { root.tree-row-expand-toggled(row.id); }
                                         }
                                     }
 
-                                    if !row.is-channel : VerticalLayout {
-                                        alignment: center;
-                                        Rectangle {
-                                            width: 9px;
-                                            height: 9px;
-                                            border-radius: 4.5px;
-                                            background: row.is-speaking ? #22c55e : row.is-deaf ? #dc2626 : row.is-muted ? #d97706 : #aeb7c4;
-                                        }
+                                    // Channel icon OR User 22x22 circular avatar
+                                    if row.is-channel : VectorIcon {
+                                        y: (parent.height - self.height) / 2;
+                                        name: "channel";
+                                        icon-size: 14px;
+                                        icon-color: row.selected ? Theme.accent : Theme.text-muted;
                                     }
 
+                                    if !row.is-channel : AvatarThumb {
+                                        y: (parent.height - self.height) / 2;
+                                        thumb-size: 22px;
+                                        avatar: row.avatar;
+                                        has-avatar: row.has-avatar;
+                                        initial: row.initial;
+                                        speaking: row.speaking;
+                                        is-self: row.is-self;
+                                    }
+
+                                    // Row label
                                     Text {
                                         horizontal-stretch: 1;
-                                        text: row.label + row.suffix;
-                                        font-size: 12.5px;
-                                        font-weight: (row.is-mine || row.is-self || row.is-speaking) ? 600 : 400;
-                                        color: row.is-speaking ? #166534 : row.is-listening ? #1d4ed8 : #1f2328;
+                                        text: row.name;
+                                        font-size: row.is-channel ? 12px : 12.5px;
+                                        font-weight: row.is-channel
+                                            ? 600
+                                            : (row.is-self || row.speaking ? 700 : 500);
                                         vertical-alignment: center;
                                         overflow: elide;
+                                        color: row.speaking
+                                            ? Theme.ok
+                                            : (row.selected ? Theme.accent : (row.is-self ? Theme.accent : Theme.text));
                                     }
 
-                                    if row.is-channel && row.is-listening : Text {
-                                        text: "[Listen]";
-                                        font-size: 10px;
-                                        font-weight: 600;
-                                        color: #0f766e;
-                                        vertical-alignment: center;
-                                    }
-
-                                    if row.is-channel && row.is-linked : Text {
-                                        text: "[Link]";
-                                        font-size: 10px;
-                                        color: #2563eb;
-                                        vertical-alignment: center;
-                                    }
-
-                                    Rectangle {
-                                        width: 22px;
-                                        border-radius: 3px;
-                                        background: opt-ta.has-hover ? #e2e8f0 : transparent;
-                                        Text {
-                                            text: "⋯";
-                                            font-size: 12px;
-                                            color: #57606a;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
+                                    // User / Channel crisp status icons
+                                    if row.is-channel && row.badges != "" : Rectangle {
+                                        height: 17px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 4px;
+                                        background: Theme.surface-alt;
+                                        border-width: 1px;
+                                        border-color: Theme.border-subtle;
+                                        HorizontalLayout {
+                                            padding-left: 5px;
+                                            padding-right: 5px;
+                                            Text {
+                                                text: row.badges;
+                                                font-size: 10px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                                color: Theme.text-muted;
+                                            }
                                         }
-                                        opt-ta := TouchArea {
+                                    }
+
+                                    if !row.is-channel : HorizontalLayout {
+                                        spacing: 4px;
+                                        height: 16px;
+                                        y: (parent.height - self.height) / 2;
+
+                                        if row.priority : VectorIcon {
+                                            y: (parent.height - self.height) / 2;
+                                            name: "star";
+                                            icon-size: 12px;
+                                            icon-color: Theme.warn;
+                                        }
+                                        if row.in-comfort-window && !row.is-self : VectorIcon {
+                                            y: (parent.height - self.height) / 2;
+                                            name: "check";
+                                            icon-size: 12px;
+                                            icon-color: Theme.ok;
+                                        }
+                                        if row.local-muted : VectorIcon {
+                                            y: (parent.height - self.height) / 2;
+                                            name: "volume-off";
+                                            icon-size: 12px;
+                                            icon-color: Theme.danger;
+                                        }
+                                        if row.ignore-messages : VectorIcon {
+                                            y: (parent.height - self.height) / 2;
+                                            name: "block";
+                                            icon-size: 12px;
+                                            icon-color: Theme.warn;
+                                        }
+                                        if row.self-muted || row.suppressed : VectorIcon {
+                                            y: (parent.height - self.height) / 2;
+                                            name: "mic-off";
+                                            icon-size: 12px;
+                                            icon-color: row.suppressed ? Theme.warn : Theme.danger;
+                                        }
+                                        if row.self-deaf : VectorIcon {
+                                            y: (parent.height - self.height) / 2;
+                                            name: "headset-off";
+                                            icon-size: 12px;
+                                            icon-color: Theme.danger;
+                                        }
+                                        if row.recording : VectorIcon {
+                                            y: (parent.height - self.height) / 2;
+                                            name: "record";
+                                            icon-size: 11px;
+                                            icon-color: Theme.danger;
+                                        }
+                                        if row.has-comment : VectorIcon {
+                                            y: (parent.height - self.height) / 2;
+                                            name: "note";
+                                            icon-size: 12px;
+                                            icon-color: Theme.accent;
+                                        }
+                                    }
+
+                                    // Context menu quick button on hover/selection
+                                    more-btn := Rectangle {
+                                        width: row-ta.has-hover || row.selected || more-ta.has-hover ? 20px : 0px;
+                                        height: 20px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 4px;
+                                        clip: true;
+                                        background: more-ta.has-hover ? Theme.accent-soft : transparent;
+
+                                        VectorIcon {
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            name: "more";
+                                            icon-size: 12px;
+                                            icon-color: more-ta.has-hover ? Theme.accent : Theme.text-muted;
+                                        }
+
+                                        more-ta := TouchArea {
+                                            enabled: row-ta.has-hover || row.selected || more-ta.has-hover;
                                             mouse-cursor: pointer;
                                             clicked => {
-                                                root.select-tree-row(row.is-channel, row.id);
-                                                if (row.is-channel) {
-                                                    root.open-channel-menu(row.id);
-                                                } else {
-                                                    root.open-user-menu(row.id);
-                                                }
+                                                root.tree-row-context-requested(
+                                                    row.is-channel,
+                                                    row.id,
+                                                    self.absolute-position.x + self.width / 2,
+                                                    self.absolute-position.y + self.height
+                                                );
                                             }
                                         }
                                     }
@@ -565,22 +891,135 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+
+                    // Selected channel description preview strip
+                    if root.channel-desc-preview != "" : Rectangle {
+                        height: 36px;
+                        background: Theme.surface-alt;
+                        Rectangle { x: 0; y: 0; width: 100%; height: 1px; background: Theme.border-subtle; }
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 6px;
+                            VectorIcon {
+                                y: (parent.height - self.height) / 2;
+                                name: "note";
+                                icon-size: 13px;
+                                icon-color: Theme.accent;
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.channel-desc-preview;
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
                 }
             }
 
-            Rectangle {
-                width: 1px;
-                background: #d5dce6;
-            }
+            // Vertical divider
+            Rectangle { width: 1px; background: Theme.border; }
 
-            // Right Chat Panel
+            // ---- RIGHT: TARGETED CHAT PANEL ----
             Rectangle {
-                horizontal-stretch: 64;
-                background: #fbfcfe;
+                horizontal-stretch: 1;
+                background: Theme.bg;
 
                 VerticalLayout {
+                    padding: 0px;
                     spacing: 0px;
 
+                    // Chat Context Header
+                    Rectangle {
+                        height: 38px;
+                        background: Theme.surface-alt;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 6px;
+
+                            // Target indicator pill
+                            Rectangle {
+                                horizontal-stretch: 0;
+                                min-width: 0px;
+                                clip: true;
+                                height: 24px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 5px;
+                                border-width: 1px;
+                                background: root.chat-target-mode == 2 ? Theme.accent-soft : Theme.surface;
+                                border-color: root.chat-target-mode == 2 ? Theme.accent-border : Theme.border;
+
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 5px;
+                                    Text {
+                                        min-width: 0px;
+                                        text: root.chat-target-label;
+                                        font-size: 11.5px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        color: root.chat-target-mode == 2 ? Theme.accent : Theme.text;
+                                    }
+                                    if root.wide && root.chat-target-sublabel != "" : Text {
+                                        text: "· " + root.chat-target-sublabel;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                        color: Theme.text-muted;
+                                    }
+                                }
+                            }
+
+                            Rectangle { horizontal-stretch: 1; min-width: 0px; }
+
+                            if root.chat-target-mode == 2 : ToolbarChip {
+                                y: (parent.height - self.height) / 2;
+                                text: I18n.zh ? "退出私聊" : "Exit DM";
+                                tone: 2;
+                                active: true;
+                                clicked => { root.exit-dm-chat(); }
+                            }
+
+                            ToolbarChip {
+                                y: (parent.height - self.height) / 2;
+                                text: I18n.zh ? "频道" : "Ch";
+                                active: root.chat-target-mode == 0;
+                                tone: root.chat-target-mode == 0 ? 4 : 0;
+                                clicked => { root.set-chat-mode(0); }
+                            }
+
+                            ToolbarChip {
+                                y: (parent.height - self.height) / 2;
+                                text: I18n.zh ? "子树" : "Tree";
+                                active: root.chat-target-mode == 1;
+                                tone: root.chat-target-mode == 1 ? 4 : 0;
+                                clicked => { root.set-chat-mode(1); }
+                            }
+
+                            IconBtn {
+                                y: (parent.height - self.height) / 2;
+                                btn-height: 26px;
+                                icon-size: 14px;
+                                icon-name: "clear";
+                                clicked => { root.clear-chat-clicked(); }
+                                hover-changed(h) => {
+                                    root.hover-hint = h
+                                        ? (I18n.zh ? "清空当前聊天记录" : "Clear chat history")
+                                        : "";
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    // Chat message stream
                     chat-scroll := ScrollView {
                         vertical-stretch: 1;
                         horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
@@ -588,113 +1027,159 @@ export component AppWindow inherits Window {
 
                         VerticalLayout {
                             x: 0px;
-                            width: max(40px, chat-scroll.visible-width - 14px);
-                            padding: 8px;
-                            spacing: 5px;
+                            width: max(120px, chat-scroll.visible-width - 10px);
+                            padding: 10px;
+                            spacing: 6px;
                             alignment: start;
 
-                            for entry in root.chat-entries : Text {
-                                text: "[" + entry.timestamp + "] "
-                                    + (entry.target-kind == 2 ? "[DM] " : entry.target-kind == 1 ? "[Tree] " : "")
-                                    + entry.sender + ": " + entry.text;
-                                font-size: 12.5px;
-                                color: entry.is-system ? #57606a
-                                    : entry.target-kind == 2 ? #1d4ed8
-                                    : entry.target-kind == 1 ? #6d28d9
-                                    : #1f2328;
-                                wrap: word-wrap;
+                            for msg in root.chat-rows : Rectangle {
+                                border-radius: 7px;
+                                border-width: 1px;
+                                background: msg.is-system
+                                    ? Theme.surface-alt
+                                    : (msg.is-self ? Theme.accent-soft : Theme.surface);
+                                border-color: msg.is-system
+                                    ? Theme.border-subtle
+                                    : (msg.is-self ? Theme.accent-border : Theme.border);
+
+                                VerticalLayout {
+                                    padding: msg.is-system ? 7px : 9px;
+                                    spacing: 4px;
+
+                                    if !msg.is-system : HorizontalLayout {
+                                        spacing: 6px;
+
+                                        Rectangle {
+                                            height: 18px;
+                                            border-radius: 3px;
+                                            background: !msg.is-self && msg.sender-session >= 0 && sender-ta.has-hover
+                                                ? Theme.surface-hover
+                                                : transparent;
+
+                                            HorizontalLayout {
+                                                Text {
+                                                    text: msg.sender;
+                                                    font-size: 11.5px;
+                                                    font-weight: 700;
+                                                    vertical-alignment: center;
+                                                    color: msg.is-self ? Theme.accent : Theme.text;
+                                                }
+                                            }
+
+                                            sender-ta := TouchArea {
+                                                enabled: !msg.is-self && msg.sender-session >= 0;
+                                                mouse-cursor: !msg.is-self && msg.sender-session >= 0 ? pointer : default;
+                                                clicked => { root.chat-sender-clicked(msg.sender-session); }
+                                            }
+                                        }
+
+                                        if msg.target != "" : Rectangle {
+                                            height: 16px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 3px;
+                                            background: Theme.surface-alt;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            HorizontalLayout {
+                                                padding-left: 5px;
+                                                padding-right: 5px;
+                                                Text {
+                                                    text: msg.target;
+                                                    font-size: 9.5px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                    color: Theme.text-muted;
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle { horizontal-stretch: 1; }
+
+                                        Text {
+                                            text: msg.time;
+                                            font-size: 10px;
+                                            color: Theme.text-subtle;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    Text {
+                                        width: 100%;
+                                        text: msg.is-system
+                                            ? ("[" + msg.time + "] " + msg.body)
+                                            : msg.body;
+                                        font-size: msg.is-system ? 11px : 12.5px;
+                                        color: msg.is-system ? Theme.text-muted : Theme.text;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if msg.has-link && msg.first-url != "" : Rectangle {
+                                        height: 22px;
+                                        border-radius: 4px;
+                                        background: link-ta.has-hover ? Theme.accent-soft : Theme.surface-alt;
+                                        border-width: 1px;
+                                        border-color: Theme.accent-border;
+                                        HorizontalLayout {
+                                            padding-left: 7px;
+                                            padding-right: 7px;
+                                            Text {
+                                                text: msg.first-url;
+                                                font-size: 11px;
+                                                color: Theme.accent;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        link-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.chat-link-clicked(msg.first-url); }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
 
-                    Rectangle { height: 1px; background: #e1e7ef; }
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
 
-                    // Chat target strip
-                    if root.is-connected : Rectangle {
-                        height: 26px;
-                        background: #f4f6fa;
-                        HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            spacing: 6px;
-
-                            Text {
-                                horizontal-stretch: 1;
-                                text: root.chat-target-label;
-                                font-size: 11px;
-                                font-weight: 600;
-                                color: root.chat-target-kind == 2 ? #1d4ed8 : root.chat-target-kind == 1 ? #6d28d9 : #475569;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-
-                            Rectangle {
-                                height: 19px;
-                                width: 54px;
-                                y: 3.5px;
-                                border-radius: 3px;
-                                border-width: 1px;
-                                border-color: root.chat-target-kind == 0 ? #93c5fd : #d5dce6;
-                                background: root.chat-target-kind == 0 ? #eff6ff : #ffffff;
-                                Text {
-                                    text: "Channel";
-                                    font-size: 10.5px;
-                                    color: root.chat-target-kind == 0 ? #1d4ed8 : #475569;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                                TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.set-chat-target-mode(0); }
-                                }
-                            }
-
-                            Rectangle {
-                                height: 19px;
-                                width: 42px;
-                                y: 3.5px;
-                                border-radius: 3px;
-                                border-width: 1px;
-                                border-color: root.chat-target-kind == 1 ? #c4b5fd : #d5dce6;
-                                background: root.chat-target-kind == 1 ? #f5f3ff : #ffffff;
-                                Text {
-                                    text: "Tree";
-                                    font-size: 10.5px;
-                                    color: root.chat-target-kind == 1 ? #6d28d9 : #475569;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                                TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.set-chat-target-mode(1); }
-                                }
-                            }
-                        }
-                    }
-
-                    // Chat Input Bar
+                    // Composer bar
                     Rectangle {
-                        height: 44px;
-                        background: #ffffff;
+                        height: 46px;
+                        background: Theme.surface;
 
                         HorizontalLayout {
-                            padding: 6px;
-                            spacing: 6px;
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 8px;
 
-                            chat-input := LineEdit {
+                            LineEdit {
                                 horizontal-stretch: 1;
-                                placeholder-text: root.is-connected ? "Message (" + root.chat-target-label + ")..." : "Connect to a server to chat...";
+                                height: 30px;
+                                y: (parent.height - self.height) / 2;
+                                font-size: 12.5px;
+                                text <=> root.chat-draft;
+                                placeholder-text: root.chat-target-mode == 2
+                                    ? (I18n.zh ? "发送私信消息..." : "Send direct message...")
+                                    : (I18n.zh ? "向当前频道发送文字消息..." : "Type a message to channel...");
                                 accepted(txt) => {
-                                    root.send-chat(txt);
-                                    self.text = "";
+                                    if (txt != "") {
+                                        root.send-chat(txt);
+                                        root.chat-draft = "";
+                                    }
                                 }
                             }
 
-                            Button {
-                                text: "Send";
+                            ToolbarChip {
+                                y: (parent.height - self.height) / 2;
+                                icon-name: "send";
+                                text: root.wide ? (I18n.zh ? "发送" : "Send") : "";
+                                tone: 4;
+                                active: true;
                                 clicked => {
-                                    root.send-chat(chat-input.text);
-                                    chat-input.text = "";
+                                    if (root.chat-draft != "") {
+                                        root.send-chat(root.chat-draft);
+                                        root.chat-draft = "";
+                                    }
                                 }
                             }
                         }
@@ -703,327 +1188,551 @@ export component AppWindow inherits Window {
             }
         }
 
-        // 3. Bottom Audio Meter & Diagnostics Bar
+        Rectangle { height: 1px; background: Theme.border; }
+
+        // ============================================================
+        // 3. BOTTOM AUDIO DOCK (VOICE CONTROLS + STUDIO DBFS METER)
+        // ============================================================
+        if root.silent-mic-alert : Rectangle {
+            height: 28px;
+            background: Theme.warn-soft;
+            Rectangle { x: 0; y: parent.height - 1px; width: 100%; height: 1px; background: Theme.warn-border; }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                VectorIcon {
+                    y: (parent.height - self.height) / 2;
+                    name: "mic-off";
+                    icon-size: 14px;
+                    icon-color: Theme.warn;
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.silent-mic-reason;
+                    font-size: 11.5px;
+                    font-weight: 600;
+                    color: Theme.warn;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
         Rectangle {
-            vertical-stretch: 0;
-            background: #eef1f6;
+            height: 58px;
+            background: Theme.surface;
 
-            VerticalLayout {
-                spacing: 0px;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 7px;
+                padding-bottom: 7px;
+                spacing: 10px;
 
-                Rectangle {
-                    vertical-stretch: 0;
-                    height: 1px;
-                    background: #d5dce6;
+                // Voice Quick Controls grouped cleanly with the meter
+                HorizontalLayout {
+                    spacing: 5px;
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+
+                    ToolbarChip {
+                        icon-name: root.self-muted ? "mic-off" : "mic";
+                        text: root.wide
+                            ? (root.self-muted ? (I18n.zh ? "静音" : "Muted") : (I18n.zh ? "麦克风" : "Mic"))
+                            : "";
+                        active: root.self-muted;
+                        tone: root.self-muted ? 3 : 0;
+                        clicked => { root.toggle-mute(); }
+                        hover-changed(h) => {
+                            root.hover-hint = h
+                                ? (I18n.zh ? "切换麦克风静音 (Mute Mic)" : "Toggle microphone mute")
+                                : "";
+                        }
+                    }
+
+                    ToolbarChip {
+                        icon-name: root.self-deafened ? "headset-off" : "headset";
+                        text: root.wide
+                            ? (root.self-deafened ? (I18n.zh ? "闭麦" : "Deaf") : (I18n.zh ? "耳机" : "Audio"))
+                            : "";
+                        active: root.self-deafened;
+                        tone: root.self-deafened ? 3 : 0;
+                        clicked => { root.toggle-deaf(); }
+                        hover-changed(h) => {
+                            root.hover-hint = h
+                                ? (I18n.zh ? "切换闭麦/关闭扬声器 (Deafen)" : "Toggle deafen (mutes mic & speakers)")
+                                : "";
+                        }
+                    }
+
+                    ToolbarChip {
+                        icon-name: "record";
+                        text: root.wide ? (I18n.zh ? "录制" : "Rec") : "";
+                        active: root.recording;
+                        tone: root.recording ? 3 : 0;
+                        clicked => { root.toggle-record(); }
+                        hover-changed(h) => {
+                            root.hover-hint = h
+                                ? (I18n.zh ? "声明/切换本地录音状态" : "Toggle local recording indicator")
+                                : "";
+                        }
+                    }
+
+                    ToolbarChip {
+                        icon-name: "whisper";
+                        text: root.wide ? (I18n.zh ? "耳语" : "Whisper") : "";
+                        active: root.whisper-active;
+                        tone: root.whisper-active ? 2 : 0;
+                        clicked => { root.toggle-whisper(); }
+                        hover-changed(h) => {
+                            root.hover-hint = h
+                                ? (root.whisper-summary != ""
+                                    ? root.whisper-summary
+                                    : (I18n.zh ? "按设置目标开启/关闭耳语发送" : "Toggle whisper routing"))
+                                : "";
+                        }
+                    }
                 }
 
-                HorizontalLayout {
-                    vertical-stretch: 0;
-                    height: 28px;
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    spacing: 10px;
+                // Multi-zone studio dBFS meter + telemetry stack
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    alignment: center;
 
-                    VerticalLayout {
-                        alignment: center;
+                    // Meter Row
+                    HorizontalLayout {
+                        height: 20px;
+                        spacing: 7px;
+
+                        // TX Mode Badge Pill
                         Rectangle {
-                            width: 130px;
-                            height: 10px;
-                            border-radius: 3px;
-                            background: #d6dce5;
+                            height: 18px;
+                            min-width: 44px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 4px;
+                            border-width: 1px;
+                            background: root.self-muted || root.self-deafened
+                                ? Theme.danger-soft
+                                : (root.tx-active ? Theme.ok-soft : Theme.accent-soft);
+                            border-color: root.self-muted || root.self-deafened
+                                ? Theme.danger-border
+                                : (root.tx-active ? Theme.ok-border : Theme.accent-border);
+
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                Text {
+                                    text: root.tx-mode-badge;
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: center;
+                                    color: root.self-muted || root.self-deafened
+                                        ? Theme.danger
+                                        : (root.tx-active ? Theme.ok : Theme.accent);
+                                }
+                            }
+                        }
+
+                        // Multi-zone segmented meter bar (-60..-20 green, -20..-6 amber, -6..0 red)
+                        meter-bar := Rectangle {
+                            horizontal-stretch: 1;
+                            height: 12px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: Theme.meter-track;
                             clip: true;
 
-                            Rectangle {
+                            property <length> active-w: clamp(root.level-norm, 0.0, 1.0) * parent.width;
+
+                            // Low/Safe zone: -60..-20 dB (0%..67%)
+                            if root.level-norm > 0.005 : Rectangle {
                                 x: 0px;
                                 y: 0px;
+                                width: min(meter-bar.active-w, meter-bar.width * 0.67);
                                 height: parent.height;
-                                width: parent.width * Math.clamp(root.meter-rms-norm, 0.0, 1.0);
-                                border-radius: 3px;
-                                background: root.whisper-active ? #d97706 : root.tx-active ? #22c55e : root.self-mute ? #9ca3af : #3b82f6;
+                                background: root.self-muted ? Theme.text-subtle : Theme.meter-low;
                             }
 
-                            Rectangle {
-                                x: Math.clamp(root.meter-peak-norm, 0.0, 1.0) * (parent.width - 2px);
+                            // Normal Speech Target zone: -20..-6 dB (67%..90%)
+                            if root.level-norm > 0.67 : Rectangle {
+                                x: meter-bar.width * 0.67;
                                 y: 0px;
-                                width: 2px;
+                                width: max(0px, min(meter-bar.active-w, meter-bar.width * 0.90) - meter-bar.width * 0.67);
                                 height: parent.height;
-                                background: #1e293b;
+                                background: root.self-muted ? Theme.text-subtle : Theme.meter-mid;
+                            }
+
+                            // Peak / Hot zone: -6..0 dB (90%..100%)
+                            if root.level-norm > 0.90 : Rectangle {
+                                x: meter-bar.width * 0.90;
+                                y: 0px;
+                                width: max(0px, meter-bar.active-w - meter-bar.width * 0.90);
+                                height: parent.height;
+                                background: root.self-muted ? Theme.text-subtle : Theme.meter-hot;
+                            }
+
+                            // Calibrated dB grid tick marks (-40, -20, -6 dB)
+                            Rectangle {
+                                x: parent.width * 0.33;
+                                y: 0px;
+                                width: 1px;
+                                height: parent.height;
+                                background: Theme.dark ? #ffffff22 : #0000001e;
+                            }
+                            Rectangle {
+                                x: parent.width * 0.67;
+                                y: 0px;
+                                width: 1px;
+                                height: parent.height;
+                                background: Theme.dark ? #ffffff22 : #0000001e;
+                            }
+                            Rectangle {
+                                x: parent.width * 0.90;
+                                y: 0px;
+                                width: 1px;
+                                height: parent.height;
+                                background: Theme.dark ? #ffffff30 : #00000028;
+                            }
+
+                            // Peak-hold needle
+                            if root.peak-norm > 0.02 : Rectangle {
+                                x: clamp(root.peak-norm, 0.0, 0.99) * parent.width - 1px;
+                                y: 1px;
+                                width: 2px;
+                                height: parent.height - 2px;
+                                border-radius: 1px;
+                                background: Theme.meter-peak;
                             }
                         }
-                    }
 
-                    Text {
-                        horizontal-stretch: 1;
-                        text: root.diag-line;
-                        font-size: 11.5px;
-                        color: #374151;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                }
-
-                if root.silent-alert : Rectangle {
-                    vertical-stretch: 0;
-                    background: #dc2626;
-
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 10px;
-                        padding-top: 5px;
-                        padding-bottom: 5px;
-
+                        // Numeric dBFS readout
                         Text {
-                            horizontal-stretch: 1;
-                            text: "⚠ 检测到连续全零静音帧：硬件静音 / 系统静音 / Windows 麦克风隐私权限未开";
-                            font-size: 12px;
-                            font-weight: 600;
-                            color: #ffffff;
-                            wrap: word-wrap;
-                            horizontal-alignment: center;
+                            width: 54px;
+                            text: root.level-db-text;
+                            font-size: 11px;
+                            font-weight: 700;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            color: root.meter-zone == 3
+                                ? Theme.text-subtle
+                                : (root.meter-zone == 2 ? Theme.meter-hot : (root.meter-zone == 1 ? Theme.meter-mid : Theme.text));
                         }
+                    }
+
+                    // Hover Hint / Telemetry Strip
+                    Text {
+                        text: root.hover-hint != ""
+                            ? root.hover-hint
+                            : root.diag-text;
+                        font-size: 10.5px;
+                        color: root.hover-hint != "" ? Theme.accent : Theme.text-muted;
+                        overflow: elide;
                     }
                 }
             }
         }
     }
 
-    // 4. Unified In-Window Modal Overlay Layer
-    if root.active-modal != "" : Rectangle {
-        x: 0px;
-        y: 0px;
-        width: 100%;
-        height: 100%;
-        background: #00000055;
+    // ============================================================
+    // 4. UNIFIED MODAL DIALOG OVERLAYS
+    // ============================================================
+    if root.active-modal == "connect" : ConnectModal {
+        host-width: root.width;
+        host-height: root.height;
+        conn-name <=> root.conn-name;
+        server-host <=> root.server-host;
+        server-port <=> root.server-port;
+        server-user <=> root.server-user;
+        server-pass <=> root.server-pass;
+        server-tokens <=> root.server-tokens;
+        server-channel <=> root.server-channel;
+        conn-auto-connect <=> root.conn-auto-connect;
+        connect-error: root.connect-error;
+        url-preview: root.connect-url-preview;
+        bookmarks: root.bookmarks;
+        connected: root.connected;
+        close-clicked => { root.close-modal(); }
+        connect-submitted(h, p, u, pw, tk, ch) => { root.connect-submitted(h, p, u, pw, tk, ch); }
+        save-bookmark-clicked(nm, h, p, u, tk, ch, ac) => { root.save-bookmark-clicked(nm, h, p, u, tk, ch, ac); }
+        bookmark-fill-clicked(idx) => { root.bookmark-fill-clicked(idx); }
+        bookmark-connect-clicked(idx) => { root.bookmark-connect-clicked(idx); }
+        bookmark-delete-clicked(idx) => { root.bookmark-delete-clicked(idx); }
+        bookmark-context-requested(idx, mx, my) => { root.bookmark-context-requested(idx, mx, my); }
+        ping-bookmarks-clicked => { root.ping-bookmarks-clicked(); }
+    }
 
-        TouchArea { }
+    if root.active-modal == "tofu" : TofuModal {
+        host-width: root.width;
+        host-height: root.height;
+        prompt-id: root.tofu-prompt-id;
+        mismatch: root.tofu-mismatch;
+        header: root.tofu-header;
+        issuer: root.tofu-issuer;
+        validity: root.tofu-validity;
+        sha1: root.tofu-sha1;
+        sha256: root.tofu-sha256;
+        accept-once(id) => { root.accept-tofu-once(id); }
+        trust-forever(id) => { root.trust-tofu-forever(id); }
+        reject-cert(id) => { root.reject-tofu-cert(id); }
+    }
 
-        ModalBackdrop {
-            width: 100%;
-            height: 100%;
-            escape-pressed => { root.close-modal(); }
+    if root.active-modal == "user-menu" : UserModal {
+        host-width: root.width;
+        host-height: root.height;
+        um-tab <=> root.um-tab;
+        um-session: root.um-session;
+        um-name: root.um-name;
+        um-initial: root.um-initial;
+        um-avatar: root.um-avatar;
+        um-has-avatar: root.um-has-avatar;
+        um-badges: root.um-badges;
+        um-telemetry: root.um-telemetry;
+        um-comment: root.um-comment;
+        um-stats-summary: root.um-stats-summary;
+        um-local-muted <=> root.um-local-muted;
+        um-ignore-messages <=> root.um-ignore-messages;
+        um-priority <=> root.um-priority;
+        um-gated-lufs <=> root.um-gated-lufs;
+        um-in-comfort-window: root.um-in-comfort-window;
+        um-mic-duck <=> root.um-mic-duck;
+        um-volume-pct <=> root.um-volume-pct;
+        um-ns-modes: root.um-ns-modes;
+        um-ns-idx <=> root.um-ns-idx;
+        um-ns-val <=> root.um-ns-val;
+        um-local-comment <=> root.um-local-comment;
+        um-is-self: root.um-is-self;
+        um-registered: root.um-registered;
+        um-server-muted <=> root.um-server-muted;
+        um-server-deafened <=> root.um-server-deafened;
+        um-server-suppress <=> root.um-server-suppress;
+        um-server-priority <=> root.um-server-priority;
+        um-channel-names: root.um-channel-names;
+        um-move-ch-idx <=> root.um-move-ch-idx;
+        um-move-ch-val <=> root.um-move-ch-val;
+        um-kick-reason <=> root.um-kick-reason;
+        close-clicked => { root.close-modal(); }
+        apply-user-prefs(sid, lm, vol, ns, prio, lufs, ig) => { root.apply-user-prefs(sid, lm, vol, ns, prio, lufs, ig); }
+        reset-user-lufs(sid) => { root.reset-user-lufs(sid); }
+        save-local-comment(sid, c) => { root.save-local-comment(sid, c); }
+        send-dm-target(sid) => { root.send-dm-target(sid); }
+        refresh-user-stats(sid) => { root.refresh-user-stats(sid); }
+        kick-user(sid, rsn) => { root.kick-user(sid, rsn); }
+        ban-user(sid, rsn) => { root.ban-user(sid, rsn); }
+        apply-admin-user-state(sid, m, d, s, p) => { root.apply-admin-user-state(sid, m, d, s, p); }
+        move-user-to-channel(sid, ci) => { root.move-user-to-channel(sid, ci); }
+        register-other-user(sid) => { root.register-other-user(sid); }
+    }
 
-            if root.active-modal == "connect" : ConnectModal {
-                host-width: root.width;
-                host-height: root.height;
-                bookmarks: root.bookmarks;
-                conn-name <=> root.conn-name;
-                conn-host <=> root.conn-host;
-                conn-port <=> root.conn-port;
-                conn-username <=> root.conn-username;
-                conn-password <=> root.conn-password;
-                conn-tokens <=> root.conn-tokens;
-                conn-auto-connect <=> root.conn-auto-connect;
-                conn-error <=> root.conn-error;
-                close-clicked => { root.close-modal(); }
-                ping-all-clicked => { root.ping-all-bookmarks(); }
-                select-bookmark(i) => { root.select-bookmark(i); }
-                connect-bookmark(i) => { root.connect-bookmark(i); }
-                delete-bookmark(i) => { root.delete-bookmark(i); }
-                save-bookmark-clicked => { root.save-bookmark(); }
-                submit-connect-clicked => { root.submit-connect-now(); }
-            }
+    if root.active-modal == "channel-menu" : ChannelModal {
+        host-width: root.width;
+        host-height: root.height;
+        cm-tab <=> root.cm-tab;
+        cm-id <=> root.cm-id;
+        cm-name: root.cm-name;
+        cm-info-summary: root.cm-info-summary;
+        cm-description-ro: root.cm-description-ro;
+        cm-links-text: root.cm-links-text;
+        cm-listening <=> root.cm-listening;
+        cm-listen-vol-idx <=> root.cm-listen-vol-idx;
+        cm-listen-vol-val <=> root.cm-listen-vol-val;
+        cm-other-channel-names: root.cm-other-channel-names;
+        cm-link-target-idx <=> root.cm-link-target-idx;
+        cm-link-target-val <=> root.cm-link-target-val;
+        cm-create-mode <=> root.cm-create-mode;
+        cm-edit-name <=> root.cm-edit-name;
+        cm-edit-desc <=> root.cm-edit-desc;
+        cm-edit-pos <=> root.cm-edit-pos;
+        cm-edit-max-users <=> root.cm-edit-max-users;
+        cm-edit-temp <=> root.cm-edit-temp;
+        cm-acl-inherit <=> root.cm-acl-inherit;
+        acl-rules: root.acl-rules;
+        acl-new-target <=> root.acl-new-target;
+        acl-new-here <=> root.acl-new-here;
+        acl-new-subs <=> root.acl-new-subs;
+        acl-perm-enter <=> root.acl-perm-enter;
+        acl-perm-speak <=> root.acl-perm-speak;
+        acl-perm-mute <=> root.acl-perm-mute;
+        acl-perm-move <=> root.acl-perm-move;
+        acl-perm-make-ch <=> root.acl-perm-make-ch;
+        acl-perm-text <=> root.acl-perm-text;
+        acl-perm-listen <=> root.acl-perm-listen;
+        acl-perm-write <=> root.acl-perm-write;
+        close-clicked => { root.close-modal(); }
+        join-channel-clicked(cid) => { root.join-channel-clicked(cid); }
+        toggle-listen-channel(cid, v) => { root.toggle-listen-channel(cid, v); }
+        set-listener-volume(cid, idx) => { root.set-listener-volume(cid, idx); }
+        set-chat-tree(cid) => { root.set-chat-tree(cid); }
+        set-whisper-channel(cid) => { root.set-whisper-channel(cid); }
+        link-channel(cid, ti, link) => { root.link-channel(cid, ti, link); }
+        remove-channel-clicked(cid) => { root.remove-channel-clicked(cid); }
+        submit-channel-edit => { root.submit-channel-edit(); }
+        refresh-acl(cid) => { root.refresh-acl(cid); }
+        remove-acl-rule(i) => { root.remove-acl-rule(i); }
+        add-acl-rule(g) => { root.add-acl-rule(g); }
+        save-acl-clicked => { root.save-acl-clicked(); }
+    }
 
-            if root.active-modal == "settings" : SettingsModal {
-                host-width: root.width;
-                host-height: root.height;
-                set-tab <=> root.set-tab;
-                in-device-names: root.in-device-names;
-                out-device-names: root.out-device-names;
-                set-in-dev-idx <=> root.set-in-dev-idx;
-                set-in-dev-val <=> root.set-in-dev-val;
-                set-out-dev-idx <=> root.set-out-dev-idx;
-                set-out-dev-val <=> root.set-out-dev-val;
-                set-tx-mode-idx <=> root.set-tx-mode-idx;
-                set-tx-mode-val <=> root.set-tx-mode-val;
-                ptt-key-names: root.ptt-key-names;
-                set-ptt-idx <=> root.set-ptt-idx;
-                set-ptt-val <=> root.set-ptt-val;
-                set-vad-idx <=> root.set-vad-idx;
-                set-vad-val <=> root.set-vad-val;
-                set-bitrate-idx <=> root.set-bitrate-idx;
-                set-bitrate-val <=> root.set-bitrate-val;
-                set-master-vol-idx <=> root.set-master-vol-idx;
-                set-master-vol-val <=> root.set-master-vol-val;
-                set-mic-preview <=> root.set-mic-preview;
-                set-loopback-test <=> root.set-loopback-test;
-                set-hpf <=> root.set-hpf;
-                set-aec <=> root.set-aec;
-                set-ns <=> root.set-ns;
-                set-agc <=> root.set-agc;
-                set-pan <=> root.set-pan;
-                set-lufs-idx <=> root.set-lufs-idx;
-                set-lufs-val <=> root.set-lufs-val;
-                set-duck-idx <=> root.set-duck-idx;
-                set-duck-val <=> root.set-duck-val;
-                set-cues-enabled <=> root.set-cues-enabled;
-                set-cue-ptt <=> root.set-cue-ptt;
-                set-cue-mute <=> root.set-cue-mute;
-                set-cue-conn <=> root.set-cue-conn;
-                set-cue-user <=> root.set-cue-user;
-                set-cue-msg <=> root.set-cue-msg;
-                shortcut-key-names: root.shortcut-key-names;
-                set-hk-mute-idx <=> root.set-hk-mute-idx;
-                set-hk-mute-val <=> root.set-hk-mute-val;
-                set-hk-deaf-idx <=> root.set-hk-deaf-idx;
-                set-hk-deaf-val <=> root.set-hk-deaf-val;
-                set-hk-whisper-idx <=> root.set-hk-whisper-idx;
-                set-hk-whisper-val <=> root.set-hk-whisper-val;
-                set-wh-mode-idx <=> root.set-wh-mode-idx;
-                set-wh-mode-val <=> root.set-wh-mode-val;
-                whisper-channel-names: root.whisper-channel-names;
-                set-wh-ch-idx <=> root.set-wh-ch-idx;
-                set-wh-ch-val <=> root.set-wh-ch-val;
-                set-wh-subs <=> root.set-wh-subs;
-                set-wh-links <=> root.set-wh-links;
-                set-wh-sessions <=> root.set-wh-sessions;
-                set-minimize-tray <=> root.set-minimize-tray;
-                set-show-user-count <=> root.set-show-user-count;
-                set-recording-dir <=> root.set-recording-dir;
-                set-force-tcp <=> root.set-force-tcp;
-                set-auto-reconnect <=> root.set-auto-reconnect;
-                set-auto-connect-startup <=> root.set-auto-connect-startup;
-                set-reconnect-secs <=> root.set-reconnect-secs;
-                cert-path: root.cert-path;
-                cert-sha1: root.cert-sha1;
-                cert-sha256: root.cert-sha256;
-                cert-status <=> root.cert-status;
-                known-certs: root.known-certs;
-                close-clicked => { root.close-modal(); }
-                save-clicked => { root.submit-settings(); }
-                toggle-mic-preview(b) => { root.toggle-mic-preview(b); }
-                toggle-loopback-test(b) => { root.toggle-loopback-test(b); }
-                test-cue-clicked => { root.test-cue-clicked(); }
-                regenerate-client-cert => { root.regenerate-client-cert(); }
-                delete-known-cert(k) => { root.delete-known-cert(k); }
-                clear-known-certs => { root.clear-known-certs(); }
-            }
+    if root.active-modal == "server" || root.active-modal == "server-hub" : ServerModal {
+        host-width: root.width;
+        host-height: root.height;
+        sh-tab <=> root.sh-tab;
+        server-info-text: root.server-info-text;
+        sh-own-comment <=> root.sh-own-comment;
+        sh-new-token <=> root.sh-new-token;
+        access-tokens: root.access-tokens;
+        ban-entries: root.ban-entries;
+        sh-ban-name <=> root.sh-ban-name;
+        sh-ban-addr <=> root.sh-ban-addr;
+        sh-ban-mask <=> root.sh-ban-mask;
+        sh-ban-reason <=> root.sh-ban-reason;
+        sh-ban-mins <=> root.sh-ban-mins;
+        registered-users: root.registered-users;
+        sh-reg-rename-idx <=> root.sh-reg-rename-idx;
+        sh-reg-rename-name <=> root.sh-reg-rename-name;
+        context-actions: root.context-actions;
+        close-clicked => { root.close-modal(); }
+        save-own-comment(c) => { root.save-own-comment(c); }
+        register-self => { root.register-self(); }
+        add-access-token(t) => { root.add-access-token(t); }
+        remove-access-token(i) => { root.remove-access-token(i); }
+        sync-access-tokens => { root.sync-access-tokens(); }
+        refresh-ban-list => { root.refresh-ban-list(); }
+        remove-ban-at(i) => { root.remove-ban-at(i); }
+        add-ban-clicked(n, a, m, r, d) => { root.add-ban-clicked(n, a, m, r, d); }
+        save-ban-list => { root.save-ban-list(); }
+        refresh-registered-users => { root.refresh-registered-users(); }
+        rename-registered-user(uid, nm) => { root.rename-registered-user(uid, nm); }
+        delete-registered-user(uid) => { root.delete-registered-user(uid); }
+        trigger-context-action(a) => { root.trigger-context-action(a); }
+    }
 
-            if root.active-modal == "user-menu" : UserModal {
-                host-width: root.width;
-                host-height: root.height;
-                um-tab <=> root.um-tab;
-                um-session <=> root.um-session;
-                um-name: root.um-name;
-                um-is-self: root.um-is-self;
-                um-registered: root.um-registered;
-                um-local-mute <=> root.um-local-mute;
-                um-priority <=> root.um-priority;
-                um-gated-lufs <=> root.um-gated-lufs;
-                um-vol-idx <=> root.um-vol-idx;
-                um-vol-val <=> root.um-vol-val;
-                um-ns-idx <=> root.um-ns-idx;
-                um-ns-val <=> root.um-ns-val;
-                um-telemetry: root.um-telemetry;
-                um-stats-summary: root.um-stats-summary;
-                um-remote-comment <=> root.um-remote-comment;
-                um-local-comment <=> root.um-local-comment;
-                um-srv-mute <=> root.um-srv-mute;
-                um-srv-deaf <=> root.um-srv-deaf;
-                um-srv-suppress <=> root.um-srv-suppress;
-                um-srv-priority <=> root.um-srv-priority;
-                um-channel-names: root.um-channel-names;
-                um-move-ch-idx <=> root.um-move-ch-idx;
-                um-move-ch-val <=> root.um-move-ch-val;
-                um-kick-reason <=> root.um-kick-reason;
-                close-clicked => { root.close-modal(); }
-                apply-user-prefs => { root.apply-user-prefs(); }
-                reset-user-lufs(s) => { root.reset-user-lufs(s); }
-                refresh-user-stats(s) => { root.refresh-user-stats(s); }
-                save-own-comment(c) => { root.save-own-comment(c); }
-                save-local-comment(s, c) => { root.save-local-comment(s, c); }
-                start-dm(s) => { root.start-dm(s); }
-                register-self => { root.register-self(); }
-                register-user(s) => { root.register-user(s); }
-                apply-admin-user-state => { root.apply-admin-user-state(); }
-                move-user-to-channel(s, i) => { root.move-user-to-channel(s, i); }
-                kick-ban-user(s, r, b) => { root.kick-ban-user(s, r, b); }
-            }
+    if root.active-modal == "settings" : SettingsModal {
+        host-width: root.width;
+        host-height: root.height;
+        set-tab <=> root.set-tab;
+        set-in-devices: root.set-in-devices;
+        set-in-idx <=> root.set-in-idx;
+        set-in-val <=> root.set-in-val;
+        set-out-devices: root.set-out-devices;
+        set-out-idx <=> root.set-out-idx;
+        set-out-val <=> root.set-out-val;
+        set-tx-modes: root.set-tx-modes;
+        set-tx-idx <=> root.set-tx-idx;
+        set-tx-val <=> root.set-tx-val;
+        set-ptt-options: root.set-ptt-options;
+        set-ptt-idx <=> root.set-ptt-idx;
+        set-ptt-val <=> root.set-ptt-val;
+        set-vad-options: root.set-vad-options;
+        set-vad-idx <=> root.set-vad-idx;
+        set-vad-val <=> root.set-vad-val;
+        set-bitrate-options: root.set-bitrate-options;
+        set-bitrate-idx <=> root.set-bitrate-idx;
+        set-bitrate-val <=> root.set-bitrate-val;
+        set-mic-gain-idx <=> root.set-mic-gain-idx;
+        set-mic-gain-val <=> root.set-mic-gain-val;
+        set-mic-preview: root.set-mic-preview;
+        set-loopback-test: root.set-loopback-test;
+        set-aec <=> root.set-aec;
+        set-tx-ns <=> root.set-tx-ns;
+        set-agc <=> root.set-agc;
+        set-hpf <=> root.set-hpf;
+        set-rx-lufs <=> root.set-rx-lufs;
+        set-lufs-floor-idx <=> root.set-lufs-floor-idx;
+        set-lufs-floor-val <=> root.set-lufs-floor-val;
+        set-lufs-ceil-idx <=> root.set-lufs-ceil-idx;
+        set-lufs-ceil-val <=> root.set-lufs-ceil-val;
+        set-lufs-boost-idx <=> root.set-lufs-boost-idx;
+        set-lufs-boost-val <=> root.set-lufs-boost-val;
+        set-lufs-speed-idx <=> root.set-lufs-speed-idx;
+        set-lufs-speed-val <=> root.set-lufs-speed-val;
+        set-tx-duck-idx <=> root.set-tx-duck-idx;
+        set-tx-duck-val <=> root.set-tx-duck-val;
+        set-limiter-ceil-idx <=> root.set-limiter-ceil-idx;
+        set-limiter-ceil-val <=> root.set-limiter-ceil-val;
+        set-eq-idx <=> root.set-eq-idx;
+        set-eq-val <=> root.set-eq-val;
+        set-spatial <=> root.set-spatial;
+        set-ducking <=> root.set-ducking;
+        set-cues <=> root.set-cues;
+        shortcut-key-names: root.shortcut-key-names;
+        set-hk-mute-idx <=> root.set-hk-mute-idx;
+        set-hk-mute-val <=> root.set-hk-mute-val;
+        set-hk-deaf-idx <=> root.set-hk-deaf-idx;
+        set-hk-deaf-val <=> root.set-hk-deaf-val;
+        set-hk-whisper-idx <=> root.set-hk-whisper-idx;
+        set-hk-whisper-val <=> root.set-hk-whisper-val;
+        set-hk-ptm-idx <=> root.set-hk-ptm-idx;
+        set-hk-ptm-val <=> root.set-hk-ptm-val;
+        set-hk-rec-idx <=> root.set-hk-rec-idx;
+        set-hk-rec-val <=> root.set-hk-rec-val;
+        set-wh-mode-idx <=> root.set-wh-mode-idx;
+        set-wh-mode-val <=> root.set-wh-mode-val;
+        whisper-channel-names: root.whisper-channel-names;
+        set-wh-ch-idx <=> root.set-wh-ch-idx;
+        set-wh-ch-val <=> root.set-wh-ch-val;
+        set-wh-subs <=> root.set-wh-subs;
+        set-wh-links <=> root.set-wh-links;
+        set-wh-sessions <=> root.set-wh-sessions;
+        set-theme-dark <=> root.set-theme-dark;
+        set-lang-zh <=> root.set-lang-zh;
+        set-minimize-tray <=> root.set-minimize-tray;
+        set-show-user-count <=> root.set-show-user-count;
+        set-recording-dir <=> root.set-recording-dir;
+        set-own-avatar: root.own-avatar;
+        set-has-own-avatar: root.has-own-avatar;
+        set-own-avatar-kb: root.own-avatar-kb;
+        set-own-initial: root.self-initial;
+        set-force-tcp <=> root.set-force-tcp;
+        set-auto-reconnect <=> root.set-auto-reconnect;
+        set-auto-connect-startup <=> root.set-auto-connect-startup;
+        set-reconnect-secs <=> root.set-reconnect-secs;
+        cert-path: root.cert-path;
+        cert-sha1: root.cert-sha1;
+        cert-sha256: root.cert-sha256;
+        cert-status: root.cert-status;
+        known-certs: root.known-certs;
+        close-clicked => { root.close-modal(); }
+        save-clicked => { root.save-settings-clicked(); }
+        toggle-mic-preview(en) => { root.toggle-mic-preview(en); }
+        toggle-loopback-test(en) => { root.toggle-loopback-test(en); }
+        test-cue-clicked => { root.test-cue-clicked(); }
+        pick-own-avatar => { root.pick-own-avatar(); }
+        clear-own-avatar => { root.clear-own-avatar(); }
+        regenerate-client-cert => { root.regenerate-client-cert(); }
+        delete-known-cert(h) => { root.delete-known-cert(h); }
+        clear-known-certs => { root.clear-known-certs(); }
+        theme-preview-toggled(d) => {
+            root.apply-theme(d);
+            root.theme-toggled(d);
+        }
+        lang-preview-toggled(z) => {
+            root.apply-language(z);
+            root.language-toggled(z);
+        }
+    }
 
-            if root.active-modal == "channel-menu" : ChannelModal {
-                host-width: root.width;
-                host-height: root.height;
-                cm-tab <=> root.cm-tab;
-                cm-id <=> root.cm-id;
-                cm-name: root.cm-name;
-                cm-info-summary: root.cm-info-summary;
-                cm-description-ro: root.cm-description-ro;
-                cm-links-text: root.cm-links-text;
-                cm-listening <=> root.cm-listening;
-                cm-listen-vol-idx <=> root.cm-listen-vol-idx;
-                cm-listen-vol-val <=> root.cm-listen-vol-val;
-                cm-other-channel-names: root.cm-other-channel-names;
-                cm-link-target-idx <=> root.cm-link-target-idx;
-                cm-link-target-val <=> root.cm-link-target-val;
-                cm-create-mode <=> root.cm-create-mode;
-                cm-edit-name <=> root.cm-edit-name;
-                cm-edit-desc <=> root.cm-edit-desc;
-                cm-edit-pos <=> root.cm-edit-pos;
-                cm-edit-max-users <=> root.cm-edit-max-users;
-                cm-edit-temp <=> root.cm-edit-temp;
-                cm-acl-inherit <=> root.cm-acl-inherit;
-                acl-rules: root.acl-rules;
-                acl-new-target <=> root.acl-new-target;
-                acl-new-here <=> root.acl-new-here;
-                acl-new-subs <=> root.acl-new-subs;
-                acl-perm-enter <=> root.acl-perm-enter;
-                acl-perm-speak <=> root.acl-perm-speak;
-                acl-perm-mute <=> root.acl-perm-mute;
-                acl-perm-move <=> root.acl-perm-move;
-                acl-perm-make-ch <=> root.acl-perm-make-ch;
-                acl-perm-text <=> root.acl-perm-text;
-                acl-perm-listen <=> root.acl-perm-listen;
-                acl-perm-write <=> root.acl-perm-write;
-                close-clicked => { root.close-modal(); }
-                join-channel-clicked(id) => { root.join-channel(id); }
-                toggle-listen-channel(id, on) => { root.toggle-listen-channel(id, on); }
-                set-listener-volume(id, idx) => { root.set-listener-volume(id, idx); }
-                set-chat-tree(id) => { root.set-chat-tree(id); }
-                set-whisper-channel(id) => { root.set-whisper-channel(id); }
-                link-channel(id, idx, add) => { root.link-channel(id, idx, add); }
-                remove-channel-clicked(id) => { root.remove-channel(id); }
-                submit-channel-edit => { root.submit-channel-edit(); }
-                refresh-acl(id) => { root.refresh-acl(id); }
-                remove-acl-rule(idx) => { root.remove-acl-rule(idx); }
-                add-acl-rule(grant) => { root.add-acl-rule(grant); }
-                save-acl-clicked => { root.save-acl(); }
-            }
-
-            if root.active-modal == "server-hub" : ServerModal {
-                host-width: root.width;
-                host-height: root.height;
-                sh-tab <=> root.sh-tab;
-                server-info-text: root.server-info-text;
-                sh-own-comment <=> root.sh-own-comment;
-                access-tokens: root.access-tokens;
-                sh-new-token <=> root.sh-new-token;
-                ban-entries: root.ban-entries;
-                registered-users: root.registered-users;
-                sh-reg-uid <=> root.sh-reg-uid;
-                sh-reg-name <=> root.sh-reg-name;
-                close-clicked => { root.close-modal(); }
-                save-own-comment(c) => { root.save-own-comment(c); }
-                register-self => { root.register-self(); }
-                add-access-token(t) => { root.add-access-token(t); }
-                remove-access-token(i) => { root.remove-access-token(i); }
-                refresh-ban-list => { root.refresh-ban-list(); }
-                remove-ban-entry(i) => { root.remove-ban-entry(i); }
-                save-ban-list => { root.save-ban-list(); }
-                refresh-user-list => { root.refresh-user-list(); }
-                select-registered-user(u, n) => { root.select-registered-user(u, n); }
-                rename-registered-user(u, n) => { root.rename-registered-user(u, n); }
-                unregister-user(u) => { root.unregister-user(u); }
-            }
-
-            if root.active-modal == "tofu" : TofuModal {
-                host-width: root.width;
-                host-height: root.height;
-                tofu-mismatch: root.tofu-mismatch;
-                tofu-header: root.tofu-header;
-                tofu-issuer: root.tofu-issuer;
-                tofu-validity: root.tofu-validity;
-                tofu-sha1: root.tofu-sha1;
-                tofu-sha256: root.tofu-sha256;
-                respond(choice) => { root.respond-tofu(choice); }
+    // ============================================================
+    // 5. TOP-MOST FLOATING CONTEXT MENU (tree + bookmarks)
+    // ============================================================
+    if root.ctx-menu-open : ContextMenu {
+        host-width: root.width;
+        host-height: root.height;
+        anchor-x: root.ctx-menu-x;
+        anchor-y: root.ctx-menu-y;
+        menu-title: root.ctx-menu-title;
+        items: root.ctx-menu-items;
+        item-clicked(id) => {
+            root.ctx-menu-open = false;
+            root.context-menu-action(id);
+        }
+            close-requested => {
+                root.ctx-menu-open = false;
+                root.context-menu-closed();
             }
         }
     }

@@ -42,16 +42,70 @@ impl Biquad {
     }
 }
 
+/// Configuration for the Earshot-gated LUFS comfort-window auto-leveler.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AutoLevelConfig {
+    pub floor_lufs: f32,
+    pub ceiling_lufs: f32,
+    pub max_boost_db: f32,
+    pub max_cut_db: f32,
+    /// 0 = Gentle, 1 = Balanced, 2 = Fast
+    pub speed: u8,
+}
+
+impl Default for AutoLevelConfig {
+    fn default() -> Self {
+        Self {
+            floor_lufs: -23.0,
+            ceiling_lufs: -17.0,
+            max_boost_db: 14.0,
+            max_cut_db: 24.0,
+            speed: 1,
+        }
+    }
+}
+
+impl AutoLevelConfig {
+    pub fn sanitized(self) -> Self {
+        let floor = self.floor_lufs.clamp(-34.0, -14.0);
+        let min_ceil = (floor + 2.0).max(-30.0);
+        let ceiling = self.ceiling_lufs.clamp(min_ceil, -10.0);
+        Self {
+            floor_lufs: floor,
+            ceiling_lufs: ceiling,
+            max_boost_db: self.max_boost_db.clamp(0.0, 24.0),
+            max_cut_db: self.max_cut_db.clamp(0.0, 30.0),
+            speed: self.speed.min(2),
+        }
+    }
+}
+
+/// Computes `(target_gain_db, in_comfort_window)` for a pre-gain measured LUFS level.
+#[inline]
+pub fn compute_window_gain_db(cfg: &AutoLevelConfig, measured_lufs: f32) -> (f32, bool) {
+    if measured_lufs < cfg.floor_lufs {
+        (
+            (cfg.floor_lufs - measured_lufs).clamp(0.0, cfg.max_boost_db),
+            false,
+        )
+    } else if measured_lufs > cfg.ceiling_lufs {
+        (
+            (cfg.ceiling_lufs - measured_lufs).clamp(-cfg.max_cut_db, 0.0),
+            false,
+        )
+    } else {
+        (0.0, true)
+    }
+}
+
 /// Per-user Gated LUFS normalizer using ITU-R BS.1770-4 K-weighting and `earshot` 2.0 speech gating.
 ///
 /// Crucially, gain estimation and adaptation ONLY update during genuine human speech frames;
 /// during silence, mic mute, or background noise, the gain freezes completely so background
-/// noise is never boosted.
+/// noise is never boosted. Speech already inside `[floor_lufs, ceiling_lufs]` stays at `0.0 dB`.
 pub struct GatedLufsNormalizer {
     enabled: bool,
-    target_lufs: f32,
-    min_gain_db: f32,
-    max_gain_db: f32,
+    config: AutoLevelConfig,
 
     // BS.1770-4 48 kHz K-weighting stages
     shelf: Biquad,
@@ -74,6 +128,7 @@ pub struct GatedLufsNormalizer {
     current_gain_db: f32,
     prev_linear_gain: f32,
     frozen: bool,
+    in_comfort_window: bool,
 }
 
 impl GatedLufsNormalizer {
@@ -82,6 +137,16 @@ impl GatedLufsNormalizer {
     const SPEECH_GATE_ABS_LUFS: f32 = -55.0;
 
     pub fn new(target_lufs: f32) -> Self {
+        let clamped = target_lufs.clamp(-30.0, -10.0);
+        Self::new_with_config(AutoLevelConfig {
+            floor_lufs: clamped - 1.5,
+            ceiling_lufs: clamped + 1.5,
+            ..AutoLevelConfig::default()
+        })
+    }
+
+    pub fn new_with_config(cfg: AutoLevelConfig) -> Self {
+        let cfg = cfg.sanitized();
         // Exact ITU-R BS.1770-4 coefficients for 48 kHz
         let shelf = Biquad::new(
             1.53512485958697,
@@ -98,11 +163,10 @@ impl GatedLufsNormalizer {
             0.99007225036621,
         );
 
+        let mid = 0.5 * (cfg.floor_lufs + cfg.ceiling_lufs);
         Self {
             enabled: true,
-            target_lufs: target_lufs.clamp(-30.0, -10.0),
-            min_gain_db: -18.0,
-            max_gain_db: 12.0,
+            config: cfg,
             shelf,
             highpass,
             vad_detector: Detector::default_boxed(),
@@ -114,11 +178,12 @@ impl GatedLufsNormalizer {
             speech_hangover: 0,
             ema_speech_ms: 0.0,
             has_speech_measurement: false,
-            measured_lufs: target_lufs,
+            measured_lufs: mid,
             target_gain_db: 0.0,
             current_gain_db: 0.0,
             prev_linear_gain: 1.0,
             frozen: true,
+            in_comfort_window: true,
         }
     }
 
@@ -129,8 +194,17 @@ impl GatedLufsNormalizer {
         }
     }
 
+    pub fn set_config(&mut self, cfg: AutoLevelConfig) {
+        self.config = cfg.sanitized();
+    }
+
     pub fn set_target_lufs(&mut self, target_lufs: f32) {
-        self.target_lufs = target_lufs.clamp(-30.0, -10.0);
+        let clamped = target_lufs.clamp(-30.0, -10.0);
+        self.set_config(AutoLevelConfig {
+            floor_lufs: clamped - 1.5,
+            ceiling_lufs: clamped + 1.5,
+            ..self.config
+        });
     }
 
     pub fn reset(&mut self) {
@@ -144,11 +218,12 @@ impl GatedLufsNormalizer {
         self.speech_hangover = 0;
         self.ema_speech_ms = 0.0;
         self.has_speech_measurement = false;
-        self.measured_lufs = self.target_lufs;
+        self.measured_lufs = 0.5 * (self.config.floor_lufs + self.config.ceiling_lufs);
         self.target_gain_db = 0.0;
         self.current_gain_db = 0.0;
         self.prev_linear_gain = 1.0;
         self.frozen = true;
+        self.in_comfort_window = true;
     }
 
     pub fn current_gain_db(&self) -> f32 {
@@ -161,6 +236,10 @@ impl GatedLufsNormalizer {
 
     pub fn is_frozen(&self) -> bool {
         self.frozen
+    }
+
+    pub fn in_comfort_window(&self) -> bool {
+        self.in_comfort_window
     }
 
     /// Processes a 10 ms 48 kHz mono frame in place.
@@ -217,8 +296,11 @@ impl GatedLufsNormalizer {
 
         if speech_gate_open {
             self.frozen = false;
-            // ~1.0s exponential loudness integration across active speech frames (10 ms step)
-            let alpha = 0.01;
+            let alpha = match self.config.speed {
+                0 => 0.007,
+                2 => 0.022,
+                _ => 0.012,
+            };
             if !self.has_speech_measurement {
                 self.ema_speech_ms = frame_ms;
                 self.has_speech_measurement = true;
@@ -226,14 +308,23 @@ impl GatedLufsNormalizer {
                 self.ema_speech_ms += alpha * (frame_ms - self.ema_speech_ms);
             }
             self.measured_lufs = (-0.691 + 10.0 * self.ema_speech_ms.max(1e-12).log10()) as f32;
-            self.target_gain_db = (self.target_lufs - self.measured_lufs)
-                .clamp(self.min_gain_db, self.max_gain_db);
+            let (target_db, in_window) = compute_window_gain_db(&self.config, self.measured_lufs);
+            self.target_gain_db = target_db;
+            self.in_comfort_window = in_window;
 
-            // Smooth gain adaptation (~350 ms attack when lowering, ~1000 ms release when boosting)
+            // Asymmetric slew by response speed (fast cut to tame loud speech, smooth boost/release)
             let slew = if self.target_gain_db < self.current_gain_db {
-                0.028 // fast reduction to tame loud speech
+                match self.config.speed {
+                    0 => 0.020,
+                    2 => 0.055,
+                    _ => 0.032,
+                }
             } else {
-                0.010 // gentle boost during genuine speech
+                match self.config.speed {
+                    0 => 0.007,
+                    2 => 0.022,
+                    _ => 0.012,
+                }
             };
             self.current_gain_db += (self.target_gain_db - self.current_gain_db) * slew;
         } else {
@@ -276,5 +367,39 @@ mod tests {
             "gain drifted on noise/silence: {}",
             norm.current_gain_db()
         );
+    }
+
+    #[test]
+    fn comfort_window_deadband_math_boosts_quiet_attenuates_loud_and_keeps_middle_flat() {
+        let cfg = AutoLevelConfig {
+            floor_lufs: -23.0,
+            ceiling_lufs: -17.0,
+            max_boost_db: 12.0,
+            max_cut_db: 20.0,
+            speed: 1,
+        }
+        .sanitized();
+
+        // Inside [-23, -17] -> 0 dB unity
+        assert_eq!(compute_window_gain_db(&cfg, -20.0), (0.0, true));
+        assert_eq!(compute_window_gain_db(&cfg, -23.0), (0.0, true));
+        assert_eq!(compute_window_gain_db(&cfg, -17.0), (0.0, true));
+
+        // Too quiet -> boosted toward -23 LUFS, capped at +12 dB
+        assert_eq!(compute_window_gain_db(&cfg, -29.0), (6.0, false));
+        assert_eq!(compute_window_gain_db(&cfg, -45.0), (12.0, false));
+
+        // Too loud -> attenuated toward -17 LUFS, capped at -20 dB
+        assert_eq!(compute_window_gain_db(&cfg, -10.0), (-7.0, false));
+        assert_eq!(compute_window_gain_db(&cfg, 10.0), (-20.0, false));
+
+        // Inverted window is sanitized so ceiling >= floor + 2.0
+        let inv = AutoLevelConfig {
+            floor_lufs: -18.0,
+            ceiling_lufs: -22.0,
+            ..AutoLevelConfig::default()
+        }
+        .sanitized();
+        assert!((inv.ceiling_lufs - -16.0).abs() < 1e-4);
     }
 }

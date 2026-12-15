@@ -1,40 +1,114 @@
+import { VectorIcon } from "icons.slint";
+
+export global I18n {
+    in-out property <bool> zh: true;
+}
+
+export global Theme {
+    in-out property <bool> dark: false;
+
+    // Unified surface palette (Light / Fluent Dark)
+    out property <color> bg: root.dark ? #11161f : #f1f5f9;
+    out property <color> surface: root.dark ? #1a2130 : #ffffff;
+    out property <color> surface-alt: root.dark ? #1f293a : #f8fafc;
+    out property <color> surface-hover: root.dark ? #263246 : #eef4ff;
+    out property <color> surface-selected: root.dark ? #1d3557 : #dbeafe;
+    out property <color> backdrop: root.dark ? #020617b8 : #0f172a7a;
+
+    // Borders & hairlines
+    out property <color> border: root.dark ? #2d3a4f : #d8dee8;
+    out property <color> border-subtle: root.dark ? #243044 : #e6ecf2;
+
+    // Typography hierarchy
+    out property <color> text: root.dark ? #eef2f8 : #17202b;
+    out property <color> text-muted: root.dark ? #9aa7bd : #526071;
+    out property <color> text-subtle: root.dark ? #6f7f99 : #7b8794;
+
+    // Brand primary accent across main window + all 6 modals
+    out property <color> accent: root.dark ? #3b82f6 : #2563eb;
+    out property <color> accent-hover: root.dark ? #60a5fa : #1d4ed8;
+    out property <color> accent-soft: root.dark ? #1e3a5f : #eff6ff;
+    out property <color> accent-border: root.dark ? #3b82f6 : #93c5fd;
+    out property <color> on-accent: #ffffff;
+
+    // Semantic status colors
+    out property <color> ok: root.dark ? #34d399 : #15803d;
+    out property <color> ok-soft: root.dark ? #12362a : #dcfce7;
+    out property <color> ok-border: root.dark ? #059669 : #86efac;
+
+    out property <color> warn: root.dark ? #fbbf24 : #b45309;
+    out property <color> warn-soft: root.dark ? #3d2c0e : #fef3c7;
+    out property <color> warn-border: root.dark ? #d97706 : #fcd34d;
+
+    out property <color> danger: root.dark ? #f87171 : #dc2626;
+    out property <color> danger-soft: root.dark ? #3f181c : #fee2e2;
+    out property <color> danger-border: root.dark ? #ef4444 : #fca5a5;
+
+    // Meter scale colors
+    out property <color> meter-track: root.dark ? #0f1520 : #e2e8f0;
+    out property <color> meter-low: #22c55e;
+    out property <color> meter-mid: #f59e0b;
+    out property <color> meter-hot: #ef4444;
+    out property <color> meter-peak: root.dark ? #f8fafc : #0f172a;
+}
+
 export struct TreeRowModel {
     is-channel: bool,
     id: int,
-    depth: int,
-    label: string,
-    suffix: string,
-    has-children: bool,
-    collapsed: bool,
-    is-mine: bool,
-    is-self: bool,
-    is-speaking: bool,
-    is-muted: bool,
-    is-deaf: bool,
-    is-priority: bool,
-    is-listening: bool,
-    is-linked: bool,
-    selected: bool,
-}
-
-export struct ChatEntryModel {
-    timestamp: string,
-    sender: string,
-    text: string,
-    is-system: bool,
-    target-label: string,
-    target-kind: int, // 0 = channel, 1 = tree, 2 = direct, 3 = system
-}
-
-export struct ServerBookmarkModel {
-    index: int,
     name: string,
-    address: string,
+    depth: int,
+    indent-px: length,
+    selected: bool,
+    expanded: bool,
+    has-children: bool,
+    speaking: bool,
+    self-muted: bool,
+    self-deaf: bool,
+    suppressed: bool,
+    recording: bool,
+    has-comment: bool,
+    is-self: bool,
+    priority: bool,
+    local-muted: bool,
+    badges: string,
+    initial: string,
+    avatar: image,
+    has-avatar: bool,
+    ignore-messages: bool,
+    in-comfort-window: bool,
+    hover-tip: string,
+}
+
+export struct ChatRowModel {
+    sender: string,
+    sender-session: int,
+    time: string,
+    body: string,
+    target: string,
+    is-system: bool,
+    is-self: bool,
+    has-link: bool,
+    first-url: string,
+    has-inline-image: bool,
+}
+
+export struct BookmarkRowModel {
+    name: string,
+    host-port: string,
     username: string,
     ping-text: string,
-    online: bool,
-    auto-connect: bool,
+    ping-ok: bool,
     selected: bool,
+}
+
+export struct ContextMenuItemModel {
+    id: string,
+    label: string,
+    icon: string,
+    separator-before: bool,
+    checked: bool,
+    danger: bool,
+    disabled: bool,
 }
 
 export struct AclRuleModel {
@@ -59,125 +133,290 @@ export struct RegisteredUserModel {
     last-seen: string,
 }
 
+export struct ContextActionRowModel {
+    action: string,
+    label: string,
+    scope-text: string,
+}
+
 export struct KnownCertModel {
     key: string,
     sha256-short: string,
     issuer: string,
 }
 
-export component ToolbarChip inherits Rectangle {
-    in property <string> text;
-    in property <int> tone: 0; // 0 = neutral, 1 = active green, 2 = active red, 3 = amber
-    in property <bool> chip-enabled: true;
-    callback clicked <=> ta.clicked;
+export component AvatarThumb inherits Rectangle {
+    in property <image> avatar;
+    in property <bool> has-avatar: false;
+    in property <string> initial: "?";
+    in property <bool> speaking: false;
+    in property <bool> is-self: false;
+    in property <length> thumb-size: 22px;
 
-    height: 28px;
-    min-width: txt.preferred-width + 14px;
-    border-radius: 4px;
-    border-width: 1px;
-    opacity: chip-enabled ? 1.0 : 0.45;
-    border-color: tone == 1 ? #86efac : tone == 2 ? #fca5a5 : tone == 3 ? #fcd34d : #c8d1de;
-    background: {
-        if (!chip-enabled) {
-            return #f1f5f9;
-        }
-        if (ta.pressed) {
-            return tone == 1 ? #bbf7d0 : tone == 2 ? #fecaca : tone == 3 ? #fde68a : #dce4f0;
-        }
-        if (ta.has-hover) {
-            return tone == 1 ? #dcfce7 : tone == 2 ? #fee2e2 : tone == 3 ? #fef3c7 : #e9eef6;
-        }
-        return tone == 1 ? #dcfce7 : tone == 2 ? #fee2e2 : tone == 3 ? #fef3c7 : #ffffff;
+    width: root.thumb-size;
+    height: root.thumb-size;
+    border-radius: self.width / 2;
+    border-width: root.speaking ? 2px : 1px;
+    border-color: root.speaking ? Theme.meter-low : (root.is-self ? Theme.accent : Theme.border);
+    background: root.is-self ? Theme.accent-soft : Theme.surface-alt;
+    clip: true;
+
+    if root.has-avatar : Image {
+        width: 100%;
+        height: 100%;
+        source: root.avatar;
+        image-fit: cover;
     }
 
-    txt := Text {
-        text: root.text;
-        font-size: 12.5px;
-        font-weight: 500;
-        color: tone == 1 ? #166534 : tone == 2 ? #991b1b : tone == 3 ? #92400e : #1f2328;
+    if !root.has-avatar : Text {
+        width: 100%;
+        height: 100%;
         horizontal-alignment: center;
         vertical-alignment: center;
+        text: root.initial;
+        font-size: root.thumb-size * 0.44;
+        font-weight: 700;
+        color: root.is-self ? Theme.accent : Theme.text-muted;
+    }
+}
+
+export component ToolbarChip inherits Rectangle {
+    in property <string> text;
+    in property <string> icon-name: "";
+    in property <bool> active: false;
+    in property <int> tone: 0; // 0=neutral, 1=green, 2=amber, 3=red, 4=accent primary
+    in property <string> badge: "";
+    in property <bool> disabled: false;
+
+    callback clicked();
+    callback hover-changed(bool);
+
+    property <color> fg:
+        root.disabled ? Theme.text-subtle :
+        (root.tone == 4 && root.active ? Theme.on-accent :
+        (root.tone == 4 ? Theme.accent :
+        (root.tone == 3 ? Theme.danger :
+        (root.tone == 2 ? Theme.warn :
+        (root.tone == 1 ? Theme.ok : Theme.text)))));
+
+    horizontal-stretch: 0;
+    height: 28px;
+    min-width: root.text == "" ? 30px : 0px;
+    border-radius: 6px;
+    border-width: 1px;
+    opacity: root.disabled ? 0.55 : 1.0;
+
+    background:
+        root.disabled ? Theme.surface-alt :
+        (root.tone == 4 && root.active ? (ta.has-hover ? Theme.accent-hover : Theme.accent) :
+        (root.active ? (
+            root.tone == 3 ? Theme.danger-soft :
+            root.tone == 2 ? Theme.warn-soft :
+            root.tone == 1 ? Theme.ok-soft :
+            Theme.accent-soft
+        ) : (ta.has-hover ? Theme.surface-hover : Theme.surface)));
+
+    border-color:
+        root.tone == 4 && root.active ? Theme.accent :
+        (root.active ? (
+            root.tone == 3 ? Theme.danger-border :
+            root.tone == 2 ? Theme.warn-border :
+            root.tone == 1 ? Theme.ok-border :
+            Theme.accent-border
+        ) : (ta.has-hover ? Theme.accent-border : Theme.border));
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        spacing: 5px;
+        alignment: center;
+
+        if root.icon-name != "" : VectorIcon {
+            y: (parent.height - self.height) / 2;
+            name: root.icon-name;
+            icon-color: root.fg;
+            icon-size: 14px;
+        }
+
+        if root.text != "" : Text {
+            text: root.text;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+            color: root.fg;
+        }
+
+        if root.badge != "" : Rectangle {
+            height: 15px;
+            min-width: 18px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: root.tone == 4 && root.active ? #ffffff33 : Theme.surface-alt;
+            border-width: 1px;
+            border-color: root.tone == 4 && root.active ? #ffffff55 : Theme.border;
+            HorizontalLayout {
+                padding-left: 4px;
+                padding-right: 4px;
+                Text {
+                    text: root.badge;
+                    font-size: 9.5px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    color: root.tone == 4 && root.active ? Theme.on-accent : Theme.text-muted;
+                }
+            }
+        }
     }
 
     ta := TouchArea {
-        enabled: root.chip-enabled;
-        mouse-cursor: root.chip-enabled ? pointer : default;
+        mouse-cursor: root.disabled ? default : pointer;
+        changed has-hover => {
+            root.hover-changed(self.has-hover);
+        }
+        clicked => {
+            if (!root.disabled) {
+                root.clicked();
+            }
+        }
+    }
+}
+
+export component IconBtn inherits Rectangle {
+    in property <string> icon-name;
+    in property <string> label: "";
+    in property <bool> active: false;
+    in property <int> tone: 0; // 0=neutral, 1=ok, 2=warn, 3=danger, 4=accent
+    in property <bool> disabled: false;
+    in property <length> btn-height: 28px;
+    in property <length> icon-size: 15px;
+
+    callback clicked();
+    callback hover-changed(bool);
+
+    property <color> fg:
+        root.disabled ? Theme.text-subtle :
+        (root.active && root.tone == 4 ? Theme.on-accent :
+        (root.tone == 4 ? Theme.accent :
+        (root.tone == 3 ? Theme.danger :
+        (root.tone == 2 ? Theme.warn :
+        (root.tone == 1 ? Theme.ok :
+        (ta.has-hover ? Theme.text : Theme.text-muted))))));
+
+    horizontal-stretch: 0;
+    height: root.btn-height;
+    min-width: root.label == "" ? root.btn-height : 0px;
+    border-radius: 6px;
+    border-width: 1px;
+    opacity: root.disabled ? 0.55 : 1.0;
+
+    background:
+        root.disabled ? Theme.surface-alt :
+        (root.active && root.tone == 4 ? Theme.accent :
+        (root.active ? Theme.accent-soft :
+        (ta.has-hover ? Theme.surface-hover : Theme.surface)));
+    border-color:
+        root.active ? Theme.accent-border :
+        (ta.has-hover ? Theme.accent-border : Theme.border);
+
+    HorizontalLayout {
+        padding-left: root.label == "" ? 0px : 8px;
+        padding-right: root.label == "" ? 0px : 8px;
+        spacing: 4px;
+        alignment: center;
+
+        VectorIcon {
+            y: (parent.height - self.height) / 2;
+            name: root.icon-name;
+            icon-color: root.fg;
+            icon-size: root.icon-size;
+        }
+        if root.label != "" : Text {
+            text: root.label;
+            font-size: 11px;
+            font-weight: 700;
+            vertical-alignment: center;
+            color: root.fg;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: root.disabled ? default : pointer;
+        changed has-hover => {
+            root.hover-changed(self.has-hover);
+        }
+        clicked => {
+            if (!root.disabled) {
+                root.clicked();
+            }
+        }
     }
 }
 
 export component TabChip inherits Rectangle {
     in property <string> text;
-    in property <bool> active: false;
-    callback clicked <=> ta.clicked;
+    in property <bool> selected: false;
+    callback clicked();
 
-    height: 26px;
-    min-width: txt.preferred-width + 18px;
-    border-radius: 4px;
+    horizontal-stretch: 0;
+    height: 29px;
+    border-radius: 6px;
     border-width: 1px;
-    border-color: active ? #93c5fd : #d5dce6;
-    background: {
-        if (ta.pressed) {
-            return active ? #dbeafe : #e2e8f0;
-        }
-        if (ta.has-hover) {
-            return active ? #eff6ff : #f1f5f9;
-        }
-        return active ? #eff6ff : #ffffff;
-    }
+    background: root.selected ? Theme.accent : (ta.has-hover ? Theme.surface-hover : Theme.surface-alt);
+    border-color: root.selected ? Theme.accent : (ta.has-hover ? Theme.accent-border : Theme.border);
 
-    txt := Text {
-        text: root.text;
-        font-size: 12px;
-        font-weight: active ? 600 : 500;
-        color: active ? #1d4ed8 : #374151;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        Text {
+            text: root.text;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            color: root.selected ? Theme.on-accent : Theme.text;
+        }
     }
 
     ta := TouchArea {
         mouse-cursor: pointer;
+        clicked => { root.clicked(); }
     }
 }
 
 export component ModalCloseBtn inherits Rectangle {
-    callback clicked <=> ta.clicked;
+    callback clicked();
+    horizontal-stretch: 0;
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: ta.has-hover ? Theme.danger-border : Theme.border;
+    background: ta.has-hover ? Theme.danger-soft : Theme.surface-alt;
 
-    width: 26px;
-    height: 26px;
-    border-radius: 4px;
-    background: ta.pressed ? #e2e8f0 : ta.has-hover ? #eef2f6 : transparent;
-
-    Text {
-        text: "✕";
-        font-size: 13px;
-        color: #4b5563;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    VectorIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        name: "close";
+        icon-size: 13px;
+        icon-color: ta.has-hover ? Theme.danger : Theme.text-muted;
     }
 
     ta := TouchArea {
         mouse-cursor: pointer;
+        clicked => { root.clicked(); }
     }
 }
 
-export component ModalBackdrop inherits FocusScope {
-    callback escape-pressed();
-
-    init => {
-        self.focus();
-    }
-
-    key-pressed(ev) => {
-        if (ev.text == Key.Escape) {
-            root.escape-pressed();
-            return accept;
-        }
-        return reject;
-    }
+export component ModalBackdrop inherits Rectangle {
+    width: 100%;
+    height: 100%;
+    background: Theme.backdrop;
+    TouchArea { }
 }
 
 export component SectionLabel inherits Text {
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 700;
-    color: #57606a;
+    color: Theme.text-muted;
+    letter-spacing: 0.4px;
 }

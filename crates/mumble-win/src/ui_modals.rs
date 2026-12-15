@@ -1,52 +1,23 @@
-use std::path::Path;
+use std::collections::HashSet;
+use std::net::IpAddr;
 
+use mumble_core::cert::inspect_client_identity;
 use mumble_core::{
     AclRuleView, AclView, AppConfig, AudioDeviceList, AudioSettings, BanView, ChannelView,
-    ConfigTransmitMode, NetworkSettings, PttKeyBind, RxNoiseSuppressionMode, SavedServer,
-    ShortcutsConfig, TofuPrompt, TofuReason, UiSettings, UiSnapshot, UserRxPrefs,
-    UserStatsView, UserView, WhisperConfig, WhisperTargetMode, inspect_client_identity,
-    strip_html_basic,
+    ConfigRxEqPreset, ConfigTransmitMode, DecodedAvatar, NetworkSettings, PttKeyBind,
+    RxNoiseSuppressionMode, SavedServer, ShortcutsConfig, TofuPrompt, TofuReason, UiLanguage,
+    UiSettings, UiSnapshot, UiTheme, UserStatsView, UserView, WhisperConfig, WhisperTargetMode,
+    parse_mumble_url, strip_html_basic,
 };
-use slint::{ModelRc, SharedString, VecModel};
+use slint::{ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
+use crate::i18n::{format_ping_badge, is_zh};
 use crate::{
-    AclRuleModel, AppWindow, BanEntryModel, KnownCertModel, RegisteredUserModel,
-    ServerBookmarkModel,
+    AclRuleModel, AppWindow, BanEntryModel, BookmarkRowModel, ContextActionRowModel, KnownCertModel,
+    RegisteredUserModel,
 };
 
-pub const DEFAULT_DEVICE_LABEL: &str = "Default Device (Automatic Stream Routing)";
-pub const SHORTCUT_NONE_LABEL: &str = "None";
-
-pub const TX_MODE_LABELS: [&str; 3] = [
-    "Earshot 2.0 AI VAD (Zero-Calibration)",
-    "Push-To-Talk (Windows Raw Input)",
-    "Continuous",
-];
-
-pub const VAD_CHOICES: [(f32, &str); 4] = [
-    (0.35, "Low (0.35)"),
-    (0.50, "Normal (0.50)"),
-    (0.65, "Strict (0.65)"),
-    (0.80, "Very Strict (0.80)"),
-];
-
-pub const BITRATE_CHOICES: [(i32, &str); 4] = [
-    (24_000, "24 kbps (Low BW)"),
-    (40_000, "40 kbps (Balanced)"),
-    (64_000, "64 kbps (High)"),
-    (96_000, "96 kbps (Studio)"),
-];
-
-pub const LUFS_CHOICES: [(f32, &str); 4] = [
-    (-23.0, "-23 LUFS"),
-    (-20.0, "-20 LUFS"),
-    (-18.0, "-18 LUFS"),
-    (-16.0, "-16 LUFS"),
-];
-
-pub const DUCK_CHOICES: [(f32, &str); 3] = [(6.0, "-6 dB"), (7.0, "-7 dB"), (8.0, "-8 dB")];
-
-pub const USER_VOL_CHOICES: [(f32, &str); 6] = [
+pub const USER_VOL_CHOICES: &[(f32, &str)] = &[
     (0.5, "50%"),
     (0.75, "75%"),
     (1.0, "100%"),
@@ -55,387 +26,539 @@ pub const USER_VOL_CHOICES: [(f32, &str); 6] = [
     (2.0, "200%"),
 ];
 
-pub const USER_NS_LABELS: [&str; 3] = ["Off", "Light (WebRTC NS)", "Heavy (DeepFilterNet3)"];
+pub const USER_NS_LABELS: &[&str] = &["Off", "Light WebRTC", "DeepFilter3"];
+pub const TX_MODE_LABELS: &[&str] = &["Push-to-Talk", "Neural VAD", "Continuous"];
 
-pub fn ordered_channels(snap: &UiSnapshot) -> Vec<&ChannelView> {
-    let mut chans: Vec<&ChannelView> = snap.channels.values().collect();
-    chans.sort_by(|a, b| {
-        (a.id != 0)
-            .cmp(&(b.id != 0))
-            .then_with(|| a.position.cmp(&b.position))
-            .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    chans
+pub const PTT_KEY_CHOICES: &[(PttKeyBind, &str)] = &[
+    (PttKeyBind::RightCtrl, "Right Ctrl"),
+    (PttKeyBind::RightAlt, "Right Alt"),
+    (PttKeyBind::LeftAlt, "Left Alt"),
+    (PttKeyBind::CapsLock, "Caps Lock"),
+    (PttKeyBind::KeyV, "V"),
+    (PttKeyBind::KeyB, "B"),
+    (PttKeyBind::F1, "F1"),
+    (PttKeyBind::F2, "F2"),
+    (PttKeyBind::F3, "F3"),
+    (PttKeyBind::F4, "F4"),
+    (PttKeyBind::MouseX1, "Mouse 4"),
+    (PttKeyBind::MouseX2, "Mouse 5"),
+];
+
+pub const SHORTCUT_KEY_CHOICES: &[(Option<PttKeyBind>, &str)] = &[
+    (None, "Disabled"),
+    (Some(PttKeyBind::F1), "F1"),
+    (Some(PttKeyBind::F2), "F2"),
+    (Some(PttKeyBind::F3), "F3"),
+    (Some(PttKeyBind::F4), "F4"),
+    (Some(PttKeyBind::KeyB), "B"),
+    (Some(PttKeyBind::KeyV), "V"),
+    (Some(PttKeyBind::CapsLock), "Caps Lock"),
+    (Some(PttKeyBind::RightAlt), "Right Alt"),
+    (Some(PttKeyBind::RightCtrl), "Right Ctrl"),
+    (Some(PttKeyBind::MouseX1), "Mouse 4"),
+    (Some(PttKeyBind::MouseX2), "Mouse 5"),
+];
+
+pub const VAD_CHOICES: &[(f32, &str)] = &[
+    (0.35, "Sensitive"),
+    (0.50, "Balanced"),
+    (0.75, "Strict"),
+];
+
+pub const BITRATE_CHOICES: &[(i32, &str)] = &[
+    (24_000, "24 kbps (Voice)"),
+    (40_000, "40 kbps (Default)"),
+    (48_000, "48 kbps (Music)"),
+    (72_000, "72 kbps (High)"),
+];
+
+pub const MIC_GAIN_CHOICES: &[(f32, &str)] = &[
+    (-6.0, "-6 dB"),
+    (0.0, "0 dB"),
+    (6.0, "+6 dB"),
+    (12.0, "+12 dB"),
+    (18.0, "+18 dB"),
+];
+
+pub const LUFS_FLOOR_CHOICES: &[(f32, &str)] = &[
+    (-28.0, "-28 LUFS"),
+    (-24.0, "-24 LUFS"),
+    (-20.0, "-20 LUFS"),
+    (-16.0, "-16 LUFS"),
+];
+
+pub const LUFS_CEIL_CHOICES: &[(f32, &str)] = &[
+    (-16.0, "-16 LUFS"),
+    (-14.0, "-14 LUFS"),
+    (-12.0, "-12 LUFS"),
+    (-10.0, "-10 LUFS"),
+];
+
+pub const LUFS_BOOST_CHOICES: &[(f32, &str)] = &[
+    (6.0, "+6 dB"),
+    (12.0, "+12 dB"),
+    (18.0, "+18 dB"),
+];
+
+pub const LUFS_SPEED_CHOICES: &[(u8, &str)] = &[
+    (0, "Slow"),
+    (1, "Balanced"),
+    (2, "Fast"),
+];
+
+pub const TX_DUCK_CHOICES: &[(f32, &str)] = &[
+    (0.0, "Off"),
+    (-6.0, "-6 dB"),
+    (-10.0, "-10 dB"),
+    (-14.0, "-14 dB"),
+];
+
+pub const LIMITER_CEIL_CHOICES: &[(f32, &str)] = &[
+    (-1.0, "-1 dBTP"),
+    (-3.0, "-3 dBTP"),
+    (-6.0, "-6 dBTP"),
+];
+
+pub const RX_EQ_CHOICES: &[(ConfigRxEqPreset, &str)] = &[
+    (ConfigRxEqPreset::Flat, "Flat"),
+    (ConfigRxEqPreset::VoiceClarity, "Voice Clarity"),
+    (ConfigRxEqPreset::WarmSoft, "Warm Soft"),
+];
+
+pub fn decoded_avatar_to_slint(av: &DecodedAvatar) -> slint::Image {
+    if av.width == 0 || av.height == 0 || av.rgba.len() != (av.width * av.height * 4) as usize {
+        return slint::Image::default();
+    }
+    let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&av.rgba, av.width, av.height);
+    slint::Image::from_rgba8(buf)
 }
 
-pub fn parse_connect_inputs(
-    host: &str,
-    port: &str,
-    username: &str,
-    password: &str,
-) -> Result<(String, u16, String, Option<String>), String> {
-    let host = host.trim();
-    if host.is_empty() {
-        return Err("Server host cannot be empty.".to_owned());
+pub fn name_initial(name: &str) -> SharedString {
+    match name.trim().chars().next() {
+        Some(ch) => SharedString::from(ch.to_uppercase().collect::<String>()),
+        None => SharedString::from("?"),
     }
-    let port_num: u16 = port
-        .trim()
-        .parse::<u16>()
-        .ok()
-        .filter(|&p| p > 0)
-        .ok_or_else(|| "Port must be an integer between 1 and 65535.".to_owned())?;
-    let user = username.trim();
-    if user.is_empty() {
-        return Err("Username cannot be empty.".to_owned());
-    }
-    let pw = if password.is_empty() {
-        None
-    } else {
-        Some(password.to_owned())
-    };
-    Ok((host.to_owned(), port_num, user.to_owned(), pw))
 }
 
-pub fn parse_tokens_csv(csv: &str) -> Vec<String> {
-    csv.split(',')
+pub fn parse_tokens_csv(raw: &str) -> Vec<String> {
+    raw.split([',', ';'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .collect()
 }
 
-pub fn read_connect_from_ui(app: &AppWindow) -> Result<(String, u16, String, Option<String>), String> {
-    let host = app.get_conn_host();
-    let port = app.get_conn_port();
-    let user = app.get_conn_username();
-    let pass = app.get_conn_password();
-    parse_connect_inputs(&host, &port, &user, &pass)
+pub fn parse_channel_path(raw: &str) -> Vec<String> {
+    raw.split(['/', '\\'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+pub type ParsedConnectTarget = (String, u16, String, Option<String>, Vec<String>);
+
+pub fn parse_connect_inputs(
+    host_or_url: &str,
+    port_raw: &str,
+    user_raw: &str,
+    pass_raw: &str,
+    channel_raw: &str,
+) -> Result<ParsedConnectTarget, String> {
+    let trimmed_host = host_or_url.trim();
+    if let Some(parsed) = parse_mumble_url(trimmed_host) {
+        let user = parsed
+            .username
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| user_raw.trim().to_owned());
+        if user.is_empty() {
+            return Err("Username cannot be empty".to_owned());
+        }
+        let pass = parsed.password.or_else(|| {
+            let p = pass_raw.trim();
+            (!p.is_empty()).then(|| p.to_owned())
+        });
+        let ch = if parsed.channel_path.is_empty() {
+            parse_channel_path(channel_raw)
+        } else {
+            parsed.channel_path
+        };
+        return Ok((parsed.host, parsed.port, user, pass, ch));
+    }
+
+    if trimmed_host.is_empty() {
+        return Err("Host cannot be empty".to_owned());
+    }
+    let port = port_raw
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| "Port must be a valid integer (1-65535)".to_owned())?;
+    if port == 0 {
+        return Err("Port must be > 0".to_owned());
+    }
+    let user = user_raw.trim();
+    if user.is_empty() {
+        return Err("Username cannot be empty".to_owned());
+    }
+    let pass = {
+        let p = pass_raw.trim();
+        (!p.is_empty()).then(|| p.to_owned())
+    };
+    Ok((
+        trimmed_host.to_owned(),
+        port,
+        user.to_owned(),
+        pass,
+        parse_channel_path(channel_raw),
+    ))
+}
+
+pub fn parse_ban_inputs(
+    name_raw: &str,
+    addr_raw: &str,
+    mask_raw: &str,
+    reason_raw: &str,
+    mins_raw: &str,
+) -> Result<BanView, String> {
+    let addr: IpAddr = addr_raw
+        .trim()
+        .parse()
+        .map_err(|_| "Invalid IPv4 or IPv6 address".to_owned())?;
+    let max_bits = match addr {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+    let mask = mask_raw
+        .trim()
+        .parse::<u32>()
+        .unwrap_or(max_bits)
+        .clamp(1, max_bits);
+    let mins = mins_raw.trim().parse::<u32>().unwrap_or(0);
+    Ok(BanView {
+        address: addr.to_string(),
+        mask,
+        name: name_raw.trim().to_owned(),
+        hash: String::new(),
+        reason: reason_raw.trim().to_owned(),
+        start: String::new(),
+        duration: mins.saturating_mul(60),
+    })
+}
+
+pub fn child_channel_ids(snap: &UiSnapshot, parent_id: u32) -> Vec<u32> {
+    let mut children: Vec<&ChannelView> = snap
+        .channels
+        .values()
+        .filter(|c| c.parent == Some(parent_id) && c.id != parent_id)
+        .collect();
+    children.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.name.cmp(&b.name)));
+    children.into_iter().map(|c| c.id).collect()
+}
+
+pub fn ordered_channels(snap: &UiSnapshot) -> Vec<&ChannelView> {
+    fn dfs<'a>(
+        snap: &'a UiSnapshot,
+        cid: u32,
+        seen: &mut HashSet<u32>,
+        out: &mut Vec<&'a ChannelView>,
+    ) {
+        if !seen.insert(cid) {
+            return;
+        }
+        if let Some(ch) = snap.channels.get(&cid) {
+            out.push(ch);
+            for child in child_channel_ids(snap, cid) {
+                dfs(snap, child, seen, out);
+            }
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    if snap.channels.contains_key(&0) {
+        dfs(snap, 0, &mut seen, &mut out);
+    }
+    let mut rest: Vec<u32> = snap
+        .channels
+        .keys()
+        .copied()
+        .filter(|id| !seen.contains(id))
+        .collect();
+    rest.sort_unstable();
+    for id in rest {
+        dfs(snap, id, &mut seen, &mut out);
+    }
+    out
 }
 
 pub fn sync_bookmarks_model(
     app: &AppWindow,
     cfg: &AppConfig,
     snap: &UiSnapshot,
-    selected_idx: Option<usize>,
+    selected: Option<usize>,
 ) {
-    let items: Vec<ServerBookmarkModel> = cfg
+    let zh = is_zh(cfg.ui.language);
+    let models: Vec<BookmarkRowModel> = cfg
         .servers
         .iter()
         .enumerate()
-        .map(|(idx, srv)| {
-            let key = AppConfig::cert_key(&srv.host, srv.port);
-            let (ping_text, online) = match snap.server_pings.get(&key) {
-                Some(p) if p.online => {
-                    let rtt = p.rtt_ms.map_or("--".to_owned(), |ms| format!("{ms}ms"));
-                    let u_str = match (p.users, p.max_users) {
-                        (Some(u), Some(m)) => format!("{u}/{m} · {rtt}"),
-                        _ => rtt,
-                    };
-                    (u_str, true)
-                }
-                Some(_) => ("Offline".to_owned(), false),
-                None => (String::new(), false),
-            };
-            ServerBookmarkModel {
-                index: idx as i32,
-                name: SharedString::from(if srv.name.trim().is_empty() {
-                    format!("{}:{}", srv.host, srv.port)
-                } else {
-                    srv.name.clone()
-                }),
-                address: SharedString::from(format!("{}:{}", srv.host, srv.port)),
+        .map(|(i, srv)| {
+            let key = format!("{}:{}", srv.host, srv.port);
+            let (ping_text, ping_ok) = format_ping_badge(zh, snap.server_pings.get(&key));
+            BookmarkRowModel {
+                name: SharedString::from(srv.name.as_str()),
+                host_port: SharedString::from(key),
                 username: SharedString::from(srv.username.as_str()),
                 ping_text: SharedString::from(ping_text),
-                online,
-                auto_connect: srv.auto_connect,
-                selected: selected_idx == Some(idx),
+                ping_ok,
+                selected: selected == Some(i),
             }
         })
         .collect();
-    app.set_bookmarks(ModelRc::new(VecModel::from(items)));
+    app.set_bookmarks(ModelRc::new(VecModel::from(models)));
 }
 
 pub fn fill_connect_fields_from_bookmark(app: &AppWindow, srv: &SavedServer) {
     app.set_conn_name(srv.name.clone().into());
-    app.set_conn_host(srv.host.clone().into());
-    app.set_conn_port(srv.port.to_string().into());
-    app.set_conn_username(srv.username.clone().into());
-    app.set_conn_password(srv.password.clone().unwrap_or_default().into());
-    app.set_conn_tokens(srv.tokens.join(", ").into());
+    app.set_server_host(srv.host.clone().into());
+    app.set_server_port(srv.port.to_string().into());
+    app.set_server_user(srv.username.clone().into());
+    app.set_server_pass(srv.password.clone().unwrap_or_default().into());
+    app.set_server_tokens(srv.tokens.join(", ").into());
     app.set_conn_auto_connect(srv.auto_connect);
-    app.set_conn_error("".into());
 }
 
-pub fn open_connect_modal(
-    app: &AppWindow,
-    cfg: &AppConfig,
-    snap: &UiSnapshot,
-    selected_idx: Option<usize>,
-) {
-    sync_bookmarks_model(app, cfg, snap, selected_idx);
-    if let Some(idx) = selected_idx
-        && let Some(srv) = cfg.servers.get(idx)
-    {
-        fill_connect_fields_from_bookmark(app, srv);
+pub fn open_connect_modal(app: &AppWindow, cfg: &AppConfig, snap: &UiSnapshot) {
+    let idx = (!cfg.servers.is_empty()).then_some(0);
+    sync_bookmarks_model(app, cfg, snap, idx);
+    if let Some(first) = cfg.servers.first() {
+        fill_connect_fields_from_bookmark(app, first);
     } else {
-        let host_val = if cfg.last_host.trim().is_empty() {
-            "127.0.0.1"
-        } else {
-            cfg.last_host.trim()
-        };
-        let user_val = if cfg.last_username.trim().is_empty() {
-            "MumbleUser"
-        } else {
-            cfg.last_username.trim()
-        };
         app.set_conn_name("".into());
-        app.set_conn_host(host_val.into());
-        app.set_conn_port(cfg.last_port.to_string().into());
-        app.set_conn_username(user_val.into());
-        app.set_conn_password("".into());
-        app.set_conn_tokens("".into());
+        app.set_server_host(cfg.last_host.clone().into());
+        app.set_server_port(cfg.last_port.to_string().into());
+        app.set_server_user(cfg.last_username.clone().into());
+        app.set_server_pass("".into());
+        app.set_server_tokens("".into());
+        app.set_server_channel("".into());
         app.set_conn_auto_connect(false);
-        app.set_conn_error("".into());
     }
+    app.set_connect_error("".into());
     app.set_active_modal("connect".into());
+}
+
+fn nearest_f32_choice(val: f32, choices: &[(f32, &str)], fallback: usize) -> (i32, SharedString) {
+    let idx = choices
+        .iter()
+        .enumerate()
+        .min_by(|(_, (a, _)), (_, (b, _))| (*a - val).abs().total_cmp(&(*b - val).abs()))
+        .map(|(i, _)| i)
+        .unwrap_or(fallback);
+    (idx as i32, SharedString::from(choices[idx].1))
+}
+
+pub fn hotkey_idx_from_bind(bind: Option<PttKeyBind>) -> usize {
+    SHORTCUT_KEY_CHOICES
+        .iter()
+        .position(|(b, _)| *b == bind)
+        .unwrap_or(0)
+}
+
+pub fn bind_from_hotkey_idx(idx: i32) -> Option<PttKeyBind> {
+    let i = idx.clamp(0, (SHORTCUT_KEY_CHOICES.len() - 1) as i32) as usize;
+    SHORTCUT_KEY_CHOICES[i].0
 }
 
 pub fn sync_settings_device_models(
     app: &AppWindow,
     devices: &AudioDeviceList,
-    selected_in_id: Option<&str>,
-    selected_out_id: Option<&str>,
+    cfg: &AppConfig,
+    cfg_dir: &std::path::Path,
 ) {
-    let mut in_names = Vec::with_capacity(1 + devices.inputs.len());
-    in_names.push(SharedString::from(DEFAULT_DEVICE_LABEL));
+    let mut in_names = vec![SharedString::from("System Default")];
     for d in &devices.inputs {
-        let label = if d.is_default {
-            format!("{} [Default]", d.name)
-        } else {
-            d.name.clone()
-        };
-        in_names.push(SharedString::from(label));
+        in_names.push(SharedString::from(d.name.as_str()));
     }
-    let in_idx = selected_in_id
-        .and_then(|id| devices.inputs.iter().position(|d| d.id == id))
+    let in_idx = cfg
+        .audio
+        .input_device_id
+        .as_ref()
+        .and_then(|sel| devices.inputs.iter().position(|d| &d.id == sel || &d.name == sel))
         .map(|i| i + 1)
         .unwrap_or(0);
-    let in_val = in_names
-        .get(in_idx)
-        .cloned()
-        .unwrap_or_else(|| SharedString::from(DEFAULT_DEVICE_LABEL));
-    app.set_in_device_names(ModelRc::new(VecModel::from(in_names)));
-    app.set_set_in_dev_idx(in_idx as i32);
-    app.set_set_in_dev_val(in_val);
+    let in_val = in_names.get(in_idx).cloned().unwrap_or_default();
+    app.set_set_in_devices(ModelRc::new(VecModel::from(in_names)));
+    app.set_set_in_idx(in_idx as i32);
+    app.set_set_in_val(in_val);
 
-    let mut out_names = Vec::with_capacity(1 + devices.outputs.len());
-    out_names.push(SharedString::from(DEFAULT_DEVICE_LABEL));
+    let mut out_names = vec![SharedString::from("System Default")];
     for d in &devices.outputs {
-        let label = if d.is_default {
-            format!("{} [Default]", d.name)
-        } else {
-            d.name.clone()
-        };
-        out_names.push(SharedString::from(label));
+        out_names.push(SharedString::from(d.name.as_str()));
     }
-    let out_idx = selected_out_id
-        .and_then(|id| devices.outputs.iter().position(|d| d.id == id))
+    let out_idx = cfg
+        .audio
+        .output_device_id
+        .as_ref()
+        .and_then(|sel| devices.outputs.iter().position(|d| &d.id == sel || &d.name == sel))
         .map(|i| i + 1)
         .unwrap_or(0);
-    let out_val = out_names
-        .get(out_idx)
-        .cloned()
-        .unwrap_or_else(|| SharedString::from(DEFAULT_DEVICE_LABEL));
-    app.set_out_device_names(ModelRc::new(VecModel::from(out_names)));
-    app.set_set_out_dev_idx(out_idx as i32);
-    app.set_set_out_dev_val(out_val);
-}
+    let out_val = out_names.get(out_idx).cloned().unwrap_or_default();
+    app.set_set_out_devices(ModelRc::new(VecModel::from(out_names)));
+    app.set_set_out_idx(out_idx as i32);
+    app.set_set_out_val(out_val);
 
-fn shortcut_idx_and_val(bind: Option<PttKeyBind>, names: &[SharedString]) -> (i32, SharedString) {
-    let idx = bind
-        .and_then(|b| PttKeyBind::PRESETS.iter().position(|p| *p == b).map(|i| i + 1))
-        .unwrap_or(0);
-    let val = names
-        .get(idx)
-        .cloned()
-        .unwrap_or_else(|| SharedString::from(SHORTCUT_NONE_LABEL));
-    (idx as i32, val)
-}
+    sync_known_certs_model(app, cfg);
 
-fn shortcut_from_idx(idx: i32, fallback: Option<PttKeyBind>) -> Option<PttKeyBind> {
-    if idx == 0 {
-        None
-    } else if idx > 0 {
-        PttKeyBind::PRESETS
-            .get((idx - 1) as usize)
-            .copied()
-            .or(fallback)
-    } else {
-        fallback
+    if let Some(summary) = inspect_client_identity(cfg_dir) {
+        app.set_cert_path(summary.cert_path.into());
+        app.set_cert_sha1(summary.sha1_hex.into());
+        app.set_cert_sha256(summary.sha256_hex.into());
     }
 }
 
 pub fn sync_known_certs_model(app: &AppWindow, cfg: &AppConfig) {
-    let mut entries: Vec<_> = cfg.known_certs.iter().collect();
-    entries.sort_by_key(|(a, _)| *a);
-    let list: Vec<KnownCertModel> = entries
-        .into_iter()
-        .map(|(key, cert)| KnownCertModel {
-            key: SharedString::from(key.as_str()),
-            sha256_short: SharedString::from(cert.sha256_hex.chars().take(29).collect::<String>()),
-            issuer: SharedString::from(cert.issuer.as_deref().unwrap_or("")),
+    let models: Vec<KnownCertModel> = cfg
+        .known_certs
+        .iter()
+        .map(|(k, v)| {
+            let short = if v.sha256_hex.len() > 24 {
+                format!("{}...", &v.sha256_hex[..24])
+            } else {
+                v.sha256_hex.clone()
+            };
+            KnownCertModel {
+                key: SharedString::from(k.as_str()),
+                sha256_short: SharedString::from(short),
+                issuer: SharedString::from(v.issuer.as_deref().unwrap_or("")),
+            }
         })
         .collect();
-    app.set_known_certs(ModelRc::new(VecModel::from(list)));
-}
-
-pub fn sync_client_cert_view(app: &AppWindow, config_dir: &Path) {
-    if let Some(summary) = inspect_client_identity(config_dir) {
-        app.set_cert_path(summary.cert_path.into());
-        app.set_cert_sha1(summary.sha1_hex.into());
-        app.set_cert_sha256(summary.sha256_hex.into());
-    } else {
-        app.set_cert_path(config_dir.join("client_cert.der").display().to_string().into());
-        app.set_cert_sha1("Not generated".into());
-        app.set_cert_sha256("Not generated".into());
-    }
+    app.set_known_certs(ModelRc::new(VecModel::from(models)));
 }
 
 pub fn open_settings_modal(
     app: &AppWindow,
     cfg: &AppConfig,
+    devices: &AudioDeviceList,
     snap: &UiSnapshot,
-    config_dir: &Path,
-    mic_preview: bool,
+    cfg_dir: &std::path::Path,
 ) {
-    sync_settings_device_models(
-        app,
-        &snap.devices,
-        cfg.audio.input_device_id.as_deref(),
-        cfg.audio.output_device_id.as_deref(),
-    );
+    app.set_set_tab(0);
+    app.set_cert_status("".into());
+
+    let ptt_names: Vec<SharedString> = PTT_KEY_CHOICES
+        .iter()
+        .map(|(_, l)| SharedString::from(*l))
+        .collect();
+    app.set_set_ptt_options(ModelRc::new(VecModel::from(ptt_names)));
+
+    let sc_names: Vec<SharedString> = SHORTCUT_KEY_CHOICES
+        .iter()
+        .map(|(_, l)| SharedString::from(*l))
+        .collect();
+    app.set_shortcut_key_names(ModelRc::new(VecModel::from(sc_names)));
+
+    sync_settings_device_models(app, devices, cfg, cfg_dir);
 
     let tx_idx = match cfg.audio.transmit_mode {
-        ConfigTransmitMode::Vad => 0,
-        ConfigTransmitMode::PushToTalk => 1,
+        ConfigTransmitMode::PushToTalk => 0,
+        ConfigTransmitMode::Vad => 1,
         ConfigTransmitMode::Continuous => 2,
     };
-    app.set_set_tx_mode_idx(tx_idx as i32);
-    app.set_set_tx_mode_val(TX_MODE_LABELS[tx_idx].into());
+    app.set_set_tx_idx(tx_idx);
+    app.set_set_tx_val(TX_MODE_LABELS[tx_idx as usize].into());
 
-    let mut ptt_names: Vec<SharedString> = PttKeyBind::PRESETS
+    let ptt_idx = PTT_KEY_CHOICES
         .iter()
-        .map(|k| SharedString::from(k.label()))
-        .collect();
-    let ptt_idx = if let Some(idx) = PttKeyBind::PRESETS
-        .iter()
-        .position(|k| *k == cfg.audio.ptt_key)
-    {
-        idx
-    } else {
-        ptt_names.push(SharedString::from(cfg.audio.ptt_key.label()));
-        ptt_names.len() - 1
-    };
-    let ptt_val = ptt_names[ptt_idx].clone();
-    app.set_ptt_key_names(ModelRc::new(VecModel::from(ptt_names)));
+        .position(|(b, _)| *b == cfg.audio.ptt_key)
+        .unwrap_or(0);
     app.set_set_ptt_idx(ptt_idx as i32);
-    app.set_set_ptt_val(ptt_val);
+    app.set_set_ptt_val(PTT_KEY_CHOICES[ptt_idx].1.into());
 
-    let vad_idx = VAD_CHOICES
-        .iter()
-        .enumerate()
-        .min_by(|(_, (a, _)), (_, (b, _))| {
-            (a - cfg.audio.vad_threshold)
-                .abs()
-                .total_cmp(&(b - cfg.audio.vad_threshold).abs())
-        })
-        .map(|(i, _)| i)
-        .unwrap_or(1);
-    app.set_set_vad_idx(vad_idx as i32);
-    app.set_set_vad_val(VAD_CHOICES[vad_idx].1.into());
+    let (vad_idx, vad_val) = nearest_f32_choice(cfg.audio.vad_threshold, VAD_CHOICES, 1);
+    app.set_set_vad_idx(vad_idx);
+    app.set_set_vad_val(vad_val);
 
     let br_idx = BITRATE_CHOICES
         .iter()
         .enumerate()
-        .min_by_key(|(_, (bps, _))| (bps - cfg.audio.opus_bitrate_bps).abs())
+        .min_by_key(|(_, (bps, _))| bps.abs_diff(cfg.audio.opus_bitrate_bps))
         .map(|(i, _)| i)
         .unwrap_or(1);
     app.set_set_bitrate_idx(br_idx as i32);
     app.set_set_bitrate_val(BITRATE_CHOICES[br_idx].1.into());
 
-    let mv_idx = USER_VOL_CHOICES
-        .iter()
-        .enumerate()
-        .min_by(|(_, (a, _)), (_, (b, _))| {
-            (a - cfg.audio.master_volume)
-                .abs()
-                .total_cmp(&(b - cfg.audio.master_volume).abs())
-        })
-        .map(|(i, _)| i)
-        .unwrap_or(2);
-    app.set_set_master_vol_idx(mv_idx as i32);
-    app.set_set_master_vol_val(USER_VOL_CHOICES[mv_idx].1.into());
+    let (mg_idx, mg_val) = nearest_f32_choice(cfg.audio.mic_gain_db, MIC_GAIN_CHOICES, 1);
+    app.set_set_mic_gain_idx(mg_idx);
+    app.set_set_mic_gain_val(mg_val);
 
-    app.set_set_hpf(cfg.audio.enable_hpf);
+    // DSP & Comfort Auto-Level
     app.set_set_aec(cfg.audio.enable_aec3 && cfg.audio.loopback_aec_enabled);
-    app.set_set_ns(cfg.audio.enable_ns);
+    app.set_set_tx_ns(cfg.audio.enable_ns);
     app.set_set_agc(cfg.audio.enable_agc2);
-    app.set_set_pan(cfg.audio.spatial_pan_enabled);
-    app.set_set_mic_preview(mic_preview);
-    app.set_set_loopback_test(snap.loopback_test_active);
+    app.set_set_hpf(cfg.audio.enable_hpf);
+    app.set_set_rx_lufs(cfg.audio.auto_level_max_boost_db > 0.1);
 
-    let lufs_idx = LUFS_CHOICES
+    let (fl_idx, fl_val) =
+        nearest_f32_choice(cfg.audio.auto_level_floor_lufs, LUFS_FLOOR_CHOICES, 1);
+    app.set_set_lufs_floor_idx(fl_idx);
+    app.set_set_lufs_floor_val(fl_val);
+
+    let (cl_idx, cl_val) =
+        nearest_f32_choice(cfg.audio.auto_level_ceiling_lufs, LUFS_CEIL_CHOICES, 2);
+    app.set_set_lufs_ceil_idx(cl_idx);
+    app.set_set_lufs_ceil_val(cl_val);
+
+    let (mb_idx, mb_val) =
+        nearest_f32_choice(cfg.audio.auto_level_max_boost_db.max(6.0), LUFS_BOOST_CHOICES, 1);
+    app.set_set_lufs_boost_idx(mb_idx);
+    app.set_set_lufs_boost_val(mb_val);
+
+    let sp_idx = cfg.audio.auto_level_speed.min(2) as usize;
+    app.set_set_lufs_speed_idx(sp_idx as i32);
+    app.set_set_lufs_speed_val(LUFS_SPEED_CHOICES[sp_idx].1.into());
+
+    let (td_idx, td_val) = nearest_f32_choice(cfg.audio.tx_ducking_db, TX_DUCK_CHOICES, 0);
+    app.set_set_tx_duck_idx(td_idx);
+    app.set_set_tx_duck_val(td_val);
+
+    let (lc_idx, lc_val) =
+        nearest_f32_choice(cfg.audio.limiter_ceiling_dbtp, LIMITER_CEIL_CHOICES, 0);
+    app.set_set_limiter_ceil_idx(lc_idx);
+    app.set_set_limiter_ceil_val(lc_val);
+
+    let eq_idx = RX_EQ_CHOICES
         .iter()
-        .enumerate()
-        .min_by(|(_, (a, _)), (_, (b, _))| {
-            (a - cfg.audio.target_lufs)
-                .abs()
-                .total_cmp(&(b - cfg.audio.target_lufs).abs())
-        })
-        .map(|(i, _)| i)
-        .unwrap_or(1);
-    app.set_set_lufs_idx(lufs_idx as i32);
-    app.set_set_lufs_val(LUFS_CHOICES[lufs_idx].1.into());
+        .position(|(p, _)| *p == cfg.audio.rx_eq_preset)
+        .unwrap_or(0);
+    app.set_set_eq_idx(eq_idx as i32);
+    app.set_set_eq_val(RX_EQ_CHOICES[eq_idx].1.into());
 
-    let duck_idx = DUCK_CHOICES
-        .iter()
-        .enumerate()
-        .min_by(|(_, (a, _)), (_, (b, _))| {
-            (a - cfg.audio.smart_ducking_db)
-                .abs()
-                .total_cmp(&(b - cfg.audio.smart_ducking_db).abs())
-        })
-        .map(|(i, _)| i)
-        .unwrap_or(1);
-    app.set_set_duck_idx(duck_idx as i32);
-    app.set_set_duck_val(DUCK_CHOICES[duck_idx].1.into());
+    app.set_set_spatial(cfg.audio.spatial_pan_enabled);
+    app.set_set_ducking(cfg.audio.smart_ducking_db > 0.0);
+    app.set_set_cues(cfg.audio.audio_cues_enabled);
 
-    app.set_set_cues_enabled(cfg.audio.audio_cues_enabled);
-    app.set_set_cue_ptt(cfg.audio.cue_ptt_beep);
-    app.set_set_cue_mute(cfg.audio.cue_mute_deaf);
-    app.set_set_cue_conn(cfg.audio.cue_connect_disconnect);
-    app.set_set_cue_user(cfg.audio.cue_user_join_leave);
-    app.set_set_cue_msg(cfg.audio.cue_text_message);
+    // Shortcuts & Whisper
+    let hk_mute = hotkey_idx_from_bind(cfg.shortcuts.toggle_mute);
+    app.set_set_hk_mute_idx(hk_mute as i32);
+    app.set_set_hk_mute_val(SHORTCUT_KEY_CHOICES[hk_mute].1.into());
 
-    // Shortcuts
-    let mut sc_names = Vec::with_capacity(1 + PttKeyBind::PRESETS.len());
-    sc_names.push(SharedString::from(SHORTCUT_NONE_LABEL));
-    for k in PttKeyBind::PRESETS {
-        sc_names.push(SharedString::from(k.label()));
-    }
-    let (m_i, m_v) = shortcut_idx_and_val(cfg.shortcuts.toggle_mute, &sc_names);
-    let (d_i, d_v) = shortcut_idx_and_val(cfg.shortcuts.toggle_deaf, &sc_names);
-    let (w_i, w_v) = shortcut_idx_and_val(cfg.shortcuts.whisper, &sc_names);
-    app.set_shortcut_key_names(ModelRc::new(VecModel::from(sc_names)));
-    app.set_set_hk_mute_idx(m_i);
-    app.set_set_hk_mute_val(m_v);
-    app.set_set_hk_deaf_idx(d_i);
-    app.set_set_hk_deaf_val(d_v);
-    app.set_set_hk_whisper_idx(w_i);
-    app.set_set_hk_whisper_val(w_v);
+    let hk_deaf = hotkey_idx_from_bind(cfg.shortcuts.toggle_deaf);
+    app.set_set_hk_deaf_idx(hk_deaf as i32);
+    app.set_set_hk_deaf_val(SHORTCUT_KEY_CHOICES[hk_deaf].1.into());
 
-    // Whisper
+    let hk_wh = hotkey_idx_from_bind(cfg.shortcuts.whisper);
+    app.set_set_hk_whisper_idx(hk_wh as i32);
+    app.set_set_hk_whisper_val(SHORTCUT_KEY_CHOICES[hk_wh].1.into());
+
+    let hk_ptm = hotkey_idx_from_bind(cfg.shortcuts.push_to_mute);
+    app.set_set_hk_ptm_idx(hk_ptm as i32);
+    app.set_set_hk_ptm_val(SHORTCUT_KEY_CHOICES[hk_ptm].1.into());
+
+    let hk_rec = hotkey_idx_from_bind(cfg.shortcuts.toggle_record);
+    app.set_set_hk_rec_idx(hk_rec as i32);
+    app.set_set_hk_rec_val(SHORTCUT_KEY_CHOICES[hk_rec].1.into());
+
     let wh_mode_idx = match cfg.whisper.mode {
         WhisperTargetMode::ChannelTree => 0,
         WhisperTargetMode::Users => 1,
@@ -446,47 +569,38 @@ pub fn open_settings_modal(
     } else {
         "User Sessions".into()
     });
+
     let chans = ordered_channels(snap);
-    let mut wh_chans = Vec::with_capacity(1 + chans.len());
-    wh_chans.push(SharedString::from("Own Current Channel"));
-    for c in &chans {
-        wh_chans.push(SharedString::from(format!("#{} (ID {})", c.name, c.id)));
-    }
-    let wh_ch_idx = cfg
+    let ch_names: Vec<SharedString> = chans
+        .iter()
+        .map(|c| SharedString::from(format!("{} (#{})", c.name, c.id)))
+        .collect();
+    let ch_idx = cfg
         .whisper
         .channel_id
-        .and_then(|cid| chans.iter().position(|c| c.id == cid).map(|i| i + 1))
+        .and_then(|cid| chans.iter().position(|c| c.id == cid))
         .unwrap_or(0);
-    let wh_ch_val = wh_chans
-        .get(wh_ch_idx)
-        .cloned()
-        .unwrap_or_else(|| SharedString::from("Own Current Channel"));
-    app.set_whisper_channel_names(ModelRc::new(VecModel::from(wh_chans)));
-    app.set_set_wh_ch_idx(wh_ch_idx as i32);
-    app.set_set_wh_ch_val(wh_ch_val);
+    let ch_val = ch_names.get(ch_idx).cloned().unwrap_or_default();
+    app.set_whisper_channel_names(ModelRc::new(VecModel::from(ch_names)));
+    app.set_set_wh_ch_idx(ch_idx as i32);
+    app.set_set_wh_ch_val(ch_val);
+
     app.set_set_wh_subs(cfg.whisper.include_subchannels);
     app.set_set_wh_links(cfg.whisper.include_linked);
-    let sess_csv: Vec<String> = cfg
-        .whisper
-        .target_sessions
-        .iter()
-        .map(ToString::to_string)
-        .collect();
+    let sess_csv: Vec<String> = cfg.whisper.target_sessions.iter().map(u32::to_string).collect();
     app.set_set_wh_sessions(sess_csv.join(", ").into());
 
-    // Interface
+    // Appearance, UI & Network
+    app.set_set_theme_dark(matches!(cfg.ui.theme, UiTheme::Dark));
+    app.set_set_lang_zh(is_zh(cfg.ui.language));
     app.set_set_minimize_tray(cfg.ui.minimize_to_tray);
     app.set_set_show_user_count(cfg.ui.show_user_count);
     app.set_set_recording_dir(cfg.ui.recording_dir.clone().unwrap_or_default().into());
 
-    // Network & Certs
     app.set_set_force_tcp(cfg.network.force_tcp);
     app.set_set_auto_reconnect(cfg.network.auto_reconnect);
     app.set_set_auto_connect_startup(cfg.network.auto_connect_first_bookmark);
     app.set_set_reconnect_secs(cfg.network.reconnect_delay_secs.to_string().into());
-    app.set_cert_status("".into());
-    sync_client_cert_view(app, config_dir);
-    sync_known_certs_model(app, cfg);
 
     app.set_active_modal("settings".into());
 }
@@ -494,126 +608,170 @@ pub fn open_settings_modal(
 pub fn read_settings_from_ui(
     app: &AppWindow,
     cfg: &AppConfig,
+    devices: &AudioDeviceList,
     snap: &UiSnapshot,
 ) -> (AudioSettings, ShortcutsConfig, WhisperConfig, NetworkSettings, UiSettings) {
-    let mut next_audio = cfg.audio.clone();
+    let mut audio = cfg.audio.clone();
 
-    let in_idx = app.get_set_in_dev_idx();
-    next_audio.input_device_id = if in_idx > 0 {
-        snap.devices
-            .inputs
-            .get((in_idx - 1) as usize)
-            .map(|d| d.id.clone())
+    let in_idx = app.get_set_in_idx();
+    audio.input_device_id = if in_idx > 0 {
+        devices.inputs.get((in_idx - 1) as usize).map(|d| d.id.clone())
     } else {
         None
     };
 
-    let out_idx = app.get_set_out_dev_idx();
-    next_audio.output_device_id = if out_idx > 0 {
-        snap.devices
-            .outputs
-            .get((out_idx - 1) as usize)
-            .map(|d| d.id.clone())
+    let out_idx = app.get_set_out_idx();
+    audio.output_device_id = if out_idx > 0 {
+        devices.outputs.get((out_idx - 1) as usize).map(|d| d.id.clone())
     } else {
         None
     };
 
-    next_audio.transmit_mode = match app.get_set_tx_mode_idx() {
-        1 => ConfigTransmitMode::PushToTalk,
+    audio.transmit_mode = match app.get_set_tx_idx() {
+        0 => ConfigTransmitMode::PushToTalk,
         2 => ConfigTransmitMode::Continuous,
         _ => ConfigTransmitMode::Vad,
     };
 
-    let ptt_idx = app.get_set_ptt_idx();
-    if ptt_idx >= 0 && (ptt_idx as usize) < PttKeyBind::PRESETS.len() {
-        next_audio.ptt_key = PttKeyBind::PRESETS[ptt_idx as usize];
-    }
+    let ptt_i = app
+        .get_set_ptt_idx()
+        .clamp(0, (PTT_KEY_CHOICES.len() - 1) as i32) as usize;
+    audio.ptt_key = PTT_KEY_CHOICES[ptt_i].0;
 
-    let vad_idx = app.get_set_vad_idx().clamp(0, (VAD_CHOICES.len() - 1) as i32) as usize;
-    next_audio.vad_threshold = VAD_CHOICES[vad_idx].0;
+    let vad_i = app
+        .get_set_vad_idx()
+        .clamp(0, (VAD_CHOICES.len() - 1) as i32) as usize;
+    audio.vad_threshold = VAD_CHOICES[vad_i].0;
 
-    let br_idx = app
+    let br_i = app
         .get_set_bitrate_idx()
         .clamp(0, (BITRATE_CHOICES.len() - 1) as i32) as usize;
-    next_audio.opus_bitrate_bps = BITRATE_CHOICES[br_idx].0;
+    audio.opus_bitrate_bps = BITRATE_CHOICES[br_i].0;
 
-    let mv_idx = app
-        .get_set_master_vol_idx()
-        .clamp(0, (USER_VOL_CHOICES.len() - 1) as i32) as usize;
-    next_audio.master_volume = USER_VOL_CHOICES[mv_idx].0;
+    let mg_i = app
+        .get_set_mic_gain_idx()
+        .clamp(0, (MIC_GAIN_CHOICES.len() - 1) as i32) as usize;
+    audio.mic_gain_db = MIC_GAIN_CHOICES[mg_i].0;
 
-    next_audio.enable_hpf = app.get_set_hpf();
     let aec = app.get_set_aec();
-    next_audio.enable_aec3 = aec;
-    next_audio.loopback_aec_enabled = aec;
-    next_audio.enable_ns = app.get_set_ns();
-    next_audio.enable_agc2 = app.get_set_agc();
-    next_audio.spatial_pan_enabled = app.get_set_pan();
+    audio.enable_aec3 = aec;
+    audio.loopback_aec_enabled = aec;
+    audio.enable_ns = app.get_set_tx_ns();
+    audio.enable_agc2 = app.get_set_agc();
+    audio.enable_hpf = app.get_set_hpf();
 
-    let lufs_idx = app.get_set_lufs_idx().clamp(0, (LUFS_CHOICES.len() - 1) as i32) as usize;
-    next_audio.target_lufs = LUFS_CHOICES[lufs_idx].0;
+    let fl_i = app
+        .get_set_lufs_floor_idx()
+        .clamp(0, (LUFS_FLOOR_CHOICES.len() - 1) as i32) as usize;
+    audio.auto_level_floor_lufs = LUFS_FLOOR_CHOICES[fl_i].0;
 
-    let duck_idx = app.get_set_duck_idx().clamp(0, (DUCK_CHOICES.len() - 1) as i32) as usize;
-    next_audio.smart_ducking_db = DUCK_CHOICES[duck_idx].0;
+    let cl_i = app
+        .get_set_lufs_ceil_idx()
+        .clamp(0, (LUFS_CEIL_CHOICES.len() - 1) as i32) as usize;
+    audio.auto_level_ceiling_lufs = LUFS_CEIL_CHOICES[cl_i].0.max(audio.auto_level_floor_lufs);
 
-    next_audio.audio_cues_enabled = app.get_set_cues_enabled();
-    next_audio.cue_ptt_beep = app.get_set_cue_ptt();
-    next_audio.cue_mute_deaf = app.get_set_cue_mute();
-    next_audio.cue_connect_disconnect = app.get_set_cue_conn();
-    next_audio.cue_user_join_leave = app.get_set_cue_user();
-    next_audio.cue_text_message = app.get_set_cue_msg();
+    let mb_i = app
+        .get_set_lufs_boost_idx()
+        .clamp(0, (LUFS_BOOST_CHOICES.len() - 1) as i32) as usize;
+    audio.auto_level_max_boost_db = if app.get_set_rx_lufs() {
+        LUFS_BOOST_CHOICES[mb_i].0
+    } else {
+        0.0
+    };
+    audio.target_lufs = (audio.auto_level_floor_lufs + audio.auto_level_ceiling_lufs) * 0.5;
+
+    let sp_i = app
+        .get_set_lufs_speed_idx()
+        .clamp(0, (LUFS_SPEED_CHOICES.len() - 1) as i32) as usize;
+    audio.auto_level_speed = LUFS_SPEED_CHOICES[sp_i].0;
+
+    let td_i = app
+        .get_set_tx_duck_idx()
+        .clamp(0, (TX_DUCK_CHOICES.len() - 1) as i32) as usize;
+    audio.tx_ducking_db = TX_DUCK_CHOICES[td_i].0;
+
+    let lc_i = app
+        .get_set_limiter_ceil_idx()
+        .clamp(0, (LIMITER_CEIL_CHOICES.len() - 1) as i32) as usize;
+    audio.limiter_ceiling_dbtp = LIMITER_CEIL_CHOICES[lc_i].0;
+
+    let eq_i = app
+        .get_set_eq_idx()
+        .clamp(0, (RX_EQ_CHOICES.len() - 1) as i32) as usize;
+    audio.rx_eq_preset = RX_EQ_CHOICES[eq_i].0;
+
+    audio.spatial_pan_enabled = app.get_set_spatial();
+    audio.smart_ducking_db = if app.get_set_ducking() {
+        if cfg.audio.smart_ducking_db > 0.0 {
+            cfg.audio.smart_ducking_db
+        } else {
+            7.0
+        }
+    } else {
+        0.0
+    };
+    audio.audio_cues_enabled = app.get_set_cues();
 
     let shortcuts = ShortcutsConfig {
-        toggle_mute: shortcut_from_idx(app.get_set_hk_mute_idx(), cfg.shortcuts.toggle_mute),
-        toggle_deaf: shortcut_from_idx(app.get_set_hk_deaf_idx(), cfg.shortcuts.toggle_deaf),
-        whisper: shortcut_from_idx(app.get_set_hk_whisper_idx(), cfg.shortcuts.whisper),
+        toggle_mute: bind_from_hotkey_idx(app.get_set_hk_mute_idx()),
+        toggle_deaf: bind_from_hotkey_idx(app.get_set_hk_deaf_idx()),
+        whisper: bind_from_hotkey_idx(app.get_set_hk_whisper_idx()),
+        push_to_mute: bind_from_hotkey_idx(app.get_set_hk_ptm_idx()),
+        toggle_record: bind_from_hotkey_idx(app.get_set_hk_rec_idx()),
     };
 
     let chans = ordered_channels(snap);
-    let wh_ch_idx = app.get_set_wh_ch_idx();
-    let wh_channel_id = if wh_ch_idx > 0 {
-        chans.get((wh_ch_idx - 1) as usize).map(|c| c.id)
-    } else {
-        None
-    };
-    let wh_sessions: Vec<u32> = app
+    let wh_ch_id = chans
+        .get(app.get_set_wh_ch_idx().max(0) as usize)
+        .map(|c| c.id)
+        .or(cfg.whisper.channel_id);
+    let target_sessions: Vec<u32> = app
         .get_set_wh_sessions()
-        .split([',', ' '])
+        .split([',', ';', ' '])
         .filter_map(|s| s.trim().parse::<u32>().ok())
         .collect();
+
     let whisper = WhisperConfig {
         mode: if app.get_set_wh_mode_idx() == 1 {
             WhisperTargetMode::Users
         } else {
             WhisperTargetMode::ChannelTree
         },
-        channel_id: wh_channel_id,
+        channel_id: wh_ch_id,
         include_subchannels: app.get_set_wh_subs(),
         include_linked: app.get_set_wh_links(),
-        target_sessions: wh_sessions,
+        target_sessions,
     };
 
-    let reconnect_delay_secs = app
+    let mut network = cfg.network.clone();
+    network.force_tcp = app.get_set_force_tcp();
+    network.auto_reconnect = app.get_set_auto_reconnect();
+    network.auto_connect_first_bookmark = app.get_set_auto_connect_startup();
+    network.reconnect_delay_secs = app
         .get_set_reconnect_secs()
         .trim()
         .parse::<u64>()
-        .unwrap_or(cfg.network.reconnect_delay_secs)
+        .unwrap_or(3)
         .clamp(1, 300);
-    let network = NetworkSettings {
-        force_tcp: app.get_set_force_tcp(),
-        auto_reconnect: app.get_set_auto_reconnect(),
-        reconnect_delay_secs,
-        auto_connect_first_bookmark: app.get_set_auto_connect_startup(),
-    };
 
-    let rec_dir_raw = app.get_set_recording_dir();
-    let rec_dir_trimmed = rec_dir_raw.trim();
     let mut ui = cfg.ui.clone();
     ui.minimize_to_tray = app.get_set_minimize_tray();
     ui.show_user_count = app.get_set_show_user_count();
-    ui.recording_dir = (!rec_dir_trimmed.is_empty()).then(|| rec_dir_trimmed.to_owned());
+    let rec_dir = app.get_set_recording_dir();
+    let rec_trim = rec_dir.trim();
+    ui.recording_dir = (!rec_trim.is_empty()).then(|| rec_trim.to_owned());
+    ui.theme = if app.get_set_theme_dark() {
+        UiTheme::Dark
+    } else {
+        UiTheme::Light
+    };
+    ui.language = if app.get_set_lang_zh() {
+        UiLanguage::Zh
+    } else {
+        UiLanguage::En
+    };
 
-    (next_audio, shortcuts, whisper, network, ui)
+    (audio, shortcuts, whisper, network, ui)
 }
 
 pub fn open_tofu_modal(app: &AppWindow, prompt: &TofuPrompt) {
@@ -647,18 +805,18 @@ pub fn open_tofu_modal(app: &AppWindow, prompt: &TofuPrompt) {
 pub fn format_user_telemetry(user: &UserView) -> String {
     let lufs_state = if user.prefs.gated_lufs_enabled {
         if user.lufs_frozen {
-            format!("LUFS gain {:+.1} dB (frozen during silence)", user.lufs_gain_db)
+            format!("LUFS {:+.1} dB (silence hold)", user.lufs_gain_db)
         } else {
-            format!("LUFS gain {:+.1} dB (adapting)", user.lufs_gain_db)
+            format!("LUFS {:+.1} dB (active)", user.lufs_gain_db)
         }
     } else {
-        "LUFS normalization disabled".to_owned()
+        "LUFS auto-level off".to_owned()
     };
     let ns_state = match user.prefs.ns_mode {
         RxNoiseSuppressionMode::Off => "NS: off",
         RxNoiseSuppressionMode::LightWebRtc | RxNoiseSuppressionMode::HeavyDeepFilter => {
             if user.ns_suspended {
-                "NS: suspended (idle >200ms)"
+                "NS: idle suspended"
             } else {
                 "NS: active"
             }
@@ -715,29 +873,62 @@ pub fn sync_user_stats_text(app: &AppWindow, snap: &UiSnapshot) {
     app.set_um_stats_summary(format_user_stats(snap.user_stats.as_ref(), sid).into());
 }
 
-pub fn open_user_modal(app: &AppWindow, snap: &UiSnapshot, user: &UserView) {
+pub fn format_user_badges_summary(user: &UserView) -> String {
+    let mut b = Vec::new();
+    if user.user_id.is_some() {
+        b.push("Reg");
+    }
+    if user.prefs.local_priority || user.server_priority {
+        b.push("Priority");
+    }
+    if user.prefs.local_mute {
+        b.push("LocalMute");
+    }
+    if user.ignore_messages {
+        b.push("NoMsg");
+    }
+    if user.server_mute {
+        b.push("SrvMute");
+    }
+    if user.server_deaf {
+        b.push("SrvDeaf");
+    }
+    if user.suppressed {
+        b.push("Suppressed");
+    }
+    if user.recording {
+        b.push("Rec");
+    }
+    b.join(" · ")
+}
+
+pub fn open_user_modal(app: &AppWindow, snap: &UiSnapshot, user: &UserView) -> Vec<u32> {
     app.set_um_tab(0);
     app.set_um_session(user.session as i32);
     app.set_um_name(user.name.clone().into());
+    app.set_um_initial(name_initial(&user.name));
+    if let Some(av) = &user.avatar {
+        app.set_um_avatar(decoded_avatar_to_slint(av));
+        app.set_um_has_avatar(true);
+    } else {
+        app.set_um_avatar(slint::Image::default());
+        app.set_um_has_avatar(false);
+    }
+    app.set_um_badges(format_user_badges_summary(user).into());
     app.set_um_is_self(user.is_self);
     app.set_um_registered(user.user_id.is_some());
-    app.set_um_local_mute(user.prefs.local_mute);
+    app.set_um_local_muted(user.prefs.local_mute);
+    app.set_um_ignore_messages(user.ignore_messages);
     app.set_um_priority(user.prefs.local_priority);
     app.set_um_gated_lufs(user.prefs.gated_lufs_enabled);
+    app.set_um_in_comfort_window(user.in_comfort_window);
+    app.set_um_volume_pct((user.prefs.volume * 100.0).clamp(0.0, 200.0));
 
-    let vol_idx = USER_VOL_CHOICES
+    let ns_modes: Vec<SharedString> = USER_NS_LABELS
         .iter()
-        .enumerate()
-        .min_by(|(_, (a, _)), (_, (b, _))| {
-            (a - user.prefs.volume)
-                .abs()
-                .total_cmp(&(b - user.prefs.volume).abs())
-        })
-        .map(|(i, _)| i)
-        .unwrap_or(2);
-    app.set_um_vol_idx(vol_idx as i32);
-    app.set_um_vol_val(USER_VOL_CHOICES[vol_idx].1.into());
-
+        .map(|s| SharedString::from(*s))
+        .collect();
+    app.set_um_ns_modes(ModelRc::new(VecModel::from(ns_modes)));
     let ns_idx = match user.prefs.ns_mode {
         RxNoiseSuppressionMode::Off => 0,
         RxNoiseSuppressionMode::LightWebRtc => 1,
@@ -748,15 +939,21 @@ pub fn open_user_modal(app: &AppWindow, snap: &UiSnapshot, user: &UserView) {
 
     app.set_um_telemetry(format_user_telemetry(user).into());
     app.set_um_stats_summary(format_user_stats(snap.user_stats.as_ref(), user.session).into());
-    app.set_um_remote_comment(user.comment.clone().unwrap_or_default().into());
+    let plain_comment = user
+        .comment
+        .as_deref()
+        .map(strip_html_basic)
+        .unwrap_or_default();
+    app.set_um_comment(plain_comment.into());
     app.set_um_local_comment(user.local_comment.clone().unwrap_or_default().into());
-    app.set_um_srv_mute(user.server_mute);
-    app.set_um_srv_deaf(user.server_deaf);
-    app.set_um_srv_suppress(user.suppressed);
-    app.set_um_srv_priority(user.server_priority);
+    app.set_um_server_muted(user.server_mute);
+    app.set_um_server_deafened(user.server_deaf);
+    app.set_um_server_suppress(user.suppressed);
+    app.set_um_server_priority(user.server_priority);
     app.set_um_kick_reason("".into());
 
     let chans = ordered_channels(snap);
+    let move_ids: Vec<u32> = chans.iter().map(|c| c.id).collect();
     let ch_names: Vec<SharedString> = chans
         .iter()
         .map(|c| SharedString::from(format!("{} (#{})", c.name, c.id)))
@@ -771,26 +968,7 @@ pub fn open_user_modal(app: &AppWindow, snap: &UiSnapshot, user: &UserView) {
     app.set_um_move_ch_val(ch_val);
 
     app.set_active_modal("user-menu".into());
-}
-
-pub fn read_user_prefs_from_ui(app: &AppWindow) -> (u32, UserRxPrefs) {
-    let session = app.get_um_session() as u32;
-    let vol_idx = app
-        .get_um_vol_idx()
-        .clamp(0, (USER_VOL_CHOICES.len() - 1) as i32) as usize;
-    let ns_mode = match app.get_um_ns_idx() {
-        1 => RxNoiseSuppressionMode::LightWebRtc,
-        2 => RxNoiseSuppressionMode::HeavyDeepFilter,
-        _ => RxNoiseSuppressionMode::Off,
-    };
-    let prefs = UserRxPrefs {
-        volume: USER_VOL_CHOICES[vol_idx].0,
-        local_mute: app.get_um_local_mute(),
-        local_priority: app.get_um_priority(),
-        ns_mode,
-        gated_lufs_enabled: app.get_um_gated_lufs(),
-    };
-    (session, prefs)
+    move_ids
 }
 
 pub fn sync_channel_modal_live(app: &AppWindow, snap: &UiSnapshot, ch: &ChannelView) {
@@ -814,7 +992,12 @@ pub fn sync_channel_modal_live(app: &AppWindow, snap: &UiSnapshot, ch: &ChannelV
         )
         .into(),
     );
-    app.set_cm_description_ro(ch.description.clone().unwrap_or_default().into());
+    let desc_plain = ch
+        .description
+        .as_deref()
+        .map(strip_html_basic)
+        .unwrap_or_default();
+    app.set_cm_description_ro(desc_plain.into());
 
     let link_names: Vec<String> = ch
         .links
@@ -1110,6 +1293,34 @@ pub fn sync_server_hub_models(app: &AppWindow, snap: &UiSnapshot) {
         })
         .collect();
     app.set_registered_users(ModelRc::new(VecModel::from(reg_models)));
+
+    let ctx_models: Vec<ContextActionRowModel> = snap
+        .context_actions
+        .iter()
+        .map(|ca| {
+            let mut scopes = Vec::new();
+            if (ca.context & 0x01) != 0 {
+                scopes.push("Server");
+            }
+            if (ca.context & 0x02) != 0 {
+                scopes.push("Channel");
+            }
+            if (ca.context & 0x04) != 0 {
+                scopes.push("User");
+            }
+            let scope_text = if scopes.is_empty() {
+                "Server".to_owned()
+            } else {
+                scopes.join("/")
+            };
+            ContextActionRowModel {
+                action: SharedString::from(ca.action.as_str()),
+                label: SharedString::from(ca.text.as_str()),
+                scope_text: SharedString::from(scope_text),
+            }
+        })
+        .collect();
+    app.set_context_actions(ModelRc::new(VecModel::from(ctx_models)));
 }
 
 pub fn open_server_hub_modal(app: &AppWindow, snap: &UiSnapshot) {
@@ -1121,6 +1332,12 @@ pub fn open_server_hub_modal(app: &AppWindow, snap: &UiSnapshot) {
             .unwrap_or_default()
             .into(),
     );
+    app.set_sh_reg_rename_idx(-1);
+    app.set_sh_ban_name("".into());
+    app.set_sh_ban_addr("".into());
+    app.set_sh_ban_mask("32".into());
+    app.set_sh_ban_reason("".into());
+    app.set_sh_ban_mins("0".into());
     sync_server_hub_models(app, snap);
-    app.set_active_modal("server-hub".into());
+    app.set_active_modal("server".into());
 }

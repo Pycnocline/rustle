@@ -43,6 +43,14 @@ impl LookaheadSoftLimiter {
         self.gain = 1.0;
     }
 
+    pub fn set_ceiling_dbtp(&mut self, dbtp: f32) {
+        self.ceiling = 10.0f32.powf(dbtp.clamp(-12.0, -0.5) / 20.0);
+    }
+
+    pub fn ceiling_linear(&self) -> f32 {
+        self.ceiling
+    }
+
     #[inline]
     pub fn process_mono_in_place(&mut self, samples: &mut [f32]) {
         debug_assert_eq!(self.channels, 1);
@@ -162,6 +170,20 @@ mod tests {
         for &v in &stereo {
             assert!(v.is_finite());
             assert!(v.abs() <= LIMITER_CEILING_LINEAR + 1e-6);
+        }
+    }
+
+    #[test]
+    fn limiter_respects_custom_ceiling_dbtp() {
+        let mut lim = LookaheadSoftLimiter::new(48_000, 2);
+        lim.set_ceiling_dbtp(-6.0);
+        let expected_max = 10.0f32.powf(-6.0 / 20.0) + 1e-3;
+        assert!((lim.ceiling_linear() - 10.0f32.powf(-6.0 / 20.0)).abs() < 1e-5);
+
+        let mut stereo = vec![2.5f32; 960];
+        lim.process_stereo_interleaved_in_place(&mut stereo);
+        for &v in &stereo {
+            assert!(v.abs() <= expected_max, "peak {v} exceeded -6 dBTP ({expected_max})");
         }
     }
 }

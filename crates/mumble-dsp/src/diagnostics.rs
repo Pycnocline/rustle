@@ -201,6 +201,11 @@ impl AtomicAudioDiagnostics {
     }
 
     #[inline]
+    pub fn is_tx_active(&self) -> bool {
+        self.tx_active.load(Ordering::Relaxed)
+    }
+
+    #[inline]
     pub fn set_aec_metrics(&self, erle_db: f32, delay_ms: i32) {
         self.aec_erle_db_bits
             .store(erle_db.to_bits(), Ordering::Relaxed);

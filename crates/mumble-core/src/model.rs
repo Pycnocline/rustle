@@ -1,9 +1,25 @@
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use mumble_dsp::{AudioDiagnosticsSnapshot, CueKind, RxNoiseSuppressionMode, UserRxPrefs};
 
+use crate::avatar::DecodedAvatar;
 use crate::cert::{TofuDecision, TofuPrompt};
 use crate::config::{AudioSettings, NetworkSettings, ShortcutsConfig, WhisperConfig};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextActionView {
+    pub action: String,
+    pub text: String,
+    pub context: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextActionScope {
+    Server,
+    Channel(u32),
+    User(u32),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionStatus {
@@ -39,6 +55,7 @@ pub struct ChannelView {
     pub temporary: bool,
     pub user_count: usize,
     pub description: Option<String>,
+    pub description_hash: Option<String>,
     pub is_listening: bool,
     pub listener_volume: f32,
     pub max_users: Option<u32>,
@@ -64,11 +81,15 @@ pub struct UserView {
     pub comment: Option<String>,
     pub local_comment: Option<String>,
     pub comment_hash: Option<String>,
+    pub texture_hash: Option<String>,
+    pub avatar: Option<Arc<DecodedAvatar>>,
+    pub ignore_messages: bool,
     // Local audio / DSP state
     pub is_speaking: bool,
     pub rms_db: f32,
     pub lufs_gain_db: f32,
     pub lufs_frozen: bool,
+    pub in_comfort_window: bool,
     pub ns_suspended: bool,
     pub prefs: UserRxPrefs,
 }
@@ -226,6 +247,9 @@ pub struct UiSnapshot {
     pub ban_list: Vec<BanView>,
     pub registered_users: Vec<RegisteredUserView>,
     pub server_pings: BTreeMap<String, ServerPingView>,
+    pub context_actions: Vec<ContextActionView>,
+    pub own_avatar: Option<Arc<DecodedAvatar>>,
+    pub own_avatar_bytes_len: usize,
     pub recording_active: bool,
     pub recording_path: Option<String>,
     pub loopback_test_active: bool,
@@ -258,6 +282,9 @@ impl Default for UiSnapshot {
             ban_list: Vec::new(),
             registered_users: Vec::new(),
             server_pings: BTreeMap::new(),
+            context_actions: Vec::new(),
+            own_avatar: None,
+            own_avatar_bytes_len: 0,
             recording_active: false,
             recording_path: None,
             loopback_test_active: false,
@@ -357,6 +384,7 @@ pub enum CoreCommand {
         username: String,
         password: Option<String>,
         tokens: Vec<String>,
+        initial_channel: Vec<String>,
     },
     Disconnect,
     JoinChannel(u32),
@@ -394,6 +422,10 @@ pub enum CoreCommand {
         session: u32,
         enabled: bool,
     },
+    SetUserIgnoreMessages {
+        session: u32,
+        ignored: bool,
+    },
     ResetUserLufs {
         session: u32,
     },
@@ -402,10 +434,12 @@ pub enum CoreCommand {
         stats_only: bool,
     },
     RequestBlobs {
+        texture_sessions: Vec<u32>,
         comment_sessions: Vec<u32>,
         channel_descriptions: Vec<u32>,
     },
     SetOwnComment(String),
+    SetOwnAvatar(Option<Vec<u8>>),
     SetLocalUserComment {
         key: String,
         comment: String,
@@ -465,6 +499,11 @@ pub enum CoreCommand {
         name: Option<String>,
     },
     SetAccessTokens(Vec<String>),
+    TriggerContextAction {
+        action: String,
+        target: ContextActionScope,
+    },
+    ClearChatLog,
     UpdateAudioSettings(AudioSettings),
     UpdateShortcutsConfig(ShortcutsConfig),
     UpdateWhisperConfig(WhisperConfig),
@@ -485,11 +524,33 @@ pub enum CoreCommand {
     Shutdown,
 }
 
+fn extract_href(tag: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let idx = lower.find("href")?;
+    let after = tag[idx + 4..].trim_start();
+    let after_eq = after.strip_prefix('=')?.trim_start();
+    let url = if let Some(rest) = after_eq.strip_prefix('"') {
+        rest.split('"').next()?
+    } else if let Some(rest) = after_eq.strip_prefix('\'') {
+        rest.split('\'').next()?
+    } else {
+        after_eq.split_whitespace().next()?
+    };
+    let clean = url.trim();
+    let lc = clean.to_ascii_lowercase();
+    if lc.starts_with("http://") || lc.starts_with("https://") || lc.starts_with("mumble://") {
+        Some(clean.to_owned())
+    } else {
+        None
+    }
+}
+
 /// Converts simple Mumble HTML messages into readable plain text for the minimalist chat log.
 pub fn strip_html_basic(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut in_tag = false;
     let mut tag_buf = String::new();
+    let mut active_href: Option<(usize, String)> = None;
 
     for ch in input.chars() {
         match ch {
@@ -500,10 +561,30 @@ pub fn strip_html_basic(input: &str) -> String {
             '>' if in_tag => {
                 in_tag = false;
                 let t = tag_buf.trim().to_ascii_lowercase();
-                if (t == "br" || t == "br/" || t == "br /" || t == "/p" || t == "/div" || t == "/li")
-                    && !out.ends_with('\n') && !out.is_empty() {
-                        out.push('\n');
+                if t == "img" || t.starts_with("img ") {
+                    out.push_str("[Image]");
+                } else if t == "a" || t.starts_with("a ") {
+                    active_href = extract_href(&tag_buf).map(|url| (out.len(), url));
+                } else if t == "/a" {
+                    if let Some((start_idx, url)) = active_href.take() {
+                        let text_slice = &out[start_idx..];
+                        if !text_slice.contains(&url) {
+                            out.push_str(" (");
+                            out.push_str(&url);
+                            out.push(')');
+                        }
                     }
+                } else if (t == "br"
+                    || t == "br/"
+                    || t == "br /"
+                    || t == "/p"
+                    || t == "/div"
+                    || t == "/li")
+                    && !out.ends_with('\n')
+                    && !out.is_empty()
+                {
+                    out.push('\n');
+                }
             }
             _ if in_tag => tag_buf.push(ch),
             _ => out.push(ch),
@@ -570,10 +651,14 @@ mod tests {
                 comment: None,
                 local_comment: None,
                 comment_hash: None,
+                texture_hash: None,
+                avatar: None,
+                ignore_messages: false,
                 is_speaking: false,
                 rms_db: -96.0,
                 lufs_gain_db: 0.0,
                 lufs_frozen: true,
+                in_comfort_window: true,
                 ns_suspended: true,
                 prefs: UserRxPrefs::default(),
             },
@@ -596,6 +681,14 @@ mod tests {
         assert_eq!(
             strip_html_basic("<p>Hello &amp; <b>world</b><br/>Line 2</p>"),
             "Hello & world\nLine 2"
+        );
+        assert_eq!(
+            strip_html_basic("Look: <img src=\"data:image/png;base64,AAA\"/> and <a href=\"https://mumble.info\">site</a>"),
+            "Look: [Image] and site (https://mumble.info)"
+        );
+        assert_eq!(
+            strip_html_basic("<a href=\"mumble://voice.example.org/Lobby\">mumble://voice.example.org/Lobby</a>"),
+            "mumble://voice.example.org/Lobby"
         );
     }
 }

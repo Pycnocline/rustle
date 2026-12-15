@@ -2,8 +2,52 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use mumble_dsp::{RxNoiseSuppressionMode, TransmitMode, TxConfig};
+use mumble_dsp::{AutoLevelConfig, RxEqPreset, RxNoiseSuppressionMode, TransmitMode, TxConfig};
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UiTheme {
+    #[default]
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UiLanguage {
+    #[default]
+    Zh,
+    En,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ConfigRxEqPreset {
+    #[default]
+    Flat,
+    VoiceClarity,
+    WarmSoft,
+}
+
+impl From<ConfigRxEqPreset> for RxEqPreset {
+    fn from(p: ConfigRxEqPreset) -> Self {
+        match p {
+            ConfigRxEqPreset::Flat => RxEqPreset::Flat,
+            ConfigRxEqPreset::VoiceClarity => RxEqPreset::VoiceClarity,
+            ConfigRxEqPreset::WarmSoft => RxEqPreset::WarmSoft,
+        }
+    }
+}
+
+impl From<RxEqPreset> for ConfigRxEqPreset {
+    fn from(p: RxEqPreset) -> Self {
+        match p {
+            RxEqPreset::Flat => ConfigRxEqPreset::Flat,
+            RxEqPreset::VoiceClarity => ConfigRxEqPreset::VoiceClarity,
+            RxEqPreset::WarmSoft => ConfigRxEqPreset::WarmSoft,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedServer {
@@ -160,6 +204,22 @@ pub struct AudioSettings {
     pub opus_bitrate_bps: i32,
     #[serde(default = "default_target_lufs")]
     pub target_lufs: f32,
+    #[serde(default = "default_auto_level_floor")]
+    pub auto_level_floor_lufs: f32,
+    #[serde(default = "default_auto_level_ceiling")]
+    pub auto_level_ceiling_lufs: f32,
+    #[serde(default = "default_auto_level_max_boost")]
+    pub auto_level_max_boost_db: f32,
+    #[serde(default = "default_auto_level_speed")]
+    pub auto_level_speed: u8,
+    #[serde(default)]
+    pub tx_ducking_db: f32,
+    #[serde(default)]
+    pub mic_gain_db: f32,
+    #[serde(default = "default_limiter_dbtp")]
+    pub limiter_ceiling_dbtp: f32,
+    #[serde(default)]
+    pub rx_eq_preset: ConfigRxEqPreset,
     #[serde(default = "default_true")]
     pub spatial_pan_enabled: bool,
     #[serde(default = "default_ducking_db")]
@@ -197,6 +257,14 @@ impl Default for AudioSettings {
             vad_hangover_ms: 300,
             opus_bitrate_bps: 40_000,
             target_lufs: -20.0,
+            auto_level_floor_lufs: -23.0,
+            auto_level_ceiling_lufs: -17.0,
+            auto_level_max_boost_db: 14.0,
+            auto_level_speed: 1,
+            tx_ducking_db: 0.0,
+            mic_gain_db: 0.0,
+            limiter_ceiling_dbtp: -1.0,
+            rx_eq_preset: ConfigRxEqPreset::Flat,
             spatial_pan_enabled: true,
             smart_ducking_db: 7.0,
             master_volume: 1.0,
@@ -222,7 +290,19 @@ impl AudioSettings {
             vad_threshold: self.vad_threshold,
             vad_hangover_ms: self.vad_hangover_ms,
             bitrate_bps: self.opus_bitrate_bps,
+            mic_gain_db: self.mic_gain_db,
         }
+    }
+
+    pub fn to_auto_level_config(&self) -> AutoLevelConfig {
+        AutoLevelConfig {
+            floor_lufs: self.auto_level_floor_lufs,
+            ceiling_lufs: self.auto_level_ceiling_lufs,
+            max_boost_db: self.auto_level_max_boost_db,
+            max_cut_db: 24.0,
+            speed: self.auto_level_speed,
+        }
+        .sanitized()
     }
 }
 
@@ -234,6 +314,10 @@ pub struct ShortcutsConfig {
     pub toggle_deaf: Option<PttKeyBind>,
     #[serde(default)]
     pub whisper: Option<PttKeyBind>,
+    #[serde(default)]
+    pub push_to_mute: Option<PttKeyBind>,
+    #[serde(default)]
+    pub toggle_record: Option<PttKeyBind>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -304,6 +388,8 @@ pub struct SavedUserPrefs {
     pub ns_mode: ConfigNsMode,
     #[serde(default = "default_true")]
     pub gated_lufs_enabled: bool,
+    #[serde(default)]
+    pub ignore_messages: bool,
 }
 
 impl Default for SavedUserPrefs {
@@ -314,6 +400,7 @@ impl Default for SavedUserPrefs {
             local_priority: false,
             ns_mode: ConfigNsMode::Off,
             gated_lufs_enabled: true,
+            ignore_messages: false,
         }
     }
 }
@@ -334,6 +421,10 @@ pub struct UiSettings {
     pub show_user_count: bool,
     #[serde(default)]
     pub always_on_top: bool,
+    #[serde(default)]
+    pub theme: UiTheme,
+    #[serde(default)]
+    pub language: UiLanguage,
 }
 
 impl Default for UiSettings {
@@ -346,6 +437,8 @@ impl Default for UiSettings {
             recording_dir: None,
             show_user_count: true,
             always_on_top: false,
+            theme: UiTheme::Light,
+            language: UiLanguage::Zh,
         }
     }
 }
@@ -468,6 +561,21 @@ fn default_bitrate() -> i32 {
 fn default_target_lufs() -> f32 {
     -20.0
 }
+fn default_auto_level_floor() -> f32 {
+    -23.0
+}
+fn default_auto_level_ceiling() -> f32 {
+    -17.0
+}
+fn default_auto_level_max_boost() -> f32 {
+    14.0
+}
+fn default_auto_level_speed() -> u8 {
+    1
+}
+fn default_limiter_dbtp() -> f32 {
+    -1.0
+}
 fn default_ducking_db() -> f32 {
     7.0
 }
@@ -514,6 +622,25 @@ mod tests {
         });
         cfg.shortcuts.toggle_mute = Some(PttKeyBind::F2);
         cfg.shortcuts.whisper = Some(PttKeyBind::LeftAlt);
+        cfg.shortcuts.push_to_mute = Some(PttKeyBind::KeyB);
+        cfg.shortcuts.toggle_record = Some(PttKeyBind::F4);
+        cfg.audio.auto_level_floor_lufs = -24.0;
+        cfg.audio.auto_level_ceiling_lufs = -16.0;
+        cfg.audio.auto_level_max_boost_db = 12.0;
+        cfg.audio.auto_level_speed = 2;
+        cfg.audio.tx_ducking_db = 9.0;
+        cfg.audio.mic_gain_db = 6.0;
+        cfg.audio.limiter_ceiling_dbtp = -3.0;
+        cfg.audio.rx_eq_preset = ConfigRxEqPreset::VoiceClarity;
+        cfg.ui.theme = UiTheme::Dark;
+        cfg.ui.language = UiLanguage::En;
+        cfg.per_user_prefs.insert(
+            "name:Bob".to_owned(),
+            SavedUserPrefs {
+                ignore_messages: true,
+                ..Default::default()
+            },
+        );
         cfg.network.force_tcp = true;
         cfg.whisper.mode = WhisperTargetMode::ChannelTree;
         cfg.whisper.channel_id = Some(4);
@@ -532,6 +659,18 @@ mod tests {
         assert!(decoded.servers[0].auto_connect);
         assert_eq!(decoded.shortcuts.toggle_mute, Some(PttKeyBind::F2));
         assert_eq!(decoded.shortcuts.whisper, Some(PttKeyBind::LeftAlt));
+        assert_eq!(decoded.shortcuts.push_to_mute, Some(PttKeyBind::KeyB));
+        assert_eq!(decoded.shortcuts.toggle_record, Some(PttKeyBind::F4));
+        assert_eq!(decoded.audio.auto_level_floor_lufs, -24.0);
+        assert_eq!(decoded.audio.auto_level_ceiling_lufs, -16.0);
+        assert_eq!(decoded.audio.auto_level_speed, 2);
+        assert_eq!(decoded.audio.tx_ducking_db, 9.0);
+        assert_eq!(decoded.audio.mic_gain_db, 6.0);
+        assert_eq!(decoded.audio.limiter_ceiling_dbtp, -3.0);
+        assert_eq!(decoded.audio.rx_eq_preset, ConfigRxEqPreset::VoiceClarity);
+        assert_eq!(decoded.ui.theme, UiTheme::Dark);
+        assert_eq!(decoded.ui.language, UiLanguage::En);
+        assert!(decoded.per_user_prefs["name:Bob"].ignore_messages);
         assert!(decoded.network.force_tcp);
         assert_eq!(decoded.whisper.channel_id, Some(4));
         assert_eq!(decoded.known_certs["voice.example.org:64738"].sha256_hex, "deadbeef");
@@ -546,6 +685,14 @@ last_username = "LegacyUser"
 "#;
         let decoded: AppConfig = toml::from_str(legacy).unwrap();
         assert!(decoded.audio.audio_cues_enabled);
+        assert_eq!(decoded.audio.auto_level_floor_lufs, -23.0);
+        assert_eq!(decoded.audio.auto_level_ceiling_lufs, -17.0);
+        assert_eq!(decoded.audio.auto_level_max_boost_db, 14.0);
+        assert_eq!(decoded.audio.auto_level_speed, 1);
+        assert_eq!(decoded.audio.limiter_ceiling_dbtp, -1.0);
+        assert_eq!(decoded.audio.rx_eq_preset, ConfigRxEqPreset::Flat);
+        assert_eq!(decoded.ui.theme, UiTheme::Light);
+        assert_eq!(decoded.ui.language, UiLanguage::Zh);
         assert!(decoded.network.auto_reconnect);
         assert_eq!(decoded.network.reconnect_delay_secs, 3);
         assert!(!decoded.network.force_tcp);

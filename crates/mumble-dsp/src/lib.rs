@@ -1,6 +1,7 @@
 pub mod codec;
 pub mod cues;
 pub mod diagnostics;
+pub mod eq;
 pub mod gated_lufs;
 pub mod jitter;
 pub mod limiter;
@@ -25,7 +26,8 @@ pub const VAD_FRAME_SAMPLES: usize = 256;
 pub use codec::{CodecError, VoiceDecoder, VoiceEncoder, opus_packet_10ms_frames};
 pub use cues::{CueKind, CuePlayer};
 pub use diagnostics::{AtomicAudioDiagnostics, AudioDiagnosticsSnapshot, linear_to_dbfs};
-pub use gated_lufs::GatedLufsNormalizer;
+pub use eq::{RxEqPreset, StereoVoiceEq};
+pub use gated_lufs::{AutoLevelConfig, GatedLufsNormalizer};
 pub use jitter::{AdaptiveJitterBuffer, JitterPop};
 pub use limiter::{LIMITER_CEILING_DBTP, LIMITER_CEILING_LINEAR, LookaheadSoftLimiter};
 pub use mixer::{LOOPBACK_SESSION_ID, MixerConfig, SpatialMixer};

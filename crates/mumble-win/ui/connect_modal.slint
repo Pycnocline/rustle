@@ -1,320 +1,420 @@
+import { Button, CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
 import {
-    Button,
-    CheckBox,
-    LineEdit,
-    ScrollView,
-} from "std-widgets.slint";
-import {
+    BookmarkRowModel,
+    I18n,
+    IconBtn,
+    ModalBackdrop,
     ModalCloseBtn,
     SectionLabel,
-    ServerBookmarkModel,
+    Theme,
 } from "common.slint";
+import { VectorIcon } from "icons.slint";
 
 export component ConnectModal inherits Rectangle {
-    in property <length> host-width: 880px;
-    in property <length> host-height: 560px;
+    in property <length> host-width: 960px;
+    in property <length> host-height: 620px;
 
-    in property <[ServerBookmarkModel]> bookmarks: [];
     in-out property <string> conn-name: "";
-    in-out property <string> conn-host: "127.0.0.1";
-    in-out property <string> conn-port: "64738";
-    in-out property <string> conn-username: "MumbleUser";
-    in-out property <string> conn-password: "";
-    in-out property <string> conn-tokens: "";
+    in-out property <string> server-host: "127.0.0.1";
+    in-out property <string> server-port: "64738";
+    in-out property <string> server-user: "mumble-lite";
+    in-out property <string> server-pass: "";
+    in-out property <string> server-tokens: "";
+    in-out property <string> server-channel: "";
     in-out property <bool> conn-auto-connect: false;
-    in-out property <string> conn-error: "";
+    in property <string> connect-error: "";
+    in property <string> url-preview: "";
+    in property <[BookmarkRowModel]> bookmarks: [];
+    in property <bool> connected: false;
 
     callback close-clicked();
-    callback ping-all-clicked();
-    callback select-bookmark(int);
-    callback connect-bookmark(int);
-    callback delete-bookmark(int);
-    callback save-bookmark-clicked();
-    callback submit-connect-clicked();
+    callback connect-submitted(string, string, string, string, string, string);
+    callback save-bookmark-clicked(string, string, string, string, string, string, bool);
+    callback bookmark-fill-clicked(int);
+    callback bookmark-connect-clicked(int);
+    callback bookmark-delete-clicked(int);
+    callback bookmark-context-requested(int, length, length);
+    callback ping-bookmarks-clicked();
 
-    width: min(680px, host-width - 28px);
-    height: min(440px, host-height - 28px);
-    x: (host-width - self.width) / 2;
-    y: (host-height - self.height) / 2;
-    border-radius: 8px;
-    background: #ffffff;
-    border-width: 1px;
-    border-color: #cbd5e1;
-    clip: true;
+    property <bool> narrow: host-width < 680px;
 
-    VerticalLayout {
-        spacing: 0px;
+    width: 100%;
+    height: 100%;
+    background: transparent;
 
-        // Header
-        HorizontalLayout {
-            height: 42px;
-            padding-left: 14px;
-            padding-right: 10px;
-            Text {
-                horizontal-stretch: 1;
-                text: "Connect & Server Bookmarks";
-                font-size: 14px;
-                font-weight: 600;
-                color: #1f2328;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-            VerticalLayout {
-                alignment: center;
-                ModalCloseBtn { clicked => { root.close-clicked(); } }
-            }
-        }
-        Rectangle { height: 1px; background: #e2e8f0; }
+    ModalBackdrop { }
 
-        // Body
-        HorizontalLayout {
-            vertical-stretch: 1;
+    Rectangle {
+        width: root.narrow ? min(520px, host-width - 24px) : min(720px, host-width - 32px);
+        height: root.narrow ? min(520px, host-height - 24px) : min(465px, host-height - 32px);
+        x: (host-width - self.width) / 2;
+        y: (host-height - self.height) / 2;
+        border-radius: 10px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        clip: true;
+
+        VerticalLayout {
             spacing: 0px;
 
-            // Saved Bookmarks Pane
+            // Header
             Rectangle {
-                width: max(190px, min(285px, root.width * 0.43));
-                horizontal-stretch: 0;
-                background: #f8fafc;
+                height: 44px;
+                background: Theme.surface-alt;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 10px;
+                    spacing: 8px;
 
-                VerticalLayout {
-                    spacing: 0px;
-
-                    HorizontalLayout {
-                        height: 36px;
-                        padding-left: 10px;
-                        padding-right: 8px;
-                        spacing: 6px;
-                        SectionLabel {
-                            horizontal-stretch: 1;
-                            text: "SAVED SERVERS";
-                            vertical-alignment: center;
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            Button {
-                                text: "Ping";
-                                clicked => { root.ping-all-clicked(); }
-                            }
-                        }
+                    VectorIcon {
+                        y: (parent.height - self.height) / 2;
+                        name: "connect";
+                        icon-size: 16px;
+                        icon-color: Theme.accent;
                     }
-                    Rectangle { height: 1px; background: #e2e8f0; }
-
-                    bm-scroll := ScrollView {
-                        vertical-stretch: 1;
-                        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                        content-width: self.visible-width;
-
-                        VerticalLayout {
-                            x: 0px;
-                            width: max(40px, bm-scroll.visible-width - 14px);
-                            padding: 6px;
-                            spacing: 4px;
-                            alignment: start;
-
-                            if root.bookmarks.length == 0 : Text {
-                                text: "No saved servers yet.\nFill fields on the right and click Save Bookmark.";
-                                font-size: 11.5px;
-                                color: #64748b;
-                                wrap: word-wrap;
-                            }
-
-                            for bm in root.bookmarks : Rectangle {
-                                height: 46px;
-                                border-radius: 5px;
-                                border-width: 1px;
-                                border-color: bm.selected ? #93c5fd : #e2e8f0;
-                                background: bm.selected ? #eff6ff : bm-ta.has-hover ? #f1f5f9 : #ffffff;
-
-                                bm-ta := TouchArea {
-                                    clicked => { root.select-bookmark(bm.index); }
-                                    double-clicked => { root.connect-bookmark(bm.index); }
-                                }
-
-                                HorizontalLayout {
-                                    padding-left: 8px;
-                                    padding-right: 6px;
-                                    spacing: 4px;
-
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        min-width: 0px;
-                                        alignment: center;
-                                        spacing: 2px;
-                                        Text {
-                                            text: (bm.auto-connect ? "★ " : "") + bm.name;
-                                            font-size: 12px;
-                                            font-weight: 600;
-                                            color: #1f2328;
-                                            overflow: elide;
-                                        }
-                                        Text {
-                                            text: bm.address + " · " + bm.username;
-                                            font-size: 10.5px;
-                                            color: #57606a;
-                                            overflow: elide;
-                                        }
-                                    }
-
-                                    if bm.ping-text != "" : Text {
-                                        text: bm.ping-text;
-                                        font-size: 10.5px;
-                                        font-weight: 600;
-                                        color: bm.online ? #166534 : #94a3b8;
-                                        vertical-alignment: center;
-                                    }
-
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Rectangle {
-                                            width: 20px;
-                                            height: 20px;
-                                            border-radius: 3px;
-                                            background: del-ta.has-hover ? #fee2e2 : transparent;
-                                            Text {
-                                                text: "✕";
-                                                font-size: 10px;
-                                                color: del-ta.has-hover ? #b91c1c : #94a3b8;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
-                                            }
-                                            del-ta := TouchArea {
-                                                mouse-cursor: pointer;
-                                                clicked => { root.delete-bookmark(bm.index); }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: I18n.zh ? "连接到 Mumble 服务器" : "Connect to Mumble Server";
+                        font-size: 14px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ModalCloseBtn { clicked => { root.close-clicked(); } }
                     }
                 }
             }
+            Rectangle { height: 1px; background: Theme.border; }
 
-            Rectangle { width: 1px; background: #e2e8f0; }
-
-            // Server Form Pane
+            // Scrollable Body
             conn-scroll := ScrollView {
-                horizontal-stretch: 1;
-                min-width: 0px;
+                vertical-stretch: 1;
                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                 content-width: self.visible-width;
 
                 VerticalLayout {
                     x: 0px;
-                    width: max(40px, conn-scroll.visible-width - 14px);
-                    padding: 12px;
-                    spacing: 8px;
+                    width: max(80px, conn-scroll.visible-width - 12px);
+                    padding: 14px;
+                    spacing: 12px;
                     alignment: start;
 
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text { width: 72px; text: "Label:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        LineEdit {
-                            horizontal-stretch: 1;
-                            min-width: 60px;
-                            text <=> root.conn-name;
-                            placeholder-text: "Bookmark name (optional)";
+                    // Responsive Form Fields Section
+                    GridLayout {
+                        spacing-horizontal: 10px;
+                        spacing-vertical: 8px;
+
+                        Row {
+                            Text {
+                                width: 78px;
+                                text: I18n.zh ? "主机 / URL:" : "Host / URL:";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text <=> root.server-host;
+                                placeholder-text: I18n.zh ? "例如 voice.example.com 或 mumble://user@host/Channel" : "e.g. voice.example.com or mumble://...";
+                            }
+                            Text {
+                                width: 42px;
+                                text: I18n.zh ? "端口:" : "Port:";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            LineEdit {
+                                width: 82px;
+                                text <=> root.server-port;
+                            }
                         }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text { width: 72px; text: "Host:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        LineEdit {
-                            horizontal-stretch: 1;
-                            min-width: 60px;
-                            text <=> root.conn-host;
-                            accepted => { root.submit-connect-clicked(); }
+
+                        Row {
+                            Text {
+                                text: I18n.zh ? "用户名:" : "Username:";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text <=> root.server-user;
+                            }
+                            Text {
+                                text: I18n.zh ? "密码:" : "Pass:";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            LineEdit {
+                                width: 130px;
+                                text <=> root.server-pass;
+                                input-type: password;
+                                placeholder-text: I18n.zh ? "可选" : "Optional";
+                            }
                         }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text { width: 72px; text: "Port:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        LineEdit {
-                            horizontal-stretch: 1;
-                            min-width: 60px;
-                            text <=> root.conn-port;
-                            accepted => { root.submit-connect-clicked(); }
+
+                        Row {
+                            Text {
+                                text: I18n.zh ? "进入频道:" : "Channel:";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text <=> root.server-channel;
+                                placeholder-text: I18n.zh ? "可选，例如 Lobby/Team A" : "Optional path, e.g. Lobby/Team A";
+                            }
+                            Text {
+                                text: I18n.zh ? "令牌:" : "Tokens:";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            LineEdit {
+                                width: 130px;
+                                text <=> root.server-tokens;
+                                placeholder-text: "tok1,tok2";
+                            }
                         }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text { width: 72px; text: "Username:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        LineEdit {
-                            horizontal-stretch: 1;
-                            min-width: 60px;
-                            text <=> root.conn-username;
-                            accepted => { root.submit-connect-clicked(); }
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text { width: 72px; text: "Password:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        LineEdit {
-                            horizontal-stretch: 1;
-                            min-width: 60px;
-                            text <=> root.conn-password;
-                            input-type: InputType.password;
-                            placeholder-text: "Optional";
-                            accepted => { root.submit-connect-clicked(); }
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text { width: 72px; text: "Tokens:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        LineEdit {
-                            horizontal-stretch: 1;
-                            min-width: 60px;
-                            text <=> root.conn-tokens;
-                            placeholder-text: "Comma-separated access tokens";
+
+                        Row {
+                            Text {
+                                text: I18n.zh ? "书签备注:" : "Label:";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text <=> root.conn-name;
+                                placeholder-text: I18n.zh ? "保存书签的名称（留空用主机名）" : "Bookmark name (defaults to host:port)";
+                            }
+                            Text { text: ""; }
+                            CheckBox {
+                                text: I18n.zh ? "启动自连" : "Auto-connect";
+                                checked <=> root.conn-auto-connect;
+                            }
                         }
                     }
 
-                    CheckBox {
-                        text: "Auto-connect on startup";
-                        checked <=> root.conn-auto-connect;
+                    if root.connect-error != "" : Rectangle {
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Theme.danger-border;
+                        background: Theme.danger-soft;
+                        HorizontalLayout {
+                            padding: 8px;
+                            Text {
+                                width: 100%;
+                                text: root.connect-error;
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                color: Theme.danger;
+                                wrap: word-wrap;
+                            }
+                        }
                     }
 
-                    if root.conn-error != "" : Text {
-                        text: root.conn-error;
-                        font-size: 12px;
-                        color: #dc2626;
-                        wrap: word-wrap;
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    // Bookmarks Header + Auto-Ping hint
+                    HorizontalLayout {
+                        spacing: 8px;
+                        SectionLabel {
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                            text: I18n.zh
+                                ? "已保存的服务器书签（双击立即连接，右键打开菜单）"
+                                : "SAVED BOOKMARKS (DOUBLE-CLICK TO CONNECT, RIGHT-CLICK MENU)";
+                        }
+                        IconBtn {
+                            btn-height: 24px;
+                            icon-size: 13px;
+                            icon-name: "refresh";
+                            label: I18n.zh ? "测速" : "Ping";
+                            clicked => { root.ping-bookmarks-clicked(); }
+                        }
+                    }
+
+                    if root.bookmarks.length == 0 : Rectangle {
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        background: Theme.surface-alt;
+                        HorizontalLayout {
+                            padding: 12px;
+                            Text {
+                                text: I18n.zh
+                                    ? "暂无保存的服务器书签，点击下方“保存书签”可收藏当前配置。"
+                                    : "No saved bookmarks yet. Use 'Save Bookmark' below to store this server.";
+                                font-size: 11.5px;
+                                color: Theme.text-muted;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 5px;
+                        for bm[idx] in root.bookmarks : Rectangle {
+                            height: 44px;
+                            border-radius: 7px;
+                            border-width: 1px;
+                            border-color: bm.selected || bm-ta.has-hover ? Theme.accent-border : Theme.border;
+                            background: bm.selected
+                                ? Theme.surface-selected
+                                : (bm-ta.has-hover ? Theme.surface-hover : Theme.surface-alt);
+
+                            bm-ta := TouchArea {
+                                x: 0px;
+                                y: 0px;
+                                width: 100%;
+                                height: 100%;
+                                mouse-cursor: pointer;
+                                clicked => { root.bookmark-fill-clicked(idx); }
+                                double-clicked => { root.bookmark-connect-clicked(idx); }
+                                pointer-event(ev) => {
+                                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                        root.bookmark-context-requested(
+                                            idx,
+                                            self.absolute-position.x + self.mouse-x,
+                                            self.absolute-position.y + self.mouse-y
+                                        );
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 8px;
+                                spacing: 8px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text {
+                                        text: bm.name;
+                                        font-size: 12.5px;
+                                        font-weight: 700;
+                                        color: Theme.text;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: bm.host-port + " · " + bm.username;
+                                        font-size: 10.5px;
+                                        color: Theme.text-muted;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                // Live ping pill
+                                Rectangle {
+                                    horizontal-stretch: 0;
+                                    height: 22px;
+                                    min-width: 60px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 5px;
+                                    border-width: 1px;
+                                    background: bm.ping-ok ? Theme.ok-soft : Theme.surface;
+                                    border-color: bm.ping-ok ? Theme.ok-border : Theme.border;
+                                    HorizontalLayout {
+                                        padding-left: 7px;
+                                        padding-right: 7px;
+                                        Text {
+                                            text: bm.ping-text != "" ? bm.ping-text : "...";
+                                            font-size: 10.5px;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                            horizontal-alignment: center;
+                                            color: bm.ping-ok ? Theme.ok : Theme.text-muted;
+                                        }
+                                    }
+                                }
+
+                                IconBtn {
+                                    y: (parent.height - self.height) / 2;
+                                    btn-height: 24px;
+                                    icon-size: 13px;
+                                    icon-name: "clear";
+                                    tone: 3;
+                                    clicked => { root.bookmark-delete-clicked(idx); }
+                                }
+                            }
+                        }
                     }
                 }
             }
-        }
 
-        Rectangle { height: 1px; background: #d5dce6; }
+            Rectangle { height: 1px; background: Theme.border; }
 
-        // Footer
-        HorizontalLayout {
-            height: 48px;
-            padding-left: 14px;
-            padding-right: 14px;
-            spacing: 8px;
-            alignment: end;
+            // Footer
+            Rectangle {
+                height: 48px;
+                background: Theme.surface-alt;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 8px;
 
-            VerticalLayout {
-                alignment: center;
-                Button {
-                    text: "Save Bookmark";
-                    clicked => { root.save-bookmark-clicked(); }
-                }
-            }
-            VerticalLayout {
-                alignment: center;
-                Button {
-                    text: "Cancel";
-                    clicked => { root.close-clicked(); }
-                }
-            }
-            VerticalLayout {
-                alignment: center;
-                Button {
-                    text: "Connect";
-                    primary: true;
-                    clicked => { root.submit-connect-clicked(); }
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: I18n.zh ? "保存书签" : "Save Bookmark";
+                            clicked => {
+                                root.save-bookmark-clicked(
+                                    root.conn-name,
+                                    root.server-host,
+                                    root.server-port,
+                                    root.server-user,
+                                    root.server-tokens,
+                                    root.server-channel,
+                                    root.conn-auto-connect
+                                );
+                            }
+                        }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: I18n.zh ? "取消" : "Cancel";
+                            clicked => { root.close-clicked(); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: I18n.zh ? "立即连接" : "Connect";
+                            primary: true;
+                            clicked => {
+                                root.connect-submitted(
+                                    root.server-host,
+                                    root.server-port,
+                                    root.server-user,
+                                    root.server-pass,
+                                    root.server-tokens,
+                                    root.server-channel
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }

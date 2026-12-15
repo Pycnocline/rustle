@@ -69,6 +69,8 @@ impl AppController {
                         toggle_mute: _shortcuts.toggle_mute,
                         toggle_deaf: _shortcuts.toggle_deaf,
                         whisper: _shortcuts.whisper,
+                        push_to_mute: _shortcuts.push_to_mute,
+                        toggle_record: _shortcuts.toggle_record,
                     });
                 }
                 #[cfg(not(windows))]
@@ -189,7 +191,11 @@ impl AppController {
                     ),
                     ConnectionStatus::Connecting { host, port } => (
                         TrayStatusKind::Disconnected,
-                        format!("Mumble Lite — Connecting ({host}:{port})"),
+                        if snap.pending_tofu.is_some() {
+                            format!("Mumble Lite — Certificate Check ({host}:{port})")
+                        } else {
+                            format!("Mumble Lite — Connecting ({host}:{port})")
+                        },
                     ),
                     ConnectionStatus::Error(_) => (
                         TrayStatusKind::SilentAlert,
@@ -232,6 +238,15 @@ impl AppController {
                 let c = self.core.borrow();
                 let next = !c.snapshot().self_deaf;
                 c.send(CoreCommand::SetSelfDeaf(next));
+            }
+            TrayAction::ToggleRecord => {
+                let c = self.core.borrow();
+                let active = c.snapshot().recording_active;
+                c.send(if active {
+                    CoreCommand::StopRecording
+                } else {
+                    CoreCommand::StartRecording
+                });
             }
             TrayAction::PttChanged(down) => {
                 let c = self.core.borrow();
@@ -294,16 +309,20 @@ fn main() {
         let cfg = core.borrow().config_copy();
         let ptt_flag = Arc::clone(core.borrow().ptt_flag());
         let whisper_flag = Arc::clone(core.borrow().whisper_flag());
+        let ptm_flag = Arc::clone(core.borrow().push_to_mute_flag());
         let hotkeys = HotkeyConfig {
             ptt_enabled: cfg.audio.transmit_mode == ConfigTransmitMode::PushToTalk,
             ptt_bind: cfg.audio.ptt_key,
             toggle_mute: cfg.shortcuts.toggle_mute,
             toggle_deaf: cfg.shortcuts.toggle_deaf,
             whisper: cfg.shortcuts.whisper,
+            push_to_mute: cfg.shortcuts.push_to_mute,
+            toggle_record: cfg.shortcuts.toggle_record,
         };
         match WinTray::start(
             ptt_flag,
             whisper_flag,
+            ptm_flag,
             hotkeys,
             Arc::new(|action| {
                 let _ = slint::invoke_from_event_loop(move || {
@@ -340,6 +359,11 @@ fn main() {
     controller.bind_existing_window(init_app);
 
     let cfg = core.borrow().config_copy();
+    let ping_targets: Vec<(String, u16)> =
+        cfg.servers.iter().map(|s| (s.host.clone(), s.port)).collect();
+    if !ping_targets.is_empty() {
+        core.borrow().send(CoreCommand::PingServers(ping_targets));
+    }
     if let Some(bookmark) = cfg
         .servers
         .iter()
@@ -357,6 +381,7 @@ fn main() {
             username: bookmark.username.clone(),
             password: bookmark.password.clone(),
             tokens: bookmark.tokens.clone(),
+            initial_channel: Vec::new(),
         });
     }
 

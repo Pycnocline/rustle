@@ -17,6 +17,7 @@ mumble-dsp = { workspace = true }
 mumble-client-protocol = { workspace = true }
 bytes = { workspace = true }
 crossbeam-channel = { workspace = true }
+image = { workspace = true }
 rcgen = { workspace = true }
 rtrb = { workspace = true }
 serde = { workspace = true }

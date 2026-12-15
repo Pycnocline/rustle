@@ -1,9 +1,12 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use i_slint_backend_testing::{TestingBackend, TestingBackendOptions, mock_elapsed_time};
@@ -11,18 +14,20 @@ use mumble_core::cert::load_or_generate_identity;
 use mumble_core::{
     AclGroupView, AclRuleView, AclView, AppConfig, AudioDeviceInfo, AudioDeviceList,
     AudioDiagnosticsSnapshot, AudioSettings, BanView, ChannelView, ChatEntry, ChatTargetMode,
-    ConfigTransmitMode, ConnectionStatus, CoreEngine, NetworkSettings, PinnedCert, PttKeyBind,
-    RegisteredUserView, RxNoiseSuppressionMode, SavedServer, ServerInfoView, ServerPingView,
-    ShortcutsConfig, TofuPrompt, TofuReason, TransportKind, UiSettings, UiSnapshot, UserRxPrefs,
-    UserStatsView, UserView, WhisperConfig, WhisperTargetMode,
+    ConfigRxEqPreset, ConfigTransmitMode, ConnectionStatus, ContextActionView,
+    CoreEngine, DecodedAvatar, NetworkSettings, PinnedCert, PttKeyBind, RegisteredUserView,
+    RxNoiseSuppressionMode, SavedServer, ServerInfoView, ServerPingView, ShortcutsConfig,
+    TofuPrompt, TofuReason, TransportKind, UiLanguage, UiSettings, UiSnapshot, UiTheme,
+    UserRxPrefs, UserStatsView, UserView, WhisperConfig, WhisperTargetMode, decode_avatar_rgba,
 };
-use mumble_win::AppWindow;
 use mumble_win::app_ui::{
-    DiagBarMeta, MeterCache, UiHostHooks, bind_app_window, open_channel_modal, open_connect_modal,
-    open_server_hub_modal, open_settings_modal, open_tofu_modal, open_user_modal,
-    parse_connect_inputs, read_new_acl_rule_from_ui, read_settings_from_ui, sync_acl_model,
-    sync_diagnostics, sync_structural,
+    ChatSendTarget, DiagBarMeta, MeterCache, UiHostHooks, bind_app_window,
+    build_context_menu_for_user, open_channel_modal, open_connect_modal, open_server_hub_modal,
+    open_settings_modal, open_tofu_modal, open_user_modal, parse_connect_inputs,
+    read_new_acl_rule_from_ui, read_settings_from_ui, sync_acl_model, sync_diagnostics,
+    sync_structural, update_chat_target_ui,
 };
+use mumble_win::{AppWindow, I18n, Theme};
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, Model, PhysicalSize};
 
@@ -78,23 +83,20 @@ fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     if raw.is_empty() {
         zlib.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
     } else {
-        let mut offset = 0usize;
-        while offset < raw.len() {
-            let chunk_len = (raw.len() - offset).min(65535);
-            let is_last = offset + chunk_len == raw.len();
+        let mut chunks = raw.chunks(65_535).peekable();
+        while let Some(chunk) = chunks.next() {
+            let is_last = chunks.peek().is_none();
             zlib.push(u8::from(is_last));
-            let len_u16 = chunk_len as u16;
-            zlib.extend_from_slice(&len_u16.to_le_bytes());
-            zlib.extend_from_slice(&(!len_u16).to_le_bytes());
-            zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
-            offset += chunk_len;
+            let len = chunk.len() as u16;
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&(!len).to_le_bytes());
+            zlib.extend_from_slice(chunk);
         }
     }
     zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
 
-    let mut png = Vec::with_capacity(zlib.len() + 128);
+    let mut png = Vec::with_capacity(zlib.len() + 64);
     png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
@@ -109,9 +111,44 @@ fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     png
 }
 
+fn make_emblem_avatar(c0: [u8; 3], c1: [u8; 3]) -> (Vec<u8>, Arc<DecodedAvatar>) {
+    let dim = 64u32;
+    let mut rgba = vec![0u8; (dim * dim * 4) as usize];
+    for y in 0..dim {
+        for x in 0..dim {
+            let dx = x as f32 - 31.5;
+            let dy = y as f32 - 31.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let t = ((x + y) as f32) / (2.0 * (dim - 1) as f32);
+            let ring = (22.0..=27.0).contains(&dist);
+            let core = dist < 13.0;
+            let mut r = (c0[0] as f32 * (1.0 - t) + c1[0] as f32 * t) as u8;
+            let mut g = (c0[1] as f32 * (1.0 - t) + c1[1] as f32 * t) as u8;
+            let mut b = (c0[2] as f32 * (1.0 - t) + c1[2] as f32 * t) as u8;
+            if ring {
+                r = r.saturating_add(55);
+                g = g.saturating_add(55);
+                b = b.saturating_add(55);
+            } else if core {
+                r = 248;
+                g = 250;
+                b = 252;
+            }
+            let idx = ((y * dim + x) * 4) as usize;
+            rgba[idx] = r;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = b;
+            rgba[idx + 3] = 255;
+        }
+    }
+    let png = encode_rgba8_png(dim, dim, &rgba);
+    let decoded = decode_avatar_rgba(&png, dim).expect("decode synthetic emblem PNG");
+    (png, Arc::new(decoded))
+}
+
 fn capture_and_save_png(app: &AppWindow, width: u32, height: u32, filename: &str) -> PathBuf {
     app.window().set_size(PhysicalSize::new(width, height));
-    mock_elapsed_time(Duration::from_millis(32));
+    mock_elapsed_time(Duration::from_millis(300));
     app.window().request_redraw();
 
     let shot = app
@@ -202,14 +239,25 @@ fn build_rich_config() -> AppConfig {
         audio: AudioSettings {
             input_device_id: Some("mic-1".to_owned()),
             output_device_id: Some("spk-1".to_owned()),
+            enable_hpf: true,
             transmit_mode: ConfigTransmitMode::Vad,
             ptt_key: PttKeyBind::RightCtrl,
+            auto_level_floor_lufs: -20.0,
+            auto_level_ceiling_lufs: -14.0,
+            auto_level_max_boost_db: 18.0,
+            auto_level_speed: 1,
+            tx_ducking_db: -10.0,
+            mic_gain_db: 6.0,
+            limiter_ceiling_dbtp: -1.0,
+            rx_eq_preset: ConfigRxEqPreset::VoiceClarity,
             ..AudioSettings::default()
         },
         shortcuts: ShortcutsConfig {
             toggle_mute: Some(PttKeyBind::F2),
             toggle_deaf: Some(PttKeyBind::F3),
             whisper: Some(PttKeyBind::LeftAlt),
+            push_to_mute: Some(PttKeyBind::KeyB),
+            toggle_record: Some(PttKeyBind::F4),
         },
         whisper: WhisperConfig {
             mode: WhisperTargetMode::ChannelTree,
@@ -219,12 +267,22 @@ fn build_rich_config() -> AppConfig {
             target_sessions: vec![11, 13],
         },
         network: NetworkSettings::default(),
-        ui: UiSettings::default(),
+        ui: UiSettings {
+            theme: UiTheme::Light,
+            language: UiLanguage::Zh,
+            minimize_to_tray: true,
+            show_user_count: true,
+            recording_dir: None,
+            ..UiSettings::default()
+        },
         ..Default::default()
     }
 }
 
 fn build_rich_snapshot() -> UiSnapshot {
+    let (own_png, own_avatar) = make_emblem_avatar([37, 99, 235], [14, 165, 233]);
+    let (_alice_png, alice_avatar) = make_emblem_avatar([16, 185, 129], [245, 158, 11]);
+
     let mut channels = BTreeMap::new();
     channels.insert(
         0,
@@ -236,6 +294,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             temporary: false,
             user_count: 0,
             description: Some("Top-level Mumble root channel.".to_owned()),
+            description_hash: None,
             permissions: Some(0xF0F),
             ..Default::default()
         },
@@ -250,6 +309,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             temporary: false,
             user_count: 3,
             description: Some("Main gaming squad lobby — voice + low-latency DSP active.".to_owned()),
+            description_hash: None,
             is_listening: false,
             listener_volume: 1.0,
             max_users: Some(12),
@@ -267,6 +327,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             temporary: false,
             user_count: 1,
             description: Some("Tactical sub-channel with channel listener enabled.".to_owned()),
+            description_hash: None,
             is_listening: true,
             listener_volume: 0.75,
             max_users: Some(6),
@@ -284,6 +345,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             temporary: false,
             user_count: 0,
             description: Some("Idle / away from keyboard".to_owned()),
+            description_hash: None,
             ..Default::default()
         },
     );
@@ -308,10 +370,14 @@ fn build_rich_snapshot() -> UiSnapshot {
             comment: Some("Ready for raid".to_owned()),
             local_comment: None,
             comment_hash: None,
+            texture_hash: Some("own-tex-hash-01".to_owned()),
+            avatar: Some(Arc::clone(&own_avatar)),
+            ignore_messages: false,
             is_speaking: true,
             rms_db: -18.2,
             lufs_gain_db: 0.0,
             lufs_frozen: false,
+            in_comfort_window: true,
             ns_suspended: true,
             prefs: UserRxPrefs::default(),
         },
@@ -335,10 +401,14 @@ fn build_rich_snapshot() -> UiSnapshot {
             comment: Some("Raid leader — ping on channel 1".to_owned()),
             local_comment: Some("Boost +25%, light NS".to_owned()),
             comment_hash: None,
+            texture_hash: Some("alice-tex-hash-01".to_owned()),
+            avatar: Some(alice_avatar),
+            ignore_messages: false,
             is_speaking: true,
-            rms_db: -19.6,
+            rms_db: -17.4,
             lufs_gain_db: 3.4,
             lufs_frozen: false,
+            in_comfort_window: true,
             ns_suspended: false,
             prefs: UserRxPrefs {
                 volume: 1.25,
@@ -368,10 +438,14 @@ fn build_rich_snapshot() -> UiSnapshot {
             comment: None,
             local_comment: None,
             comment_hash: None,
+            texture_hash: None,
+            avatar: None,
+            ignore_messages: false,
             is_speaking: false,
             rms_db: -58.0,
             lufs_gain_db: 1.2,
             lufs_frozen: true,
+            in_comfort_window: false,
             ns_suspended: true,
             prefs: UserRxPrefs {
                 volume: 1.0,
@@ -401,10 +475,14 @@ fn build_rich_snapshot() -> UiSnapshot {
             comment: None,
             local_comment: None,
             comment_hash: None,
+            texture_hash: None,
+            avatar: None,
+            ignore_messages: false,
             is_speaking: false,
             rms_db: -96.0,
             lufs_gain_db: 0.0,
             lufs_frozen: true,
+            in_comfort_window: false,
             ns_suspended: true,
             prefs: UserRxPrefs::default(),
         },
@@ -423,7 +501,7 @@ fn build_rich_snapshot() -> UiSnapshot {
         ChatEntry {
             timestamp: "09:31:04".to_owned(),
             sender: "Alice_优先指挥官".to_owned(),
-            text: "欢迎来到测试频道！这是一条故意写得很长的中英文混排消息，用来验证 Slint Chat ScrollView 在窄窗口和正常窗口下都能自动换行，并检查链接 https://github.com/Pycnocline/mumble-lite 显示清晰不重叠。".to_owned(),
+            text: "欢迎来到测试频道！文档见 https://mumble.info/docs — 这是一条中英文混排消息，验证链接识别徽章、头像渲染和窄窗口自动换行。".to_owned(),
             is_system: false,
             target_mode: ChatTargetMode::Channel,
             target_label: "#游戏开黑大厅 / Gaming Lobby".to_owned(),
@@ -431,7 +509,7 @@ fn build_rich_snapshot() -> UiSnapshot {
         ChatEntry {
             timestamp: "09:31:28".to_owned(),
             sender: "Bob_极长用户名".to_owned(),
-            text: "第二条Tree广播消息：全子频道广播测试，确认行距、滚动条留白 (14px) 以及字体渲染都清晰无重叠。"
+            text: "第二条Tree广播消息：全子频道广播测试，确认行距、滚动条留白以及字体渲染清晰无重叠。"
                 .to_owned(),
             is_system: false,
             target_mode: ChatTargetMode::Tree,
@@ -526,8 +604,8 @@ fn build_rich_snapshot() -> UiSnapshot {
             render_channels: 2,
             playback_sample_rate: 48_000,
             playback_channels: 2,
-            capture_silent_alert: true,
-            capture_silent_ms: 1750,
+            capture_silent_alert: false,
+            capture_silent_ms: 0,
             capture_xruns: 0,
             playback_xruns: 0,
             aec_erle_db: 14.3,
@@ -537,8 +615,17 @@ fn build_rich_snapshot() -> UiSnapshot {
         audio_settings: AudioSettings {
             input_device_id: Some("mic-1".to_owned()),
             output_device_id: Some("spk-1".to_owned()),
+            enable_hpf: true,
             transmit_mode: ConfigTransmitMode::Vad,
             ptt_key: PttKeyBind::RightCtrl,
+            auto_level_floor_lufs: -20.0,
+            auto_level_ceiling_lufs: -14.0,
+            auto_level_max_boost_db: 18.0,
+            auto_level_speed: 1,
+            tx_ducking_db: -10.0,
+            mic_gain_db: 6.0,
+            limiter_ceiling_dbtp: -1.0,
+            rx_eq_preset: ConfigRxEqPreset::VoiceClarity,
             ..AudioSettings::default()
         },
         devices: AudioDeviceList {
@@ -685,6 +772,25 @@ fn build_rich_snapshot() -> UiSnapshot {
             },
         ],
         server_pings,
+        context_actions: vec![
+            ContextActionView {
+                action: "server_roll".to_owned(),
+                text: "掷骰子 / Roll Dice".to_owned(),
+                context: 0x01,
+            },
+            ContextActionView {
+                action: "ch_ready_check".to_owned(),
+                text: "全员就位点名 / Ready Check".to_owned(),
+                context: 0x02,
+            },
+            ContextActionView {
+                action: "user_poke".to_owned(),
+                text: "轻戳提示 / Poke User".to_owned(),
+                context: 0x04,
+            },
+        ],
+        own_avatar: Some(own_avatar),
+        own_avatar_bytes_len: own_png.len(),
         recording_active: true,
         recording_path: Some("/tmp/mumble_rec_demo.wav".to_owned()),
         loopback_test_active: false,
@@ -722,16 +828,16 @@ fn slint_ui_interactive_and_visual_screenshots() {
             },
         );
         rt.refresh_from_core(&idle_app);
-        // Drain Slint's one-shot 0ms window-property update scheduled on creation.
         mock_elapsed_time(Duration::from_millis(50));
         assert!(
             slint::platform::duration_until_next_timer_update().is_none(),
             "idle AppWindow must not keep a periodic timer running, got {:?}",
             slint::platform::duration_until_next_timer_update()
         );
-        assert_eq!(
-            idle_app.get_diag_line().as_str(),
-            "Idle | Standby (0% Audio CPU)"
+        assert!(
+            idle_app.get_diag_text().as_str().contains("0 Hz"),
+            "unexpected idle diag_text: {}",
+            idle_app.get_diag_text()
         );
 
         drop(rt);
@@ -742,7 +848,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     }
     let _ = fs::remove_dir_all(&tmp_dir);
 
-    // Clear stale PNGs in SCREENSHOT_DIR so only current run's 10 PNGs remain
+    // Clear stale PNGs in SCREENSHOT_DIR so only current run's 12 PNGs remain
     if let Ok(entries) = fs::read_dir(SCREENSHOT_DIR) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -767,15 +873,28 @@ fn slint_ui_interactive_and_visual_screenshots() {
     let cfg = build_rich_config();
     let snap = build_rich_snapshot();
     let collapsed = HashSet::new();
+    let mut avatar_cache = HashMap::new();
     let mut meter_cache = MeterCache::default();
-    let meta = DiagBarMeta::from_snapshot(&snap, true);
+    let mut meta = DiagBarMeta::from_snapshot(&snap, true);
+    meta.zh = true;
 
-    sync_structural(&app, &snap, &collapsed, Some((false, 11)), true, "", true);
+    app.invoke_apply_theme(false);
+    app.invoke_apply_language(true);
+    sync_structural(
+        &app,
+        &snap,
+        &collapsed,
+        Some((false, 11)),
+        true,
+        "",
+        true,
+        true,
+        &mut avatar_cache,
+    );
     sync_diagnostics(&app, &snap.diagnostics, &meta, &mut meter_cache);
-    app.set_chat_target_kind(0);
-    app.set_chat_target_label("#游戏开黑大厅 / Gaming Lobby".into());
+    update_chat_target_ui(&app, &snap, ChatSendTarget::CurrentChannel, true);
 
-    type CapturedConnect = Rc<RefCell<Option<(String, u16, String, Option<String>)>>>;
+    type CapturedConnect = Rc<RefCell<Option<(String, u16, String, Option<String>, Vec<String>)>>>;
     type CapturedSettings = Rc<
         RefCell<
             Option<(
@@ -794,16 +913,16 @@ fn slint_ui_interactive_and_visual_screenshots() {
     {
         let app_w = app.as_weak();
         let cap = Rc::clone(&captured_connect);
-        app.on_submit_connect(move |h, p, u, pw| {
+        app.on_connect_submitted(move |h, p, u, pw, _tok, ch| {
             let Some(app) = app_w.upgrade() else { return };
-            match parse_connect_inputs(&h, &p, &u, &pw) {
+            match parse_connect_inputs(&h, &p, &u, &pw, &ch) {
                 Ok(parsed) => {
                     *cap.borrow_mut() = Some(parsed);
-                    app.set_conn_error("".into());
+                    app.set_connect_error("".into());
                     app.set_active_modal("".into());
                 }
                 Err(err) => {
-                    app.set_conn_error(err.into());
+                    app.set_connect_error(err.into());
                 }
             }
         });
@@ -813,9 +932,9 @@ fn slint_ui_interactive_and_visual_screenshots() {
         let cap = Rc::clone(&captured_settings);
         let cfg_clone = cfg.clone();
         let snap_clone = snap.clone();
-        app.on_submit_settings(move || {
+        app.on_save_settings_clicked(move || {
             let Some(app) = app_w.upgrade() else { return };
-            let parsed = read_settings_from_ui(&app, &cfg_clone, &snap_clone);
+            let parsed = read_settings_from_ui(&app, &cfg_clone, &snap_clone.devices, &snap_clone);
             *cap.borrow_mut() = Some(parsed);
             app.set_active_modal("".into());
         });
@@ -823,8 +942,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
     {
         let app_w = app.as_weak();
         let cap = Rc::clone(&captured_tofu);
-        app.on_respond_tofu(move |choice| {
-            *cap.borrow_mut() = Some(choice);
+        app.on_accept_tofu_once(move |_id| {
+            *cap.borrow_mut() = Some(0);
             if let Some(app) = app_w.upgrade() {
                 app.set_active_modal("".into());
             }
@@ -839,9 +958,70 @@ fn slint_ui_interactive_and_visual_screenshots() {
         });
     }
 
-    // Screenshots 1 & 2: Main desktop (920x600) and narrow (580x440)
-    capture_and_save_png(&app, 920, 600, "01_main_desktop.png");
-    capture_and_save_png(&app, 580, 440, "02_main_narrow.png");
+    // Verify own avatar and Alice avatar loaded cleanly into UI
+    assert!(app.get_has_own_avatar());
+    let alice_row = app
+        .get_tree_rows()
+        .row_data(app.get_tree_rows().row_count() - 4)
+        .or_else(|| app.get_tree_rows().row_data(2));
+    assert!(alice_row.is_some());
+
+    // Screenshot 1: 01_main_light_zh.png (960x620, Light, ZH, avatars + meter + rich chat + URL badge)
+    capture_and_save_png(&app, 960, 620, "01_main_light_zh.png");
+
+    // Screenshot 2: 02_main_dark_zh.png (960x620, Dark, ZH, floating right-click ContextMenu on Alice)
+    app.invoke_apply_theme(true);
+    let (menu_title, menu_items) = build_context_menu_for_user(&snap, 11, true);
+    app.set_ctx_menu_title(menu_title.into());
+    app.set_ctx_menu_items(slint::ModelRc::new(slint::VecModel::from(menu_items)));
+    app.set_ctx_menu_x(190.0);
+    app.set_ctx_menu_y(155.0);
+    app.set_ctx_menu_open(true);
+    capture_and_save_png(&app, 960, 620, "02_main_dark_zh.png");
+    app.set_ctx_menu_open(false);
+
+    // Screenshot 3: 03_main_light_en.png (960x620, Light, EN, DM header + Exit DM + silent-mic banner)
+    app.invoke_apply_theme(false);
+    app.invoke_apply_language(false);
+    let mut snap_silent = snap.clone();
+    snap_silent.diagnostics.capture_silent_alert = true;
+    snap_silent.diagnostics.capture_silent_ms = 1750;
+    let mut meta_en = DiagBarMeta::from_snapshot(&snap_silent, true);
+    meta_en.zh = false;
+    sync_structural(
+        &app,
+        &snap_silent,
+        &collapsed,
+        Some((false, 11)),
+        true,
+        "",
+        true,
+        false,
+        &mut avatar_cache,
+    );
+    sync_diagnostics(&app, &snap_silent.diagnostics, &meta_en, &mut meter_cache);
+    update_chat_target_ui(&app, &snap_silent, ChatSendTarget::DirectUser(11), false);
+    assert_eq!(app.get_chat_target_mode(), 2);
+    assert!(app.get_silent_mic_alert());
+    capture_and_save_png(&app, 960, 620, "03_main_light_en.png");
+
+    // Screenshot 4: 04_main_narrow_dark.png (580x460, Dark, ZH, narrow responsive layout)
+    app.invoke_apply_theme(true);
+    app.invoke_apply_language(true);
+    sync_structural(
+        &app,
+        &snap,
+        &collapsed,
+        Some((false, 11)),
+        true,
+        "",
+        true,
+        true,
+        &mut avatar_cache,
+    );
+    sync_diagnostics(&app, &snap.diagnostics, &meta, &mut meter_cache);
+    update_chat_target_ui(&app, &snap, ChatSendTarget::CurrentChannel, true);
+    capture_and_save_png(&app, 580, 460, "04_main_narrow_dark.png");
 
     // Verify channel tree filter narrows down to Alice + ancestor channels, then restore
     let unfiltered_count = app.get_tree_rows().row_count();
@@ -853,6 +1033,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         true,
         "Alice",
         true,
+        true,
+        &mut avatar_cache,
     );
     let filtered_rows = app.get_tree_rows();
     assert_eq!(
@@ -864,26 +1046,57 @@ fn slint_ui_interactive_and_visual_screenshots() {
         filtered_rows
             .row_data(2)
             .expect("filtered Alice row")
-            .label
+            .name
             .contains("Alice")
     );
-    sync_structural(&app, &snap, &collapsed, Some((false, 11)), true, "", true);
+    sync_structural(
+        &app,
+        &snap,
+        &collapsed,
+        Some((false, 11)),
+        true,
+        "",
+        true,
+        true,
+        &mut avatar_cache,
+    );
     assert_eq!(app.get_tree_rows().row_count(), unfiltered_count);
 
-    // 3. Connect & Bookmarks modal: screenshot, invalid port, valid submit, Escape close
-    open_connect_modal(&app, &cfg, &snap, Some(0));
-    app.set_conn_password("secret123".into());
+    // 3. Connect & Bookmarks modal: screenshots 5 & 6, invalid port, valid submit, Escape close
+    app.invoke_apply_theme(false);
+    app.invoke_apply_language(true);
+    open_connect_modal(&app, &cfg, &snap);
     assert_eq!(app.get_active_modal().as_str(), "connect");
     assert_eq!(app.get_bookmarks().row_count(), 3);
-    capture_and_save_png(&app, 920, 600, "03_connect_bookmarks_modal.png");
+    assert!(app.get_bookmarks().row_data(0).expect("bm 0").selected);
+    assert!(app.get_bookmarks().row_data(0).expect("bm 0").ping_ok);
+    capture_and_save_png(&app, 960, 620, "05_connect_light_zh.png");
 
-    app.set_conn_port("99999".into());
-    app.invoke_submit_connect_now();
+    app.invoke_apply_theme(true);
+    capture_and_save_png(&app, 580, 480, "06_connect_dark_narrow.png");
+
+    app.set_server_pass("secret123".into());
+    app.set_server_port("99999".into());
+    app.invoke_connect_submitted(
+        app.get_server_host(),
+        app.get_server_port(),
+        app.get_server_user(),
+        app.get_server_pass(),
+        app.get_server_tokens(),
+        app.get_server_channel(),
+    );
     assert_eq!(app.get_active_modal().as_str(), "connect");
-    assert!(!app.get_conn_error().is_empty());
+    assert!(!app.get_connect_error().is_empty());
 
-    app.set_conn_port("64738".into());
-    app.invoke_submit_connect_now();
+    app.set_server_port("64738".into());
+    app.invoke_connect_submitted(
+        app.get_server_host(),
+        app.get_server_port(),
+        app.get_server_user(),
+        app.get_server_pass(),
+        app.get_server_tokens(),
+        app.get_server_channel(),
+    );
     assert_eq!(app.get_active_modal().as_str(), "");
     assert_eq!(
         *captured_connect.borrow(),
@@ -891,11 +1104,12 @@ fn slint_ui_interactive_and_visual_screenshots() {
             "voice.pycnocline.example".to_owned(),
             64738,
             "测试玩家_Me".to_owned(),
-            Some("secret123".to_owned())
+            Some("secret123".to_owned()),
+            Vec::new(),
         ))
     );
 
-    open_connect_modal(&app, &cfg, &snap, Some(1));
+    open_connect_modal(&app, &cfg, &snap);
     assert_eq!(app.get_active_modal().as_str(), "connect");
     mock_elapsed_time(Duration::from_millis(16));
     app.window().dispatch_event(WindowEvent::KeyPressed {
@@ -907,36 +1121,70 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "Escape key must close open modal immediately"
     );
 
-    // 4. Settings modal: all tabs, screenshots 4/5/6/13, close & save roundtrip
-    open_settings_modal(&app, &cfg, &snap, &cert_tmp_dir, false);
+    // 4. Settings modal: screenshot 7 (DSP Light ZH) & 8 (Profile/Net/Certs Dark EN) + save roundtrip
+    app.invoke_apply_theme(false);
+    app.invoke_apply_language(true);
+    open_settings_modal(&app, &cfg, &snap.devices, &snap, &cert_tmp_dir);
     assert_eq!(app.get_active_modal().as_str(), "settings");
-    assert_eq!(app.get_set_tab(), 0);
-    capture_and_save_png(&app, 920, 600, "04_settings_audio_modal.png");
-
     app.set_set_tab(1);
-    assert_eq!(app.get_set_tab(), 1);
-    capture_and_save_png(&app, 920, 600, "13_settings_dsp_cues_modal.png");
+    capture_and_save_png(&app, 960, 620, "07_settings_dsp_light_zh.png");
 
-    app.set_set_tab(2);
-    assert_eq!(app.get_set_tab(), 2);
-    capture_and_save_png(&app, 920, 600, "05_settings_hotkeys_modal.png");
-
+    app.invoke_apply_theme(true);
+    app.invoke_apply_language(false);
+    let mut meta_en_ok = DiagBarMeta::from_snapshot(&snap, true);
+    meta_en_ok.zh = false;
+    sync_structural(
+        &app,
+        &snap,
+        &collapsed,
+        Some((false, 11)),
+        true,
+        "",
+        true,
+        false,
+        &mut avatar_cache,
+    );
+    sync_diagnostics(&app, &snap.diagnostics, &meta_en_ok, &mut meter_cache);
+    update_chat_target_ui(&app, &snap, ChatSendTarget::CurrentChannel, false);
     app.set_set_tab(3);
-    assert_eq!(app.get_set_tab(), 3);
     assert!(!app.get_cert_sha256().is_empty());
     assert_eq!(app.get_known_certs().row_count(), 2);
-    capture_and_save_png(&app, 920, 600, "06_settings_network_certs_modal.png");
+    capture_and_save_png(&app, 960, 620, "08_settings_profile_dark_en.png");
 
+    app.invoke_apply_language(true);
+    sync_structural(
+        &app,
+        &snap,
+        &collapsed,
+        Some((false, 11)),
+        true,
+        "",
+        true,
+        true,
+        &mut avatar_cache,
+    );
+    sync_diagnostics(&app, &snap.diagnostics, &meta, &mut meter_cache);
+    update_chat_target_ui(&app, &snap, ChatSendTarget::CurrentChannel, true);
     app.invoke_close_modal();
     assert_eq!(app.get_active_modal().as_str(), "");
 
-    open_settings_modal(&app, &cfg, &snap, &cert_tmp_dir, false);
-    app.set_set_tx_mode_idx(1); // PushToTalk
-    app.set_set_lufs_idx(2); // -18 LUFS
+    open_settings_modal(&app, &cfg, &snap.devices, &snap, &cert_tmp_dir);
+    app.set_set_tx_idx(0); // PushToTalk
+    app.set_set_lufs_floor_idx(2); // -20 LUFS
+    app.set_set_lufs_ceil_idx(1); // -14 LUFS
+    app.set_set_lufs_boost_idx(2); // +18 dB
+    app.set_set_lufs_speed_idx(2); // Fast (2)
+    app.set_set_tx_duck_idx(2); // -10 dB
+    app.set_set_mic_gain_idx(3); // +12 dB
+    app.set_set_limiter_ceil_idx(1); // -3 dBTP
+    app.set_set_eq_idx(2); // WarmSoft
+    app.set_set_hpf(false);
     app.set_set_force_tcp(true);
     app.set_set_minimize_tray(false);
-    app.set_set_hk_mute_idx(1); // PttKeyBind::PRESETS[0] == RightCtrl
-    app.invoke_submit_settings();
+    app.set_set_hk_mute_idx(9); // RightCtrl
+    app.set_set_hk_ptm_idx(5); // KeyB
+    app.set_set_hk_rec_idx(4); // F4
+    app.invoke_save_settings_clicked();
     assert_eq!(app.get_active_modal().as_str(), "");
 
     let saved = captured_settings
@@ -944,25 +1192,41 @@ fn slint_ui_interactive_and_visual_screenshots() {
         .clone()
         .expect("settings submit recorded");
     assert_eq!(saved.0.transmit_mode, ConfigTransmitMode::PushToTalk);
-    assert!((saved.0.target_lufs - (-18.0)).abs() < 0.01);
+    assert!((saved.0.auto_level_floor_lufs - (-20.0)).abs() < 0.01);
+    assert!((saved.0.auto_level_ceiling_lufs - (-14.0)).abs() < 0.01);
+    assert!((saved.0.auto_level_max_boost_db - 18.0).abs() < 0.01);
+    assert_eq!(saved.0.auto_level_speed, 2);
+    assert!((saved.0.tx_ducking_db - (-10.0)).abs() < 0.01);
+    assert!((saved.0.mic_gain_db - 12.0).abs() < 0.01);
+    assert!((saved.0.limiter_ceiling_dbtp - (-3.0)).abs() < 0.01);
+    assert_eq!(saved.0.rx_eq_preset, ConfigRxEqPreset::WarmSoft);
+    assert!(!saved.0.enable_hpf);
     assert_eq!(saved.1.toggle_mute, Some(PttKeyBind::RightCtrl));
+    assert_eq!(saved.1.push_to_mute, Some(PttKeyBind::KeyB));
+    assert_eq!(saved.1.toggle_record, Some(PttKeyBind::F4));
     assert_eq!(saved.2.mode, WhisperTargetMode::ChannelTree);
     assert_eq!(saved.2.channel_id, Some(1));
     assert!(saved.3.force_tcp);
     assert!(!saved.4.minimize_to_tray);
 
-    // 5. User modal: verify stats summary, screenshot 7, close
+    // 5. User modal: screenshot 9 (Light ZH, avatar, 0..200% slider, Comfort Window, Ignore)
+    app.invoke_apply_theme(false);
+    app.invoke_apply_language(true);
     let alice = snap.users.get(&11).expect("Alice in mock snapshot");
     open_user_modal(&app, &snap, alice);
     assert_eq!(app.get_active_modal().as_str(), "user-menu");
+    assert!(app.get_um_has_avatar());
+    assert!(app.get_um_in_comfort_window());
+    assert!((app.get_um_volume_pct() - 125.0).abs() < 0.1);
     assert!(app.get_um_stats_summary().contains("UDP"));
     app.set_um_tab(0);
-    capture_and_save_png(&app, 920, 600, "07_user_modal.png");
-
+    capture_and_save_png(&app, 960, 620, "09_user_modal_light_zh.png");
     app.invoke_close_modal();
     assert_eq!(app.get_active_modal().as_str(), "");
 
-    // 6. Channel & ACL modal: verify ACL rules + builder helper, screenshots 8 & 12, close
+    // 6. Channel modal: screenshot 10 (Dark ZH, Info/Listen/Links) + ACL helper check
+    app.invoke_apply_theme(true);
+    app.invoke_apply_language(true);
     let ch1 = snap.channels.get(&1).expect("Channel 1 in mock snapshot");
     let other_ids = open_channel_modal(&app, &snap, ch1);
     assert!(!other_ids.is_empty());
@@ -970,37 +1234,49 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert_eq!(app.get_active_modal().as_str(), "channel-menu");
     assert_eq!(app.get_acl_rules().row_count(), 3);
     assert!(read_new_acl_rule_from_ui(&app, true).is_some());
-    app.set_cm_tab(2); // ACL Editor
-    capture_and_save_png(&app, 920, 600, "08_channel_acl_modal.png");
-
-    app.set_cm_tab(1); // Edit / Create in narrow viewport
-    capture_and_save_png(&app, 580, 440, "12_narrow_channel_edit_modal.png");
-
+    app.set_cm_tab(0);
+    capture_and_save_png(&app, 960, 620, "10_channel_modal_dark_zh.png");
     app.invoke_close_modal();
     assert_eq!(app.get_active_modal().as_str(), "");
 
-    // Narrow Connect & Bookmarks modal screenshot
-    open_connect_modal(&app, &cfg, &snap, Some(0));
-    capture_and_save_png(&app, 580, 440, "11_narrow_connect_modal.png");
-    app.invoke_close_modal();
-    assert_eq!(app.get_active_modal().as_str(), "");
-
-    // 7. Server Hub modal: verify tokens/bans/registered models, screenshot 9, close
+    // 7. Server Hub modal: verify tokens/bans/registered/context-actions & screenshot 11 (Tab 2 Bans Light ZH)
+    app.invoke_apply_theme(false);
+    app.invoke_apply_language(true);
     open_server_hub_modal(&app, &snap);
-    assert_eq!(app.get_active_modal().as_str(), "server-hub");
+    assert_eq!(app.get_active_modal().as_str(), "server");
     let srv_info = app.get_server_info_text();
     assert!(srv_info.contains("Welcome to Pycnocline Mumble"));
     assert!(!srv_info.contains("<p>") && !srv_info.contains("<b>"));
     assert_eq!(app.get_access_tokens().row_count(), 2);
     assert_eq!(app.get_ban_entries().row_count(), 2);
     assert_eq!(app.get_registered_users().row_count(), 3);
-    app.set_sh_tab(0);
-    capture_and_save_png(&app, 920, 600, "09_server_hub_modal.png");
-
+    assert_eq!(app.get_context_actions().row_count(), 3);
+    app.set_sh_tab(2);
+    app.set_sh_ban_name("BadActor".into());
+    app.set_sh_ban_addr("203.0.113.88".into());
+    app.set_sh_ban_mask("32".into());
+    app.set_sh_ban_reason("Spamming TTS".into());
+    app.set_sh_ban_mins("120".into());
+    capture_and_save_png(&app, 960, 620, "11_server_modal_light_zh.png");
     app.invoke_close_modal();
     assert_eq!(app.get_active_modal().as_str(), "");
 
-    // 8. TOFU fingerprint mismatch modal: screenshot 10 & respond
+    // 8. TOFU fingerprint mismatch modal: screenshot 12 (Dark EN)
+    app.invoke_apply_theme(true);
+    app.invoke_apply_language(false);
+    sync_structural(
+        &app,
+        &snap,
+        &collapsed,
+        Some((false, 11)),
+        true,
+        "",
+        true,
+        false,
+        &mut avatar_cache,
+    );
+    sync_diagnostics(&app, &snap.diagnostics, &meta_en_ok, &mut meter_cache);
+    update_chat_target_ui(&app, &snap, ChatSendTarget::CurrentChannel, false);
     let tofu_prompt = TofuPrompt {
         id: 7,
         host: "voice.pycnocline.example".to_owned(),
@@ -1017,23 +1293,83 @@ fn slint_ui_interactive_and_visual_screenshots() {
     };
     open_tofu_modal(&app, &tofu_prompt);
     assert_eq!(app.get_active_modal().as_str(), "tofu");
-    capture_and_save_png(&app, 920, 600, "10_tofu_modal.png");
+    capture_and_save_png(&app, 960, 620, "12_tofu_modal_dark_en.png");
 
-    app.invoke_respond_tofu(0);
+    app.invoke_accept_tofu_once(7);
     assert_eq!(app.get_active_modal().as_str(), "");
     assert_eq!(*captured_tofu.borrow(), Some(0));
 
     let _ = fs::remove_dir_all(&cert_tmp_dir);
     drop(app);
 
-    // 9. Real CoreEngine + bind_app_window end-to-end flow (persistence, certs, bookmarks, mute/deaf, loopback, whisper)
+    // Confirm connect URL parser supports mumble:// with credentials and channel path
+    let parsed_url = parse_connect_inputs(
+        "mumble://alice:secret@voice.example.com:64740/Lobby/TeamA",
+        "64738",
+        "",
+        "",
+        "",
+    )
+    .expect("parse mumble:// URL");
+    assert_eq!(
+        parsed_url,
+        (
+            "voice.example.com".to_owned(),
+            64740,
+            "alice".to_owned(),
+            Some("secret".to_owned()),
+            vec!["Lobby".to_owned(), "TeamA".to_owned()],
+        )
+    );
+
+    // 9. Real CoreEngine + bind_app_window E2E flow
     let e2e_dir = std::env::temp_dir().join(format!("mumble-lite-e2e-{nonce}"));
     let _ = fs::remove_dir_all(&e2e_dir);
+
+    // Spin up lightweight UDP ping responder to verify real auto-ping on Connect open
+    let mock_udp = UdpSocket::bind("127.0.0.1:0").expect("bind mock UDP ping socket");
+    mock_udp
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .expect("set read timeout");
+    let mock_port = mock_udp.local_addr().expect("mock addr").port();
+    let stop_udp = Arc::new(AtomicBool::new(false));
+    let stop_udp_cl = Arc::clone(&stop_udp);
+    let udp_responder = thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        while !stop_udp_cl.load(Ordering::Relaxed) {
+            if let Ok((n, src)) = mock_udp.recv_from(&mut buf)
+                && n == 12
+                && &buf[..4] == [0u8, 0, 0, 0].as_slice()
+            {
+                let mut reply = [0u8; 24];
+                let v1 = ((1u32 << 16) | (4u32 << 8) | 230u32).to_be_bytes();
+                reply[0..4].copy_from_slice(&v1);
+                reply[4..12].copy_from_slice(&buf[4..12]);
+                reply[12..16].copy_from_slice(&7u32.to_be_bytes());
+                reply[16..20].copy_from_slice(&32u32.to_be_bytes());
+                reply[20..24].copy_from_slice(&72_000u32.to_be_bytes());
+                let _ = mock_udp.send_to(&reply, src);
+            }
+        }
+    });
+
     {
         let core = Rc::new(RefCell::new(CoreEngine::start(
             e2e_dir.clone(),
             Arc::new(|| {}),
         )));
+        core.borrow().update_ui_settings(|cfg| {
+            cfg.upsert_server(SavedServer {
+                name: "Auto-Ping Local Mock".to_owned(),
+                host: "127.0.0.1".to_owned(),
+                port: mock_port,
+                username: "PingTester".to_owned(),
+                password: None,
+                tokens: Vec::new(),
+                auto_connect: false,
+            });
+        });
+
         let live_app = AppWindow::new().expect("create live E2E AppWindow");
         let rt = bind_app_window(
             &live_app,
@@ -1047,32 +1383,136 @@ fn slint_ui_interactive_and_visual_screenshots() {
         );
         rt.refresh_from_core(&live_app);
 
-        // 9a. Settings save persists to config.toml across Audio/DSP/Network/UI/Shortcuts
-        live_app.invoke_toolbar_settings_clicked();
-        assert_eq!(live_app.get_active_modal().as_str(), "settings");
-        live_app.set_set_tx_mode_idx(1); // PushToTalk
-        live_app.set_set_lufs_idx(2); // -18 LUFS
-        live_app.set_set_force_tcp(true);
-        live_app.set_set_show_user_count(false);
-        let f2_shortcut_idx = PttKeyBind::PRESETS
-            .iter()
-            .position(|k| *k == PttKeyBind::F2)
-            .expect("F2 preset exists")
-            + 1;
-        live_app.set_set_hk_mute_idx(f2_shortcut_idx as i32);
-        live_app.invoke_submit_settings();
+        // 9a. Connect modal open triggers auto-ping on bookmarks
+        live_app.invoke_open_connect();
+        assert_eq!(live_app.get_active_modal().as_str(), "connect");
+        let ping_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            rt.refresh_from_core(&live_app);
+            if let Some(bm) = live_app.get_bookmarks().row_data(0)
+                && bm.ping_ok
+                && bm.ping_text.contains("7/32")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < ping_deadline,
+                "timed out waiting for Connect open bookmark auto-ping"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        live_app.invoke_close_modal();
         assert_eq!(live_app.get_active_modal().as_str(), "");
 
-        std::thread::sleep(Duration::from_millis(80));
+        // 9b. Bookmark save & delete persist to config.toml
+        live_app.invoke_open_connect();
+        live_app.invoke_save_bookmark_clicked(
+            "E2E Server".into(),
+            "127.0.0.1".into(),
+            "64739".into(),
+            "E2EUser".into(),
+            "tok1, tok2".into(),
+            "Lobby".into(),
+            true,
+        );
+        assert_eq!(core.borrow().config_copy().servers.len(), 2);
+        live_app.invoke_bookmark_delete_clicked(1);
+        assert_eq!(core.borrow().config_copy().servers.len(), 1);
+        live_app.invoke_bookmark_delete_clicked(0);
+        assert!(core.borrow().config_copy().servers.is_empty());
+        live_app.invoke_close_modal();
+        assert_eq!(live_app.get_active_modal().as_str(), "");
+
+        // 9c. Seed snapshot into CoreEngine -> test theme/lang, collapse/expand, DM, clear chat, context menu
+        core.borrow().seed_snapshot_for_test(build_rich_snapshot());
+        rt.refresh_from_core(&live_app);
+
+        live_app.invoke_theme_toggled(true);
+        live_app.invoke_language_toggled(false);
+        assert!(live_app.global::<Theme>().get_dark());
+        assert!(!live_app.global::<I18n>().get_zh());
+        let tl_cfg = AppConfig::load_from_dir(&e2e_dir);
+        assert_eq!(tl_cfg.ui.theme, UiTheme::Dark);
+        assert_eq!(tl_cfg.ui.language, UiLanguage::En);
+
+        let full_tree_count = live_app.get_tree_rows().row_count();
+        assert!(full_tree_count >= 7);
+        live_app.invoke_collapse_all_channels();
+        let collapsed_count = live_app.get_tree_rows().row_count();
+        assert!(
+            collapsed_count < full_tree_count,
+            "collapse_all must reduce tree rows ({collapsed_count} < {full_tree_count})"
+        );
+        live_app.invoke_expand_all_channels();
+        assert_eq!(live_app.get_tree_rows().row_count(), full_tree_count);
+
+        // Double-click Alice -> DM mode (2), then Exit DM -> Channel (0)
+        live_app.invoke_tree_row_double_clicked(false, 11);
+        assert_eq!(live_app.get_chat_target_mode(), 2);
+        live_app.invoke_exit_dm_chat();
+        assert_eq!(live_app.get_chat_target_mode(), 0);
+
+        // Right-click ContextMenu -> u:mute:11 & u:ignore:11 update CoreEngine + persist
+        live_app.invoke_tree_row_context_requested(false, 11, 190.0, 155.0);
+        assert!(live_app.get_ctx_menu_open());
+        assert!(live_app.get_ctx_menu_items().row_count() >= 5);
+        live_app.invoke_context_menu_action("u:mute:11".into());
+        live_app.invoke_context_menu_action("u:ignore:11".into());
+        thread::sleep(Duration::from_millis(80));
+        rt.refresh_from_core(&live_app);
+        let live_snap = core.borrow().snapshot();
+        let live_alice = live_snap.users.get(&11).expect("seeded Alice");
+        assert!(live_alice.prefs.local_mute);
+        assert!(live_alice.ignore_messages);
+
+        // Clear chat clears live CoreEngine chat_log
+        assert!(!live_snap.chat_log.is_empty());
+        live_app.invoke_clear_chat_clicked();
+        thread::sleep(Duration::from_millis(80));
+        rt.refresh_from_core(&live_app);
+        assert!(core.borrow().snapshot().chat_log.is_empty());
+
+        // 9d. Settings save persists v0.4.0 DSP, shortcuts, network & UI fields to config.toml
+        live_app.invoke_open_settings();
+        assert_eq!(live_app.get_active_modal().as_str(), "settings");
+        live_app.set_set_tx_idx(0); // PushToTalk
+        live_app.set_set_lufs_floor_idx(2); // -20 LUFS
+        live_app.set_set_lufs_ceil_idx(1); // -14 LUFS
+        live_app.set_set_lufs_boost_idx(2); // +18 dB
+        live_app.set_set_lufs_speed_idx(2); // Fast
+        live_app.set_set_tx_duck_idx(2); // -10 dB
+        live_app.set_set_mic_gain_idx(3); // +12 dB
+        live_app.set_set_limiter_ceil_idx(1); // -3 dBTP
+        live_app.set_set_eq_idx(2); // WarmSoft
+        live_app.set_set_hpf(false);
+        live_app.set_set_force_tcp(true);
+        live_app.set_set_show_user_count(false);
+        live_app.set_set_hk_mute_idx(2); // F2
+        live_app.set_set_hk_ptm_idx(5); // KeyB
+        live_app.set_set_hk_rec_idx(4); // F4
+        live_app.invoke_save_settings_clicked();
+        assert_eq!(live_app.get_active_modal().as_str(), "");
+
+        thread::sleep(Duration::from_millis(80));
         let persisted = AppConfig::load_from_dir(&e2e_dir);
         assert_eq!(persisted.audio.transmit_mode, ConfigTransmitMode::PushToTalk);
-        assert!((persisted.audio.target_lufs - (-18.0)).abs() < 0.01);
+        assert!((persisted.audio.auto_level_floor_lufs - (-20.0)).abs() < 0.01);
+        assert!((persisted.audio.auto_level_ceiling_lufs - (-14.0)).abs() < 0.01);
+        assert!((persisted.audio.auto_level_max_boost_db - 18.0).abs() < 0.01);
+        assert_eq!(persisted.audio.auto_level_speed, 2);
+        assert!((persisted.audio.tx_ducking_db - (-10.0)).abs() < 0.01);
+        assert!((persisted.audio.mic_gain_db - 12.0).abs() < 0.01);
+        assert!((persisted.audio.limiter_ceiling_dbtp - (-3.0)).abs() < 0.01);
+        assert_eq!(persisted.audio.rx_eq_preset, ConfigRxEqPreset::WarmSoft);
+        assert!(!persisted.audio.enable_hpf);
         assert!(persisted.network.force_tcp);
         assert!(!persisted.ui.show_user_count);
         assert_eq!(persisted.shortcuts.toggle_mute, Some(PttKeyBind::F2));
+        assert_eq!(persisted.shortcuts.push_to_mute, Some(PttKeyBind::KeyB));
+        assert_eq!(persisted.shortcuts.toggle_record, Some(PttKeyBind::F4));
 
-        // 9b. Regenerate client cert updates both disk identity and modal fingerprint
-        live_app.invoke_toolbar_settings_clicked();
+        // 9e. Regenerate client cert updates both disk identity and modal fingerprint
+        live_app.invoke_open_settings();
         let before_sha = live_app.get_cert_sha256().to_string();
         assert!(!before_sha.is_empty());
         live_app.invoke_regenerate_client_cert();
@@ -1084,35 +1524,21 @@ fn slint_ui_interactive_and_visual_screenshots() {
         live_app.invoke_close_modal();
         assert_eq!(live_app.get_active_modal().as_str(), "");
 
-        // 9c. Bookmark save & delete
-        live_app.invoke_toolbar_connect_clicked();
-        assert_eq!(live_app.get_active_modal().as_str(), "connect");
-        live_app.set_conn_name("E2E Server".into());
-        live_app.set_conn_host("127.0.0.1".into());
-        live_app.set_conn_port("64738".into());
-        live_app.set_conn_username("E2EUser".into());
-        live_app.invoke_save_bookmark();
-        assert_eq!(core.borrow().config_copy().servers.len(), 1);
-        live_app.invoke_delete_bookmark(0);
-        assert!(core.borrow().config_copy().servers.is_empty());
-        live_app.invoke_close_modal();
-        assert_eq!(live_app.get_active_modal().as_str(), "");
-
-        // 9d. Mute & Deafen toolbar toggles propagate via CoreEngine snapshot
-        live_app.invoke_toolbar_mute_clicked();
-        live_app.invoke_toolbar_deaf_clicked();
-        std::thread::sleep(Duration::from_millis(60));
+        // 9f. Mute & Deafen dock toggles propagate via CoreEngine snapshot
+        live_app.invoke_toggle_mute();
+        live_app.invoke_toggle_deaf();
+        thread::sleep(Duration::from_millis(60));
         rt.refresh_from_core(&live_app);
-        assert!(live_app.get_self_mute());
-        assert!(live_app.get_self_deaf());
+        assert!(live_app.get_self_muted());
+        assert!(live_app.get_self_deafened());
 
-        // 9e. Loopback test activates audio streams and closes cleanly back to 0 Hz timer
-        live_app.invoke_toolbar_settings_clicked();
+        // 9g. Loopback test activates audio streams and closes cleanly back to 0 Hz timer
+        live_app.invoke_open_settings();
         live_app.invoke_toggle_loopback_test(true);
-        std::thread::sleep(Duration::from_millis(60));
+        thread::sleep(Duration::from_millis(60));
         assert!(core.borrow().is_audio_active());
         live_app.invoke_close_modal();
-        std::thread::sleep(Duration::from_millis(80));
+        thread::sleep(Duration::from_millis(80));
         rt.refresh_from_core(&live_app);
         mock_elapsed_time(Duration::from_millis(50));
         assert!(!core.borrow().is_audio_active());
@@ -1121,7 +1547,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
             "closing Settings with active loopback must restore 0 Hz idle timer"
         );
 
-        // 9f. Instant whisper indicator propagation
+        // 9h. Instant whisper indicator propagation
         core.borrow()
             .whisper_flag()
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1144,6 +1570,9 @@ fn slint_ui_interactive_and_visual_screenshots() {
             c.shutdown();
         }
     }
+
+    stop_udp.store(true, Ordering::Relaxed);
+    let _ = udp_responder.join();
     let _ = fs::remove_dir_all(&e2e_dir);
 
     // Confirm zero background timers leaked across all UI flows

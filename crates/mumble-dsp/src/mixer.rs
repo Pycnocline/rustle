@@ -3,6 +3,8 @@ use std::f32::consts::FRAC_PI_4;
 
 use bytes::Bytes;
 
+use crate::eq::{RxEqPreset, StereoVoiceEq};
+use crate::gated_lufs::AutoLevelConfig;
 use crate::limiter::LookaheadSoftLimiter;
 use crate::rx_track::{RxTrackTelemetry, RxUserTrack, UserRxPrefs};
 use crate::{FRAME_SAMPLES_10MS, FRAME_SAMPLES_20MS, INTERNAL_SAMPLE_RATE};
@@ -12,10 +14,16 @@ pub const LOOPBACK_SESSION_ID: u32 = u32::MAX;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MixerConfig {
     pub master_volume: f32,
-    pub target_lufs: f32,
+    pub auto_level: AutoLevelConfig,
     pub spatial_pan_enabled: bool,
     /// Attenuation applied to non-priority tracks when a priority speaker talks (6.0..=8.0 dB).
     pub ducking_db: f32,
+    /// Attenuation applied to remote speakers while own TX is active (0.0 = off, up to 18.0 dB).
+    pub tx_ducking_db: f32,
+    /// Master lookahead soft limiter ceiling in dBTP (e.g., -1.0, -3.0, -6.0).
+    pub limiter_ceiling_dbtp: f32,
+    /// Master RX voice EQ preset.
+    pub eq_preset: RxEqPreset,
     pub self_deaf: bool,
 }
 
@@ -23,9 +31,12 @@ impl Default for MixerConfig {
     fn default() -> Self {
         Self {
             master_volume: 1.0,
-            target_lufs: -20.0,
+            auto_level: AutoLevelConfig::default(),
             spatial_pan_enabled: true,
             ducking_db: 7.0,
+            tx_ducking_db: 0.0,
+            limiter_ceiling_dbtp: -1.0,
+            eq_preset: RxEqPreset::Flat,
             self_deaf: false,
         }
     }
@@ -33,14 +44,17 @@ impl Default for MixerConfig {
 
 /// Multi-user RX spatial mixer:
 /// - Tracks per-`session_id` `RxUserTrack`s and preserves user preferences across talkspurts
+/// - Comfort-window Gated LUFS per user
 /// - Automatically assigns subtle stereo panning (`±15%–25%`) when multiple users speak simultaneously
-/// - Smart-ducks non-priority speakers smoothly (`-6` to `-8 dB`) when any priority speaker talks
-/// - Enforces `-1.0 dBTP` master lookahead soft limiter on stereo output
+/// - Smart-ducks non-priority speakers smoothly (`-6` to `-8 dB`) when priority speaker or self TX talks
+/// - Optional zero-alloc master voice EQ + configurable `-dBTP` master lookahead soft limiter
 pub struct SpatialMixer {
     config: MixerConfig,
+    self_tx_active: bool,
     tracks: HashMap<u32, RxUserTrack>,
     prefs: HashMap<u32, UserRxPrefs>,
     server_priorities: HashMap<u32, bool>,
+    eq: StereoVoiceEq,
     master_limiter: LookaheadSoftLimiter,
     /// Scratch buffer holding per-track rendered 10 ms frames to avoid allocations in `mix_10ms`.
     rendered_scratch: Vec<(u32, bool, bool, [f32; FRAME_SAMPLES_10MS])>,
@@ -59,12 +73,16 @@ impl SpatialMixer {
     const DUCK_RELEASE_ALPHA: f32 = 0.039;
 
     pub fn new(config: MixerConfig) -> Self {
+        let mut master_limiter = LookaheadSoftLimiter::new(INTERNAL_SAMPLE_RATE, 2);
+        master_limiter.set_ceiling_dbtp(config.limiter_ceiling_dbtp);
         Self {
             config,
+            self_tx_active: false,
             tracks: HashMap::with_capacity(32),
             prefs: HashMap::with_capacity(64),
             server_priorities: HashMap::with_capacity(64),
-            master_limiter: LookaheadSoftLimiter::new(INTERNAL_SAMPLE_RATE, 2),
+            eq: StereoVoiceEq::new(config.eq_preset),
+            master_limiter,
             rendered_scratch: Vec::with_capacity(32),
             active_sessions_scratch: Vec::with_capacity(32),
             stale_sessions_scratch: Vec::with_capacity(16),
@@ -76,13 +94,19 @@ impl SpatialMixer {
         !self.tracks.is_empty() || self.tail_ticks_remaining > 0
     }
 
+    pub fn set_self_tx_active(&mut self, active: bool) {
+        self.self_tx_active = active;
+    }
+
     pub fn update_config(&mut self, config: MixerConfig) {
-        let lufs_changed = (self.config.target_lufs - config.target_lufs).abs() > 1e-3;
+        let auto_changed = self.config.auto_level != config.auto_level;
         self.config = config;
-        if lufs_changed {
+        self.eq.set_preset(config.eq_preset);
+        self.master_limiter.set_ceiling_dbtp(config.limiter_ceiling_dbtp);
+        if auto_changed {
             for (&sid, track) in self.tracks.iter_mut() {
                 let p = self.prefs.get(&sid).copied().unwrap_or_default();
-                track.apply_prefs(p, config.target_lufs);
+                track.apply_prefs(p, config.auto_level);
             }
         }
     }
@@ -90,7 +114,7 @@ impl SpatialMixer {
     pub fn set_user_prefs(&mut self, session_id: u32, prefs: UserRxPrefs) {
         self.prefs.insert(session_id, prefs);
         if let Some(track) = self.tracks.get_mut(&session_id) {
-            track.apply_prefs(prefs, self.config.target_lufs);
+            track.apply_prefs(prefs, self.config.auto_level);
         }
     }
 
@@ -132,7 +156,7 @@ impl SpatialMixer {
                 UserRxPrefs::default()
             }
         });
-        if let Ok(mut track) = RxUserTrack::new(session_id, prefs, self.config.target_lufs) {
+        if let Ok(mut track) = RxUserTrack::new(session_id, prefs, self.config.auto_level) {
             track.server_priority = self.server_priorities.get(&session_id).copied().unwrap_or(false);
             track.push_packet(seq, payload, is_last);
             self.tracks.insert(session_id, track);
@@ -193,7 +217,12 @@ impl SpatialMixer {
             .any(|(sid, active, is_prio, _)| {
                 *active && *is_prio && *sid != LOOPBACK_SESSION_ID && !self.config.self_deaf
             });
-        let duck_target = 10.0f32.powf(-self.config.ducking_db.clamp(0.0, 18.0) / 20.0);
+        let prio_duck_target = 10.0f32.powf(-self.config.ducking_db.clamp(0.0, 18.0) / 20.0);
+        let self_tx_duck_target = if self.self_tx_active && self.config.tx_ducking_db > 0.1 {
+            10.0f32.powf(-self.config.tx_ducking_db.clamp(0.0, 18.0) / 20.0)
+        } else {
+            1.0
+        };
 
         for (sid, active, is_prio, mono) in self.rendered_scratch.iter() {
             let is_loopback = *sid == LOOPBACK_SESSION_ID;
@@ -220,12 +249,19 @@ impl SpatialMixer {
             let end_pan = start_pan + (target_pan - start_pan) * Self::PAN_SLEW_ALPHA;
             track.current_pan = end_pan;
 
-            // 3. Priority Speaker Smart Ducking (never ducks loopback self-test)
-            let target_duck = if !is_loopback && any_priority_speaking && !*is_prio {
-                duck_target
+            // 3. Priority Speaker + Self-TX Smart Ducking (never ducks loopback self-test)
+            let prio_duck = if !is_loopback && any_priority_speaking && !*is_prio {
+                prio_duck_target
             } else {
                 1.0
             };
+            let tx_duck = if !is_loopback {
+                self_tx_duck_target
+            } else {
+                1.0
+            };
+            let target_duck = prio_duck.min(tx_duck);
+
             let start_duck = track.duck_gain;
             let duck_alpha = if target_duck < start_duck {
                 Self::DUCK_ATTACK_ALPHA
@@ -255,6 +291,7 @@ impl SpatialMixer {
             }
         }
 
+        self.eq.process_stereo_interleaved_in_place(out_stereo);
         self.master_limiter
             .process_stereo_interleaved_in_place(out_stereo);
     }
@@ -405,6 +442,35 @@ mod tests {
             mixer.mix_10ms(&mut stereo);
         }
         assert!(mixer.tracks[&LOOPBACK_SESSION_ID].current_pan.abs() < 1e-6);
+    }
+
+    #[test]
+    fn self_tx_ducking_attenuates_remote_speakers_smoothly() {
+        let cfg = MixerConfig {
+            tx_ducking_db: 9.0,
+            ..MixerConfig::default()
+        };
+        let mut mixer = SpatialMixer::new(cfg);
+        let p = make_opus_packet(440.0);
+
+        mixer.set_self_tx_active(true);
+        let mut stereo = [0.0f32; FRAME_SAMPLES_20MS];
+        for k in 0..16u64 {
+            mixer.push_voice_packet(5, k * 2, p.clone(), false);
+            mixer.mix_10ms(&mut stereo);
+            mixer.mix_10ms(&mut stereo);
+        }
+        let ducked = mixer.tracks[&5].duck_gain;
+        assert!(ducked < 0.45, "expected ~-9dB ducking (~0.355), got {ducked}");
+
+        mixer.set_self_tx_active(false);
+        for k in 16..60u64 {
+            mixer.push_voice_packet(5, k * 2, p.clone(), false);
+            mixer.mix_10ms(&mut stereo);
+            mixer.mix_10ms(&mut stereo);
+        }
+        let released = mixer.tracks[&5].duck_gain;
+        assert!(released > 0.85, "expected ducking release toward 1.0, got {released}");
     }
 }
 

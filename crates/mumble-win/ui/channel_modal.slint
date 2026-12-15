@@ -7,14 +7,18 @@ import {
 } from "std-widgets.slint";
 import {
     AclRuleModel,
+    I18n,
+    ModalBackdrop,
     ModalCloseBtn,
     SectionLabel,
     TabChip,
+    Theme,
 } from "common.slint";
+import { VectorIcon } from "icons.slint";
 
 export component ChannelModal inherits Rectangle {
-    in property <length> host-width: 880px;
-    in property <length> host-height: 560px;
+    in property <length> host-width: 960px;
+    in property <length> host-height: 620px;
 
     in-out property <int> cm-tab: 0; // 0=Info&Listen, 1=Edit/Create, 2=ACL
     in-out property <int> cm-id: 0;
@@ -66,302 +70,429 @@ export component ChannelModal inherits Rectangle {
     callback add-acl-rule(bool);
     callback save-acl-clicked();
 
-    width: min(560px, host-width - 28px);
-    height: min(470px, host-height - 28px);
-    x: (host-width - self.width) / 2;
-    y: (host-height - self.height) / 2;
-    border-radius: 8px;
-    background: #ffffff;
-    border-width: 1px;
-    border-color: #cbd5e1;
-    clip: true;
+    width: 100%;
+    height: 100%;
+    background: transparent;
 
-    VerticalLayout {
-        spacing: 0px;
+    ModalBackdrop { }
 
-        // Header
-        HorizontalLayout {
-            height: 42px;
-            padding-left: 14px;
-            padding-right: 10px;
-            Text {
-                horizontal-stretch: 1;
-                text: "Channel: " + root.cm-name;
-                font-size: 14px;
-                font-weight: 600;
-                color: #1f2328;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-            VerticalLayout {
-                alignment: center;
-                ModalCloseBtn { clicked => { root.close-clicked(); } }
-            }
-        }
-        Rectangle { height: 1px; background: #e2e8f0; }
+    Rectangle {
+        width: min(580px, host-width - 28px);
+        height: min(490px, host-height - 28px);
+        x: (host-width - self.width) / 2;
+        y: (host-height - self.height) / 2;
+        border-radius: 10px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        clip: true;
 
-        // Tab Bar
-        Rectangle {
-            height: 36px;
-            background: #f8fafc;
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                spacing: 6px;
-                alignment: start;
+        VerticalLayout {
+            spacing: 0px;
 
-                VerticalLayout {
-                    alignment: center;
-                    TabChip { text: "Info & Listen"; active: root.cm-tab == 0; clicked => { root.cm-tab = 0; } }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    TabChip { text: "Edit / Create"; active: root.cm-tab == 1; clicked => { root.cm-tab = 1; } }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    TabChip { text: "ACL Editor"; active: root.cm-tab == 2; clicked => { root.cm-tab = 2; } }
-                }
-            }
-        }
-        Rectangle { height: 1px; background: #e2e8f0; }
-
-        cm-scroll := ScrollView {
-            vertical-stretch: 1;
-            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-            content-width: self.visible-width;
-
-            VerticalLayout {
-                x: 0px;
-                width: max(40px, cm-scroll.visible-width - 14px);
-                padding: 14px;
-                spacing: 10px;
-                alignment: start;
-
-                // ---- TAB 0: INFO & LISTEN ----
-                if root.cm-tab == 0 : VerticalLayout {
-                    spacing: 9px;
-
-                    SectionLabel { text: "CHANNEL DETAILS"; }
-                    Text { width: 100%; text: root.cm-info-summary; font-size: 12px; color: #374151; wrap: word-wrap; }
-                    if root.cm-links-text != "" : Text {
-                        width: 100%;
-                        text: "Linked Channels: " + root.cm-links-text;
-                        font-size: 11.5px;
-                        color: #1d4ed8;
-                        wrap: word-wrap;
-                    }
-                    Rectangle {
-                        border-radius: 5px;
-                        border-width: 1px;
-                        border-color: #e2e8f0;
-                        background: #f8fafc;
-                        VerticalLayout {
-                            padding: 8px;
-                            Text {
-                                width: 100%;
-                                text: root.cm-description-ro != "" ? root.cm-description-ro : "(No description)";
-                                font-size: 12px;
-                                color: root.cm-description-ro != "" ? #1f2328 : #64748b;
-                                wrap: word-wrap;
-                            }
-                        }
-                    }
-
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: start;
-                        Button { text: "Join Channel"; primary: true; clicked => { root.join-channel-clicked(root.cm-id); } }
-                        Button { text: "Message Tree"; clicked => { root.set-chat-tree(root.cm-id); } }
-                        Button { text: "Whisper Here"; clicked => { root.set-whisper-channel(root.cm-id); } }
-                        if root.cm-id != 0 : Button { text: "Delete"; clicked => { root.remove-channel-clicked(root.cm-id); } }
-                    }
-
-                    Rectangle { height: 1px; background: #edf2f7; }
-                    SectionLabel { text: "CHANNEL LISTENING (MUMBLE 1.4+)"; }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        CheckBox {
-                            text: "Listen to this channel";
-                            checked <=> root.cm-listening;
-                            toggled => { root.toggle-listen-channel(root.cm-id, self.checked); }
-                        }
-                        Text { text: "Vol:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        ComboBox {
-                            width: 110px;
-                            model: ["50%", "75%", "100%", "125%", "150%", "200%"];
-                            current-index <=> root.cm-listen-vol-idx;
-                            current-value <=> root.cm-listen-vol-val;
-                            selected => { root.set-listener-volume(root.cm-id, root.cm-listen-vol-idx); }
-                        }
-                    }
-
-                    if root.cm-other-channel-names.length > 0 : VerticalLayout {
-                        spacing: 6px;
-                        Rectangle { height: 1px; background: #edf2f7; }
-                        SectionLabel { text: "LINK / UNLINK CHANNELS"; }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            ComboBox {
-                                horizontal-stretch: 1;
-                                model: root.cm-other-channel-names;
-                                current-index <=> root.cm-link-target-idx;
-                                current-value <=> root.cm-link-target-val;
-                            }
-                            Button { text: "Link"; clicked => { root.link-channel(root.cm-id, root.cm-link-target-idx, true); } }
-                            Button { text: "Unlink"; clicked => { root.link-channel(root.cm-id, root.cm-link-target-idx, false); } }
-                        }
-                    }
-                }
-
-                // ---- TAB 1: EDIT / CREATE ----
-                if root.cm-tab == 1 : VerticalLayout {
-                    spacing: 9px;
-
-                    CheckBox {
-                        text: "Create new subchannel (unchecked = edit selected)";
-                        checked <=> root.cm-create-mode;
-                        toggled => {
-                            if (self.checked) {
-                                root.cm-edit-name = "";
-                                root.cm-edit-desc = "";
-                                root.cm-edit-pos = "0";
-                                root.cm-edit-max-users = "0";
-                                root.cm-edit-temp = false;
-                            }
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text { width: 96px; text: "Name:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        LineEdit { horizontal-stretch: 1; text <=> root.cm-edit-name; }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text { width: 96px; text: "Description:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        LineEdit { horizontal-stretch: 1; text <=> root.cm-edit-desc; }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text { width: 96px; text: "Position:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        LineEdit { horizontal-stretch: 1; text <=> root.cm-edit-pos; }
-                        Text { text: "Max Users (0=∞):"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        LineEdit { width: 70px; text <=> root.cm-edit-max-users; }
-                    }
-                    if root.cm-create-mode : CheckBox {
-                        text: "Temporary channel (deleted when empty)";
-                        checked <=> root.cm-edit-temp;
-                    }
-                    HorizontalLayout {
-                        alignment: end;
-                        Button {
-                            text: root.cm-create-mode ? "Create Subchannel" : "Save Channel Changes";
-                            primary: true;
-                            clicked => { root.submit-channel-edit(); }
-                        }
-                    }
-                }
-
-                // ---- TAB 2: ACL EDITOR ----
-                if root.cm-tab == 2 : VerticalLayout {
+            // Header
+            Rectangle {
+                height: 44px;
+                background: Theme.surface-alt;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 10px;
                     spacing: 8px;
+                    VectorIcon {
+                        y: (parent.height - self.height) / 2;
+                        name: "channel";
+                        icon-size: 16px;
+                        icon-color: Theme.accent;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: (I18n.zh ? "频道: " : "Channel: ") + root.cm-name;
+                        font-size: 14px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ModalCloseBtn { clicked => { root.close-clicked(); } }
+                    }
+                }
+            }
+            Rectangle { height: 1px; background: Theme.border; }
 
-                    HorizontalLayout {
-                        spacing: 8px;
-                        CheckBox {
-                            horizontal-stretch: 1;
-                            text: "Inherit ACLs from Parent";
-                            checked <=> root.cm-acl-inherit;
+            // Tab Bar
+            Rectangle {
+                height: 40px;
+                background: Theme.surface;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 6px;
+                    alignment: start;
+
+                    VerticalLayout {
+                        alignment: center;
+                        TabChip {
+                            text: I18n.zh ? "信息与收听" : "Info & Listen";
+                            selected: root.cm-tab == 0;
+                            clicked => { root.cm-tab = 0; }
                         }
-                        Button { text: "Query ACL"; clicked => { root.refresh-acl(root.cm-id); } }
                     }
-
-                    if root.acl-rules.length == 0 : Text {
-                        text: "No ACL entries loaded. Click Query ACL if you have Write permission.";
-                        font-size: 11.5px;
-                        color: #64748b;
-                        wrap: word-wrap;
+                    VerticalLayout {
+                        alignment: center;
+                        TabChip {
+                            text: I18n.zh ? "编辑 / 新建" : "Edit / Create";
+                            selected: root.cm-tab == 1;
+                            clicked => { root.cm-tab = 1; }
+                        }
                     }
+                    VerticalLayout {
+                        alignment: center;
+                        TabChip {
+                            text: I18n.zh ? "权限控制 (ACL)" : "ACL Editor";
+                            selected: root.cm-tab == 2;
+                            clicked => { root.cm-tab = 2; }
+                        }
+                    }
+                }
+            }
+            Rectangle { height: 1px; background: Theme.border-subtle; }
 
-                    for rule in root.acl-rules : Rectangle {
-                        border-radius: 4px;
-                        border-width: 1px;
-                        border-color: #e2e8f0;
-                        background: rule.inherited ? #f8fafc : #ffffff;
-                        HorizontalLayout {
-                            padding: 7px;
-                            spacing: 8px;
+            cm-scroll := ScrollView {
+                vertical-stretch: 1;
+                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                content-width: self.visible-width;
+
+                VerticalLayout {
+                    x: 0px;
+                    width: max(60px, cm-scroll.visible-width - 14px);
+                    padding: 14px;
+                    spacing: 10px;
+                    alignment: start;
+
+                    // ---- TAB 0: INFO & LISTEN ----
+                    if root.cm-tab == 0 : VerticalLayout {
+                        spacing: 9px;
+
+                        SectionLabel { text: I18n.zh ? "频道详情" : "CHANNEL DETAILS"; }
+                        Text {
+                            width: 100%;
+                            text: root.cm-info-summary;
+                            font-size: 12px;
+                            color: Theme.text;
+                            wrap: word-wrap;
+                        }
+                        if root.cm-links-text != "" : Text {
+                            width: 100%;
+                            text: (I18n.zh ? "已连接频道: " : "Linked Channels: ") + root.cm-links-text;
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            color: Theme.accent;
+                            wrap: word-wrap;
+                        }
+
+                        Rectangle {
+                            border-radius: 7px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: Theme.surface-alt;
                             VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 2px;
+                                padding: 10px;
                                 Text {
-                                    text: rule.target + (rule.flags != "" ? " [" + rule.flags + "]" : "");
+                                    width: 100%;
+                                    text: root.cm-description-ro != ""
+                                        ? root.cm-description-ro
+                                        : (I18n.zh ? "(暂无频道描述)" : "(No description)");
                                     font-size: 12px;
-                                    font-weight: 600;
-                                    color: rule.inherited ? #64748b : #1f2328;
-                                    overflow: elide;
-                                }
-                                Text {
-                                    text: rule.perms;
-                                    font-size: 11px;
-                                    color: #374151;
+                                    color: root.cm-description-ro != "" ? Theme.text : Theme.text-muted;
                                     wrap: word-wrap;
                                 }
                             }
-                            if !rule.inherited : VerticalLayout {
-                                alignment: center;
-                                Button { text: "Delete"; clicked => { root.remove-acl-rule(rule.index); } }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Button {
+                                text: I18n.zh ? "进入频道" : "Join Channel";
+                                primary: true;
+                                clicked => { root.join-channel-clicked(root.cm-id); }
+                            }
+                            Button {
+                                text: I18n.zh ? "发消息至子树" : "Message Tree";
+                                clicked => { root.set-chat-tree(root.cm-id); }
+                            }
+                            Button {
+                                text: I18n.zh ? "设为耳语目标" : "Whisper Here";
+                                clicked => { root.set-whisper-channel(root.cm-id); }
+                            }
+                            if root.cm-id != 0 : Button {
+                                text: I18n.zh ? "删除频道" : "Delete";
+                                clicked => { root.remove-channel-clicked(root.cm-id); }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+                        SectionLabel { text: I18n.zh ? "多频道旁听 (Mumble 1.4+)" : "CHANNEL LISTENING (MUMBLE 1.4+)"; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            CheckBox {
+                                text: I18n.zh ? "同时旁听此频道" : "Listen to this channel";
+                                checked <=> root.cm-listening;
+                                toggled => { root.toggle-listen-channel(root.cm-id, self.checked); }
+                            }
+                            Text {
+                                text: I18n.zh ? "旁听音量:" : "Vol:";
+                                font-size: 12px;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            ComboBox {
+                                width: 110px;
+                                model: ["50%", "75%", "100%", "125%", "150%", "200%"];
+                                current-index <=> root.cm-listen-vol-idx;
+                                current-value <=> root.cm-listen-vol-val;
+                                selected => { root.set-listener-volume(root.cm-id, root.cm-listen-vol-idx); }
+                            }
+                        }
+
+                        if root.cm-other-channel-names.length > 0 : VerticalLayout {
+                            spacing: 6px;
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
+                            SectionLabel { text: I18n.zh ? "链接 / 取消链接频道" : "LINK / UNLINK CHANNELS"; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: root.cm-other-channel-names;
+                                    current-index <=> root.cm-link-target-idx;
+                                    current-value <=> root.cm-link-target-val;
+                                }
+                                Button {
+                                    text: I18n.zh ? "链接" : "Link";
+                                    clicked => { root.link-channel(root.cm-id, root.cm-link-target-idx, true); }
+                                }
+                                Button {
+                                    text: I18n.zh ? "断开" : "Unlink";
+                                    clicked => { root.link-channel(root.cm-id, root.cm-link-target-idx, false); }
+                                }
                             }
                         }
                     }
 
-                    Rectangle { height: 1px; background: #edf2f7; }
-                    SectionLabel { text: "ADD LOCAL ACL ENTRY"; }
+                    // ---- TAB 1: EDIT / CREATE ----
+                    if root.cm-tab == 1 : VerticalLayout {
+                        spacing: 9px;
 
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text { text: "Target:"; font-size: 12px; color: #374151; vertical-alignment: center; }
-                        LineEdit { horizontal-stretch: 1; text <=> root.acl-new-target; placeholder-text: "@all, @auth, @admin, or #user_id"; }
-                        CheckBox { text: "Here"; checked <=> root.acl-new-here; }
-                        CheckBox { text: "Subs"; checked <=> root.acl-new-subs; }
-                    }
-                    GridLayout {
-                        spacing-horizontal: 10px;
-                        spacing-vertical: 4px;
-                        Row {
-                            CheckBox { text: "Enter"; checked <=> root.acl-perm-enter; }
-                            CheckBox { text: "Speak"; checked <=> root.acl-perm-speak; }
-                            CheckBox { text: "Mute/Deaf"; checked <=> root.acl-perm-mute; }
-                            CheckBox { text: "Move"; checked <=> root.acl-perm-move; }
+                        CheckBox {
+                            text: I18n.zh ? "新建子频道（不勾选则为编辑当前频道）" : "Create new subchannel (unchecked = edit current)";
+                            checked <=> root.cm-create-mode;
+                            toggled => {
+                                if (self.checked) {
+                                    root.cm-edit-name = "";
+                                    root.cm-edit-desc = "";
+                                    root.cm-edit-pos = "0";
+                                    root.cm-edit-max-users = "0";
+                                    root.cm-edit-temp = false;
+                                }
+                            }
                         }
-                        Row {
-                            CheckBox { text: "Make Ch"; checked <=> root.acl-perm-make-ch; }
-                            CheckBox { text: "Text"; checked <=> root.acl-perm-text; }
-                            CheckBox { text: "Listen"; checked <=> root.acl-perm-listen; }
-                            CheckBox { text: "Write"; checked <=> root.acl-perm-write; }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                width: 96px;
+                                text: I18n.zh ? "频道名称:" : "Name:";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            LineEdit { horizontal-stretch: 1; text <=> root.cm-edit-name; }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                width: 96px;
+                                text: I18n.zh ? "频道描述:" : "Description:";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            LineEdit { horizontal-stretch: 1; text <=> root.cm-edit-desc; }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                width: 96px;
+                                text: I18n.zh ? "排序权重:" : "Position:";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            LineEdit { width: 90px; text <=> root.cm-edit-pos; }
+                            Text {
+                                text: I18n.zh ? "最大人数 (0=不限):" : "Max Users (0=unlimited):";
+                                font-size: 12px;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            LineEdit { width: 80px; text <=> root.cm-edit-max-users; }
+                        }
+
+                        if root.cm-create-mode : CheckBox {
+                            text: I18n.zh ? "创建为临时频道 (无人后自动销毁)" : "Create as temporary channel";
+                            checked <=> root.cm-edit-temp;
+                        }
+
+                        HorizontalLayout {
+                            alignment: end;
+                            Button {
+                                text: root.cm-create-mode
+                                    ? (I18n.zh ? "创建子频道" : "Create Subchannel")
+                                    : (I18n.zh ? "保存频道修改" : "Save Channel Changes");
+                                primary: true;
+                                clicked => { root.submit-channel-edit(); }
+                            }
                         }
                     }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: end;
-                        Button { text: "Add Grant Rule"; clicked => { root.add-acl-rule(true); } }
-                        Button { text: "Add Deny Rule"; clicked => { root.add-acl-rule(false); } }
-                        Button { text: "Save ACL to Server"; primary: true; clicked => { root.save-acl-clicked(); } }
+
+                    // ---- TAB 2: ACL EDITOR ----
+                    if root.cm-tab == 2 : VerticalLayout {
+                        spacing: 9px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            CheckBox {
+                                horizontal-stretch: 1;
+                                text: I18n.zh ? "继承上级频道 ACL 规则" : "Inherit parent channel ACLs";
+                                checked <=> root.cm-acl-inherit;
+                            }
+                            Button {
+                                text: I18n.zh ? "刷新 ACL" : "Refresh ACL";
+                                clicked => { root.refresh-acl(root.cm-id); }
+                            }
+                        }
+
+                        for rule in root.acl-rules : Rectangle {
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: rule.inherited ? Theme.surface-alt : Theme.surface;
+                            HorizontalLayout {
+                                padding: 8px;
+                                spacing: 8px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        text: rule.target + (rule.flags != "" ? " [" + rule.flags + "]" : "");
+                                        font-size: 11.5px;
+                                        font-weight: 700;
+                                        color: rule.inherited ? Theme.text-muted : Theme.text;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        width: 100%;
+                                        text: rule.perms;
+                                        font-size: 10.5px;
+                                        color: Theme.text-muted;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                if !rule.inherited : VerticalLayout {
+                                    alignment: center;
+                                    Button {
+                                        text: I18n.zh ? "移除" : "Remove";
+                                        clicked => { root.remove-acl-rule(rule.index); }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+                        SectionLabel { text: I18n.zh ? "新增 ACL 授权 / 拒绝规则" : "ADD ACL RULE"; }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                width: 64px;
+                                text: I18n.zh ? "对象:" : "Target:";
+                                font-size: 12px;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text <=> root.acl-new-target;
+                                placeholder-text: "@all / @auth / admin / #user_id";
+                            }
+                            CheckBox { text: I18n.zh ? "当前" : "Here"; checked <=> root.acl-new-here; }
+                            CheckBox { text: I18n.zh ? "子频道" : "Subs"; checked <=> root.acl-new-subs; }
+                        }
+
+                        GridLayout {
+                            spacing-horizontal: 10px;
+                            spacing-vertical: 4px;
+                            Row {
+                                CheckBox { text: "Enter"; checked <=> root.acl-perm-enter; }
+                                CheckBox { text: "Speak"; checked <=> root.acl-perm-speak; }
+                                CheckBox { text: "Mute/Deaf"; checked <=> root.acl-perm-mute; }
+                                CheckBox { text: "Move"; checked <=> root.acl-perm-move; }
+                            }
+                            Row {
+                                CheckBox { text: "MakeCh"; checked <=> root.acl-perm-make-ch; }
+                                CheckBox { text: "Text"; checked <=> root.acl-perm-text; }
+                                CheckBox { text: "Listen"; checked <=> root.acl-perm-listen; }
+                                CheckBox { text: "Write(Admin)"; checked <=> root.acl-perm-write; }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+                            Button {
+                                text: I18n.zh ? "+ 拒绝 (Deny)" : "+ Deny";
+                                clicked => { root.add-acl-rule(false); }
+                            }
+                            Button {
+                                text: I18n.zh ? "+ 允许 (Allow)" : "+ Allow";
+                                clicked => { root.add-acl-rule(true); }
+                            }
+                            Button {
+                                text: I18n.zh ? "提交 ACL 到服务器" : "Save ACL to Server";
+                                primary: true;
+                                clicked => { root.save-acl-clicked(); }
+                            }
+                        }
                     }
                 }
             }
-        }
 
-        Rectangle { height: 1px; background: #d5dce6; }
+            Rectangle { height: 1px; background: Theme.border; }
 
-        HorizontalLayout {
-            height: 48px;
-            padding-left: 14px;
-            padding-right: 14px;
-            alignment: end;
-            VerticalLayout {
-                alignment: center;
-                Button { text: "Close"; primary: true; clicked => { root.close-clicked(); } }
+            // Footer
+            Rectangle {
+                height: 48px;
+                background: Theme.surface-alt;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    alignment: end;
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: I18n.zh ? "关闭" : "Close";
+                            primary: true;
+                            clicked => { root.close-clicked(); }
+                        }
+                    }
+                }
             }
         }
     }

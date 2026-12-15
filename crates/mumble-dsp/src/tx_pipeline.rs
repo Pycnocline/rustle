@@ -26,6 +26,7 @@ pub struct TxConfig {
     pub vad_threshold: f32,
     pub vad_hangover_ms: u32,
     pub bitrate_bps: i32,
+    pub mic_gain_db: f32,
 }
 
 impl Default for TxConfig {
@@ -40,6 +41,7 @@ impl Default for TxConfig {
             vad_threshold: 0.50,
             vad_hangover_ms: 300,
             bitrate_bps: 40_000,
+            mic_gain_db: 0.0,
         }
     }
 }
@@ -52,22 +54,26 @@ pub struct TxEncodedPacket {
 }
 
 /// Complete TX DSP chain:
-/// Capture 48 kHz mono -> HPF -> AEC3 (with loopback ref) -> WebRTC NS -> AGC2 -> Earshot VAD -> Opus (20 ms).
+/// Capture 48 kHz mono -> Mic Gain -> HPF -> AEC3 (with loopback ref) -> WebRTC NS -> AGC2 -> Earshot VAD -> 5ms ramp -> Opus (20 ms).
 pub struct TxPipeline {
     config: TxConfig,
     aec_chain: LinearPipeline,
     vad: EarshotVad,
     encoder: VoiceEncoder,
+    scaled_capture_10ms: [f32; FRAME_SAMPLES_10MS],
     processed_10ms: [f32; FRAME_SAMPLES_10MS],
     frame_20ms_buf: [f32; FRAME_SAMPLES_20MS],
     accum_samples: usize,
     encode_buf: [u8; 1500],
     was_transmitting: bool,
     pending_terminator: bool,
+    last_tx_sample: f32,
     frame_counter: u64,
 }
 
 impl TxPipeline {
+    const RAMP_SAMPLES_5MS: usize = 240;
+
     pub fn new(config: TxConfig) -> Result<Self, String> {
         let fmt = AudioFormat::ten_ms(INTERNAL_SAMPLE_RATE, 1);
         let mut aec_chain = linear::builder(fmt, fmt)
@@ -86,12 +92,14 @@ impl TxPipeline {
             aec_chain,
             vad,
             encoder,
+            scaled_capture_10ms: [0.0; FRAME_SAMPLES_10MS],
             processed_10ms: [0.0; FRAME_SAMPLES_10MS],
             frame_20ms_buf: [0.0; FRAME_SAMPLES_20MS],
             accum_samples: 0,
             encode_buf: [0u8; 1500],
             was_transmitting: false,
             pending_terminator: false,
+            last_tx_sample: 0.0,
             frame_counter: 0,
         })
     }
@@ -119,6 +127,32 @@ impl TxPipeline {
         }
     }
 
+    fn flush_fade_out_terminator(&mut self) -> Option<TxEncodedPacket> {
+        let ramp = Self::RAMP_SAMPLES_5MS;
+        let pkt = if self.accum_samples == FRAME_SAMPLES_10MS {
+            let fade_start = FRAME_SAMPLES_10MS - ramp;
+            for i in 0..ramp {
+                let g = 1.0 - (i as f32 / ramp as f32);
+                self.frame_20ms_buf[fade_start + i] *= g;
+            }
+            self.frame_20ms_buf[FRAME_SAMPLES_10MS..].fill(0.0);
+            self.accum_samples = 0;
+            self.encode_chunk(2, true)
+        } else {
+            self.frame_20ms_buf[..FRAME_SAMPLES_10MS].fill(0.0);
+            if self.last_tx_sample.abs() > 1e-6 {
+                for i in 0..ramp {
+                    let g = 1.0 - (i as f32 / ramp as f32);
+                    self.frame_20ms_buf[i] = self.last_tx_sample * g;
+                }
+            }
+            self.accum_samples = 0;
+            self.encode_chunk(1, true)
+        };
+        self.last_tx_sample = 0.0;
+        pkt
+    }
+
     /// Processes one 10 ms 48 kHz mono microphone frame and optionally yields an encoded 20 ms Opus packet.
     pub fn process_capture_10ms(
         &mut self,
@@ -136,19 +170,30 @@ impl TxPipeline {
             }
             if self.was_transmitting {
                 self.was_transmitting = false;
-                if self.accum_samples == FRAME_SAMPLES_10MS {
-                    self.frame_20ms_buf[FRAME_SAMPLES_10MS..].fill(0.0);
-                    self.accum_samples = 0;
-                    return self.encode_chunk(2, true);
-                } else {
-                    self.frame_20ms_buf[..FRAME_SAMPLES_10MS].fill(0.0);
-                    self.accum_samples = 0;
-                    return self.encode_chunk(1, true);
-                }
+                return self.flush_fade_out_terminator();
             }
             self.accum_samples = 0;
+            self.last_tx_sample = 0.0;
             return None;
         }
+
+        let input_frame = if self.config.mic_gain_db.abs() > 0.05 {
+            let gain = 10.0f32.powf(self.config.mic_gain_db.clamp(-12.0, 18.0) / 20.0);
+            for (dst, &src) in self
+                .scaled_capture_10ms
+                .iter_mut()
+                .zip(capture_48k_mono.iter())
+            {
+                *dst = if src.is_finite() {
+                    (src * gain).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+            &self.scaled_capture_10ms
+        } else {
+            capture_48k_mono
+        };
 
         let any_frontend = self.config.enable_hpf
             || self.config.enable_aec3
@@ -157,14 +202,14 @@ impl TxPipeline {
 
         let produced = if any_frontend {
             self.aec_chain
-                .process_capture_frame(capture_48k_mono, &mut self.processed_10ms)
+                .process_capture_frame(input_frame, &mut self.processed_10ms)
                 .unwrap_or(false)
         } else {
             false
         };
 
         if !produced {
-            self.processed_10ms.copy_from_slice(capture_48k_mono);
+            self.processed_10ms.copy_from_slice(input_frame);
         }
 
         if any_frontend
@@ -190,27 +235,20 @@ impl TxPipeline {
             diag.set_tx_state(vad_prob, vad_open, ptt_active, should_tx);
         }
 
-        // Transition: Active -> Idle => send remaining / silent terminator frame
+        // Transition: Active -> Idle => send clickless fade-out silent terminator frame
         if self.was_transmitting && !should_tx {
             self.was_transmitting = false;
-            if self.accum_samples == FRAME_SAMPLES_10MS {
-                self.frame_20ms_buf[FRAME_SAMPLES_10MS..].fill(0.0);
-                self.accum_samples = 0;
-                return self.encode_chunk(2, true);
-            } else {
-                // Flush one silent terminator frame (Mumble expects is_last=true)
-                self.frame_20ms_buf[..FRAME_SAMPLES_10MS].fill(0.0);
-                self.accum_samples = 0;
-                return self.encode_chunk(1, true);
-            }
+            return self.flush_fade_out_terminator();
         }
 
         if !should_tx {
             self.accum_samples = 0;
+            self.last_tx_sample = 0.0;
             return None;
         }
 
-        if !self.was_transmitting {
+        let just_started = !self.was_transmitting;
+        if just_started {
             self.was_transmitting = true;
             // On VAD onset, prepend buffered pre-roll frame if available
             if self.config.transmit_mode == TransmitMode::Vad && vad_just_opened {
@@ -226,8 +264,19 @@ impl TxPipeline {
         self.frame_20ms_buf[self.accum_samples..end].copy_from_slice(&self.processed_10ms);
         self.accum_samples = end;
 
+        if just_started {
+            let inv_ramp = 1.0 / Self::RAMP_SAMPLES_5MS as f32;
+            for (i, s) in self.frame_20ms_buf[..Self::RAMP_SAMPLES_5MS]
+                .iter_mut()
+                .enumerate()
+            {
+                *s *= i as f32 * inv_ramp;
+            }
+        }
+
         if self.accum_samples >= FRAME_SAMPLES_20MS {
             self.accum_samples = 0;
+            self.last_tx_sample = self.frame_20ms_buf[FRAME_SAMPLES_20MS - 1];
             let is_last = self.pending_terminator;
             self.pending_terminator = false;
             return self.encode_chunk(2, is_last);
@@ -326,5 +375,49 @@ mod tests {
         assert!(term.is_last);
         assert!(tx.process_capture_10ms(&tone, false, true, Some(&diag)).is_none());
         assert!(!diag.snapshot().tx_active);
+    }
+
+    #[test]
+    fn tx_pipeline_applies_mic_gain_and_smooth_onset_offset_ramps() {
+        use crate::codec::VoiceDecoder;
+        use std::f32::consts::TAU;
+
+        let make_cfg = |mic_gain_db: f32| TxConfig {
+            transmit_mode: TransmitMode::Continuous,
+            enable_hpf: false,
+            enable_aec3: false,
+            enable_ns: false,
+            enable_agc2: false,
+            mic_gain_db,
+            ..TxConfig::default()
+        };
+
+        let mut frame = [0.0f32; FRAME_SAMPLES_10MS];
+        for (i, s) in frame.iter_mut().enumerate() {
+            *s = (TAU * 350.0 * i as f32 / 48_000.0).sin() * 0.04;
+        }
+
+        let mut tx_flat = TxPipeline::new(make_cfg(0.0)).unwrap();
+        let mut dec_flat = VoiceDecoder::new().unwrap();
+        assert!(tx_flat.process_capture_10ms(&frame, false, false, None).is_none());
+        let pkt_flat = tx_flat.process_capture_10ms(&frame, false, false, None).unwrap();
+        let mut out_flat = [0.0f32; FRAME_SAMPLES_20MS];
+        dec_flat.decode(&pkt_flat.payload, FRAME_SAMPLES_20MS, &mut out_flat).unwrap();
+
+        let mut tx_boost = TxPipeline::new(make_cfg(12.0)).unwrap();
+        let mut dec_boost = VoiceDecoder::new().unwrap();
+        assert!(tx_boost.process_capture_10ms(&frame, false, false, None).is_none());
+        let pkt_boost = tx_boost.process_capture_10ms(&frame, false, false, None).unwrap();
+        let mut out_boost = [0.0f32; FRAME_SAMPLES_20MS];
+        dec_boost.decode(&pkt_boost.payload, FRAME_SAMPLES_20MS, &mut out_boost).unwrap();
+
+        let onset_rms: f32 = (out_boost[..60].iter().map(|s| s * s).sum::<f32>() / 60.0).sqrt();
+        let steady_boost_rms: f32 =
+            (out_boost[300..900].iter().map(|s| s * s).sum::<f32>() / 600.0).sqrt();
+        let steady_flat_rms: f32 =
+            (out_flat[300..900].iter().map(|s| s * s).sum::<f32>() / 600.0).sqrt();
+
+        assert!(onset_rms < steady_boost_rms * 0.35, "expected soft onset: {onset_rms} vs {steady_boost_rms}");
+        assert!(steady_boost_rms > steady_flat_rms * 2.5, "expected ~4x boost: {steady_boost_rms} vs {steady_flat_rms}");
     }
 }

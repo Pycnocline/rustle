@@ -7,7 +7,7 @@ use bytes::Bytes;
 
 use crate::codec::{VoiceDecoder, opus_packet_10ms_frames};
 use crate::diagnostics::linear_to_dbfs;
-use crate::gated_lufs::GatedLufsNormalizer;
+use crate::gated_lufs::{AutoLevelConfig, GatedLufsNormalizer};
 use crate::jitter::{AdaptiveJitterBuffer, JitterPop};
 use crate::limiter::LookaheadSoftLimiter;
 use crate::{FRAME_SAMPLES_10MS, INTERNAL_SAMPLE_RATE};
@@ -48,6 +48,7 @@ pub struct RxTrackTelemetry {
     pub rms_db: f32,
     pub lufs_gain_db: f32,
     pub lufs_frozen: bool,
+    pub in_comfort_window: bool,
     pub ns_mode: RxNoiseSuppressionMode,
     pub ns_suspended: bool,
 }
@@ -170,9 +171,9 @@ impl RxUserTrack {
     /// Suspend per-user noise suppression after 200 ms (20 x 10 ms frames) without packets.
     pub const NS_IDLE_SUSPEND_FRAMES: u32 = 20;
 
-    pub fn new(session_id: u32, prefs: UserRxPrefs, target_lufs: f32) -> Result<Self, String> {
+    pub fn new(session_id: u32, prefs: UserRxPrefs, auto_level: AutoLevelConfig) -> Result<Self, String> {
         let decoder = VoiceDecoder::new().map_err(|e| e.to_string())?;
-        let mut lufs = GatedLufsNormalizer::new(target_lufs);
+        let mut lufs = GatedLufsNormalizer::new_with_config(auto_level);
         lufs.set_enabled(prefs.gated_lufs_enabled);
 
         Ok(Self {
@@ -200,14 +201,14 @@ impl RxUserTrack {
         self.server_priority || self.prefs.local_priority
     }
 
-    pub fn apply_prefs(&mut self, prefs: UserRxPrefs, target_lufs: f32) {
+    pub fn apply_prefs(&mut self, prefs: UserRxPrefs, auto_level: AutoLevelConfig) {
         if self.prefs.ns_mode != prefs.ns_mode {
             // Release old model immediately if switched off/changed; lazy-instantiate on next packet.
             self.ns_instance = LazyNsInstance::None;
         }
         self.prefs = prefs;
         self.lufs.set_enabled(prefs.gated_lufs_enabled);
-        self.lufs.set_target_lufs(target_lufs);
+        self.lufs.set_config(auto_level);
     }
 
     pub fn reset_lufs(&mut self) {
@@ -370,6 +371,7 @@ impl RxUserTrack {
             rms_db: self.last_rms_db,
             lufs_gain_db: self.lufs.current_gain_db(),
             lufs_frozen: self.lufs.is_frozen(),
+            in_comfort_window: self.lufs.in_comfort_window(),
             ns_mode: self.prefs.ns_mode,
             ns_suspended: self.ns_suspended,
         }
@@ -388,7 +390,7 @@ mod tests {
             ns_mode: RxNoiseSuppressionMode::Off,
             ..Default::default()
         };
-        let mut track = RxUserTrack::new(7, prefs, -20.0).unwrap();
+        let mut track = RxUserTrack::new(7, prefs, AutoLevelConfig::default()).unwrap();
         assert!(!track.is_ns_allocated());
 
         let mut enc = VoiceEncoder::new(32_000).unwrap();
@@ -409,7 +411,7 @@ mod tests {
         // Enable LightWebRtc and push packet -> allocates & runs
         let mut prefs_ns = prefs;
         prefs_ns.ns_mode = RxNoiseSuppressionMode::LightWebRtc;
-        track.apply_prefs(prefs_ns, -20.0);
+        track.apply_prefs(prefs_ns, AutoLevelConfig::default());
         track.push_packet(2, Bytes::copy_from_slice(&pkt[..n]), true);
         assert!(track.render_10ms(&mut out));
         assert!(track.is_ns_allocated());

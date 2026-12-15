@@ -1,0 +1,139 @@
+import { ContextMenuItemModel, Theme } from "common.slint";
+import { VectorIcon } from "icons.slint";
+
+export component ContextMenu inherits Rectangle {
+    in property <length> host-width: 960px;
+    in property <length> host-height: 620px;
+    in property <length> anchor-x: 40px;
+    in property <length> anchor-y: 40px;
+    in property <string> menu-title: "";
+    in property <[ContextMenuItemModel]> items: [];
+
+    callback item-clicked(string);
+    callback close-requested();
+
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    TouchArea {
+        clicked => { root.close-requested(); }
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                root.close-requested();
+            }
+        }
+    }
+
+    menu-card := Rectangle {
+        property <length> clamped-x: max(6px, min(root.anchor-x, root.host-width - self.width - 8px));
+        property <length> clamped-y: max(6px, min(root.anchor-y, root.host-height - self.height - 8px));
+
+        x: clamped-x;
+        y: clamped-y;
+        width: 224px;
+        height: min(content-layout.preferred-height, root.host-height - 16px);
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.surface;
+        drop-shadow-blur: 14px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: Theme.dark ? #00000080 : #0f172a2a;
+
+        // Swallow inner clicks so backdrop doesn't dismiss prematurely.
+        TouchArea { }
+
+        content-layout := VerticalLayout {
+            padding: 4px;
+            spacing: 2px;
+
+            if root.menu-title != "" : VerticalLayout {
+                vertical-stretch: 0;
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 4px;
+                padding-bottom: 5px;
+                spacing: 4px;
+
+                Text {
+                    text: root.menu-title;
+                    font-size: 11px;
+                    font-weight: 700;
+                    color: Theme.accent;
+                    overflow: elide;
+                }
+                Rectangle {
+                    height: 1px;
+                    background: Theme.border-subtle;
+                }
+            }
+
+            for item in root.items : VerticalLayout {
+                vertical-stretch: 0;
+                spacing: 2px;
+
+                if item.separator-before : Rectangle {
+                    height: 1px;
+                    background: Theme.border-subtle;
+                }
+
+                Rectangle {
+                    height: 28px;
+                    border-radius: 5px;
+                    background: row-ta.has-hover && !item.disabled
+                        ? (item.danger ? Theme.danger-soft : Theme.surface-hover)
+                        : transparent;
+                    opacity: item.disabled ? 0.5 : 1.0;
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 8px;
+
+                        if item.icon != "" : VectorIcon {
+                            y: (parent.height - self.height) / 2;
+                            name: item.icon;
+                            icon-size: 14px;
+                            icon-color: item.danger
+                                ? Theme.danger
+                                : (item.checked ? Theme.accent : Theme.text-muted);
+                        }
+                        if item.icon == "" : Rectangle {
+                            width: 14px;
+                            height: 14px;
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: item.label;
+                            font-size: 12px;
+                            font-weight: item.checked ? 700 : 500;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            color: item.danger
+                                ? Theme.danger
+                                : (item.checked ? Theme.accent : Theme.text);
+                        }
+
+                        if item.checked : VectorIcon {
+                            y: (parent.height - self.height) / 2;
+                            name: "check";
+                            icon-size: 13px;
+                            icon-color: Theme.accent;
+                        }
+                    }
+
+                    row-ta := TouchArea {
+                        mouse-cursor: item.disabled ? default : pointer;
+                        clicked => {
+                            if (!item.disabled) {
+                                root.item-clicked(item.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
