@@ -15,17 +15,13 @@ pub fn tr(zh: bool, cn: &'static str, en: &'static str) -> &'static str {
 pub fn format_connection_status(
     zh: bool,
     status: &ConnectionStatus,
-    transport: TransportKind,
+    _transport: TransportKind,
     udp_rtt_ms: Option<u32>,
     pending_tofu: bool,
 ) -> (String, i32, bool, bool) {
-    if pending_tofu && let ConnectionStatus::Connecting { host, port } = status {
+    if pending_tofu && matches!(status, ConnectionStatus::Connecting { .. }) {
         return (
-            if zh {
-                format!("等待证书验证 {host}:{port}")
-            } else {
-                format!("Certificate verification ({host}:{port})")
-            },
+            tr(zh, "等待证书验证", "Verify Cert").to_owned(),
             2,
             false,
             true,
@@ -35,46 +31,75 @@ pub fn format_connection_status(
         ConnectionStatus::Disconnected => {
             (tr(zh, "未连接", "Disconnected").to_owned(), 0, false, false)
         }
-        ConnectionStatus::Connecting { host, port } => (
-            if zh {
-                format!("正在连接 {host}:{port}...")
-            } else {
-                format!("Connecting to {host}:{port}...")
-            },
-            2,
-            false,
-            true,
-        ),
+        ConnectionStatus::Connecting { .. } => {
+            (tr(zh, "正在连接...", "Connecting...").to_owned(), 2, false, true)
+        }
         ConnectionStatus::Connected { server_name, .. } => {
-            let tr_str = match transport {
-                TransportKind::Udp => "UDP",
-                TransportKind::TcpTunnel => "TCP",
-                TransportKind::None => "--",
-            };
             let ping = udp_rtt_ms
                 .map(|p| format!(" · {p}ms"))
                 .unwrap_or_default();
-            (
-                if zh {
-                    format!("已连接 {server_name} [{tr_str}{ping}]")
-                } else {
-                    format!("Connected {server_name} [{tr_str}{ping}]")
-                },
-                1,
-                true,
-                false,
-            )
+            (format!("{server_name}{ping}"), 1, true, false)
         }
-        ConnectionStatus::Error(msg) => (
+        ConnectionStatus::Error(_) => {
+            (tr(zh, "连接错误", "Conn Error").to_owned(), 3, false, false)
+        }
+    }
+}
+
+pub fn format_connection_tooltip(zh: bool, snap: &UiSnapshot) -> String {
+    if let Some(prompt) = &snap.pending_tofu {
+        return if zh {
+            format!("等待验证服务器证书: {}:{}（点击处理）", prompt.host, prompt.port)
+        } else {
+            format!("Pending TLS certificate verification for {}:{}", prompt.host, prompt.port)
+        };
+    }
+    match &snap.status {
+        ConnectionStatus::Disconnected => tr(
+            zh,
+            "未连接语音服务器 · 点击右上角状态胶囊可快速连接",
+            "Not connected · Click status pill to connect to a server",
+        )
+        .to_owned(),
+        ConnectionStatus::Connecting { host, port } => {
             if zh {
-                format!("连接错误: {msg}")
+                format!("正在连接到 {host}:{port}...")
             } else {
-                format!("Error: {msg}")
-            },
-            3,
-            false,
-            false,
-        ),
+                format!("Connecting to {host}:{port}...")
+            }
+        }
+        ConnectionStatus::Connected {
+            host,
+            port,
+            server_name,
+        } => {
+            let tr_str = match snap.transport {
+                TransportKind::Udp => tr(zh, "UDP 低延迟", "UDP Low-Latency"),
+                TransportKind::TcpTunnel => tr(zh, "TCP 隧道", "TCP Tunnel"),
+                TransportKind::None => "--",
+            };
+            let rtt = snap
+                .udp_rtt_ms
+                .map_or_else(|| "--".to_owned(), |p| format!("{p} ms"));
+            if zh {
+                format!(
+                    "{server_name} ({host}:{port}) · {tr_str} · 延迟 {rtt} · 丢包 {:.1}% · 点击查看服务器详情",
+                    snap.packet_loss_pct
+                )
+            } else {
+                format!(
+                    "{server_name} ({host}:{port}) · {tr_str} · RTT {rtt} · Loss {:.1}% · Click for Server Hub",
+                    snap.packet_loss_pct
+                )
+            }
+        }
+        ConnectionStatus::Error(msg) => {
+            if zh {
+                format!("连接失败: {msg} · 点击重新连接")
+            } else {
+                format!("Connection error: {msg} · Click to reconnect")
+            }
+        }
     }
 }
 
@@ -129,8 +154,8 @@ pub fn format_diag_line(
     if !active {
         return tr(
             zh,
-            "音频引擎待机 (0 MB GPU 显存 · 0 Hz 空闲界面刷新)",
-            "Audio standby (0 MB GPU VRAM · 0 Hz idle UI)",
+            "待机 · 0 MB 显存 · 0 Hz",
+            "Standby · 0 MB VRAM · 0 Hz",
         )
         .to_owned();
     }
@@ -141,17 +166,68 @@ pub fn format_diag_line(
     };
     let cap = format_khz(diag.capture_sample_rate);
     let play = format_khz(diag.playback_sample_rate);
+    let xruns = diag.playback_xruns + diag.capture_xruns;
+    if zh {
+        if xruns > 0 {
+            format!(
+                "{cap}→{play} · {aec} · 收听:{rx_tracks} · XR:{}/{}",
+                diag.playback_xruns, diag.capture_xruns
+            )
+        } else {
+            format!("{cap}→{play} · {aec} · 收听:{rx_tracks}")
+        }
+    } else if xruns > 0 {
+        format!(
+            "{cap}->{play} · {aec} · RX:{rx_tracks} · XR:{}/{}",
+            diag.playback_xruns, diag.capture_xruns
+        )
+    } else {
+        format!("{cap}->{play} · {aec} · RX:{rx_tracks}")
+    }
+}
+
+pub fn format_diag_tooltip(
+    zh: bool,
+    active: bool,
+    aec_enabled: bool,
+    diag: &AudioDiagnosticsSnapshot,
+    rx_tracks: usize,
+) -> String {
+    if !active {
+        return tr(
+            zh,
+            "音频引擎待机：0 MB GPU 显存，0 Hz 空闲界面刷新率；连接服务器或开启试麦后自动唤醒",
+            "Audio engine standby: 0 MB GPU VRAM, 0 Hz idle UI timer; wakes automatically on connect or mic preview",
+        )
+        .to_owned();
+    }
+    let cap = format_khz(diag.capture_sample_rate);
+    let play = format_khz(diag.playback_sample_rate);
+    let vad_pct = (diag.vad_probability.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let aec = if aec_enabled {
+        if zh {
+            format!("AEC3 开启 (回声抑制 {:.1} dB · 延迟 {} ms)", diag.aec_erle_db, diag.aec_delay_ms)
+        } else {
+            format!("AEC3 On (ERLE {:.1} dB · {} ms)", diag.aec_erle_db, diag.aec_delay_ms)
+        }
+    } else {
+        tr(zh, "AEC3 关闭", "AEC3 Off").to_owned()
+    };
     if zh {
         format!(
-            "{cap}→{play} · {aec} · 接收:{rx_tracks} · 欠载:{xr} 溢出:{or}",
-            xr = diag.playback_xruns,
-            or = diag.capture_xruns,
+            "采集 {cap}/{}ch → 播放 {play}/{}ch · {aec} · VAD {vad_pct}% · 活跃收听 {rx_tracks} 路 · 欠载 {}/溢出 {}",
+            diag.capture_channels,
+            diag.playback_channels,
+            diag.playback_xruns,
+            diag.capture_xruns,
         )
     } else {
         format!(
-            "{cap}->{play} · {aec} · RX:{rx_tracks} · XR:{xr} OR:{or}",
-            xr = diag.playback_xruns,
-            or = diag.capture_xruns,
+            "Capture {cap}/{}ch -> Playback {play}/{}ch · {aec} · VAD {vad_pct}% · Active RX {rx_tracks} · XRuns {}/{}",
+            diag.capture_channels,
+            diag.playback_channels,
+            diag.playback_xruns,
+            diag.capture_xruns,
         )
     }
 }

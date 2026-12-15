@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use mumble_core::cert::regenerate_client_identity;
@@ -14,8 +14,8 @@ use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString,
 
 use crate::file_dialog::pick_image_file;
 use crate::i18n::{
-    format_connection_status, format_diag_line, format_silent_mic_reason, format_tx_mode_badge,
-    format_welcome_banner, is_zh, tr,
+    format_connection_status, format_connection_tooltip, format_diag_line, format_diag_tooltip,
+    format_silent_mic_reason, format_tx_mode_badge, format_welcome_banner, is_zh, tr,
 };
 use crate::{AppWindow, ChatRowModel, ContextMenuItemModel, TreeRowModel};
 
@@ -134,6 +134,7 @@ pub struct MeterCache {
     pub db_text: String,
     pub badge: &'static str,
     pub diag_text: String,
+    pub diag_tooltip: String,
 }
 
 pub struct UiHostHooks {
@@ -218,17 +219,11 @@ fn resolve_user_avatar(
 }
 
 fn channel_badge_text(ch: &ChannelView, show_user_count: bool) -> String {
-    let mut parts = Vec::new();
     if show_user_count && ch.user_count > 0 {
-        parts.push(format!("{}", ch.user_count));
+        ch.user_count.to_string()
+    } else {
+        String::new()
     }
-    if ch.is_listening {
-        parts.push("L".to_owned());
-    }
-    if !ch.links.is_empty() {
-        parts.push("⇄".to_owned());
-    }
-    parts.join(" ")
 }
 
 fn extract_first_url(text: &str) -> Option<String> {
@@ -246,6 +241,14 @@ fn extract_first_url(text: &str) -> Option<String> {
     None
 }
 
+fn snapshot_own_channel_id(snap: &UiSnapshot) -> Option<u32> {
+    snap.own_channel_id.or_else(|| {
+        snap.own_session
+            .and_then(|sid| snap.users.get(&sid))
+            .map(|u| u.channel_id)
+    })
+}
+
 pub fn build_filtered_tree_rows(
     snap: &UiSnapshot,
     collapsed: &HashSet<u32>,
@@ -257,6 +260,25 @@ pub fn build_filtered_tree_rows(
 ) -> Vec<TreeRowModel> {
     let needle = filter.trim().to_lowercase();
     let filtering = !needle.is_empty();
+
+    let own_channel_id = snapshot_own_channel_id(snap);
+    let mut linked_to_current: HashSet<u32> = HashSet::new();
+    if let Some(root_cid) = own_channel_id {
+        let mut queue = VecDeque::new();
+        let mut visited = HashSet::new();
+        visited.insert(root_cid);
+        queue.push_back(root_cid);
+        while let Some(cid) = queue.pop_front() {
+            if let Some(ch) = snap.channels.get(&cid) {
+                for &lnk in &ch.links {
+                    if visited.insert(lnk) {
+                        linked_to_current.insert(lnk);
+                        queue.push_back(lnk);
+                    }
+                }
+            }
+        }
+    }
 
     let mut users_by_ch: HashMap<u32, Vec<&UserView>> = HashMap::new();
     for u in snap.users.values() {
@@ -294,6 +316,8 @@ pub fn build_filtered_tree_rows(
         depth: usize,
         collapsed: &HashSet<u32>,
         selected: Option<(bool, u32)>,
+        own_channel_id: Option<u32>,
+        linked_to_current: &HashSet<u32>,
         filtering: bool,
         needle: &str,
         force_show: &HashSet<u32>,
@@ -319,25 +343,49 @@ pub fn build_filtered_tree_rows(
         let has_children = !children.is_empty() || !users_here.is_empty();
         let is_collapsed = !filtering && collapsed.contains(&cid);
         let badges = channel_badge_text(ch, show_user_count);
+        let is_current_channel = own_channel_id == Some(cid);
+        let is_linked_cur = linked_to_current.contains(&cid);
+        let has_links = !ch.links.is_empty();
 
-        let desc_snippet = ch
+        let hover_tip = format!("# {}", ch.name);
+        let mut sub_parts = Vec::new();
+        if is_current_channel {
+            sub_parts.push(tr(zh, "当前所在频道", "Current Channel").to_owned());
+        }
+        if let Some(max_u) = ch.max_users.filter(|&m| m > 0) {
+            sub_parts.push(format!("{}/{}", ch.user_count, max_u));
+        } else if ch.user_count > 0 {
+            sub_parts.push(if zh {
+                format!("{} 人在线", ch.user_count)
+            } else {
+                format!("{} online", ch.user_count)
+            });
+        }
+        if ch.is_listening {
+            sub_parts.push(tr(zh, "旁听中", "Listening").to_owned());
+        }
+        if is_linked_cur {
+            sub_parts.push(tr(zh, "已链接当前频道", "Linked to current").to_owned());
+        } else if has_links {
+            sub_parts.push(tr(zh, "含频道链接", "Has channel links").to_owned());
+        }
+        if let Some(desc) = ch
             .description
             .as_deref()
             .map(strip_html_basic)
             .filter(|s| !s.is_empty())
-            .map(|s| format!(" — {s}"))
-            .unwrap_or_default();
-        let hover_tip = if zh {
-            format!(
-                "频道「{}」· 双击进入 · 右键打开操作菜单{}",
-                ch.name, desc_snippet
+        {
+            sub_parts.push(desc);
+        }
+        sub_parts.push(
+            tr(
+                zh,
+                "双击进入 · 右键编辑/链接/旁听",
+                "Double-click join · Right-click menu",
             )
-        } else {
-            format!(
-                "Channel '{}' · Double-click to join · Right-click for menu{}",
-                ch.name, desc_snippet
-            )
-        };
+            .to_owned(),
+        );
+        let hover_subtip = sub_parts.join(" · ");
 
         out.push(TreeRowModel {
             is_channel: true,
@@ -349,12 +397,20 @@ pub fn build_filtered_tree_rows(
             expanded: !is_collapsed,
             has_children,
             speaking: false,
+            talking_mode: 0,
+            is_current_channel,
+            linked_to_current: is_linked_cur,
+            is_listening: ch.is_listening,
+            has_links,
             self_muted: false,
             self_deaf: false,
+            server_muted: false,
+            server_deaf: false,
             suppressed: false,
             recording: false,
             has_comment: ch.description.is_some() || ch.description_hash.is_some(),
             is_self: false,
+            registered: false,
             priority: false,
             local_muted: false,
             badges: SharedString::from(badges),
@@ -364,6 +420,7 @@ pub fn build_filtered_tree_rows(
             ignore_messages: false,
             in_comfort_window: false,
             hover_tip: SharedString::from(hover_tip),
+            hover_subtip: SharedString::from(hover_subtip),
         });
 
         if is_collapsed {
@@ -378,23 +435,92 @@ pub fn build_filtered_tree_rows(
                 continue;
             }
             let (av_img, has_av) = resolve_user_avatar(u, avatar_cache);
-            let hover_tip = if u.is_self {
-                if zh {
-                    format!("我自己「{}」· 双击查看资料与统计 · 右键菜单", u.name)
-                } else {
-                    format!("Self '{}' · Double-click for profile · Right-click menu", u.name)
-                }
-            } else if zh {
-                format!(
-                    "{} ({:.1} dBFS) · 双击发起私聊 · 右键调节音量/静音/屏蔽",
-                    u.name, u.rms_db
-                )
+            let active_talk =
+                u.is_speaking && !u.self_mute && !u.server_mute && !u.prefs.local_mute;
+            let talking_mode = if !active_talk {
+                0
+            } else if u.is_whispering {
+                2
             } else {
-                format!(
-                    "{} ({:.1} dBFS) · Double-click for DM · Right-click for volume/mute",
-                    u.name, u.rms_db
-                )
+                1
             };
+
+            let mut title_tags = Vec::new();
+            if u.is_self {
+                title_tags.push(tr(zh, "我自己", "Self"));
+            }
+            if talking_mode == 2 {
+                title_tags.push(tr(zh, "耳语中", "Whispering"));
+            } else if talking_mode == 1 {
+                title_tags.push(tr(zh, "发言中", "Speaking"));
+            }
+            if u.prefs.local_mute {
+                title_tags.push(tr(zh, "已本地静音", "Local Muted"));
+            } else if u.self_deaf || u.server_deaf {
+                title_tags.push(tr(zh, "已闭麦", "Deafened"));
+            } else if u.self_mute || u.server_mute {
+                title_tags.push(tr(zh, "已静音", "Muted"));
+            }
+            let hover_tip = if title_tags.is_empty() {
+                u.name.clone()
+            } else {
+                format!("{} ({})", u.name, title_tags.join(", "))
+            };
+
+            let mut u_sub = Vec::new();
+            if u.is_self {
+                u_sub.push(format!("{:.1} dBFS", u.rms_db));
+                if u.recording {
+                    u_sub.push(tr(zh, "录音中", "Recording").to_owned());
+                }
+                if let Some(cmt) = u
+                    .comment
+                    .as_deref()
+                    .map(strip_html_basic)
+                    .filter(|s| !s.is_empty())
+                {
+                    u_sub.push(cmt);
+                }
+                u_sub.push(
+                    tr(
+                        zh,
+                        "双击查看资料 · 右键修改签名/头像/状态",
+                        "Double-click profile · Right-click self menu",
+                    )
+                    .to_owned(),
+                );
+            } else {
+                u_sub.push(format!(
+                    "{:.1} dBFS · {} {:.0}% · LUFS {:+.1} dB",
+                    u.rms_db,
+                    tr(zh, "音量", "Vol"),
+                    u.prefs.volume * 100.0,
+                    u.lufs_gain_db
+                ));
+                if u.prefs.local_priority || u.server_priority {
+                    u_sub.push(tr(zh, "优先发言人", "Priority").to_owned());
+                }
+                if u.user_id.is_some() {
+                    u_sub.push(tr(zh, "已注册", "Registered").to_owned());
+                }
+                if let Some(cmt) = u
+                    .comment
+                    .as_deref()
+                    .or(u.local_comment.as_deref())
+                    .map(strip_html_basic)
+                    .filter(|s| !s.is_empty())
+                {
+                    u_sub.push(cmt);
+                }
+                u_sub.push(
+                    tr(
+                        zh,
+                        "双击私聊 · 右键调音/耳语/静音",
+                        "Double-click DM · Right-click options",
+                    )
+                    .to_owned(),
+                );
+            }
 
             out.push(TreeRowModel {
                 is_channel: false,
@@ -405,15 +531,23 @@ pub fn build_filtered_tree_rows(
                 selected: selected == Some((false, u.session)),
                 expanded: false,
                 has_children: false,
-                speaking: u.is_speaking && !u.self_mute && !u.prefs.local_mute,
-                self_muted: u.self_mute || u.server_mute,
-                self_deaf: u.self_deaf || u.server_deaf,
+                speaking: active_talk,
+                talking_mode,
+                is_current_channel: false,
+                linked_to_current: false,
+                is_listening: false,
+                has_links: false,
+                self_muted: u.self_mute,
+                self_deaf: u.self_deaf,
+                server_muted: u.server_mute,
+                server_deaf: u.server_deaf,
                 suppressed: u.suppressed,
                 recording: u.recording,
                 has_comment: u.comment.is_some()
                     || u.comment_hash.is_some()
                     || u.local_comment.is_some(),
                 is_self: u.is_self,
+                registered: u.user_id.is_some(),
                 priority: u.prefs.local_priority || u.server_priority,
                 local_muted: u.prefs.local_mute,
                 badges: SharedString::from(format_user_badges_summary(u)),
@@ -423,6 +557,7 @@ pub fn build_filtered_tree_rows(
                 ignore_messages: u.ignore_messages,
                 in_comfort_window: u.in_comfort_window,
                 hover_tip: SharedString::from(hover_tip),
+                hover_subtip: SharedString::from(u_sub.join(" · ")),
             });
         }
 
@@ -433,6 +568,8 @@ pub fn build_filtered_tree_rows(
                 depth + 1,
                 collapsed,
                 selected,
+                own_channel_id,
+                linked_to_current,
                 filtering,
                 needle,
                 force_show,
@@ -455,6 +592,8 @@ pub fn build_filtered_tree_rows(
             0,
             collapsed,
             selected,
+            own_channel_id,
+            &linked_to_current,
             filtering,
             &needle,
             &force_show_channel,
@@ -480,6 +619,8 @@ pub fn build_filtered_tree_rows(
             0,
             collapsed,
             selected,
+            own_channel_id,
+            &linked_to_current,
             filtering,
             &needle,
             &force_show_channel,
@@ -503,7 +644,11 @@ fn chat_target_badge(zh: bool, mode: ChatTargetMode) -> SharedString {
     }
 }
 
-pub fn build_chat_rows(snap: &UiSnapshot, zh: bool) -> Vec<ChatRowModel> {
+pub fn build_chat_rows(
+    snap: &UiSnapshot,
+    zh: bool,
+    avatar_cache: &mut HashMap<String, slint::Image>,
+) -> Vec<ChatRowModel> {
     let self_name = snap
         .own_session
         .and_then(|sid| snap.users.get(&sid))
@@ -516,7 +661,21 @@ pub fn build_chat_rows(snap: &UiSnapshot, zh: bool) -> Vec<ChatRowModel> {
             let sender_session = sender_user.map_or(-1, |u| u.session as i32);
             let is_self = !e.is_system && self_name == Some(e.sender.as_str());
             let first_url = extract_first_url(&e.text);
-            let has_inline_image = e.text.contains("[Image]");
+            let (has_inline_image, inline_image) = if let Some(img) = &e.inline_image {
+                let key = format!(
+                    "chatimg:{:p}:{}x{}",
+                    std::sync::Arc::as_ptr(img),
+                    img.width,
+                    img.height
+                );
+                let cached = avatar_cache
+                    .entry(key)
+                    .or_insert_with(|| decoded_avatar_to_slint(img))
+                    .clone();
+                (true, cached)
+            } else {
+                (false, slint::Image::default())
+            };
             ChatRowModel {
                 sender: SharedString::from(e.sender.as_str()),
                 sender_session,
@@ -528,6 +687,7 @@ pub fn build_chat_rows(snap: &UiSnapshot, zh: bool) -> Vec<ChatRowModel> {
                 has_link: first_url.is_some(),
                 first_url: SharedString::from(first_url.as_deref().unwrap_or("")),
                 has_inline_image,
+                inline_image,
             }
         })
         .collect()
@@ -590,6 +750,7 @@ pub fn sync_structural(
         snap.pending_tofu.is_some(),
     );
     app.set_status_text(status_text.into());
+    app.set_status_tooltip(format_connection_tooltip(zh, snap).into());
     app.set_status_tone(status_tone);
     app.set_connected(connected);
     app.set_server_summary(format_welcome_banner(zh, snap).into());
@@ -598,6 +759,7 @@ pub fn sync_structural(
     app.set_self_deafened(snap.self_deaf);
     app.set_recording(snap.recording_active);
     app.set_whisper_active(snap.whisper_active);
+    app.set_master_vol_pct((snap.audio_settings.master_volume.clamp(0.0, 2.0) * 100.0).round());
 
     if let Some(sid) = snap.own_session
         && let Some(me) = snap.users.get(&sid)
@@ -648,8 +810,13 @@ pub fn sync_structural(
     };
     app.set_channel_desc_preview(desc_preview.into());
 
-    let chat_rows = build_chat_rows(snap, zh);
+    let prev_chat_len = app.get_chat_rows().row_count();
+    let chat_rows = build_chat_rows(snap, zh, avatar_cache);
+    let new_chat_len = chat_rows.len();
     sync_model_rc(&app.get_chat_rows(), chat_rows, |m| app.set_chat_rows(m));
+    if new_chat_len > prev_chat_len {
+        app.invoke_scroll_chat_to_bottom();
+    }
 }
 
 pub fn sync_diagnostics(
@@ -697,6 +864,13 @@ pub fn sync_diagnostics(
         diag,
         meta.rx_active_count,
     );
+    let diag_tooltip = format_diag_tooltip(
+        meta.zh,
+        meta.is_audio_active,
+        meta.aec_enabled,
+        diag,
+        meta.rx_active_count,
+    );
 
     let first = !cache.initialized;
     cache.initialized = true;
@@ -729,6 +903,10 @@ pub fn sync_diagnostics(
         cache.diag_text = diag_text.clone();
         app.set_diag_text(diag_text.into());
     }
+    if first || cache.diag_tooltip != diag_tooltip {
+        cache.diag_tooltip = diag_tooltip.clone();
+        app.set_diag_tooltip(diag_tooltip.into());
+    }
     if first || cache.silent_alert != silent_alert {
         cache.silent_alert = silent_alert;
         app.set_silent_mic_alert(silent_alert);
@@ -742,7 +920,7 @@ pub fn sync_diagnostics(
     }
 }
 
-fn build_context_menu_for_channel(
+pub fn build_context_menu_for_channel(
     snap: &UiSnapshot,
     cid: u32,
     zh: bool,
@@ -750,6 +928,7 @@ fn build_context_menu_for_channel(
     let ch = snap.channels.get(&cid);
     let ch_name = ch.map_or_else(|| format!("#{cid}"), |c| c.name.clone());
     let listening = ch.is_some_and(|c| c.is_listening);
+    let own_cid = snapshot_own_channel_id(snap);
     let mut items = vec![
         ContextMenuItemModel {
             id: SharedString::from(format!("ch:join:{cid}")),
@@ -773,6 +952,32 @@ fn build_context_menu_for_channel(
             danger: false,
             disabled: false,
         },
+    ];
+
+    if let Some(own) = own_cid
+        && own != cid
+    {
+        let already_linked = snap
+            .channels
+            .get(&own)
+            .is_some_and(|cur| cur.links.contains(&cid))
+            || ch.is_some_and(|c| c.links.contains(&own));
+        items.push(ContextMenuItemModel {
+            id: SharedString::from(format!("ch:link_toggle:{cid}")),
+            label: SharedString::from(if already_linked {
+                tr(zh, "取消与当前频道链接", "Unlink from Current Channel")
+            } else {
+                tr(zh, "链接到当前频道", "Link with Current Channel")
+            }),
+            icon: SharedString::from("link"),
+            separator_before: false,
+            checked: already_linked,
+            danger: false,
+            disabled: false,
+        });
+    }
+
+    items.extend([
         ContextMenuItemModel {
             id: SharedString::from(format!("ch:chat_tree:{cid}")),
             label: SharedString::from(tr(zh, "发消息到子树", "Message Subtree")),
@@ -809,7 +1014,7 @@ fn build_context_menu_for_channel(
             danger: false,
             disabled: false,
         },
-    ];
+    ]);
 
     let mut added_ca_sep = false;
     for ca in &snap.context_actions {
@@ -852,18 +1057,103 @@ pub fn build_context_menu_for_user(
     let is_self = user.is_some_and(|u| u.is_self);
     let mut items = Vec::new();
 
-    if !is_self {
+    if is_self {
         items.push(ContextMenuItemModel {
-            id: SharedString::from(format!("u:dm:{sid}")),
-            label: SharedString::from(tr(zh, "发送私聊消息 (DM)", "Send Direct Message")),
-            icon: SharedString::from("send"),
+            id: SharedString::from(format!("u:self_comment:{sid}")),
+            label: SharedString::from(tr(zh, "修改个人签名...", "Edit Own Comment...")),
+            icon: SharedString::from("note"),
             separator_before: false,
             checked: false,
             danger: false,
             disabled: false,
         });
+        items.push(ContextMenuItemModel {
+            id: SharedString::from(format!("u:self_avatar:{sid}")),
+            label: SharedString::from(tr(zh, "更换个人头像...", "Change Avatar...")),
+            icon: SharedString::from("user"),
+            separator_before: false,
+            checked: false,
+            danger: false,
+            disabled: false,
+        });
+        if snap.own_avatar.is_some() {
+            items.push(ContextMenuItemModel {
+                id: SharedString::from(format!("u:self_clear_avatar:{sid}")),
+                label: SharedString::from(tr(zh, "清除个人头像", "Clear Avatar")),
+                icon: SharedString::from("clear"),
+                separator_before: false,
+                checked: false,
+                danger: false,
+                disabled: false,
+            });
+        }
+        if user.is_some_and(|u| u.user_id.is_none()) {
+            items.push(ContextMenuItemModel {
+                id: SharedString::from(format!("u:self_register:{sid}")),
+                label: SharedString::from(tr(zh, "向服务器注册账号", "Register Self")),
+                icon: SharedString::from("check"),
+                separator_before: false,
+                checked: false,
+                danger: false,
+                disabled: false,
+            });
+        }
+        items.push(ContextMenuItemModel {
+            id: SharedString::from(format!("u:self_mute:{sid}")),
+            label: SharedString::from(if snap.self_mute {
+                tr(zh, "取消麦克风静音", "Unmute Self")
+            } else {
+                tr(zh, "静音麦克风", "Mute Self")
+            }),
+            icon: SharedString::from(if snap.self_mute { "mic-off" } else { "mic" }),
+            separator_before: true,
+            checked: snap.self_mute,
+            danger: false,
+            disabled: false,
+        });
+        items.push(ContextMenuItemModel {
+            id: SharedString::from(format!("u:self_deaf:{sid}")),
+            label: SharedString::from(if snap.self_deaf {
+                tr(zh, "取消闭麦", "Undeafen Self")
+            } else {
+                tr(zh, "闭麦（停收听）", "Deafen Self")
+            }),
+            icon: SharedString::from(if snap.self_deaf { "headset-off" } else { "headset" }),
+            separator_before: false,
+            checked: snap.self_deaf,
+            danger: false,
+            disabled: false,
+        });
+        items.push(ContextMenuItemModel {
+            id: SharedString::from(format!("u:stats:{sid}")),
+            label: SharedString::from(tr(zh, "查看网络统计", "Session Stats")),
+            icon: SharedString::from("server"),
+            separator_before: true,
+            checked: false,
+            danger: false,
+            disabled: false,
+        });
+        return (name, items);
     }
 
+    items.push(ContextMenuItemModel {
+        id: SharedString::from(format!("u:dm:{sid}")),
+        label: SharedString::from(tr(zh, "发送私聊消息 (DM)", "Send Direct Message")),
+        icon: SharedString::from("send"),
+        separator_before: false,
+        checked: false,
+        danger: false,
+        disabled: false,
+    });
+    items.push(ContextMenuItemModel {
+        id: SharedString::from(format!("u:whisper:{sid}")),
+        label: SharedString::from(tr(zh, "向此人耳语 (Whisper)", "Whisper to User")),
+        icon: SharedString::from("whisper"),
+        separator_before: false,
+        checked: false,
+        danger: false,
+        disabled: false,
+    });
     items.push(ContextMenuItemModel {
         id: SharedString::from(format!("u:props:{sid}")),
         label: SharedString::from(tr(zh, "音量调节与详情...", "Volume & Properties...")),
@@ -874,9 +1164,7 @@ pub fn build_context_menu_for_user(
         disabled: false,
     });
 
-    if let Some(u) = user
-        && !is_self
-    {
+    if let Some(u) = user {
         items.push(ContextMenuItemModel {
             id: SharedString::from(format!("u:mute:{sid}")),
             label: SharedString::from(tr(zh, "本地静音", "Local Mute")),
@@ -913,6 +1201,15 @@ pub fn build_context_menu_for_user(
             danger: false,
             disabled: false,
         });
+        items.push(ContextMenuItemModel {
+            id: SharedString::from(format!("u:reset_lufs:{sid}")),
+            label: SharedString::from(tr(zh, "重置 LUFS 自适应增益", "Reset LUFS Gain")),
+            icon: SharedString::from("refresh"),
+            separator_before: false,
+            checked: false,
+            danger: false,
+            disabled: false,
+        });
     }
 
     items.push(ContextMenuItemModel {
@@ -924,18 +1221,29 @@ pub fn build_context_menu_for_user(
         danger: false,
         disabled: false,
     });
+    items.push(ContextMenuItemModel {
+        id: SharedString::from(format!("u:admin:{sid}")),
+        label: SharedString::from(tr(zh, "管理与踢出/封禁...", "Moderation...")),
+        icon: SharedString::from("shield"),
+        separator_before: false,
+        checked: false,
+        danger: false,
+        disabled: false,
+    });
 
+    let mut added_ca_sep = false;
     for ca in &snap.context_actions {
         if (ca.context & 0x04) != 0 {
             items.push(ContextMenuItemModel {
                 id: SharedString::from(format!("ca:u:{sid}:{}", ca.action)),
                 label: SharedString::from(ca.text.as_str()),
                 icon: SharedString::from("server"),
-                separator_before: false,
+                separator_before: !added_ca_sep,
                 checked: false,
                 danger: false,
                 disabled: false,
             });
+            added_ca_sep = true;
         }
     }
 
@@ -1093,6 +1401,93 @@ impl UiRuntime {
             sync_diagnostics(app, &diag, &meta, cache);
         }
         update_chat_target_ui(app, snap, chat_target, zh);
+
+        let hotkey_suffix = |bind: Option<PttKeyBind>| -> String {
+            let idx = hotkey_idx_from_bind(bind);
+            if idx > 0 {
+                SHORTCUT_KEY_CHOICES
+                    .get(idx)
+                    .map(|(_, label)| format!(" ({label})"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            }
+        };
+        let mic_tip = if snap.self_mute {
+            tr(zh, "取消麦克风静音", "Unmute Microphone")
+        } else {
+            tr(zh, "静音麦克风", "Mute Microphone")
+        }
+        .to_owned()
+            + &hotkey_suffix(cfg.shortcuts.toggle_mute);
+        let deaf_tip = if snap.self_deaf {
+            tr(zh, "取消闭麦", "Undeafen Audio")
+        } else {
+            tr(zh, "闭麦（停麦停收听）", "Deafen (Mute Mic & Audio)")
+        }
+        .to_owned()
+            + &hotkey_suffix(cfg.shortcuts.toggle_deaf);
+        let rec_tip = if snap.recording_active {
+            tr(zh, "停止本地 WAV 录音", "Stop WAV Recording")
+        } else {
+            tr(zh, "开始本地 WAV 录音", "Start WAV Recording")
+        }
+        .to_owned()
+            + &hotkey_suffix(cfg.shortcuts.toggle_record);
+        let wh_tip = if snap.whisper_active {
+            tr(zh, "停止耳语发送", "Stop Whispering")
+        } else {
+            tr(zh, "切换耳语发送开关", "Toggle Whisper Target")
+        }
+        .to_owned()
+            + &hotkey_suffix(cfg.shortcuts.whisper);
+        let wh_summary = match cfg.whisper.mode {
+            WhisperTargetMode::ChannelTree => {
+                let cid = cfg
+                    .whisper
+                    .channel_id
+                    .or_else(|| snapshot_own_channel_id(snap))
+                    .unwrap_or(0);
+                let cname = snap
+                    .channels
+                    .get(&cid)
+                    .map_or_else(|| format!("#{cid}"), |c| c.name.clone());
+                let mut extras = Vec::new();
+                if cfg.whisper.include_subchannels {
+                    extras.push(tr(zh, "含子频道", "+subs"));
+                }
+                if cfg.whisper.include_linked {
+                    extras.push(tr(zh, "含链接频道", "+linked"));
+                }
+                if extras.is_empty() {
+                    format!("# {cname}")
+                } else {
+                    format!("# {cname} ({})", extras.join(", "))
+                }
+            }
+            WhisperTargetMode::Users => {
+                if cfg.whisper.target_sessions.is_empty() {
+                    tr(zh, "未指定用户目标", "No user targets").to_owned()
+                } else {
+                    let names: Vec<String> = cfg
+                        .whisper
+                        .target_sessions
+                        .iter()
+                        .map(|sid| {
+                            snap.users
+                                .get(sid)
+                                .map_or_else(|| format!("#{sid}"), |u| u.name.clone())
+                        })
+                        .collect();
+                    format!("@ {}", names.join(", "))
+                }
+            }
+        };
+        app.set_dock_mic_tip(mic_tip.into());
+        app.set_dock_deaf_tip(deaf_tip.into());
+        app.set_dock_rec_tip(rec_tip.into());
+        app.set_dock_whisper_tip(wh_tip.into());
+        app.set_whisper_summary(wh_summary.into());
 
         let modal = app.get_active_modal();
         if modal == "connect" {
@@ -1277,6 +1672,20 @@ pub fn bind_app_window(
     }
 
     {
+        let core = Rc::clone(&core);
+        let app_w = app.as_weak();
+        app.on_status_pill_clicked(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            if app.get_connected() {
+                let snap = core.borrow().snapshot();
+                open_server_hub_modal(&app, &snap);
+            } else {
+                app.invoke_open_connect();
+            }
+        });
+    }
+
+    {
         let rt = Rc::clone(&runtime);
         let hide_cb = Rc::clone(&hooks.on_hide_to_tray);
         app.on_minimize_to_tray(move || {
@@ -1356,6 +1765,23 @@ pub fn bind_app_window(
             if let Some(app) = app_w.upgrade() {
                 rt.refresh_from_core(&app);
             }
+        });
+    }
+    {
+        let core = Rc::clone(&core);
+        let app_w = app.as_weak();
+        app.on_set_master_volume(move |vol| {
+            let clamped = vol.clamp(0.0, 2.0);
+            if let Some(app) = app_w.upgrade() {
+                app.set_master_vol_pct((clamped * 100.0).round());
+            }
+            core.borrow().send(CoreCommand::SetMasterVolume(clamped));
+        });
+    }
+    {
+        let core = Rc::clone(&core);
+        app.on_refresh_devices_clicked(move || {
+            core.borrow().send(CoreCommand::RefreshDevices);
         });
     }
 
@@ -1565,6 +1991,37 @@ pub fn bind_app_window(
                             listen: !cur,
                         });
                     }
+                    "link_toggle" => {
+                        if let Some(own) = snapshot_own_channel_id(&snap)
+                            && own != cid
+                        {
+                            let already_linked = snap
+                                .channels
+                                .get(&own)
+                                .is_some_and(|cur| cur.links.contains(&cid))
+                                || snap
+                                    .channels
+                                    .get(&cid)
+                                    .is_some_and(|ch| ch.links.contains(&own));
+                            c.send(CoreCommand::EditChannel {
+                                channel_id: own,
+                                name: None,
+                                description: None,
+                                position: None,
+                                max_users: None,
+                                add_links: if already_linked {
+                                    Vec::new()
+                                } else {
+                                    vec![cid]
+                                },
+                                remove_links: if already_linked {
+                                    vec![cid]
+                                } else {
+                                    Vec::new()
+                                },
+                            });
+                        }
+                    }
                     "chat_tree" => {
                         let target = ChatSendTarget::ChannelTree(cid);
                         rt.state.borrow_mut().chat_target = target;
@@ -1606,6 +2063,12 @@ pub fn bind_app_window(
                         rt.state.borrow_mut().chat_target = target;
                         update_chat_target_ui(&app, &snap, target, zh);
                     }
+                    "whisper" => {
+                        let mut wh = cfg.whisper;
+                        wh.mode = WhisperTargetMode::Users;
+                        wh.target_sessions = vec![sid];
+                        c.send(CoreCommand::UpdateWhisperConfig(wh));
+                    }
                     "props" => {
                         if let Some(u) = snap.users.get(&sid) {
                             let move_ids = open_user_modal(&app, &snap, u);
@@ -1621,6 +2084,17 @@ pub fn bind_app_window(
                             let move_ids = open_user_modal(&app, &snap, u);
                             rt.state.borrow_mut().move_channel_ids = move_ids;
                             app.set_um_tab(1);
+                            c.send(CoreCommand::RequestUserStats {
+                                session: sid,
+                                stats_only: false,
+                            });
+                        }
+                    }
+                    "admin" => {
+                        if let Some(u) = snap.users.get(&sid) {
+                            let move_ids = open_user_modal(&app, &snap, u);
+                            rt.state.borrow_mut().move_channel_ids = move_ids;
+                            app.set_um_tab(2);
                             c.send(CoreCommand::RequestUserStats {
                                 session: sid,
                                 stats_only: false,
@@ -1658,6 +2132,29 @@ pub fn bind_app_window(
                                 ignored: !u.ignore_messages,
                             });
                         }
+                    }
+                    "reset_lufs" => {
+                        c.send(CoreCommand::ResetUserLufs { session: sid });
+                    }
+                    "self_comment" => {
+                        open_server_hub_modal(&app, &snap);
+                        app.set_sh_tab(0);
+                    }
+                    "self_avatar" => {
+                        open_settings_modal(&app, &cfg, &snap.devices, &snap, c.config_dir());
+                        app.set_set_tab(3);
+                    }
+                    "self_clear_avatar" => {
+                        c.send(CoreCommand::SetOwnAvatar(None));
+                    }
+                    "self_register" => {
+                        c.send(CoreCommand::RegisterSelf);
+                    }
+                    "self_mute" => {
+                        c.send(CoreCommand::SetSelfMute(!snap.self_mute));
+                    }
+                    "self_deaf" => {
+                        c.send(CoreCommand::SetSelfDeaf(!snap.self_deaf));
                     }
                     _ => {}
                 }

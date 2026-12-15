@@ -230,6 +230,105 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64_ascii(input: &str, max_encoded_bytes: usize) -> Option<Vec<u8>> {
+    if input.len() > max_encoded_bytes {
+        return None;
+    }
+    let mut out = Vec::with_capacity((input.len() / 4) * 3);
+    let mut quartet = [0u8; 4];
+    let mut qlen = 0usize;
+    let mut seen_pad = false;
+    let mut pad_count = 0usize;
+
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            seen_pad = true;
+            pad_count += 1;
+            quartet[qlen] = 0;
+            qlen += 1;
+        } else {
+            if seen_pad {
+                return None;
+            }
+            let val = b64_val(b)?;
+            quartet[qlen] = val;
+            qlen += 1;
+        }
+        if qlen == 4 {
+            if pad_count > 2 || (pad_count == 2 && quartet[2] != 0) {
+                return None;
+            }
+            out.push((quartet[0] << 2) | (quartet[1] >> 4));
+            if pad_count < 2 {
+                out.push((quartet[1] << 4) | (quartet[2] >> 2));
+            }
+            if pad_count == 0 {
+                out.push((quartet[2] << 6) | quartet[3]);
+            }
+            if out.len() > 512 * 1024 {
+                return None;
+            }
+            qlen = 0;
+            pad_count = 0;
+        }
+    }
+
+    if qlen != 0 {
+        return None;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Extracts and decodes the first `<img src="data:image/...;base64,...">` thumbnail from Mumble HTML text.
+pub fn extract_inline_data_uri_image(html: &str) -> Option<std::sync::Arc<DecodedAvatar>> {
+    const MAX_ENCODED_BYTES: usize = 700_000;
+    let lower = html.to_ascii_lowercase();
+    let mut search_from = 0usize;
+
+    while let Some(rel_idx) = lower[search_from..].find("data:image/") {
+        let start = search_from + rel_idx;
+        let rest_lower = &lower[start..];
+        let rest_orig = &html[start..];
+
+        // Determine delimiter around the src URI if quoted, otherwise whitespace/'>'.
+        let prev_char = html[..start].chars().next_back();
+        let end_rel = match prev_char {
+            Some('"') => rest_orig.find('"'),
+            Some('\'') => rest_orig.find('\''),
+            _ => rest_orig.find(|c: char| c.is_whitespace() || c == '>'),
+        }
+        .unwrap_or(rest_orig.len());
+
+        let uri_lower = &rest_lower[..end_rel];
+        let uri_orig = &rest_orig[..end_rel];
+        if let Some(b64_marker) = uri_lower.find(";base64,") {
+            let b64_payload = &uri_orig[b64_marker + ";base64,".len()..];
+            if let Some(bytes) = decode_base64_ascii(b64_payload, MAX_ENCODED_BYTES)
+                && let Some(decoded) = decode_avatar_rgba(&bytes, 240)
+            {
+                return Some(std::sync::Arc::new(decoded));
+            }
+        }
+        search_from = start + "data:image/".len();
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +392,46 @@ mod tests {
 
         assert!(parse_mumble_url("https://example.com").is_none());
         assert!(parse_mumble_url("mumble://:64738").is_none());
+    }
+
+    #[test]
+    fn extracts_inline_base64_image_data_uri_safely() {
+        let mut rgba = vec![0u8; 32 * 32 * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[59, 130, 246, 255]);
+        }
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&rgba, 32, 32, ExtendedColorType::Rgba8)
+            .unwrap();
+        let b64 = encode_base64_for_test(&png);
+        let html = format!(
+            "<p>Check this screenshot: <img src=\"data:image/png;base64,{b64}\" /></p>"
+        );
+
+        let decoded = extract_inline_data_uri_image(&html).expect("valid inline PNG data URI");
+        assert_eq!(decoded.width, 240);
+        assert_eq!(decoded.height, 240);
+
+        assert!(extract_inline_data_uri_image("<img src=\"https://example.com/a.png\"/>").is_none());
+        assert!(extract_inline_data_uri_image("<img src=\"data:image/png;base64,!!!not-b64!!!\"/>").is_none());
+    }
+
+    fn encode_base64_for_test(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        let mut i = 0;
+        while i < input.len() {
+            let b0 = input[i];
+            let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+            let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+            let triple = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            out.push(if i + 1 < input.len() { TABLE[((triple >> 6) & 0x3f) as usize] as char } else { '=' });
+            out.push(if i + 2 < input.len() { TABLE[(triple & 0x3f) as usize] as char } else { '=' });
+            i += 3;
+        }
+        out
     }
 }

@@ -86,6 +86,7 @@ pub struct UserView {
     pub ignore_messages: bool,
     // Local audio / DSP state
     pub is_speaking: bool,
+    pub is_whispering: bool,
     pub rms_db: f32,
     pub lufs_gain_db: f32,
     pub lufs_frozen: bool,
@@ -102,6 +103,7 @@ pub struct ChatEntry {
     pub is_system: bool,
     pub target_mode: ChatTargetMode,
     pub target_label: String,
+    pub inline_image: Option<Arc<DecodedAvatar>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -402,6 +404,7 @@ pub enum CoreCommand {
     },
     SetSelfMute(bool),
     SetSelfDeaf(bool),
+    SetMasterVolume(f32),
     SetUserVolume {
         session: u32,
         volume: f32,
@@ -655,6 +658,7 @@ mod tests {
                 avatar: None,
                 ignore_messages: false,
                 is_speaking: false,
+                is_whispering: false,
                 rms_db: -96.0,
                 lufs_gain_db: 0.0,
                 lufs_frozen: true,

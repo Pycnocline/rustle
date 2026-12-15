@@ -125,6 +125,7 @@ impl CoreEngine {
                 is_system: true,
                 target_mode: crate::model::ChatTargetMode::System,
                 target_label: "System".to_owned(),
+                inline_image: None,
             }],
             ..Default::default()
         };
@@ -155,6 +156,9 @@ impl CoreEngine {
             let ptt = Arc::clone(&ptt_active);
             let whisper = Arc::clone(&whisper_active);
             let ptm = Arc::clone(&push_to_mute);
+            let snap = Arc::clone(&snapshot);
+            let snap_ver = Arc::clone(&snapshot_version);
+            let notify = Arc::clone(&ui_notify);
             let shut = Arc::clone(&shutdown);
             let tx_cfg = initial_audio.to_tx_config();
             if let Ok(jh) = thread::Builder::new()
@@ -168,6 +172,9 @@ impl CoreEngine {
                         ptt,
                         whisper,
                         ptm,
+                        snap,
+                        snap_ver,
+                        notify,
                         tx_cfg,
                         shut,
                     )
@@ -311,6 +318,15 @@ impl CoreEngine {
     }
 
     pub fn notify_whisper_changed(&self) {
+        let w = self.whisper_active.load(Ordering::Relaxed);
+        if let Ok(mut s) = self.snapshot.write() {
+            s.whisper_active = w;
+            if let Some(sid) = s.own_session
+                && let Some(me) = s.users.get_mut(&sid)
+            {
+                me.is_whispering = me.is_speaking && w;
+            }
+        }
         notify_structural(&self.snapshot_version, &self.ui_notify);
     }
 
@@ -377,6 +393,9 @@ fn tx_dsp_thread_main(
     ptt_active: Arc<AtomicBool>,
     whisper_active: Arc<AtomicBool>,
     push_to_mute: Arc<AtomicBool>,
+    snapshot: Arc<RwLock<UiSnapshot>>,
+    snapshot_version: Arc<AtomicU64>,
+    ui_notify: UiNotifyCallback,
     mut tx_cfg: TxConfig,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -397,6 +416,8 @@ fn tx_dsp_thread_main(
 
     let mut frame_cap = [0.0f32; FRAME_SAMPLES_10MS];
     let mut frame_ren = [0.0f32; FRAME_SAMPLES_10MS];
+    let mut prev_self_speaking = false;
+    let mut prev_self_whispering = false;
 
     while !shutdown.load(Ordering::Acquire) {
         while let Ok(next_streams) = swap_rx.try_recv() {
@@ -412,6 +433,18 @@ fn tx_dsp_thread_main(
         }
 
         let Some((capture_rx, render_rx)) = streams.as_mut() else {
+            if prev_self_speaking || prev_self_whispering {
+                prev_self_speaking = false;
+                prev_self_whispering = false;
+                if let Ok(mut s) = snapshot.write()
+                    && let Some(sid) = s.own_session
+                    && let Some(me) = s.users.get_mut(&sid)
+                {
+                    me.is_speaking = false;
+                    me.is_whispering = false;
+                }
+                notify_structural(&snapshot_version, &ui_notify);
+            }
             // Parked until WASAPI streams start or shutdown arrives (~0% CPU offline)
             thread::park_timeout(Duration::from_millis(250));
             continue;
@@ -429,8 +462,8 @@ fn tx_dsp_thread_main(
             ren_resampler = StreamingResampler::new(ren_rate, INTERNAL_SAMPLE_RATE, 1, 2048);
         }
 
-        let ptt_down =
-            ptt_active.load(Ordering::Relaxed) || whisper_active.load(Ordering::Relaxed);
+        let whisper_down = whisper_active.load(Ordering::Relaxed);
+        let ptt_down = ptt_active.load(Ordering::Relaxed) || whisper_down;
         let ptt_idle = tx_cfg.transmit_mode == TransmitMode::PushToTalk && !ptt_down;
         let effective_muted = self_muted || push_to_mute.load(Ordering::Relaxed);
 
@@ -479,6 +512,28 @@ fn tx_dsp_thread_main(
             }
         }
 
+        let whisper_now = whisper_active.load(Ordering::Relaxed);
+        let ptt_now = ptt_active.load(Ordering::Relaxed) || whisper_now;
+        let muted_now = self_muted || push_to_mute.load(Ordering::Relaxed);
+        let speaking_now = !muted_now
+            && !(tx_cfg.transmit_mode == TransmitMode::PushToTalk && !ptt_now)
+            && diagnostics.is_tx_active();
+        let whispering_now = speaking_now && whisper_now;
+        if speaking_now != prev_self_speaking || whispering_now != prev_self_whispering {
+            prev_self_speaking = speaking_now;
+            prev_self_whispering = whispering_now;
+            if let Ok(mut s) = snapshot.write() {
+                s.whisper_active = whisper_now;
+                if let Some(sid) = s.own_session
+                    && let Some(me) = s.users.get_mut(&sid)
+                {
+                    me.is_speaking = speaking_now;
+                    me.is_whispering = whispering_now;
+                }
+            }
+            notify_structural(&snapshot_version, &ui_notify);
+        }
+
         if !processed_any {
             // Unparked immediately by WASAPI capture thread on incoming frames
             thread::park_timeout(Duration::from_millis(15));
@@ -500,7 +555,13 @@ fn apply_mixer_message(
 ) -> bool {
     match msg {
         MixerMessage::Packet(pkt) => {
-            mixer.push_voice_packet(pkt.session, pkt.seq, pkt.payload, pkt.is_last);
+            mixer.push_voice_packet_with_target(
+                pkt.session,
+                pkt.seq,
+                pkt.payload,
+                pkt.is_last,
+                u8::from(pkt.whisper.is_some()),
+            );
         }
         MixerMessage::RemoveUser(sid) => mixer.remove_user(sid),
         MixerMessage::ClearAllTracks => {
@@ -632,6 +693,7 @@ fn rx_mixer_thread_main(
             }
             if was_idle {
                 was_idle = false;
+                tick_count = 0;
                 next_tick = Instant::now();
                 // Pre-fill 20 ms silence lead-in directly so WASAPI starts smoothly without draining jitter cushion
                 if !play_tx.is_abandoned() {
@@ -725,29 +787,36 @@ fn rx_mixer_thread_main(
             }
 
             tick_count = tick_count.wrapping_add(1);
-            if tick_count.is_multiple_of(10)
+            if tick_count == 1
+                || tick_count.is_multiple_of(4)
                 || (!mixer.has_pending_work() && !cue_player.is_active())
             {
                 mixer.collect_telemetry(&mut telemetry_scratch);
                 let mut changed = false;
                 if let Ok(mut snap) = snapshot.write() {
                     for u in snap.users.values_mut() {
+                        if u.is_self {
+                            continue;
+                        }
                         if let Some(t) =
                             telemetry_scratch.iter().find(|t| t.session_id == u.session)
                         {
                             if u.is_speaking != t.is_speaking
+                                || u.is_whispering != t.is_whispering
                                 || u.in_comfort_window != t.in_comfort_window
                             {
                                 changed = true;
                             }
                             u.is_speaking = t.is_speaking;
+                            u.is_whispering = t.is_whispering;
                             u.rms_db = t.rms_db;
                             u.lufs_gain_db = t.lufs_gain_db;
                             u.lufs_frozen = t.lufs_frozen;
                             u.in_comfort_window = t.in_comfort_window;
                             u.ns_suspended = t.ns_suspended;
-                        } else if u.is_speaking {
+                        } else if u.is_speaking || u.is_whispering {
                             u.is_speaking = false;
+                            u.is_whispering = false;
                             u.rms_db = -96.0;
                             changed = true;
                         }
@@ -1103,6 +1172,7 @@ async fn network_control_loop(
                                             is_system: false,
                                             target_mode: crate::model::ChatTargetMode::Channel,
                                             target_label: ch_label,
+                                            inline_image: None,
                                         });
                                         if s.chat_log.len() > 200 {
                                             s.chat_log.remove(0);
@@ -1141,6 +1211,7 @@ async fn network_control_loop(
                                         is_system: false,
                                         target_mode: crate::model::ChatTargetMode::Tree,
                                         target_label: format!("Tree: #{ch_name}"),
+                                        inline_image: None,
                                     });
                                     if s.chat_log.len() > 200 {
                                         s.chat_log.remove(0);
@@ -1179,6 +1250,7 @@ async fn network_control_loop(
                                         is_system: false,
                                         target_mode: crate::model::ChatTargetMode::DirectUser,
                                         target_label: format!("DM -> {peer_name}"),
+                                        inline_image: None,
                                     });
                                     if s.chat_log.len() > 200 {
                                         s.chat_log.remove(0);
@@ -1661,6 +1733,13 @@ async fn network_control_loop(
                         if let Ok(mut s) = snapshot.write() {
                             s.self_mute = self_muted;
                             s.self_deaf = self_deaf;
+                            if self_muted
+                                && let Some(sid) = s.own_session
+                                && let Some(me) = s.users.get_mut(&sid)
+                            {
+                                me.is_speaking = false;
+                                me.is_whispering = false;
+                            }
                         }
                         notify_structural(&snapshot_version, &ui_notify);
                     }
@@ -1690,6 +1769,27 @@ async fn network_control_loop(
                         if let Ok(mut s) = snapshot.write() {
                             s.self_mute = self_muted;
                             s.self_deaf = self_deaf;
+                            if self_muted
+                                && let Some(sid) = s.own_session
+                                && let Some(me) = s.users.get_mut(&sid)
+                            {
+                                me.is_speaking = false;
+                                me.is_whispering = false;
+                            }
+                        }
+                        notify_structural(&snapshot_version, &ui_notify);
+                    }
+                    CoreCommand::SetMasterVolume(volume) => {
+                        let clamped = volume.clamp(0.0, 2.0);
+                        let audio_cfg = {
+                            let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+                            cfg.audio.master_volume = clamped;
+                            let _ = cfg.save_to_dir(&config_dir);
+                            cfg.audio.clone()
+                        };
+                        let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(&audio_cfg, self_deaf)));
+                        if let Ok(mut s) = snapshot.write() {
+                            s.audio_settings.master_volume = clamped;
                         }
                         notify_structural(&snapshot_version, &ui_notify);
                     }
@@ -2465,6 +2565,23 @@ fn handle_protocol_event(
                     && audio_cfg.cue_user_join_leave
                 {
                     let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::UserJoin));
+                } else if !change.joined
+                    && state.session != Some(change.user.session)
+                    && let Some(from_ch) = change.moved_from
+                    && from_ch != change.user.channel_id
+                    && let Some(own_ch) = new_own_ch
+                {
+                    if change.user.channel_id == own_ch {
+                        if audio_cfg.audio_cues_enabled && audio_cfg.cue_user_join_leave {
+                            let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::UserJoin));
+                        }
+                        push_system_log(snapshot, &format!("{} entered your channel.", change.user.name));
+                    } else if from_ch == own_ch {
+                        if audio_cfg.audio_cues_enabled && audio_cfg.cue_user_join_leave {
+                            let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::UserLeave));
+                        }
+                        push_system_log(snapshot, &format!("{} left your channel.", change.user.name));
+                    }
                 }
                 notify_structural(snapshot_version, ui_notify);
             }
@@ -2513,7 +2630,8 @@ fn handle_protocol_event(
                 .map(|u| u.name.clone())
                 .unwrap_or_else(|| "Server".to_owned());
             let text = strip_html_basic(&tm.message);
-            if !text.is_empty() {
+            let inline_image = crate::avatar::extract_inline_data_uri_image(&tm.message);
+            if !text.is_empty() || inline_image.is_some() {
                 let (own_session, target_mode, target_label) = if let Some(sess) = active {
                     let st = sess.handle.state();
                     let (mode, label) = if !tm.target.sessions.is_empty() {
@@ -2556,6 +2674,7 @@ fn handle_protocol_event(
                         is_system: tm.actor.is_none(),
                         target_mode,
                         target_label,
+                        inline_image,
                     });
                     if s.chat_log.len() > 200 {
                         s.chat_log.remove(0);
@@ -2866,6 +2985,7 @@ fn sync_server_state(
                 avatar,
                 ignore_messages,
                 is_speaking: prev.is_some_and(|p| p.is_speaking),
+                is_whispering: prev.is_some_and(|p| p.is_whispering),
                 rms_db: prev.map_or(-96.0, |p| p.rms_db),
                 lufs_gain_db: prev.map_or(0.0, |p| p.lufs_gain_db),
                 lufs_frozen: prev.is_none_or(|p| p.lufs_frozen),
@@ -3269,6 +3389,7 @@ fn push_system_log(snapshot: &Arc<RwLock<UiSnapshot>>, text: &str) {
             is_system: true,
             target_mode: crate::model::ChatTargetMode::System,
             target_label: "System".to_owned(),
+            inline_image: None,
         });
         if s.chat_log.len() > 200 {
             s.chat_log.remove(0);
@@ -3529,6 +3650,68 @@ mod tests {
         assert!(!dir.join("avatar.png").exists());
 
         engine2.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headless_core_updates_master_volume_and_whisper_ring_state() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("mumble_core_master_{nonce}"));
+        let mut engine = CoreEngine::start(dir.clone(), Arc::new(|| {}));
+
+        let mut snap = UiSnapshot {
+            own_session: Some(10),
+            ..Default::default()
+        };
+        snap.users.insert(
+            10,
+            UserView {
+                session: 10,
+                name: "Self".into(),
+                channel_id: 0,
+                is_self: true,
+                self_mute: false,
+                self_deaf: false,
+                server_mute: false,
+                server_deaf: false,
+                suppressed: false,
+                server_priority: false,
+                recording: false,
+                cert_hash: None,
+                user_id: None,
+                comment: None,
+                local_comment: None,
+                comment_hash: None,
+                texture_hash: None,
+                avatar: None,
+                ignore_messages: false,
+                is_speaking: true,
+                is_whispering: false,
+                rms_db: -20.0,
+                lufs_gain_db: 0.0,
+                lufs_frozen: true,
+                in_comfort_window: true,
+                ns_suspended: true,
+                prefs: UserRxPrefs::default(),
+            },
+        );
+        engine.seed_snapshot_for_test(snap);
+
+        engine.whisper_flag().store(true, Ordering::Relaxed);
+        engine.notify_whisper_changed();
+        let after_wh = engine.snapshot();
+        assert!(after_wh.whisper_active);
+        assert!(after_wh.users[&10].is_whispering);
+
+        engine.send(CoreCommand::SetMasterVolume(1.65));
+        thread::sleep(Duration::from_millis(60));
+        assert!((engine.snapshot().audio_settings.master_volume - 1.65).abs() < 0.001);
+        assert!((engine.config_copy().audio.master_volume - 1.65).abs() < 0.001);
+
+        engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

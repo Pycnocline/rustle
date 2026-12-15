@@ -1,6 +1,7 @@
-import { LineEdit, ScrollView } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import {
     AppButton,
+    AppLineEdit,
     BanEntryModel,
     ContextActionRowModel,
     I18n,
@@ -10,6 +11,7 @@ import {
     SectionLabel,
     TabChip,
     Theme,
+    Tooltip,
 } from "common.slint";
 import { VectorIcon } from "icons.slint";
 
@@ -71,6 +73,7 @@ export component ServerModal inherits Rectangle {
             // Header
             Rectangle {
                 height: 44px;
+                clip: true;
                 background: Theme.surface-alt;
                 HorizontalLayout {
                     padding-left: 14px;
@@ -98,7 +101,7 @@ export component ServerModal inherits Rectangle {
                     VerticalLayout {
                         alignment: center;
                         horizontal-stretch: 0;
-                        ModalCloseBtn { clicked => { root.close-clicked(); } }
+                        ModalCloseBtn { clicked => { Tooltip.hide(); root.close-clicked(); } }
                     }
                 }
             }
@@ -107,6 +110,7 @@ export component ServerModal inherits Rectangle {
             // Tabs
             Rectangle {
                 height: 40px;
+                clip: true;
                 background: Theme.surface;
                 HorizontalLayout {
                     padding-left: 12px;
@@ -199,10 +203,11 @@ export component ServerModal inherits Rectangle {
                         SectionLabel { text: I18n.zh ? "我的账户与个人签名" : "SELF ACCOUNT ACTIONS"; }
                         HorizontalLayout {
                             spacing: 8px;
-                            LineEdit {
+                            AppLineEdit {
                                 horizontal-stretch: 1;
                                 min-width: 0px;
                                 text <=> root.sh-own-comment;
+                                clearable: true;
                                 placeholder-text: I18n.zh ? "设置公开的个人签名/备注" : "Own public comment on server";
                             }
                             VerticalLayout {
@@ -232,10 +237,11 @@ export component ServerModal inherits Rectangle {
                         SectionLabel { text: I18n.zh ? "频道访问令牌 (ACCESS TOKENS)" : "ACTIVE CHANNEL ACCESS TOKENS"; }
                         HorizontalLayout {
                             spacing: 8px;
-                            LineEdit {
+                            AppLineEdit {
                                 horizontal-stretch: 1;
                                 min-width: 0px;
                                 text <=> root.sh-new-token;
+                                clearable: true;
                                 placeholder-text: I18n.zh ? "输入频道或分组令牌..." : "Enter channel/group token...";
                             }
                             VerticalLayout {
@@ -270,6 +276,7 @@ export component ServerModal inherits Rectangle {
 
                         for tok[idx] in root.access-tokens : Rectangle {
                             height: 36px;
+                            clip: true;
                             border-radius: 6px;
                             border-width: 1px;
                             border-color: Theme.border;
@@ -311,6 +318,7 @@ export component ServerModal inherits Rectangle {
                                 horizontal-stretch: 1;
                                 min-width: 0px;
                                 vertical-alignment: center;
+                                overflow: elide;
                                 text: I18n.zh ? "服务器封禁规则" : "SERVER BAN LIST";
                             }
                             AppButton { text: I18n.zh ? "刷新" : "Refresh"; clicked => { root.refresh-ban-list(); } }
@@ -329,14 +337,14 @@ export component ServerModal inherits Rectangle {
                                 SectionLabel { text: I18n.zh ? "手动添加封禁规则" : "ADD BAN RULE"; }
                                 HorizontalLayout {
                                     spacing: 8px;
-                                    LineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.sh-ban-addr; placeholder-text: I18n.zh ? "IP 地址 (如 192.168.1.50)" : "IP address (e.g. 1.2.3.4)"; }
-                                    LineEdit { width: 64px; text <=> root.sh-ban-mask; placeholder-text: "32"; }
-                                    LineEdit { width: 96px; text <=> root.sh-ban-mins; placeholder-text: I18n.zh ? "分钟(0=永久)" : "Min(0=perm)"; }
+                                    AppLineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.sh-ban-addr; placeholder-text: I18n.zh ? "IP 地址 (如 192.168.1.50)" : "IP address (e.g. 1.2.3.4)"; }
+                                    AppLineEdit { width: 64px; text <=> root.sh-ban-mask; placeholder-text: "32"; }
+                                    AppLineEdit { width: 96px; text <=> root.sh-ban-mins; placeholder-text: I18n.zh ? "分钟(0=永久)" : "Min(0=perm)"; }
                                 }
                                 HorizontalLayout {
                                     spacing: 8px;
-                                    LineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.sh-ban-name; placeholder-text: I18n.zh ? "用户名 (可选)" : "Name (optional)"; }
-                                    LineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.sh-ban-reason; placeholder-text: I18n.zh ? "封禁理由 (可选)" : "Reason (optional)"; }
+                                    AppLineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.sh-ban-name; placeholder-text: I18n.zh ? "用户名 (可选)" : "Name (optional)"; }
+                                    AppLineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.sh-ban-reason; placeholder-text: I18n.zh ? "封禁理由 (可选)" : "Reason (optional)"; }
                                     AppButton {
                                         width: 96px;
                                         text: I18n.zh ? "+ 添加封禁" : "+ Add Ban";
@@ -361,6 +369,7 @@ export component ServerModal inherits Rectangle {
                         }
 
                         for b in root.ban-entries : Rectangle {
+                            clip: true;
                             border-radius: 6px;
                             border-width: 1px;
                             border-color: Theme.border;
@@ -406,6 +415,7 @@ export component ServerModal inherits Rectangle {
                                 horizontal-stretch: 1;
                                 min-width: 0px;
                                 vertical-alignment: center;
+                                overflow: elide;
                                 text: I18n.zh ? "服务器注册用户列表" : "REGISTERED SERVER USERS";
                             }
                             AppButton { text: I18n.zh ? "刷新列表" : "Refresh"; clicked => { root.refresh-registered-users(); } }
@@ -419,7 +429,7 @@ export component ServerModal inherits Rectangle {
                                 color: Theme.text;
                                 vertical-alignment: center;
                             }
-                            LineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.sh-reg-rename-name; }
+                            AppLineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.sh-reg-rename-name; }
                             AppButton {
                                 text: I18n.zh ? "应用" : "Apply";
                                 primary: true;
@@ -441,6 +451,7 @@ export component ServerModal inherits Rectangle {
                         }
 
                         for ru in root.registered-users : Rectangle {
+                            clip: true;
                             border-radius: 6px;
                             border-width: 1px;
                             border-color: Theme.border;
@@ -503,6 +514,7 @@ export component ServerModal inherits Rectangle {
                         }
                         for act in root.context-actions : Rectangle {
                             height: 44px;
+                            clip: true;
                             border-radius: 6px;
                             border-width: 1px;
                             border-color: Theme.border;
@@ -550,6 +562,7 @@ export component ServerModal inherits Rectangle {
             // Footer
             Rectangle {
                 height: 48px;
+                clip: true;
                 background: Theme.surface-alt;
                 HorizontalLayout {
                     padding-left: 14px;
@@ -561,7 +574,7 @@ export component ServerModal inherits Rectangle {
                         AppButton {
                             text: I18n.zh ? "关闭" : "Close";
                             primary: true;
-                            clicked => { root.close-clicked(); }
+                            clicked => { Tooltip.hide(); root.close-clicked(); }
                         }
                     }
                 }

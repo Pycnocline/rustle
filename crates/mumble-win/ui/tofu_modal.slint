@@ -1,4 +1,5 @@
-import { AppButton, I18n, ModalBackdrop, ModalCloseBtn, SectionLabel, Theme } from "common.slint";
+import { ScrollView } from "std-widgets.slint";
+import { AppButton, I18n, ModalBackdrop, ModalCloseBtn, SectionLabel, Theme, Tooltip } from "common.slint";
 import { VectorIcon } from "icons.slint";
 
 export component TofuModal inherits Rectangle {
@@ -40,6 +41,7 @@ export component TofuModal inherits Rectangle {
             // Header
             Rectangle {
                 height: 44px;
+                clip: true;
                 background: root.mismatch ? Theme.danger-soft : Theme.surface-alt;
                 HorizontalLayout {
                     padding-left: 14px;
@@ -72,67 +74,75 @@ export component TofuModal inherits Rectangle {
                     VerticalLayout {
                         alignment: center;
                         horizontal-stretch: 0;
-                        ModalCloseBtn { clicked => { root.reject-cert(root.prompt-id); } }
+                        ModalCloseBtn { clicked => { Tooltip.hide(); root.reject-cert(root.prompt-id); } }
                     }
                 }
             }
             Rectangle { height: 1px; background: Theme.border; }
 
-            // Content
-            VerticalLayout {
+            // Scrollable Content (prevents SHA-256 clipping on compact heights)
+            tofu-scroll := ScrollView {
                 vertical-stretch: 1;
-                padding: 14px;
-                spacing: 10px;
+                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                content-width: self.visible-width;
 
-                Text {
-                    width: 100%;
-                    text: root.header;
-                    font-size: 12px;
-                    font-weight: 500;
-                    color: root.mismatch ? Theme.danger : Theme.text;
-                    wrap: word-wrap;
-                }
+                VerticalLayout {
+                    x: 0px;
+                    width: max(80px, tofu-scroll.visible-width - 12px);
+                    padding: 14px;
+                    spacing: 10px;
+                    alignment: start;
 
-                Rectangle {
-                    border-radius: 7px;
-                    border-width: 1px;
-                    border-color: Theme.border;
-                    background: Theme.surface-alt;
+                    Text {
+                        width: 100%;
+                        text: root.header;
+                        font-size: 12px;
+                        font-weight: 500;
+                        color: root.mismatch ? Theme.danger : Theme.text;
+                        wrap: word-wrap;
+                    }
 
-                    VerticalLayout {
-                        padding: 10px;
-                        spacing: 5px;
+                    Rectangle {
+                        border-radius: 7px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        background: Theme.surface-alt;
 
-                        SectionLabel {
-                            text: I18n.zh ? "证书指纹与签发信息" : "CERTIFICATE FINGERPRINTS & ISSUER";
-                        }
-                        Text {
-                            width: 100%;
-                            text: (I18n.zh ? "签发者: " : "Issuer: ") + root.issuer;
-                            font-size: 11.5px;
-                            color: Theme.text;
-                            wrap: word-wrap;
-                        }
-                        Text {
-                            width: 100%;
-                            text: (I18n.zh ? "有效期: " : "Valid: ") + root.validity;
-                            font-size: 11px;
-                            color: Theme.text-muted;
-                            wrap: word-wrap;
-                        }
-                        Text {
-                            width: 100%;
-                            text: "SHA-1: " + root.sha1;
-                            font-size: 10.5px;
-                            color: Theme.text;
-                            wrap: char-wrap;
-                        }
-                        Text {
-                            width: 100%;
-                            text: "SHA-256: " + root.sha256;
-                            font-size: 10.5px;
-                            color: Theme.text;
-                            wrap: char-wrap;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 5px;
+
+                            SectionLabel {
+                                text: I18n.zh ? "证书指纹与签发信息" : "CERTIFICATE FINGERPRINTS & ISSUER";
+                            }
+                            Text {
+                                width: 100%;
+                                text: (I18n.zh ? "签发者: " : "Issuer: ") + root.issuer;
+                                font-size: 11.5px;
+                                color: Theme.text;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                width: 100%;
+                                text: (I18n.zh ? "有效期: " : "Valid: ") + root.validity;
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                width: 100%;
+                                text: "SHA-1: " + root.sha1;
+                                font-size: 10.5px;
+                                color: Theme.text;
+                                wrap: char-wrap;
+                            }
+                            Text {
+                                width: 100%;
+                                text: "SHA-256: " + root.sha256;
+                                font-size: 10.5px;
+                                color: Theme.text;
+                                wrap: char-wrap;
+                            }
                         }
                     }
                 }
@@ -143,6 +153,7 @@ export component TofuModal inherits Rectangle {
             // Footer
             Rectangle {
                 height: 48px;
+                clip: true;
                 background: Theme.surface-alt;
                 HorizontalLayout {
                     padding-left: 14px;
@@ -156,7 +167,7 @@ export component TofuModal inherits Rectangle {
                         AppButton {
                             danger: true;
                             text: I18n.zh ? "拒绝并断开" : "Reject & Disconnect";
-                            clicked => { root.reject-cert(root.prompt-id); }
+                            clicked => { Tooltip.hide(); root.reject-cert(root.prompt-id); }
                         }
                     }
                     VerticalLayout {
@@ -164,7 +175,7 @@ export component TofuModal inherits Rectangle {
                         horizontal-stretch: 0;
                         AppButton {
                             text: I18n.zh ? "仅本次信任" : "Accept Once";
-                            clicked => { root.accept-once(root.prompt-id); }
+                            clicked => { Tooltip.hide(); root.accept-once(root.prompt-id); }
                         }
                     }
                     VerticalLayout {
@@ -173,7 +184,7 @@ export component TofuModal inherits Rectangle {
                         AppButton {
                             text: I18n.zh ? "永久固定信任" : "Trust Forever";
                             primary: true;
-                            clicked => { root.trust-forever(root.prompt-id); }
+                            clicked => { Tooltip.hide(); root.trust-forever(root.prompt-id); }
                         }
                     }
                 }

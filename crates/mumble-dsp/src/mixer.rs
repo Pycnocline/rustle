@@ -141,8 +141,19 @@ impl SpatialMixer {
     }
 
     pub fn push_voice_packet(&mut self, session_id: u32, seq: u64, payload: Bytes, is_last: bool) {
+        self.push_voice_packet_with_target(session_id, seq, payload, is_last, 0);
+    }
+
+    pub fn push_voice_packet_with_target(
+        &mut self,
+        session_id: u32,
+        seq: u64,
+        payload: Bytes,
+        is_last: bool,
+        target: u8,
+    ) {
         if let Some(track) = self.tracks.get_mut(&session_id) {
-            track.push_packet(seq, payload, is_last);
+            track.push_packet_with_target(seq, payload, is_last, target);
             return;
         }
 
@@ -158,7 +169,7 @@ impl SpatialMixer {
         });
         if let Ok(mut track) = RxUserTrack::new(session_id, prefs, self.config.auto_level) {
             track.server_priority = self.server_priorities.get(&session_id).copied().unwrap_or(false);
-            track.push_packet(seq, payload, is_last);
+            track.push_packet_with_target(seq, payload, is_last, target);
             self.tracks.insert(session_id, track);
         }
     }
@@ -471,6 +482,34 @@ mod tests {
         }
         let released = mixer.tracks[&5].duck_gain;
         assert!(released > 0.85, "expected ducking release toward 1.0, got {released}");
+    }
+
+    #[test]
+    fn whisper_packet_sets_is_whispering_telemetry() {
+        let mut mixer = SpatialMixer::new(MixerConfig::default());
+        let p = make_opus_packet(440.0);
+        let mut stereo = [0.0f32; FRAME_SAMPLES_20MS];
+
+        for k in 0..8u64 {
+            mixer.push_voice_packet_with_target(12, k * 2, p.clone(), false, 1);
+            mixer.mix_10ms(&mut stereo);
+            mixer.mix_10ms(&mut stereo);
+        }
+        let mut tele = Vec::new();
+        mixer.collect_telemetry(&mut tele);
+        let u12 = tele.iter().find(|t| t.session_id == 12).expect("track 12");
+        assert!(u12.is_speaking);
+        assert!(u12.is_whispering);
+
+        for k in 8..16u64 {
+            mixer.push_voice_packet_with_target(12, k * 2, p.clone(), false, 0);
+            mixer.mix_10ms(&mut stereo);
+            mixer.mix_10ms(&mut stereo);
+        }
+        mixer.collect_telemetry(&mut tele);
+        let u12_normal = tele.iter().find(|t| t.session_id == 12).expect("track 12");
+        assert!(u12_normal.is_speaking);
+        assert!(!u12_normal.is_whispering);
     }
 }
 

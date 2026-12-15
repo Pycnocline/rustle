@@ -492,6 +492,7 @@ pub fn open_settings_modal(
     let (mg_idx, mg_val) = nearest_f32_choice(cfg.audio.mic_gain_db, MIC_GAIN_CHOICES, 1);
     app.set_set_mic_gain_idx(mg_idx);
     app.set_set_mic_gain_val(mg_val);
+    app.set_master_vol_pct((cfg.audio.master_volume.clamp(0.0, 2.0) * 100.0).round());
 
     // DSP & Comfort Auto-Level
     app.set_set_aec(cfg.audio.enable_aec3 && cfg.audio.loopback_aec_enabled);
@@ -653,6 +654,7 @@ pub fn read_settings_from_ui(
         .get_set_mic_gain_idx()
         .clamp(0, (MIC_GAIN_CHOICES.len() - 1) as i32) as usize;
     audio.mic_gain_db = MIC_GAIN_CHOICES[mg_i].0;
+    audio.master_volume = (app.get_master_vol_pct() / 100.0).clamp(0.0, 2.0);
 
     let aec = app.get_set_aec();
     audio.enable_aec3 = aec;

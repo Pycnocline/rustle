@@ -1,3 +1,4 @@
+import { ScrollView } from "std-widgets.slint";
 import { VectorIcon } from "icons.slint";
 
 export global I18n {
@@ -44,12 +45,40 @@ export global Theme {
     out property <color> danger-soft: root.dark ? #ef444422 : #fee2e2;
     out property <color> danger-border: root.dark ? #ef444466 : #fca5a5;
 
+    // Whisper halo (warm orange)
+    out property <color> whisper: #f97316;
+    out property <color> whisper-soft: #f9731648;
+    out property <color> ok-halo: #22c55e44;
+
     // Meter scale colors
     out property <color> meter-track: root.dark ? #242424 : #e5e5e5;
     out property <color> meter-low: #22c55e;
     out property <color> meter-mid: #f59e0b;
     out property <color> meter-hot: #ef4444;
     out property <color> meter-peak: root.dark ? #f0f0f0 : #171717;
+}
+
+export global Tooltip {
+    in-out property <string> text: "";
+    in-out property <string> subtext: "";
+    in-out property <length> anchor-x: 0px;
+    in-out property <length> anchor-y: 0px;
+    in-out property <length> anchor-w: 0px;
+    in-out property <length> anchor-h: 0px;
+
+    public function show(t: string, sub: string, ax: length, ay: length, aw: length, ah: length) {
+        self.text = t;
+        self.subtext = sub;
+        self.anchor-x = ax;
+        self.anchor-y = ay;
+        self.anchor-w = aw;
+        self.anchor-h = ah;
+    }
+
+    public function hide() {
+        self.text = "";
+        self.subtext = "";
+    }
 }
 
 export struct TreeRowModel {
@@ -62,12 +91,20 @@ export struct TreeRowModel {
     expanded: bool,
     has-children: bool,
     speaking: bool,
+    talking-mode: int, // 0=silent, 1=speaking(green), 2=whispering(orange)
+    is-current-channel: bool,
+    linked-to-current: bool,
+    is-listening: bool,
+    has-links: bool,
     self-muted: bool,
     self-deaf: bool,
+    server-muted: bool,
+    server-deaf: bool,
     suppressed: bool,
     recording: bool,
     has-comment: bool,
     is-self: bool,
+    registered: bool,
     priority: bool,
     local-muted: bool,
     badges: string,
@@ -77,6 +114,7 @@ export struct TreeRowModel {
     ignore-messages: bool,
     in-comfort-window: bool,
     hover-tip: string,
+    hover-subtip: string,
 }
 
 export struct ChatRowModel {
@@ -90,6 +128,7 @@ export struct ChatRowModel {
     has-link: bool,
     first-url: string,
     has-inline-image: bool,
+    inline-image: image,
 }
 
 export struct BookmarkRowModel {
@@ -150,33 +189,61 @@ export component AvatarThumb inherits Rectangle {
     in property <bool> has-avatar: false;
     in property <string> initial: "?";
     in property <bool> speaking: false;
+    in property <int> talking-mode: 0; // 0=silent, 1=speaking(green), 2=whisper(orange)
+    in property <bool> muted-dim: false;
     in property <bool> is-self: false;
-    in property <length> thumb-size: 22px;
+    in property <length> thumb-size: 24px;
+
+    property <int> effective-talk: root.talking-mode > 0 ? root.talking-mode : (root.speaking ? 1 : 0);
+    property <length> halo-inset: root.effective-talk > 0 ? 2px : 0px;
 
     width: root.thumb-size;
     height: root.thumb-size;
-    border-radius: self.width / 2;
-    border-width: root.speaking ? 2px : 1px;
-    border-color: root.speaking ? Theme.meter-low : (root.is-self ? Theme.accent : Theme.border);
-    background: root.is-self ? Theme.accent-soft : Theme.surface-alt;
-    clip: true;
+    background: transparent;
+    opacity: root.muted-dim && root.effective-talk == 0 ? 0.65 : 1.0;
 
-    if root.has-avatar : Image {
-        width: 100%;
-        height: 100%;
-        source: root.avatar;
-        image-fit: cover;
+    // Outer speaking/whisper halo ring
+    if root.effective-talk > 0 : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        border-radius: self.width / 2;
+        background: root.effective-talk == 2 ? Theme.whisper-soft : Theme.ok-halo;
     }
 
-    if !root.has-avatar : Text {
-        width: 100%;
-        height: 100%;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        text: root.initial;
-        font-size: root.thumb-size * 0.44;
-        font-weight: 700;
-        color: root.is-self ? Theme.accent : Theme.text-muted;
+    Rectangle {
+        x: root.halo-inset;
+        y: root.halo-inset;
+        width: parent.width - root.halo-inset * 2;
+        height: parent.height - root.halo-inset * 2;
+        border-radius: self.width / 2;
+        border-width: root.effective-talk > 0 ? 2px : (root.is-self ? 1.5px : 1px);
+        border-color: root.effective-talk == 2
+            ? Theme.whisper
+            : (root.effective-talk == 1 ? Theme.meter-low : (root.is-self ? Theme.accent : Theme.border));
+        background: root.is-self ? Theme.accent-soft : Theme.surface-alt;
+        clip: true;
+
+        if root.has-avatar : Image {
+            width: 100%;
+            height: 100%;
+            source: root.avatar;
+            image-fit: cover;
+        }
+
+        if !root.has-avatar : Text {
+            width: 100%;
+            height: 100%;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: root.initial;
+            font-size: self.width * 0.44;
+            font-weight: 700;
+            color: root.effective-talk == 2
+                ? Theme.whisper
+                : (root.effective-talk == 1 ? Theme.ok : (root.is-self ? Theme.accent : Theme.text-muted));
+        }
     }
 }
 
@@ -187,6 +254,8 @@ export component ToolbarChip inherits Rectangle {
     in property <int> tone: 0; // 0=neutral, 1=green, 2=amber, 3=red, 4=accent primary
     in property <string> badge: "";
     in property <bool> disabled: false;
+    in property <string> tooltip: "";
+    in property <string> tooltip-sub: "";
 
     callback clicked();
     callback hover-changed(bool);
@@ -246,6 +315,7 @@ export component ToolbarChip inherits Rectangle {
             font-size: 12px;
             font-weight: 600;
             vertical-alignment: center;
+            overflow: elide;
             color: root.fg;
         }
 
@@ -278,8 +348,16 @@ export component ToolbarChip inherits Rectangle {
         mouse-cursor: root.disabled ? default : pointer;
         changed has-hover => {
             root.hover-changed(self.has-hover);
+            if (root.tooltip != "") {
+                if (self.has-hover) {
+                    Tooltip.show(root.tooltip, root.tooltip-sub, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+                } else {
+                    Tooltip.hide();
+                }
+            }
         }
         clicked => {
+            Tooltip.hide();
             if (!root.disabled) {
                 root.clicked();
             }
@@ -295,6 +373,8 @@ export component IconBtn inherits Rectangle {
     in property <bool> disabled: false;
     in property <length> btn-height: 28px;
     in property <length> icon-size: 15px;
+    in property <string> tooltip: "";
+    in property <string> tooltip-sub: "";
 
     callback clicked();
     callback hover-changed(bool);
@@ -361,8 +441,16 @@ export component IconBtn inherits Rectangle {
         mouse-cursor: root.disabled ? default : pointer;
         changed has-hover => {
             root.hover-changed(self.has-hover);
+            if (root.tooltip != "") {
+                if (self.has-hover) {
+                    Tooltip.show(root.tooltip, root.tooltip-sub, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+                } else {
+                    Tooltip.hide();
+                }
+            }
         }
         clicked => {
+            Tooltip.hide();
             if (!root.disabled) {
                 root.clicked();
             }
@@ -377,6 +465,8 @@ export component AppButton inherits Rectangle {
     in property <bool> danger: false;
     in property <bool> disabled: false;
     in property <length> btn-height: 29px;
+    in property <string> tooltip: "";
+    in property <string> tooltip-sub: "";
 
     callback clicked();
 
@@ -431,7 +521,17 @@ export component AppButton inherits Rectangle {
 
     ta := TouchArea {
         mouse-cursor: root.disabled ? default : pointer;
+        changed has-hover => {
+            if (root.tooltip != "") {
+                if (self.has-hover) {
+                    Tooltip.show(root.tooltip, root.tooltip-sub, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+                } else {
+                    Tooltip.hide();
+                }
+            }
+        }
         clicked => {
+            Tooltip.hide();
             if (!root.disabled) {
                 root.clicked();
             }
@@ -532,7 +632,7 @@ export component AppSlider inherits Rectangle {
     }
 
     height: 24px;
-    min-width: 80px;
+    preferred-width: 120px;
     opacity: root.disabled ? 0.55 : 1.0;
     background: transparent;
 
@@ -590,6 +690,289 @@ export component AppSlider inherits Rectangle {
     }
 }
 
+export component AppLineEdit inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder-text: "";
+    in property <length> font-size: 12px;
+    in property <InputType> input-type: InputType.text;
+    in property <bool> read-only: false;
+    in property <bool> enabled: true;
+    in property <bool> clearable: false;
+    in property <length> input-height: 30px;
+    in property <string> tooltip: "";
+    out property <bool> has-focus: ti.has-focus;
+
+    callback edited(string);
+    callback accepted(string);
+
+    public function focus-input() {
+        ti.focus();
+    }
+
+    height: root.input-height;
+    preferred-width: 120px;
+    border-radius: 6px;
+    border-width: ti.has-focus && root.enabled ? 1.5px : 1px;
+    background: root.enabled ? Theme.surface : Theme.surface-alt;
+    border-color: !root.enabled
+        ? Theme.border-subtle
+        : (ti.has-focus
+            ? Theme.accent
+            : (hover-ta.has-hover ? Theme.accent-border : Theme.border));
+    clip: true;
+    forward-focus: ti;
+    opacity: root.enabled ? 1.0 : 0.6;
+
+    hover-ta := TouchArea {
+        mouse-cursor: root.enabled ? MouseCursor.text : MouseCursor.default;
+        changed has-hover => {
+            if (root.tooltip != "") {
+                if (self.has-hover) {
+                    Tooltip.show(root.tooltip, "", root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+                } else {
+                    Tooltip.hide();
+                }
+            }
+        }
+        clicked => {
+            Tooltip.hide();
+            if (root.enabled) {
+                ti.focus();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: root.clearable && root.text != "" && !root.read-only ? 5px : 9px;
+        spacing: 4px;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            clip: true;
+
+            if root.text == "" && ti.preedit-text == "" : Text {
+                width: 100%;
+                height: 100%;
+                vertical-alignment: center;
+                text: root.placeholder-text;
+                font-size: root.font-size;
+                color: Theme.text-subtle;
+                overflow: elide;
+            }
+
+            ti := TextInput {
+                property <length> computed-x: 0px;
+
+                x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.computed-x));
+                width: max(parent.width - self.text-cursor-width, self.preferred-width);
+                height: 100%;
+                vertical-alignment: center;
+                text <=> root.text;
+                font-size: root.font-size;
+                input-type: root.input-type;
+                read-only: root.read-only;
+                enabled: root.enabled;
+                single-line: true;
+                color: root.enabled ? Theme.text : Theme.text-subtle;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.on-accent;
+
+                cursor-position-changed(cp) => {
+                    if (cp.x + self.computed-x < 2px) {
+                        self.computed-x = -cp.x + 2px;
+                    } else if (cp.x + self.computed-x > parent.width - 2px - self.text-cursor-width) {
+                        self.computed-x = parent.width - cp.x - 2px - self.text-cursor-width;
+                    }
+                }
+
+                edited => { root.edited(self.text); }
+                accepted => { root.accepted(self.text); }
+            }
+        }
+
+        if root.clearable && root.text != "" && !root.read-only : VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                background: clear-ta.has-hover ? Theme.surface-hover : transparent;
+                VectorIcon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    name: "close";
+                    icon-size: 11px;
+                    icon-color: clear-ta.has-hover ? Theme.text : Theme.text-muted;
+                }
+                clear-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.text = "";
+                        root.edited("");
+                        ti.focus();
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component AppComboBox inherits Rectangle {
+    in property <[string]> model: [];
+    in-out property <int> current-index: -1;
+    in-out property <string> current-value: "";
+    in property <bool> enabled: true;
+    in property <length> input-height: 30px;
+    in property <string> tooltip: "";
+
+    callback selected(string);
+
+    property <string> display-text:
+        root.current-index >= 0 && root.current-index < root.model.length
+            ? root.model[root.current-index]
+            : root.current-value;
+
+    height: root.input-height;
+    preferred-width: 120px;
+    border-radius: 6px;
+    border-width: 1px;
+    background: !root.enabled
+        ? Theme.surface-alt
+        : (ta.has-hover ? Theme.surface-hover : Theme.surface);
+    border-color: !root.enabled
+        ? Theme.border-subtle
+        : (ta.has-hover ? Theme.accent-border : Theme.border);
+    opacity: root.enabled ? 1.0 : 0.6;
+    clip: true;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        spacing: 6px;
+
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.display-text;
+            font-size: 12px;
+            color: root.enabled ? Theme.text : Theme.text-subtle;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            VectorIcon {
+                name: "chevron-down";
+                icon-size: 13px;
+                icon-color: root.enabled ? Theme.text-muted : Theme.text-subtle;
+            }
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        changed has-hover => {
+            if (root.tooltip != "") {
+                if (self.has-hover) {
+                    Tooltip.show(root.tooltip, root.display-text, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+                } else {
+                    Tooltip.hide();
+                }
+            }
+        }
+        clicked => {
+            Tooltip.hide();
+            if (root.enabled && root.model.length > 0) {
+                popup.show();
+            }
+        }
+    }
+
+    popup := PopupWindow {
+        x: 0px;
+        y: root.height + 2px;
+        width: max(root.width, 160px);
+        height: min(220px, max(1, root.model.length) * 28px + 10px);
+        close-policy: close-on-click-outside;
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: 7px;
+            border-width: 1px;
+            border-color: Theme.border;
+            background: Theme.surface;
+            clip: true;
+            drop-shadow-blur: 14px;
+            drop-shadow-offset-y: 4px;
+            drop-shadow-color: Theme.dark ? #00000080 : #00000028;
+
+            pop-scroll := ScrollView {
+                width: 100%;
+                height: 100%;
+                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                content-width: self.visible-width;
+
+                VerticalLayout {
+                    x: 0px;
+                    width: max(120px, pop-scroll.visible-width - 4px);
+                    padding: 4px;
+                    spacing: 2px;
+                    alignment: start;
+
+                    for item-text[idx] in root.model : Rectangle {
+                        height: 26px;
+                        border-radius: 5px;
+                        background: idx == root.current-index
+                            ? Theme.accent-soft
+                            : (opt-ta.has-hover ? Theme.surface-hover : transparent);
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 6px;
+                            Text {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                text: item-text;
+                                font-size: 12px;
+                                font-weight: idx == root.current-index ? 700 : 400;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                color: idx == root.current-index ? Theme.accent : Theme.text;
+                            }
+                            if idx == root.current-index : VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                VectorIcon {
+                                    name: "check";
+                                    icon-size: 12px;
+                                    icon-color: Theme.accent;
+                                }
+                            }
+                        }
+
+                        opt-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.current-index = idx;
+                                root.current-value = item-text;
+                                root.selected(item-text);
+                                popup.close();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component TabChip inherits Rectangle {
     in property <string> text;
     in property <bool> selected: false;
@@ -603,25 +986,30 @@ export component TabChip inherits Rectangle {
     border-color: root.selected ? Theme.accent : (ta.has-hover ? Theme.accent-border : Theme.border);
 
     HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
+        padding-left: 11px;
+        padding-right: 11px;
         Text {
             text: root.text;
             font-size: 12px;
             font-weight: 600;
             vertical-alignment: center;
             horizontal-alignment: center;
+            overflow: elide;
             color: root.selected ? Theme.on-accent : Theme.text;
         }
     }
 
     ta := TouchArea {
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        clicked => {
+            Tooltip.hide();
+            root.clicked();
+        }
     }
 }
 
 export component ModalCloseBtn inherits Rectangle {
+    in property <string> tooltip: "";
     callback clicked();
     horizontal-stretch: 0;
     width: 28px;
@@ -641,7 +1029,19 @@ export component ModalCloseBtn inherits Rectangle {
 
     ta := TouchArea {
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        changed has-hover => {
+            if (root.tooltip != "") {
+                if (self.has-hover) {
+                    Tooltip.show(root.tooltip, "", root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+                } else {
+                    Tooltip.hide();
+                }
+            }
+        }
+        clicked => {
+            Tooltip.hide();
+            root.clicked();
+        }
     }
 }
 
@@ -649,7 +1049,13 @@ export component ModalBackdrop inherits Rectangle {
     width: 100%;
     height: 100%;
     background: Theme.backdrop;
-    TouchArea { }
+    TouchArea {
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                Tooltip.hide();
+            }
+        }
+    }
 }
 
 export component SectionLabel inherits Text {
@@ -657,4 +1063,52 @@ export component SectionLabel inherits Text {
     font-weight: 700;
     color: Theme.text-muted;
     letter-spacing: 0.4px;
+    overflow: elide;
+}
+
+export component FloatingTooltip inherits Rectangle {
+    in property <length> host-width: 960px;
+    in property <length> host-height: 620px;
+
+    property <length> tip-w: min(max(60px, tip-layout.preferred-width), min(320px, root.host-width - 16px));
+    property <length> tip-h: tip-layout.preferred-height;
+    property <bool> flip-above: Tooltip.anchor-y + Tooltip.anchor-h + 6px + root.tip-h > root.host-height - 8px;
+    property <length> raw-y: root.flip-above
+        ? (Tooltip.anchor-y - root.tip-h - 6px)
+        : (Tooltip.anchor-y + Tooltip.anchor-h + 6px);
+
+    x: clamp(Tooltip.anchor-x, 8px, max(8px, root.host-width - root.tip-w - 8px));
+    y: clamp(root.raw-y, 8px, max(8px, root.host-height - root.tip-h - 8px));
+    width: root.tip-w;
+    height: root.tip-h;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.surface;
+    drop-shadow-blur: 12px;
+    drop-shadow-offset-y: 3px;
+    drop-shadow-color: Theme.dark ? #00000090 : #00000028;
+
+    tip-layout := VerticalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 2px;
+
+        Text {
+            text: Tooltip.text;
+            font-size: 11px;
+            font-weight: 600;
+            color: Theme.text;
+            wrap: word-wrap;
+        }
+
+        if Tooltip.subtext != "" : Text {
+            text: Tooltip.subtext;
+            font-size: 10px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+    }
 }

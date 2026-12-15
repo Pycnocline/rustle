@@ -1,4 +1,4 @@
-import { ContextMenuItemModel, Theme } from "common.slint";
+import { ContextMenuItemModel, Theme, Tooltip } from "common.slint";
 import { VectorIcon } from "icons.slint";
 
 export component ContextMenu inherits Rectangle {
@@ -17,9 +17,10 @@ export component ContextMenu inherits Rectangle {
     background: transparent;
 
     TouchArea {
-        clicked => { root.close-requested(); }
+        clicked => { Tooltip.hide(); root.close-requested(); }
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                Tooltip.hide();
                 root.close-requested();
             }
         }
@@ -31,8 +32,9 @@ export component ContextMenu inherits Rectangle {
 
         x: clamped-x;
         y: clamped-y;
-        width: 224px;
+        width: 232px;
         height: min(content-layout.preferred-height, root.host-height - 16px);
+        clip: true;
         border-radius: 8px;
         border-width: 1px;
         border-color: Theme.border;
@@ -80,6 +82,7 @@ export component ContextMenu inherits Rectangle {
 
                 Rectangle {
                     height: 28px;
+                    clip: true;
                     border-radius: 5px;
                     background: row-ta.has-hover && !item.disabled
                         ? (item.danger ? Theme.danger-soft : Theme.surface-hover)
@@ -133,7 +136,11 @@ export component ContextMenu inherits Rectangle {
 
                     row-ta := TouchArea {
                         mouse-cursor: item.disabled ? default : pointer;
+                        changed has-hover => {
+                            if (self.has-hover) { Tooltip.hide(); }
+                        }
                         clicked => {
+                            Tooltip.hide();
                             if (!item.disabled) {
                                 root.item-clicked(item.id);
                             }

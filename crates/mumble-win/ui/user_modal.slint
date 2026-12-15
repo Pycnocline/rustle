@@ -1,7 +1,9 @@
-import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import {
     AppButton,
     AppCheckBox,
+    AppComboBox,
+    AppLineEdit,
     AppSlider,
     AvatarThumb,
     I18n,
@@ -10,6 +12,7 @@ import {
     SectionLabel,
     TabChip,
     Theme,
+    Tooltip,
 } from "common.slint";
 import { VectorIcon } from "icons.slint";
 
@@ -84,6 +87,7 @@ export component UserModal inherits Rectangle {
             // Header with circular AvatarThumb
             Rectangle {
                 height: 54px;
+                clip: true;
                 background: Theme.surface-alt;
                 HorizontalLayout {
                     padding-left: 14px;
@@ -125,7 +129,7 @@ export component UserModal inherits Rectangle {
                     VerticalLayout {
                         alignment: center;
                         horizontal-stretch: 0;
-                        ModalCloseBtn { clicked => { root.close-clicked(); } }
+                        ModalCloseBtn { clicked => { Tooltip.hide(); root.close-clicked(); } }
                     }
                 }
             }
@@ -134,6 +138,7 @@ export component UserModal inherits Rectangle {
             // Tabs
             Rectangle {
                 height: 40px;
+                clip: true;
                 background: Theme.surface;
                 HorizontalLayout {
                     padding-left: 12px;
@@ -245,6 +250,7 @@ export component UserModal inherits Rectangle {
                                 spacing: 8px;
                                 VerticalLayout {
                                     horizontal-stretch: 1;
+                                    min-width: 0px;
                                     alignment: center;
                                     AppSlider {
                                         minimum: 0;
@@ -304,8 +310,9 @@ export component UserModal inherits Rectangle {
                                     font-weight: 600;
                                     color: Theme.text;
                                     vertical-alignment: center;
+                                    overflow: elide;
                                 }
-                                ComboBox {
+                                AppComboBox {
                                     horizontal-stretch: 1;
                                     min-width: 0px;
                                     model: root.um-ns-modes;
@@ -330,6 +337,9 @@ export component UserModal inherits Rectangle {
                                 spacing-vertical: 6px;
                                 Row {
                                     AppCheckBox {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        preferred-width: 0px;
                                         text: I18n.zh ? "本地静音 (不接收声音)" : "Local Mute";
                                         checked <=> root.um-local-muted;
                                         toggled => {
@@ -345,6 +355,9 @@ export component UserModal inherits Rectangle {
                                         }
                                     }
                                     AppCheckBox {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        preferred-width: 0px;
                                         text: I18n.zh ? "屏蔽文字消息" : "Ignore Text Messages";
                                         checked <=> root.um-ignore-messages;
                                         toggled => {
@@ -362,6 +375,9 @@ export component UserModal inherits Rectangle {
                                 }
                                 Row {
                                     AppCheckBox {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        preferred-width: 0px;
                                         text: I18n.zh ? "优先发言人 (自动闪避他人)" : "Priority Speaker (Duck Others)";
                                         checked <=> root.um-priority;
                                         toggled => {
@@ -377,6 +393,9 @@ export component UserModal inherits Rectangle {
                                         }
                                     }
                                     AppCheckBox {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        preferred-width: 0px;
                                         text: I18n.zh ? "门控 LUFS 舒适自动均衡" : "Comfort Auto-Level (LUFS)";
                                         checked <=> root.um-gated-lufs;
                                         toggled => {
@@ -442,10 +461,11 @@ export component UserModal inherits Rectangle {
                             SectionLabel { text: I18n.zh ? "本地私人备注（仅自己可见）" : "LOCAL PRIVATE NOTE"; }
                             HorizontalLayout {
                                 spacing: 8px;
-                                LineEdit {
+                                AppLineEdit {
                                     horizontal-stretch: 1;
                                     min-width: 0px;
                                     text <=> root.um-local-comment;
+                                    clearable: true;
                                     placeholder-text: I18n.zh ? "给此人添加本地备注..." : "Private local note for this user...";
                                 }
                                 AppButton {
@@ -461,6 +481,7 @@ export component UserModal inherits Rectangle {
                                 horizontal-stretch: 1;
                                 min-width: 0px;
                                 vertical-alignment: center;
+                                overflow: elide;
                                 text: I18n.zh ? "服务器连接与丢包统计" : "SERVER SESSION STATS";
                             }
                             AppButton {
@@ -499,12 +520,12 @@ export component UserModal inherits Rectangle {
                             spacing-horizontal: 12px;
                             spacing-vertical: 6px;
                             Row {
-                                AppCheckBox { text: I18n.zh ? "服务器禁言 (Mute)" : "Server Mute"; checked <=> root.um-server-muted; }
-                                AppCheckBox { text: I18n.zh ? "服务器禁听 (Deaf)" : "Server Deafen"; checked <=> root.um-server-deafened; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "服务器禁言 (Mute)" : "Server Mute"; checked <=> root.um-server-muted; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "服务器禁听 (Deaf)" : "Server Deafen"; checked <=> root.um-server-deafened; }
                             }
                             Row {
-                                AppCheckBox { text: I18n.zh ? "频道压制 (Suppress)" : "Channel Suppress"; checked <=> root.um-server-suppress; }
-                                AppCheckBox { text: I18n.zh ? "服务器优先发言" : "Server Priority Speaker"; checked <=> root.um-server-priority; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "频道压制 (Suppress)" : "Channel Suppress"; checked <=> root.um-server-suppress; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "服务器优先发言" : "Server Priority Speaker"; checked <=> root.um-server-priority; }
                             }
                         }
 
@@ -536,7 +557,7 @@ export component UserModal inherits Rectangle {
                             SectionLabel { text: I18n.zh ? "移动用户到指定频道" : "MOVE USER TO CHANNEL"; }
                             HorizontalLayout {
                                 spacing: 8px;
-                                ComboBox {
+                                AppComboBox {
                                     horizontal-stretch: 1;
                                     min-width: 0px;
                                     model: root.um-channel-names;
@@ -561,11 +582,13 @@ export component UserModal inherits Rectangle {
                                 font-size: 12px;
                                 color: Theme.text;
                                 vertical-alignment: center;
+                                overflow: elide;
                             }
-                            LineEdit {
+                            AppLineEdit {
                                 horizontal-stretch: 1;
                                 min-width: 0px;
                                 text <=> root.um-kick-reason;
+                                clearable: true;
                                 placeholder-text: I18n.zh ? "踢出或封禁原因 (可选)" : "Kick / ban reason (optional)";
                             }
                         }
@@ -593,6 +616,7 @@ export component UserModal inherits Rectangle {
             // Footer
             Rectangle {
                 height: 48px;
+                clip: true;
                 background: Theme.surface-alt;
                 HorizontalLayout {
                     padding-left: 14px;
@@ -604,7 +628,7 @@ export component UserModal inherits Rectangle {
                         AppButton {
                             text: I18n.zh ? "关闭" : "Close";
                             primary: true;
-                            clicked => { root.close-clicked(); }
+                            clicked => { Tooltip.hide(); root.close-clicked(); }
                         }
                     }
                 }

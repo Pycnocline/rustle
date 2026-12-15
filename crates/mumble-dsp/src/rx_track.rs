@@ -45,6 +45,7 @@ impl Default for UserRxPrefs {
 pub struct RxTrackTelemetry {
     pub session_id: u32,
     pub is_speaking: bool,
+    pub is_whispering: bool,
     pub rms_db: f32,
     pub lufs_gain_db: f32,
     pub lufs_frozen: bool,
@@ -163,6 +164,7 @@ pub struct RxUserTrack {
     pub(crate) duck_gain: f32,
 
     pub is_speaking: bool,
+    pub last_target: u8,
     pub last_rms_db: f32,
     pub total_idle_ticks: u32,
 }
@@ -192,6 +194,7 @@ impl RxUserTrack {
             current_pan: 0.0,
             duck_gain: 1.0,
             is_speaking: false,
+            last_target: 0,
             last_rms_db: -96.0,
             total_idle_ticks: 0,
         })
@@ -216,8 +219,13 @@ impl RxUserTrack {
     }
 
     pub fn push_packet(&mut self, seq: u64, payload: Bytes, is_last: bool) {
+        self.push_packet_with_target(seq, payload, is_last, 0);
+    }
+
+    pub fn push_packet_with_target(&mut self, seq: u64, payload: Bytes, is_last: bool, target: u8) {
         let frames_10ms = opus_packet_10ms_frames(&payload);
         self.jitter.push(seq, payload, frames_10ms, is_last);
+        self.last_target = target;
         self.idle_frames = 0;
         self.total_idle_ticks = 0;
         self.ns_suspended = false;
@@ -368,6 +376,7 @@ impl RxUserTrack {
         RxTrackTelemetry {
             session_id: self.session_id,
             is_speaking: self.is_speaking,
+            is_whispering: self.is_speaking && self.last_target > 0,
             rms_db: self.last_rms_db,
             lufs_gain_db: self.lufs.current_gain_db(),
             lufs_frozen: self.lufs.is_frozen(),

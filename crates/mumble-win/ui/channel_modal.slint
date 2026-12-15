@@ -1,18 +1,17 @@
-import {
-    ComboBox,
-    LineEdit,
-    ScrollView,
-} from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import {
     AclRuleModel,
     AppButton,
     AppCheckBox,
+    AppComboBox,
+    AppLineEdit,
     I18n,
     ModalBackdrop,
     ModalCloseBtn,
     SectionLabel,
     TabChip,
     Theme,
+    Tooltip,
 } from "common.slint";
 import { VectorIcon } from "icons.slint";
 
@@ -93,6 +92,7 @@ export component ChannelModal inherits Rectangle {
             // Header
             Rectangle {
                 height: 44px;
+                clip: true;
                 background: Theme.surface-alt;
                 HorizontalLayout {
                     padding-left: 14px;
@@ -120,7 +120,7 @@ export component ChannelModal inherits Rectangle {
                     VerticalLayout {
                         alignment: center;
                         horizontal-stretch: 0;
-                        ModalCloseBtn { clicked => { root.close-clicked(); } }
+                        ModalCloseBtn { clicked => { Tooltip.hide(); root.close-clicked(); } }
                     }
                 }
             }
@@ -129,6 +129,7 @@ export component ChannelModal inherits Rectangle {
             // Tab Bar
             Rectangle {
                 height: 40px;
+                clip: true;
                 background: Theme.surface;
                 HorizontalLayout {
                     padding-left: 12px;
@@ -220,19 +221,19 @@ export component ChannelModal inherits Rectangle {
                         }
 
                         HorizontalLayout {
-                            spacing: 8px;
+                            spacing: 6px;
                             alignment: start;
                             AppButton {
-                                text: I18n.zh ? "进入频道" : "Join Channel";
+                                text: I18n.zh ? "进入频道" : "Join";
                                 primary: true;
                                 clicked => { root.join-channel-clicked(root.cm-id); }
                             }
                             AppButton {
-                                text: I18n.zh ? "发消息至子树" : "Message Tree";
+                                text: I18n.zh ? "发消息至子树" : "Msg Tree";
                                 clicked => { root.set-chat-tree(root.cm-id); }
                             }
                             AppButton {
-                                text: I18n.zh ? "设为耳语目标" : "Whisper Here";
+                                text: I18n.zh ? "设为耳语目标" : "Whisper";
                                 clicked => { root.set-whisper-channel(root.cm-id); }
                             }
                             if root.cm-id != 0 : AppButton {
@@ -248,6 +249,7 @@ export component ChannelModal inherits Rectangle {
                             spacing: 10px;
                             VerticalLayout {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
                                 alignment: center;
                                 AppCheckBox {
                                     text: I18n.zh ? "同时旁听此频道" : "Listen to this channel";
@@ -261,7 +263,7 @@ export component ChannelModal inherits Rectangle {
                                 color: Theme.text;
                                 vertical-alignment: center;
                             }
-                            ComboBox {
+                            AppComboBox {
                                 width: 110px;
                                 model: ["50%", "75%", "100%", "125%", "150%", "200%"];
                                 current-index <=> root.cm-listen-vol-idx;
@@ -276,7 +278,7 @@ export component ChannelModal inherits Rectangle {
                             SectionLabel { text: I18n.zh ? "链接 / 取消链接频道" : "LINK / UNLINK CHANNELS"; }
                             HorizontalLayout {
                                 spacing: 8px;
-                                ComboBox {
+                                AppComboBox {
                                     horizontal-stretch: 1;
                                     min-width: 0px;
                                     model: root.cm-other-channel-names;
@@ -322,8 +324,9 @@ export component ChannelModal inherits Rectangle {
                                 font-weight: 600;
                                 color: Theme.text;
                                 vertical-alignment: center;
+                                overflow: elide;
                             }
-                            LineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.cm-edit-name; }
+                            AppLineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.cm-edit-name; clearable: true; }
                         }
 
                         HorizontalLayout {
@@ -335,8 +338,9 @@ export component ChannelModal inherits Rectangle {
                                 font-weight: 600;
                                 color: Theme.text;
                                 vertical-alignment: center;
+                                overflow: elide;
                             }
-                            LineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.cm-edit-desc; }
+                            AppLineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.cm-edit-desc; clearable: true; }
                         }
 
                         HorizontalLayout {
@@ -348,15 +352,17 @@ export component ChannelModal inherits Rectangle {
                                 font-weight: 600;
                                 color: Theme.text;
                                 vertical-alignment: center;
+                                overflow: elide;
                             }
-                            LineEdit { horizontal-stretch: 1; min-width: 60px; text <=> root.cm-edit-pos; }
+                            AppLineEdit { horizontal-stretch: 1; min-width: 48px; text <=> root.cm-edit-pos; }
                             Text {
-                                text: I18n.zh ? "最大人数 (0=不限):" : "Max Users (0=unlimited):";
+                                text: I18n.zh ? "最大人数 (0=不限):" : "Max Users (0=unlim):";
                                 font-size: 12px;
                                 color: Theme.text;
                                 vertical-alignment: center;
+                                overflow: elide;
                             }
-                            LineEdit { width: 82px; text <=> root.cm-edit-max-users; }
+                            AppLineEdit { width: 76px; text <=> root.cm-edit-max-users; }
                         }
 
                         if root.cm-create-mode : AppCheckBox {
@@ -384,6 +390,7 @@ export component ChannelModal inherits Rectangle {
                             spacing: 8px;
                             VerticalLayout {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
                                 alignment: center;
                                 AppCheckBox {
                                     text: I18n.zh ? "继承上级频道 ACL 规则" : "Inherit parent channel ACLs";
@@ -447,8 +454,9 @@ export component ChannelModal inherits Rectangle {
                                 font-size: 12px;
                                 color: Theme.text;
                                 vertical-alignment: center;
+                                overflow: elide;
                             }
-                            LineEdit {
+                            AppLineEdit {
                                 horizontal-stretch: 1;
                                 min-width: 0px;
                                 text <=> root.acl-new-target;
@@ -470,16 +478,16 @@ export component ChannelModal inherits Rectangle {
                             spacing-horizontal: 10px;
                             spacing-vertical: 4px;
                             Row {
-                                AppCheckBox { text: "Enter"; checked <=> root.acl-perm-enter; }
-                                AppCheckBox { text: "Speak"; checked <=> root.acl-perm-speak; }
-                                AppCheckBox { text: "Mute/Deaf"; checked <=> root.acl-perm-mute; }
-                                AppCheckBox { text: "Move"; checked <=> root.acl-perm-move; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: "Enter"; checked <=> root.acl-perm-enter; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: "Speak"; checked <=> root.acl-perm-speak; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: "Mute/Deaf"; checked <=> root.acl-perm-mute; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: "Move"; checked <=> root.acl-perm-move; }
                             }
                             Row {
-                                AppCheckBox { text: "MakeCh"; checked <=> root.acl-perm-make-ch; }
-                                AppCheckBox { text: "Text"; checked <=> root.acl-perm-text; }
-                                AppCheckBox { text: "Listen"; checked <=> root.acl-perm-listen; }
-                                AppCheckBox { text: "Write(Admin)"; checked <=> root.acl-perm-write; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: "MakeCh"; checked <=> root.acl-perm-make-ch; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: "Text"; checked <=> root.acl-perm-text; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: "Listen"; checked <=> root.acl-perm-listen; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: "Write(Admin)"; checked <=> root.acl-perm-write; }
                             }
                         }
 
@@ -510,6 +518,7 @@ export component ChannelModal inherits Rectangle {
             // Footer
             Rectangle {
                 height: 48px;
+                clip: true;
                 background: Theme.surface-alt;
                 HorizontalLayout {
                     padding-left: 14px;
@@ -521,7 +530,7 @@ export component ChannelModal inherits Rectangle {
                         AppButton {
                             text: I18n.zh ? "关闭" : "Close";
                             primary: true;
-                            clicked => { root.close-clicked(); }
+                            clicked => { Tooltip.hide(); root.close-clicked(); }
                         }
                     }
                 }

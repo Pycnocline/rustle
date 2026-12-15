@@ -22,12 +22,12 @@ use mumble_core::{
 };
 use mumble_win::app_ui::{
     ChatSendTarget, DiagBarMeta, MeterCache, UiHostHooks, bind_app_window,
-    build_context_menu_for_user, open_channel_modal, open_connect_modal, open_server_hub_modal,
-    open_settings_modal, open_tofu_modal, open_user_modal, parse_connect_inputs,
-    read_new_acl_rule_from_ui, read_settings_from_ui, sync_acl_model, sync_diagnostics,
-    sync_structural, update_chat_target_ui,
+    build_context_menu_for_channel, build_context_menu_for_user, open_channel_modal,
+    open_connect_modal, open_server_hub_modal, open_settings_modal, open_tofu_modal,
+    open_user_modal, parse_connect_inputs, read_new_acl_rule_from_ui, read_settings_from_ui,
+    sync_acl_model, sync_diagnostics, sync_structural, update_chat_target_ui,
 };
-use mumble_win::{AppWindow, I18n, Theme};
+use mumble_win::{AppWindow, I18n, Theme, Tooltip};
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, Model, PhysicalSize};
 
@@ -189,13 +189,22 @@ fn tree_row_center_y(app: &AppWindow, is_channel: bool, target_id: i32) -> f32 {
     let mut y = 88.0f32;
     for i in 0..rows.row_count() {
         let row = rows.row_data(i).expect("tree row in bounds");
-        let h = if row.is_channel { 28.0f32 } else { 32.0f32 };
+        let h = if row.is_channel { 28.0f32 } else { 34.0f32 };
         if row.is_channel == is_channel && row.id == target_id {
             return y + h * 0.5;
         }
         y += h + 1.0;
     }
     panic!("tree row (is_channel={is_channel}, id={target_id}) not found in tree_rows");
+}
+
+fn dispatch_hover(app: &AppWindow, x: f32, y: f32) {
+    let pos = slint::LogicalPosition::new(x, y);
+    app.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: pos });
+    mock_elapsed_time(Duration::from_millis(60));
+    app.window().request_redraw();
+    let _ = app.window().take_snapshot();
 }
 
 fn dispatch_double_click(app: &AppWindow, x: f32, y: f32) {
@@ -414,6 +423,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             avatar: Some(Arc::clone(&own_avatar)),
             ignore_messages: false,
             is_speaking: true,
+            is_whispering: true,
             rms_db: -18.2,
             lufs_gain_db: 0.0,
             lufs_frozen: false,
@@ -445,6 +455,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             avatar: Some(alice_avatar),
             ignore_messages: false,
             is_speaking: true,
+            is_whispering: false,
             rms_db: -17.4,
             lufs_gain_db: 3.4,
             lufs_frozen: false,
@@ -482,6 +493,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             avatar: None,
             ignore_messages: false,
             is_speaking: false,
+            is_whispering: false,
             rms_db: -58.0,
             lufs_gain_db: 1.2,
             lufs_frozen: true,
@@ -519,6 +531,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             avatar: None,
             ignore_messages: false,
             is_speaking: false,
+            is_whispering: false,
             rms_db: -96.0,
             lufs_gain_db: 0.0,
             lufs_frozen: true,
@@ -537,6 +550,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             is_system: true,
             target_mode: ChatTargetMode::System,
             target_label: "System".to_owned(),
+            inline_image: None,
         },
         ChatEntry {
             timestamp: "09:31:04".to_owned(),
@@ -545,6 +559,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             is_system: false,
             target_mode: ChatTargetMode::Channel,
             target_label: "#游戏开黑大厅 / Gaming Lobby".to_owned(),
+            inline_image: None,
         },
         ChatEntry {
             timestamp: "09:31:28".to_owned(),
@@ -554,6 +569,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             is_system: false,
             target_mode: ChatTargetMode::Tree,
             target_label: "Tree #游戏开黑大厅".to_owned(),
+            inline_image: None,
         },
         ChatEntry {
             timestamp: "09:31:45".to_owned(),
@@ -563,6 +579,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             is_system: false,
             target_mode: ChatTargetMode::DirectUser,
             target_label: "@测试玩家_Me".to_owned(),
+            inline_image: None,
         },
         ChatEntry {
             timestamp: "09:32:05".to_owned(),
@@ -572,6 +589,16 @@ fn build_rich_snapshot() -> UiSnapshot {
             is_system: true,
             target_mode: ChatTargetMode::System,
             target_label: "System".to_owned(),
+            inline_image: None,
+        },
+        ChatEntry {
+            timestamp: "09:32:18".to_owned(),
+            sender: "Alice_优先指挥官".to_owned(),
+            text: "[Image] 内联图片缩略图与超长链接省略验证 https://mumble.info/docs/releases/v1.5/very-long-changelog-segment-for-overflow-elide-verification".to_owned(),
+            is_system: false,
+            target_mode: ChatTargetMode::Channel,
+            target_label: "#游戏开黑大厅 / Gaming Lobby".to_owned(),
+            inline_image: Some(Arc::clone(&own_avatar)),
         },
     ];
 
@@ -888,7 +915,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     }
     let _ = fs::remove_dir_all(&tmp_dir);
 
-    // Clear stale PNGs in SCREENSHOT_DIR so only current run's 12 PNGs remain
+    // Clear stale PNGs in SCREENSHOT_DIR so only current run's 15 PNGs remain
     if let Ok(entries) = fs::read_dir(SCREENSHOT_DIR) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -998,19 +1025,71 @@ fn slint_ui_interactive_and_visual_screenshots() {
         });
     }
 
-    // Verify own avatar and Alice avatar loaded cleanly into UI
+    // Verify own avatar, talking/whisper rings, vector listen/link flags, and inline chat image
     assert!(app.get_has_own_avatar());
-    let alice_row = app
-        .get_tree_rows()
-        .row_data(app.get_tree_rows().row_count() - 4)
-        .or_else(|| app.get_tree_rows().row_data(2));
-    assert!(alice_row.is_some());
+    let tree_model = app.get_tree_rows();
+    let tree_vec: Vec<_> = (0..tree_model.row_count())
+        .map(|i| tree_model.row_data(i).expect("tree row"))
+        .collect();
+    let self_row = tree_vec
+        .iter()
+        .find(|r| !r.is_channel && r.id == 10)
+        .expect("self row 10");
+    assert!(self_row.speaking);
+    assert_eq!(self_row.talking_mode, 2);
+    let alice_row = tree_vec
+        .iter()
+        .find(|r| !r.is_channel && r.id == 11)
+        .expect("alice row 11");
+    assert!(alice_row.speaking);
+    assert_eq!(alice_row.talking_mode, 1);
+    let ch1_row = tree_vec
+        .iter()
+        .find(|r| r.is_channel && r.id == 1)
+        .expect("channel 1");
+    assert!(ch1_row.is_current_channel);
+    assert!(!ch1_row.badges.contains('L') && !ch1_row.badges.contains('⇄'));
+    let ch2_row = tree_vec
+        .iter()
+        .find(|r| r.is_channel && r.id == 2)
+        .expect("channel 2");
+    assert!(ch2_row.is_listening);
+    assert!(ch2_row.linked_to_current);
+    assert!(ch2_row.has_links);
+    assert!(!ch2_row.badges.contains('L') && !ch2_row.badges.contains('⇄'));
+
+    let chat_model = app.get_chat_rows();
+    assert!(
+        (0..chat_model.row_count()).any(|i| chat_model.row_data(i).is_some_and(|r| r.has_inline_image)),
+        "chat feed must include inline image entry"
+    );
 
     // Screenshot 1: 01_main_light_zh.png (960x620, Light, ZH, avatars + meter + rich chat + URL badge)
     capture_and_save_png(&app, 960, 620, "01_main_light_zh.png");
 
-    // Screenshot 2: 02_main_dark_zh.png (960x620, Dark, ZH, floating right-click ContextMenu on Alice)
+    // Screenshot 1b: 01b_main_tooltip_dark_zh.png (960x620, Dark, ZH, real PointerMoved hover Tooltip)
     app.invoke_apply_theme(true);
+    app.window().set_size(PhysicalSize::new(960, 620));
+    mock_elapsed_time(Duration::from_millis(50));
+    app.window().request_redraw();
+    let _ = app.window().take_snapshot();
+    let alice_tip_y = tree_row_center_y(&app, false, 11);
+    dispatch_hover(&app, 120.0, alice_tip_y);
+    assert!(
+        !app.global::<Tooltip>().get_text().is_empty(),
+        "hovering Alice row must populate Tooltip.text"
+    );
+    capture_and_save_png(&app, 960, 620, "01b_main_tooltip_dark_zh.png");
+    dispatch_hover(&app, 4.0, 4.0);
+    app.window().dispatch_event(WindowEvent::KeyPressed {
+        text: slint::platform::Key::Escape.into(),
+    });
+    assert!(
+        app.global::<Tooltip>().get_text().is_empty(),
+        "Escape / moving cursor away must hide FloatingTooltip"
+    );
+
+    // Screenshot 2: 02_main_dark_zh.png (960x620, Dark, ZH, floating right-click ContextMenu on Alice)
     let (menu_title, menu_items) = build_context_menu_for_user(&snap, 11, true);
     app.set_ctx_menu_title(menu_title.into());
     app.set_ctx_menu_items(slint::ModelRc::new(slint::VecModel::from(menu_items)));
@@ -1161,11 +1240,13 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "Escape key must close open modal immediately"
     );
 
-    // 4. Settings modal: screenshot 7 (DSP Light ZH) & 8 (Profile/Net/Certs Dark EN) + save roundtrip
+    // 4. Settings modal: screenshots 6b (Audio), 7 (DSP), 7b (Hotkeys & UI), 8 (Profile/Net Dark EN) + save roundtrip
     app.invoke_apply_theme(false);
     app.invoke_apply_language(true);
     open_settings_modal(&app, &cfg, &snap.devices, &snap, &cert_tmp_dir);
     assert_eq!(app.get_active_modal().as_str(), "settings");
+    app.set_set_tab(0);
+    capture_and_save_png(&app, 960, 620, "06b_settings_audio_light_zh.png");
     app.set_set_tab(1);
     capture_and_save_png(&app, 960, 620, "07_settings_dsp_light_zh.png");
     app.set_set_tab(2);
@@ -1504,7 +1585,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         mock_elapsed_time(Duration::from_millis(50));
         live_app.window().request_redraw();
         let _ = live_app.window().take_snapshot();
-        dispatch_double_click(&live_app, 320.0, 371.5);
+        dispatch_double_click(&live_app, 320.0, 363.5);
         assert_eq!(
             live_app.get_server_host().as_str(),
             "127.0.0.1",
@@ -1518,6 +1599,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
         live_app.invoke_disconnect_clicked();
         thread::sleep(Duration::from_millis(60));
         rt.refresh_from_core(&live_app);
+        assert!(!live_app.get_connected());
+        live_app.invoke_status_pill_clicked();
+        assert_eq!(live_app.get_active_modal().as_str(), "connect");
+        live_app.invoke_close_modal();
 
         // 9b. Bookmark save & delete persist to config.toml
         live_app.invoke_open_connect();
@@ -1541,6 +1626,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
         // 9c. Seed snapshot into CoreEngine -> test theme/lang, collapse/expand, DM, clear chat, context menu
         core.borrow().seed_snapshot_for_test(build_rich_snapshot());
         rt.refresh_from_core(&live_app);
+        assert!(live_app.get_connected());
+        live_app.invoke_status_pill_clicked();
+        assert_eq!(live_app.get_active_modal().as_str(), "server");
+        live_app.invoke_close_modal();
 
         live_app.invoke_theme_toggled(true);
         live_app.invoke_language_toggled(false);
@@ -1577,6 +1666,23 @@ fn slint_ui_interactive_and_visual_screenshots() {
         );
         live_app.invoke_exit_dm_chat();
         assert_eq!(live_app.get_chat_target_mode(), 0);
+
+        // Verify enriched self, remote user, and channel context menus + whisper routing action
+        let pre_snap = core.borrow().snapshot();
+        let (_, self_menu) = build_context_menu_for_user(&pre_snap, 10, true);
+        assert!(self_menu.iter().any(|i| i.id == "u:self_comment:10"));
+        assert!(self_menu.iter().any(|i| i.id == "u:self_avatar:10"));
+        let (_, remote_menu) = build_context_menu_for_user(&pre_snap, 11, true);
+        assert!(remote_menu.iter().any(|i| i.id == "u:whisper:11"));
+        assert!(remote_menu.iter().any(|i| i.id == "u:reset_lufs:11"));
+        assert!(remote_menu.iter().any(|i| i.id == "u:admin:11"));
+        let (_, ch2_menu) = build_context_menu_for_channel(&pre_snap, 2, true);
+        assert!(ch2_menu.iter().any(|i| i.id == "ch:link_toggle:2"));
+        live_app.invoke_context_menu_action("u:whisper:11".into());
+        thread::sleep(Duration::from_millis(60));
+        let wh_cfg = core.borrow().config_copy().whisper;
+        assert_eq!(wh_cfg.mode, WhisperTargetMode::Users);
+        assert_eq!(wh_cfg.target_sessions, vec![11]);
 
         // Right-click ContextMenu -> u:mute:11 & u:ignore:11 update CoreEngine + persist
         live_app.invoke_tree_row_context_requested(false, 11, 190.0, 155.0);
@@ -1650,13 +1756,17 @@ fn slint_ui_interactive_and_visual_screenshots() {
         live_app.invoke_close_modal();
         assert_eq!(live_app.get_active_modal().as_str(), "");
 
-        // 9f. Mute & Deafen dock toggles propagate via CoreEngine snapshot
+        // 9f. Mute, Deafen, and Master Volume persist via CoreEngine snapshot & config.toml
         live_app.invoke_toggle_mute();
         live_app.invoke_toggle_deaf();
-        thread::sleep(Duration::from_millis(60));
+        live_app.invoke_set_master_volume(1.45);
+        thread::sleep(Duration::from_millis(80));
         rt.refresh_from_core(&live_app);
         assert!(live_app.get_self_muted());
         assert!(live_app.get_self_deafened());
+        assert!((live_app.get_master_vol_pct() - 145.0).abs() < 1.0);
+        let mv_cfg = AppConfig::load_from_dir(&e2e_dir);
+        assert!((mv_cfg.audio.master_volume - 1.45).abs() < 0.02);
 
         // 9g. Loopback test activates audio streams and closes cleanly back to 0 Hz timer
         live_app.invoke_open_settings();

@@ -1,18 +1,22 @@
-import { LineEdit, Palette, ScrollView } from "std-widgets.slint";
+import { Palette, ScrollView } from "std-widgets.slint";
 import {
     AclRuleModel,
+    AppLineEdit,
+    AppSlider,
     AvatarThumb,
     BanEntryModel,
     BookmarkRowModel,
     ChatRowModel,
     ContextActionRowModel,
     ContextMenuItemModel,
+    FloatingTooltip,
     I18n,
     IconBtn,
     KnownCertModel,
     RegisteredUserModel,
     Theme,
     ToolbarChip,
+    Tooltip,
     TreeRowModel,
 } from "common.slint";
 import { VectorIcon } from "icons.slint";
@@ -28,6 +32,7 @@ export {
     I18n,
     Palette,
     Theme,
+    Tooltip,
     TreeRowModel,
     ChatRowModel,
     BookmarkRowModel,
@@ -54,6 +59,7 @@ export component AppWindow inherits Window {
     in property <bool> tray-available: true;
     in property <bool> connected: false;
     in property <string> status-text: I18n.zh ? "未连接" : "Disconnected";
+    in property <string> status-tooltip: "";
     in property <int> status-tone: 0; // 0=neutral, 1=ok, 2=warn, 3=danger
     in property <string> server-summary: "";
     in-out property <string> hover-hint: "";
@@ -67,6 +73,10 @@ export component AppWindow inherits Window {
     public function apply-language(zh: bool) {
         I18n.zh = zh;
         root.set-lang-zh = zh;
+    }
+
+    public function scroll-chat-to-bottom() {
+        chat-scroll.content-y = min(0px, chat-scroll.visible-height - chat-scroll.content-height);
     }
 
     // ---- Own Avatar / Profile ----
@@ -93,6 +103,11 @@ export component AppWindow inherits Window {
     in-out property <bool> recording: false;
     in-out property <bool> whisper-active: false;
     in property <string> whisper-summary: "";
+    in-out property <float> master-vol-pct: 100.0;
+    in property <string> dock-mic-tip: "";
+    in property <string> dock-deaf-tip: "";
+    in property <string> dock-rec-tip: "";
+    in property <string> dock-whisper-tip: "";
     in property <bool> tx-active: false;
     in property <float> level-norm: 0.0;
     in property <float> peak-norm: 0.0;
@@ -100,6 +115,7 @@ export component AppWindow inherits Window {
     in property <string> tx-mode-badge: "VAD";
     in property <int> meter-zone: 0; // 0=green, 1=amber, 2=red, 3=muted
     in property <string> diag-text: "";
+    in property <string> diag-tooltip: "";
     in property <bool> silent-mic-alert: false;
     in property <string> silent-mic-reason: "";
 
@@ -301,6 +317,7 @@ export component AppWindow inherits Window {
     callback disconnect-clicked();
     callback open-settings();
     callback open-server-hub();
+    callback status-pill-clicked();
     callback minimize-to-tray();
     callback theme-toggled(bool);
     callback language-toggled(bool);
@@ -319,6 +336,8 @@ export component AppWindow inherits Window {
     callback toggle-deaf();
     callback toggle-record();
     callback toggle-whisper();
+    callback set-master-volume(float);
+    callback refresh-devices-clicked();
 
     callback set-chat-mode(int);
     callback exit-dm-chat();
@@ -400,7 +419,14 @@ export component AppWindow inherits Window {
         width: 100%;
         height: 100%;
         key-pressed(event) => {
+            if (event.modifiers.control && (event.text == "f" || event.text == "F")) {
+                if (root.active-modal == "") {
+                    tree-filter-input.focus-input();
+                    return accept;
+                }
+            }
             if (event.text == Key.Escape) {
+                Tooltip.hide();
                 if (root.ctx-menu-open) {
                     root.ctx-menu-open = false;
                     root.context-menu-closed();
@@ -443,6 +469,8 @@ export component AppWindow inherits Window {
                         : (I18n.zh ? "连接" : "Connect");
                     active: !root.connected;
                     tone: root.connected ? 1 : 4;
+                    tooltip: I18n.zh ? "连接或切换服务器" : "Connect or switch server";
+                    tooltip-sub: I18n.zh ? "管理收藏书签与 mumble:// 地址" : "Manage saved bookmarks & mumble:// URLs";
                     clicked => { root.open-connect(); }
                     hover-changed(h) => {
                         root.hover-hint = h
@@ -454,6 +482,8 @@ export component AppWindow inherits Window {
                 if root.connected : IconBtn {
                     icon-name: "close";
                     tone: 3;
+                    tooltip: I18n.zh ? "断开当前连接" : "Disconnect";
+                    tooltip-sub: I18n.zh ? "退出当前语音频道与服务器" : "Leave current voice server";
                     clicked => { root.disconnect-clicked(); }
                     hover-changed(h) => {
                         root.hover-hint = h
@@ -466,6 +496,8 @@ export component AppWindow inherits Window {
                     icon-name: "server";
                     text: root.wide ? (I18n.zh ? "服务器" : "Server") : "";
                     disabled: !root.connected;
+                    tooltip: I18n.zh ? "服务器信息与管理" : "Server info & tools";
+                    tooltip-sub: I18n.zh ? "版本、访问令牌、封禁、注册用户" : "Server status, tokens, bans & registered users";
                     clicked => { root.open-server-hub(); }
                     hover-changed(h) => {
                         root.hover-hint = h
@@ -477,6 +509,8 @@ export component AppWindow inherits Window {
                 ToolbarChip {
                     icon-name: "settings";
                     text: root.wide ? (I18n.zh ? "设置" : "Settings") : "";
+                    tooltip: I18n.zh ? "打开客户端设置" : "Open settings";
+                    tooltip-sub: I18n.zh ? "音频设备、舒适电平、快捷键、主题与头像" : "Audio devices, auto-level DSP, hotkeys, theme & avatar";
                     clicked => { root.open-settings(); }
                     hover-changed(h) => {
                         root.hover-hint = h
@@ -485,22 +519,49 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Concise connection status pill
+                // Transparent flex spacer keeps actions left and compact status pill right
                 Rectangle {
                     horizontal-stretch: 1;
-                    min-width: 60px;
+                    min-width: 12px;
+                    background: transparent;
+                }
+
+                // Compact neutral connection status pill (colored dot only; click opens Connect/Server)
+                Rectangle {
+                    horizontal-stretch: 0;
+                    max-width: root.wide ? 230px : 140px;
+                    min-width: 72px;
                     clip: true;
                     height: 28px;
                     border-radius: 6px;
                     border-width: 1px;
-                    background:
-                        root.status-tone == 1 ? Theme.ok-soft :
-                        (root.status-tone == 2 ? Theme.warn-soft :
-                        (root.status-tone == 3 ? Theme.danger-soft : Theme.surface-alt));
-                    border-color:
-                        root.status-tone == 1 ? Theme.ok-border :
-                        (root.status-tone == 2 ? Theme.warn-border :
-                        (root.status-tone == 3 ? Theme.danger-border : Theme.border));
+                    background: status-pill-ta.has-hover ? Theme.surface-hover : Theme.surface-alt;
+                    border-color: Theme.border;
+
+                    status-pill-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            Tooltip.hide();
+                            root.status-pill-clicked();
+                        }
+                        changed has-hover => {
+                            root.hover-hint = self.has-hover
+                                ? (root.status-tooltip != "" ? root.status-tooltip : root.status-text)
+                                : "";
+                            if (self.has-hover) {
+                                Tooltip.show(
+                                    root.status-tooltip != "" ? root.status-tooltip : root.status-text,
+                                    root.server-summary,
+                                    self.absolute-position.x,
+                                    self.absolute-position.y,
+                                    self.width,
+                                    self.height
+                                );
+                            } else {
+                                Tooltip.hide();
+                            }
+                        }
+                    }
 
                     HorizontalLayout {
                         padding-left: 9px;
@@ -511,9 +572,9 @@ export component AppWindow inherits Window {
                             alignment: center;
                             horizontal-stretch: 0;
                             Rectangle {
-                                width: 8px;
-                                height: 8px;
-                                border-radius: 4px;
+                                width: 7px;
+                                height: 7px;
+                                border-radius: 3.5px;
                                 background:
                                     root.status-tone == 1 ? Theme.ok :
                                     (root.status-tone == 2 ? Theme.warn :
@@ -529,10 +590,7 @@ export component AppWindow inherits Window {
                             font-weight: 600;
                             vertical-alignment: center;
                             overflow: elide;
-                            color:
-                                root.status-tone == 1 ? Theme.ok :
-                                (root.status-tone == 2 ? Theme.warn :
-                                (root.status-tone == 3 ? Theme.danger : Theme.text-muted));
+                            color: root.connected ? Theme.text : Theme.text-muted;
                         }
                     }
                 }
@@ -540,6 +598,8 @@ export component AppWindow inherits Window {
                 // Minimize to system tray (zero GPU VRAM)
                 if root.tray-available : IconBtn {
                     icon-name: "tray";
+                    tooltip: I18n.zh ? "最小化到系统托盘" : "Minimize to Tray";
+                    tooltip-sub: I18n.zh ? "销毁窗口释放显存，音频保持运行" : "Destroys window surface (0 MB VRAM) while audio stays live";
                     clicked => { root.minimize-to-tray(); }
                     hover-changed(h) => {
                         root.hover-hint = h
@@ -562,6 +622,7 @@ export component AppWindow inherits Window {
             // ---- LEFT: CHANNELS & USERS ----
             Rectangle {
                 width: clamp(root.width * 0.37, 220px, 370px);
+                clip: true;
                 background: Theme.surface;
 
                 VerticalLayout {
@@ -571,6 +632,7 @@ export component AppWindow inherits Window {
                     // Tree filter & expand/collapse toolbar
                     Rectangle {
                         height: 38px;
+                        clip: true;
                         background: Theme.surface-alt;
 
                         HorizontalLayout {
@@ -580,13 +642,15 @@ export component AppWindow inherits Window {
                             padding-bottom: 6px;
                             spacing: 5px;
 
-                            LineEdit {
+                            tree-filter-input := AppLineEdit {
                                 horizontal-stretch: 1;
                                 min-width: 0px;
-                                height: 26px;
+                                input-height: 26px;
                                 font-size: 12px;
+                                clearable: true;
                                 text <=> root.tree-filter;
                                 placeholder-text: I18n.zh ? "筛选频道或用户..." : "Filter channels/users...";
+                                tooltip: I18n.zh ? "按名称筛选频道或用户 (Ctrl+F)" : "Filter channels or users by name (Ctrl+F)";
                                 edited(txt) => { root.tree-filter-changed(txt); }
                             }
 
@@ -594,6 +658,7 @@ export component AppWindow inherits Window {
                                 btn-height: 26px;
                                 icon-size: 14px;
                                 icon-name: "expand-all";
+                                tooltip: I18n.zh ? "展开全部频道" : "Expand all channels";
                                 clicked => { root.expand-all-channels(); }
                                 hover-changed(h) => {
                                     root.hover-hint = h
@@ -606,6 +671,7 @@ export component AppWindow inherits Window {
                                 btn-height: 26px;
                                 icon-size: 14px;
                                 icon-name: "collapse-all";
+                                tooltip: I18n.zh ? "收起全部频道" : "Collapse all channels";
                                 clicked => { root.collapse-all-channels(); }
                                 hover-changed(h) => {
                                     root.hover-hint = h
@@ -633,19 +699,24 @@ export component AppWindow inherits Window {
                             alignment: start;
 
                             for row in root.tree-rows : Rectangle {
-                                height: row.is-channel ? 28px : 32px;
+                                height: row.is-channel ? 28px : 34px;
+                                clip: true;
                                 background: row.selected
                                     ? Theme.surface-selected
-                                    : (row-ta.has-hover ? Theme.surface-hover : transparent);
+                                    : (row.is-channel && row.is-current-channel
+                                        ? Theme.accent-soft
+                                        : (row-ta.has-hover ? Theme.surface-hover : transparent));
 
-                                // 3px left accent indicator on selected row
+                                // 3px left accent indicator on selected or current channel row
                                 Rectangle {
                                     x: 0px;
                                     y: 3px;
                                     width: 3px;
                                     height: parent.height - 6px;
                                     border-radius: 1.5px;
-                                    background: row.selected ? Theme.accent : transparent;
+                                    background: row.selected
+                                        ? Theme.accent
+                                        : (row.is-channel && row.is-current-channel ? Theme.accent : transparent);
                                 }
 
                                 row-ta := TouchArea {
@@ -656,15 +727,30 @@ export component AppWindow inherits Window {
                                     mouse-cursor: pointer;
                                     changed has-hover => {
                                         root.hover-hint = self.has-hover ? row.hover-tip : "";
+                                        if (self.has-hover && row.hover-tip != "") {
+                                            Tooltip.show(
+                                                row.hover-tip,
+                                                row.hover-subtip,
+                                                self.absolute-position.x,
+                                                self.absolute-position.y,
+                                                self.width,
+                                                self.height
+                                            );
+                                        } else {
+                                            Tooltip.hide();
+                                        }
                                     }
                                     clicked => {
+                                        Tooltip.hide();
                                         root.tree-row-clicked(row.is-channel, row.id);
                                     }
                                     double-clicked => {
+                                        Tooltip.hide();
                                         root.tree-row-double-clicked(row.is-channel, row.id);
                                     }
                                     pointer-event(ev) => {
                                         if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                            Tooltip.hide();
                                             root.tree-row-context-requested(
                                                 row.is-channel,
                                                 row.id,
@@ -706,19 +792,24 @@ export component AppWindow inherits Window {
                                             TouchArea {
                                                 enabled: row.has-children;
                                                 mouse-cursor: row.has-children ? pointer : default;
-                                                clicked => { root.tree-row-expand-toggled(row.id); }
+                                                clicked => {
+                                                    Tooltip.hide();
+                                                    root.tree-row-expand-toggled(row.id);
+                                                }
                                             }
                                         }
                                     }
 
-                                    // Channel icon OR User 22x22 circular avatar
+                                    // Channel icon OR User 26x26 circular avatar with talking/whisper ring
                                     if row.is-channel : VerticalLayout {
                                         alignment: center;
                                         horizontal-stretch: 0;
                                         VectorIcon {
                                             name: "channel";
                                             icon-size: 14px;
-                                            icon-color: row.selected ? Theme.accent : Theme.text-muted;
+                                            icon-color: (row.selected || row.is-current-channel)
+                                                ? Theme.accent
+                                                : (row.linked-to-current ? Theme.ok : Theme.text-muted);
                                         }
                                     }
 
@@ -726,12 +817,14 @@ export component AppWindow inherits Window {
                                         alignment: center;
                                         horizontal-stretch: 0;
                                         AvatarThumb {
-                                            thumb-size: 22px;
+                                            thumb-size: 26px;
                                             avatar: row.avatar;
                                             has-avatar: row.has-avatar;
                                             initial: row.initial;
                                             speaking: row.speaking;
+                                            talking-mode: row.talking-mode;
                                             is-self: row.is-self;
+                                            muted-dim: row.self-muted || row.self-deaf || row.server-muted || row.server-deaf || row.local-muted;
                                         }
                                     }
 
@@ -742,40 +835,73 @@ export component AppWindow inherits Window {
                                         text: row.name;
                                         font-size: row.is-channel ? 12px : 12.5px;
                                         font-weight: row.is-channel
-                                            ? 600
+                                            ? (row.is-current-channel ? 700 : 600)
                                             : (row.is-self || row.speaking ? 700 : 500);
                                         vertical-alignment: center;
                                         overflow: elide;
-                                        color: row.speaking
-                                            ? Theme.ok
-                                            : (row.selected ? Theme.accent : (row.is-self ? Theme.accent : Theme.text));
+                                        color: !row.is-channel && row.talking-mode == 2
+                                            ? Theme.whisper
+                                            : (row.speaking
+                                                ? Theme.ok
+                                                : ((row.is-channel && row.is-current-channel) || row.selected || row.is-self
+                                                    ? Theme.accent
+                                                    : (!row.is-channel && (row.local-muted || row.self-muted || row.self-deaf || row.server-muted || row.server-deaf)
+                                                        ? Theme.text-muted
+                                                        : Theme.text)));
                                     }
 
-                                    // Channel user count badge
-                                    if row.is-channel && row.badges != "" : VerticalLayout {
+                                    // Channel listening / linked vector icons + user count badge
+                                    if row.is-channel && (row.is-listening || row.has-links || row.linked-to-current || row.badges != "") : VerticalLayout {
                                         alignment: center;
                                         horizontal-stretch: 0;
-                                        Rectangle {
-                                            height: 17px;
-                                            border-radius: 4px;
-                                            background: Theme.surface-alt;
-                                            border-width: 1px;
-                                            border-color: Theme.border-subtle;
-                                            HorizontalLayout {
-                                                padding-left: 5px;
-                                                padding-right: 5px;
-                                                Text {
-                                                    text: row.badges;
-                                                    font-size: 10px;
-                                                    font-weight: 600;
-                                                    vertical-alignment: center;
-                                                    color: Theme.text-muted;
+                                        HorizontalLayout {
+                                            spacing: 4px;
+                                            height: 18px;
+
+                                            if row.is-listening : VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 0;
+                                                VectorIcon {
+                                                    name: "headset";
+                                                    icon-size: 12px;
+                                                    icon-color: Theme.accent;
+                                                }
+                                            }
+                                            if row.has-links || row.linked-to-current : VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 0;
+                                                VectorIcon {
+                                                    name: "link";
+                                                    icon-size: 12px;
+                                                    icon-color: row.linked-to-current ? Theme.ok : Theme.text-muted;
+                                                }
+                                            }
+                                            if row.badges != "" : VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 0;
+                                                Rectangle {
+                                                    height: 17px;
+                                                    border-radius: 4px;
+                                                    background: Theme.surface-alt;
+                                                    border-width: 1px;
+                                                    border-color: Theme.border-subtle;
+                                                    HorizontalLayout {
+                                                        padding-left: 5px;
+                                                        padding-right: 5px;
+                                                        Text {
+                                                            text: row.badges;
+                                                            font-size: 10px;
+                                                            font-weight: 600;
+                                                            vertical-alignment: center;
+                                                            color: Theme.text-muted;
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
                                     }
 
-                                    // User status icons
+                                    // User status icons (clean Mumble status flags only; no misleading green checkmark)
                                     if !row.is-channel : VerticalLayout {
                                         alignment: center;
                                         horizontal-stretch: 0;
@@ -790,15 +916,6 @@ export component AppWindow inherits Window {
                                                     name: "star";
                                                     icon-size: 12px;
                                                     icon-color: Theme.warn;
-                                                }
-                                            }
-                                            if row.in-comfort-window && !row.is-self : VerticalLayout {
-                                                alignment: center;
-                                                horizontal-stretch: 0;
-                                                VectorIcon {
-                                                    name: "check";
-                                                    icon-size: 12px;
-                                                    icon-color: Theme.ok;
                                                 }
                                             }
                                             if row.local-muted : VerticalLayout {
@@ -819,16 +936,16 @@ export component AppWindow inherits Window {
                                                     icon-color: Theme.warn;
                                                 }
                                             }
-                                            if row.self-muted || row.suppressed : VerticalLayout {
+                                            if row.self-muted || row.server-muted || row.suppressed : VerticalLayout {
                                                 alignment: center;
                                                 horizontal-stretch: 0;
                                                 VectorIcon {
                                                     name: "mic-off";
                                                     icon-size: 12px;
-                                                    icon-color: row.suppressed ? Theme.warn : Theme.danger;
+                                                    icon-color: (row.self-muted || row.server-muted) ? Theme.danger : Theme.warn;
                                                 }
                                             }
-                                            if row.self-deaf : VerticalLayout {
+                                            if row.self-deaf || row.server-deaf : VerticalLayout {
                                                 alignment: center;
                                                 horizontal-stretch: 0;
                                                 VectorIcon {
@@ -881,6 +998,7 @@ export component AppWindow inherits Window {
                                                 enabled: row-ta.has-hover || row.selected || more-ta.has-hover;
                                                 mouse-cursor: pointer;
                                                 clicked => {
+                                                    Tooltip.hide();
                                                     root.tree-row-context-requested(
                                                         row.is-channel,
                                                         row.id,
@@ -896,11 +1014,21 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // Selected channel description preview strip
+                    // Selected channel description preview strip (hover reveals full text in tooltip)
                     if root.channel-desc-preview != "" : Rectangle {
                         height: 36px;
+                        clip: true;
                         background: Theme.surface-alt;
                         Rectangle { x: 0; y: 0; width: 100%; height: 1px; background: Theme.border-subtle; }
+                        desc-ta := TouchArea {
+                            changed has-hover => {
+                                if (self.has-hover) {
+                                    Tooltip.show(root.channel-desc-preview, "", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                } else {
+                                    Tooltip.hide();
+                                }
+                            }
+                        }
                         HorizontalLayout {
                             padding-left: 10px;
                             padding-right: 10px;
@@ -945,6 +1073,7 @@ export component AppWindow inherits Window {
                     Rectangle {
                         height: 38px;
                         background: Theme.surface-alt;
+                        clip: true;
 
                         HorizontalLayout {
                             padding-left: 10px;
@@ -953,43 +1082,43 @@ export component AppWindow inherits Window {
                             padding-bottom: 5px;
                             spacing: 6px;
 
-                            // Target indicator pill
-                            VerticalLayout {
-                                alignment: center;
-                                horizontal-stretch: 0;
-                                Rectangle {
-                                    min-width: 0px;
-                                    clip: true;
-                                    height: 24px;
-                                    border-radius: 5px;
-                                    border-width: 1px;
-                                    background: root.chat-target-mode == 2 ? Theme.accent-soft : Theme.surface;
-                                    border-color: root.chat-target-mode == 2 ? Theme.accent-border : Theme.border;
+                            // Target indicator pill (flexes & elides cleanly without pushing buttons off-screen)
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                clip: true;
+                                height: 24px;
+                                border-radius: 5px;
+                                border-width: 1px;
+                                background: root.chat-target-mode == 2 ? Theme.accent-soft : Theme.surface;
+                                border-color: root.chat-target-mode == 2 ? Theme.accent-border : Theme.border;
 
-                                    HorizontalLayout {
-                                        padding-left: 8px;
-                                        padding-right: 8px;
-                                        spacing: 5px;
-                                        Text {
-                                            min-width: 0px;
-                                            text: root.chat-target-label;
-                                            font-size: 11.5px;
-                                            font-weight: 700;
-                                            vertical-alignment: center;
-                                            overflow: elide;
-                                            color: root.chat-target-mode == 2 ? Theme.accent : Theme.text;
-                                        }
-                                        if root.wide && root.chat-target-sublabel != "" : Text {
-                                            text: "· " + root.chat-target-sublabel;
-                                            font-size: 11px;
-                                            vertical-alignment: center;
-                                            color: Theme.text-muted;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 5px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        text: root.chat-target-label + (root.wide && root.chat-target-sublabel != "" ? " · " + root.chat-target-sublabel : "");
+                                        font-size: 11.5px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        color: root.chat-target-mode == 2 ? Theme.accent : Theme.text;
+                                    }
+                                }
+
+                                target-pill-ta := TouchArea {
+                                    changed has-hover => {
+                                        if (self.has-hover) {
+                                            Tooltip.show(root.chat-target-label, root.chat-target-sublabel, self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                        } else {
+                                            Tooltip.hide();
                                         }
                                     }
                                 }
                             }
-
-                            Rectangle { horizontal-stretch: 1; min-width: 0px; }
 
                             if root.chat-target-mode == 2 : VerticalLayout {
                                 alignment: center;
@@ -999,6 +1128,7 @@ export component AppWindow inherits Window {
                                     text: I18n.zh ? "退出私聊" : "Exit DM";
                                     tone: 2;
                                     active: true;
+                                    tooltip: I18n.zh ? "退出私密直聊，返回所在频道发送消息" : "Return to current channel chat";
                                     clicked => { root.exit-dm-chat(); }
                                 }
                             }
@@ -1011,6 +1141,7 @@ export component AppWindow inherits Window {
                                     text: I18n.zh ? "频道" : "Ch";
                                     active: root.chat-target-mode == 0;
                                     tone: root.chat-target-mode == 0 ? 4 : 0;
+                                    tooltip: I18n.zh ? "向当前所在频道发送消息" : "Send to current channel";
                                     clicked => { root.set-chat-mode(0); }
                                 }
                             }
@@ -1023,6 +1154,7 @@ export component AppWindow inherits Window {
                                     text: I18n.zh ? "子树" : "Tree";
                                     active: root.chat-target-mode == 1;
                                     tone: root.chat-target-mode == 1 ? 4 : 0;
+                                    tooltip: I18n.zh ? "向当前选定频道及其全部子频道广播" : "Broadcast to selected channel subtree";
                                     clicked => { root.set-chat-mode(1); }
                                 }
                             }
@@ -1034,12 +1166,8 @@ export component AppWindow inherits Window {
                                     btn-height: 26px;
                                     icon-size: 14px;
                                     icon-name: "clear";
+                                    tooltip: I18n.zh ? "清空当前聊天记录" : "Clear chat history";
                                     clicked => { root.clear-chat-clicked(); }
-                                    hover-changed(h) => {
-                                        root.hover-hint = h
-                                            ? (I18n.zh ? "清空当前聊天记录" : "Clear chat history")
-                                            : "";
-                                    }
                                 }
                             }
                         }
@@ -1061,6 +1189,7 @@ export component AppWindow inherits Window {
                             alignment: start;
 
                             for msg in root.chat-rows : Rectangle {
+                                clip: true;
                                 background: msg.is-self ? Theme.accent-soft : transparent;
 
                                 if msg.is-self : Rectangle {
@@ -1076,13 +1205,16 @@ export component AppWindow inherits Window {
                                     padding-right: 12px;
                                     padding-top: msg.is-system ? 5px : 7px;
                                     padding-bottom: msg.is-system ? 5px : 7px;
-                                    spacing: 3px;
+                                    spacing: 4px;
 
                                     if !msg.is-system : HorizontalLayout {
                                         spacing: 6px;
 
                                         Rectangle {
                                             horizontal-stretch: 0;
+                                            min-width: 0px;
+                                            max-width: 220px;
+                                            clip: true;
                                             height: 18px;
                                             border-radius: 3px;
                                             background: !msg.is-self && msg.sender-session >= 0 && sender-ta.has-hover
@@ -1091,10 +1223,12 @@ export component AppWindow inherits Window {
 
                                             HorizontalLayout {
                                                 Text {
+                                                    min-width: 0px;
                                                     text: msg.sender;
                                                     font-size: 12px;
                                                     font-weight: 700;
                                                     vertical-alignment: center;
+                                                    overflow: elide;
                                                     color: msg.is-self ? Theme.accent : Theme.text;
                                                 }
                                             }
@@ -1102,7 +1236,19 @@ export component AppWindow inherits Window {
                                             sender-ta := TouchArea {
                                                 enabled: !msg.is-self && msg.sender-session >= 0;
                                                 mouse-cursor: !msg.is-self && msg.sender-session >= 0 ? pointer : default;
-                                                clicked => { root.chat-sender-clicked(msg.sender-session); }
+                                                changed has-hover => {
+                                                    if (!msg.is-self && msg.sender-session >= 0) {
+                                                        if (self.has-hover) {
+                                                            Tooltip.show(msg.sender, I18n.zh ? "点击切换为向此用户发送私信 (DM)" : "Click to switch to DM with user", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                        } else {
+                                                            Tooltip.hide();
+                                                        }
+                                                    }
+                                                }
+                                                clicked => {
+                                                    Tooltip.hide();
+                                                    root.chat-sender-clicked(msg.sender-session);
+                                                }
                                             }
                                         }
 
@@ -1132,6 +1278,7 @@ export component AppWindow inherits Window {
                                         Rectangle { horizontal-stretch: 1; min-width: 0px; }
 
                                         Text {
+                                            horizontal-stretch: 0;
                                             text: msg.time;
                                             font-size: 10px;
                                             color: Theme.text-subtle;
@@ -1139,7 +1286,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    Text {
+                                    if msg.body != "" : Text {
                                         width: 100%;
                                         text: msg.is-system
                                             ? ("[" + msg.time + "] " + msg.body)
@@ -1149,10 +1296,33 @@ export component AppWindow inherits Window {
                                         wrap: word-wrap;
                                     }
 
+                                    if msg.has-inline-image : HorizontalLayout {
+                                        alignment: start;
+                                        Rectangle {
+                                            border-radius: 6px;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            background: Theme.surface-alt;
+                                            clip: true;
+                                            HorizontalLayout {
+                                                padding: 4px;
+                                                Image {
+                                                    max-width: 220px;
+                                                    max-height: 150px;
+                                                    source: msg.inline-image;
+                                                    image-fit: contain;
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     if msg.has-link && msg.first-url != "" : HorizontalLayout {
                                         alignment: start;
                                         Rectangle {
                                             horizontal-stretch: 0;
+                                            min-width: 0px;
+                                            max-width: max(80px, chat-scroll.visible-width - 48px);
+                                            clip: true;
                                             height: 22px;
                                             border-radius: 4px;
                                             background: link-ta.has-hover ? Theme.accent-soft : Theme.surface-alt;
@@ -1162,6 +1332,8 @@ export component AppWindow inherits Window {
                                                 padding-left: 7px;
                                                 padding-right: 7px;
                                                 Text {
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
                                                     text: msg.first-url;
                                                     font-size: 11px;
                                                     color: Theme.accent;
@@ -1171,7 +1343,17 @@ export component AppWindow inherits Window {
                                             }
                                             link-ta := TouchArea {
                                                 mouse-cursor: pointer;
-                                                clicked => { root.chat-link-clicked(msg.first-url); }
+                                                changed has-hover => {
+                                                    if (self.has-hover) {
+                                                        Tooltip.show(I18n.zh ? "点击打开链接" : "Open URL", msg.first-url, self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                    } else {
+                                                        Tooltip.hide();
+                                                    }
+                                                }
+                                                clicked => {
+                                                    Tooltip.hide();
+                                                    root.chat-link-clicked(msg.first-url);
+                                                }
                                             }
                                         }
                                     }
@@ -1202,10 +1384,9 @@ export component AppWindow inherits Window {
                             padding-bottom: 8px;
                             spacing: 8px;
 
-                            LineEdit {
+                            AppLineEdit {
                                 horizontal-stretch: 1;
-                                min-width: 0px;
-                                height: 30px;
+                                input-height: 30px;
                                 font-size: 12.5px;
                                 text <=> root.chat-draft;
                                 placeholder-text: root.chat-target-mode == 2
@@ -1225,16 +1406,12 @@ export component AppWindow inherits Window {
                                 icon-name: "send";
                                 tone: 4;
                                 active: true;
+                                tooltip: I18n.zh ? "发送消息 (Enter)" : "Send chat message (Enter)";
                                 clicked => {
                                     if (root.chat-draft != "") {
                                         root.send-chat(root.chat-draft);
                                         root.chat-draft = "";
                                     }
-                                }
-                                hover-changed(h) => {
-                                    root.hover-hint = h
-                                        ? (I18n.zh ? "发送聊天消息 (Enter)" : "Send chat message (Enter)")
-                                        : "";
                                 }
                             }
                         }
@@ -1281,13 +1458,14 @@ export component AppWindow inherits Window {
         Rectangle {
             height: 54px;
             background: Theme.surface;
+            clip: true;
 
             HorizontalLayout {
                 padding-left: 10px;
                 padding-right: 10px;
                 padding-top: 6px;
                 padding-bottom: 6px;
-                spacing: 10px;
+                spacing: 8px;
 
                 // Icon-only Voice Quick Controls grouped cleanly with the meter
                 VerticalLayout {
@@ -1297,209 +1475,285 @@ export component AppWindow inherits Window {
                         spacing: 5px;
 
                         IconBtn {
-                            btn-height: 32px;
-                            icon-size: 16px;
+                            btn-height: 30px;
+                            icon-size: 15px;
                             icon-name: root.self-muted ? "mic-off" : "mic";
                             active: root.self-muted;
                             tone: root.self-muted ? 3 : 0;
+                            tooltip: root.dock-mic-tip != "" ? root.dock-mic-tip : (I18n.zh ? "切换麦克风静音" : "Toggle microphone mute");
                             clicked => { root.toggle-mute(); }
-                            hover-changed(h) => {
-                                root.hover-hint = h
-                                    ? (I18n.zh ? "切换麦克风静音 (Mute Mic)" : "Toggle microphone mute")
-                                    : "";
-                            }
                         }
 
                         IconBtn {
-                            btn-height: 32px;
-                            icon-size: 16px;
+                            btn-height: 30px;
+                            icon-size: 15px;
                             icon-name: root.self-deafened ? "headset-off" : "headset";
                             active: root.self-deafened;
                             tone: root.self-deafened ? 3 : 0;
+                            tooltip: root.dock-deaf-tip != "" ? root.dock-deaf-tip : (I18n.zh ? "切换闭麦（停收听）" : "Toggle deafen");
                             clicked => { root.toggle-deaf(); }
-                            hover-changed(h) => {
-                                root.hover-hint = h
-                                    ? (I18n.zh ? "切换闭麦/关闭扬声器 (Deafen)" : "Toggle deafen (mutes mic & speakers)")
-                                    : "";
-                            }
                         }
 
                         IconBtn {
-                            btn-height: 32px;
-                            icon-size: 16px;
+                            btn-height: 30px;
+                            icon-size: 15px;
                             icon-name: "record";
                             active: root.recording;
                             tone: root.recording ? 3 : 0;
+                            tooltip: root.dock-rec-tip != "" ? root.dock-rec-tip : (I18n.zh ? "开始/停止本地录音" : "Toggle WAV recording");
                             clicked => { root.toggle-record(); }
-                            hover-changed(h) => {
-                                root.hover-hint = h
-                                    ? (I18n.zh ? "开始/停止本地录音" : "Toggle local WAV recording")
-                                    : "";
-                            }
                         }
 
                         IconBtn {
-                            btn-height: 32px;
-                            icon-size: 16px;
+                            btn-height: 30px;
+                            icon-size: 15px;
                             icon-name: "whisper";
                             active: root.whisper-active;
                             tone: root.whisper-active ? 4 : 0;
+                            tooltip: root.dock-whisper-tip != "" ? root.dock-whisper-tip : (I18n.zh ? "耳语发送开关" : "Toggle whisper routing");
+                            tooltip-sub: root.whisper-summary;
                             clicked => { root.toggle-whisper(); }
-                            hover-changed(h) => {
-                                root.hover-hint = h
-                                    ? (root.whisper-summary != ""
-                                        ? root.whisper-summary
-                                        : (I18n.zh ? "按设置目标开启/关闭耳语发送" : "Toggle whisper routing"))
-                                    : "";
+                        }
+                    }
+                }
+
+                // Compact Master Output Volume slider (shown when wide enough)
+                if root.width >= 760px : VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Rectangle {
+                        height: 30px;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: vol-ta.has-hover ? Theme.accent-border : Theme.border-subtle;
+                        background: Theme.surface-alt;
+
+                        HorizontalLayout {
+                            padding-left: 6px;
+                            padding-right: 7px;
+                            spacing: 5px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                Rectangle {
+                                    width: 18px;
+                                    height: 20px;
+                                    VectorIcon {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        name: root.master-vol-pct <= 0.5 ? "volume-off" : "volume";
+                                        icon-size: 13px;
+                                        icon-color: root.master-vol-pct <= 0.5 ? Theme.danger : Theme.text-muted;
+                                    }
+                                    vol-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        changed has-hover => {
+                                            if (self.has-hover) {
+                                                Tooltip.show(
+                                                    (I18n.zh ? "总输出音量: " : "Master Output: ") + Math.round(root.master-vol-pct) + "%",
+                                                    I18n.zh ? "点击复位至 100%" : "Click to reset to 100%",
+                                                    self.absolute-position.x,
+                                                    self.absolute-position.y,
+                                                    self.width,
+                                                    self.height
+                                                );
+                                            } else {
+                                                Tooltip.hide();
+                                            }
+                                        }
+                                        clicked => {
+                                            Tooltip.hide();
+                                            root.master-vol-pct = 100.0;
+                                            root.set-master-volume(1.0);
+                                        }
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                AppSlider {
+                                    width: 64px;
+                                    minimum: 0;
+                                    maximum: 200;
+                                    step: 5;
+                                    value <=> root.master-vol-pct;
+                                    changed(v) => {
+                                        Tooltip.show(
+                                            (I18n.zh ? "总输出音量: " : "Master Output: ") + Math.round(v) + "%",
+                                            "",
+                                            self.absolute-position.x,
+                                            self.absolute-position.y,
+                                            self.width,
+                                            self.height
+                                        );
+                                    }
+                                    released(v) => {
+                                        Tooltip.hide();
+                                        root.set-master-volume(v / 100.0);
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
                 // Multi-zone studio dBFS meter + telemetry stack
-                VerticalLayout {
+                Rectangle {
                     horizontal-stretch: 1;
                     min-width: 0px;
-                    spacing: 4px;
-                    alignment: center;
+                    height: 42px;
+                    clip: true;
 
-                    // Meter Row
-                    HorizontalLayout {
-                        height: 18px;
-                        spacing: 7px;
-
-                        // TX Mode Badge Pill
-                        VerticalLayout {
-                            alignment: center;
-                            horizontal-stretch: 0;
-                            Rectangle {
-                                height: 18px;
-                                min-width: 44px;
-                                border-radius: 4px;
-                                border-width: 1px;
-                                background: root.self-muted || root.self-deafened
-                                    ? Theme.danger-soft
-                                    : (root.tx-active ? Theme.ok-soft : Theme.accent-soft);
-                                border-color: root.self-muted || root.self-deafened
-                                    ? Theme.danger-border
-                                    : (root.tx-active ? Theme.ok-border : Theme.accent-border);
-
-                                HorizontalLayout {
-                                    padding-left: 6px;
-                                    padding-right: 6px;
-                                    Text {
-                                        text: root.tx-mode-badge;
-                                        font-size: 10px;
-                                        font-weight: 700;
-                                        vertical-alignment: center;
-                                        horizontal-alignment: center;
-                                        color: root.self-muted || root.self-deafened
-                                            ? Theme.danger
-                                            : (root.tx-active ? Theme.ok : Theme.accent);
-                                    }
-                                }
+                    diag-ta := TouchArea {
+                        changed has-hover => {
+                            if (self.has-hover && (root.diag-text != "" || root.diag-tooltip != "")) {
+                                Tooltip.show(root.diag-text, root.diag-tooltip, self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                            } else {
+                                Tooltip.hide();
                             }
-                        }
-
-                        // Multi-zone segmented meter bar (-60..-20 green, -20..-6 amber, -6..0 red)
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            min-width: 0px;
-                            alignment: center;
-                            meter-bar := Rectangle {
-                                height: 10px;
-                                border-radius: 5px;
-                                border-width: 1px;
-                                border-color: Theme.border;
-                                background: Theme.meter-track;
-                                clip: true;
-
-                                property <length> active-w: clamp(root.level-norm, 0.0, 1.0) * parent.width;
-
-                                // Low/Safe zone: -60..-20 dB (0%..67%)
-                                if root.level-norm > 0.005 : Rectangle {
-                                    x: 0px;
-                                    y: 0px;
-                                    width: min(meter-bar.active-w, meter-bar.width * 0.67);
-                                    height: parent.height;
-                                    background: root.self-muted ? Theme.text-subtle : Theme.meter-low;
-                                }
-
-                                // Normal Speech Target zone: -20..-6 dB (67%..90%)
-                                if root.level-norm > 0.67 : Rectangle {
-                                    x: meter-bar.width * 0.67;
-                                    y: 0px;
-                                    width: max(0px, min(meter-bar.active-w, meter-bar.width * 0.90) - meter-bar.width * 0.67);
-                                    height: parent.height;
-                                    background: root.self-muted ? Theme.text-subtle : Theme.meter-mid;
-                                }
-
-                                // Peak / Hot zone: -6..0 dB (90%..100%)
-                                if root.level-norm > 0.90 : Rectangle {
-                                    x: meter-bar.width * 0.90;
-                                    y: 0px;
-                                    width: max(0px, meter-bar.active-w - meter-bar.width * 0.90);
-                                    height: parent.height;
-                                    background: root.self-muted ? Theme.text-subtle : Theme.meter-hot;
-                                }
-
-                                // Calibrated dB grid tick marks (-40, -20, -6 dB)
-                                Rectangle {
-                                    x: parent.width * 0.33;
-                                    y: 0px;
-                                    width: 1px;
-                                    height: parent.height;
-                                    background: Theme.dark ? #ffffff22 : #0000001e;
-                                }
-                                Rectangle {
-                                    x: parent.width * 0.67;
-                                    y: 0px;
-                                    width: 1px;
-                                    height: parent.height;
-                                    background: Theme.dark ? #ffffff22 : #0000001e;
-                                }
-                                Rectangle {
-                                    x: parent.width * 0.90;
-                                    y: 0px;
-                                    width: 1px;
-                                    height: parent.height;
-                                    background: Theme.dark ? #ffffff30 : #00000028;
-                                }
-
-                                // Peak-hold needle
-                                if root.peak-norm > 0.02 : Rectangle {
-                                    x: clamp(root.peak-norm, 0.0, 0.99) * parent.width - 1px;
-                                    y: 1px;
-                                    width: 2px;
-                                    height: parent.height - 2px;
-                                    border-radius: 1px;
-                                    background: Theme.meter-peak;
-                                }
-                            }
-                        }
-
-                        // Numeric dBFS readout
-                        Text {
-                            width: 54px;
-                            text: root.level-db-text;
-                            font-size: 11px;
-                            font-weight: 700;
-                            horizontal-alignment: right;
-                            vertical-alignment: center;
-                            color: root.meter-zone == 3
-                                ? Theme.text-subtle
-                                : (root.meter-zone == 2 ? Theme.meter-hot : (root.meter-zone == 1 ? Theme.meter-mid : Theme.text));
                         }
                     }
 
-                    // Hover Hint / Telemetry Strip
-                    Text {
-                        text: root.hover-hint != ""
-                            ? root.hover-hint
-                            : root.diag-text;
-                        font-size: 10.5px;
-                        color: root.hover-hint != "" ? Theme.accent : Theme.text-muted;
-                        overflow: elide;
+                    VerticalLayout {
+                        spacing: 4px;
+                        alignment: center;
+
+                        // Meter Row
+                        HorizontalLayout {
+                            height: 18px;
+                            spacing: 7px;
+
+                            // TX Mode Badge Pill
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                Rectangle {
+                                    height: 18px;
+                                    min-width: 44px;
+                                    border-radius: 4px;
+                                    border-width: 1px;
+                                    background: root.self-muted || root.self-deafened
+                                        ? Theme.danger-soft
+                                        : (root.tx-active ? Theme.ok-soft : Theme.accent-soft);
+                                    border-color: root.self-muted || root.self-deafened
+                                        ? Theme.danger-border
+                                        : (root.tx-active ? Theme.ok-border : Theme.accent-border);
+
+                                    HorizontalLayout {
+                                        padding-left: 6px;
+                                        padding-right: 6px;
+                                        Text {
+                                            text: root.tx-mode-badge;
+                                            font-size: 10px;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                            horizontal-alignment: center;
+                                            color: root.self-muted || root.self-deafened
+                                                ? Theme.danger
+                                                : (root.tx-active ? Theme.ok : Theme.accent);
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Multi-zone segmented meter bar (-60..-20 green, -20..-6 amber, -6..0 red)
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                alignment: center;
+                                meter-bar := Rectangle {
+                                    height: 10px;
+                                    border-radius: 5px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.meter-track;
+                                    clip: true;
+
+                                    property <length> active-w: clamp(root.level-norm, 0.0, 1.0) * parent.width;
+
+                                    if root.level-norm > 0.005 : Rectangle {
+                                        x: 0px;
+                                        y: 0px;
+                                        width: min(meter-bar.active-w, meter-bar.width * 0.67);
+                                        height: parent.height;
+                                        background: root.self-muted ? Theme.text-subtle : Theme.meter-low;
+                                    }
+
+                                    if root.level-norm > 0.67 : Rectangle {
+                                        x: meter-bar.width * 0.67;
+                                        y: 0px;
+                                        width: max(0px, min(meter-bar.active-w, meter-bar.width * 0.90) - meter-bar.width * 0.67);
+                                        height: parent.height;
+                                        background: root.self-muted ? Theme.text-subtle : Theme.meter-mid;
+                                    }
+
+                                    if root.level-norm > 0.90 : Rectangle {
+                                        x: meter-bar.width * 0.90;
+                                        y: 0px;
+                                        width: max(0px, meter-bar.active-w - meter-bar.width * 0.90);
+                                        height: parent.height;
+                                        background: root.self-muted ? Theme.text-subtle : Theme.meter-hot;
+                                    }
+
+                                    Rectangle {
+                                        x: parent.width * 0.33;
+                                        y: 0px;
+                                        width: 1px;
+                                        height: parent.height;
+                                        background: Theme.dark ? #ffffff22 : #0000001e;
+                                    }
+                                    Rectangle {
+                                        x: parent.width * 0.67;
+                                        y: 0px;
+                                        width: 1px;
+                                        height: parent.height;
+                                        background: Theme.dark ? #ffffff22 : #0000001e;
+                                    }
+                                    Rectangle {
+                                        x: parent.width * 0.90;
+                                        y: 0px;
+                                        width: 1px;
+                                        height: parent.height;
+                                        background: Theme.dark ? #ffffff30 : #00000028;
+                                    }
+
+                                    if root.peak-norm > 0.02 : Rectangle {
+                                        x: clamp(root.peak-norm, 0.0, 0.99) * parent.width - 1px;
+                                        y: 1px;
+                                        width: 2px;
+                                        height: parent.height - 2px;
+                                        border-radius: 1px;
+                                        background: Theme.meter-peak;
+                                    }
+                                }
+                            }
+
+                            // Numeric dBFS readout
+                            Text {
+                                width: 50px;
+                                text: root.level-db-text;
+                                font-size: 11px;
+                                font-weight: 700;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                color: root.meter-zone == 3
+                                    ? Theme.text-subtle
+                                    : (root.meter-zone == 2 ? Theme.meter-hot : (root.meter-zone == 1 ? Theme.meter-mid : Theme.text));
+                            }
+                        }
+
+                        // Telemetry / Fallback Hint Strip
+                        Text {
+                            width: 100%;
+                            text: root.diag-text;
+                            font-size: 10.5px;
+                            color: Theme.text-muted;
+                            overflow: elide;
+                        }
                     }
                 }
             }
@@ -1689,6 +1943,7 @@ export component AppWindow inherits Window {
         set-out-devices: root.set-out-devices;
         set-out-idx <=> root.set-out-idx;
         set-out-val <=> root.set-out-val;
+        set-master-vol-pct <=> root.master-vol-pct;
         set-tx-modes: root.set-tx-modes;
         set-tx-idx <=> root.set-tx-idx;
         set-tx-val <=> root.set-tx-val;
@@ -1774,6 +2029,8 @@ export component AppWindow inherits Window {
         regenerate-client-cert => { root.regenerate-client-cert(); }
         delete-known-cert(h) => { root.delete-known-cert(h); }
         clear-known-certs => { root.clear-known-certs(); }
+        set-master-volume(v) => { root.set-master-volume(v); }
+        refresh-devices-clicked => { root.refresh-devices-clicked(); }
         theme-preview-toggled(d) => {
             root.apply-theme(d);
             root.theme-toggled(d);
@@ -1798,10 +2055,18 @@ export component AppWindow inherits Window {
             root.ctx-menu-open = false;
             root.context-menu-action(id);
         }
-            close-requested => {
-                root.ctx-menu-open = false;
-                root.context-menu-closed();
-            }
+        close-requested => {
+            root.ctx-menu-open = false;
+            root.context-menu-closed();
         }
+    }
+
+    // ============================================================
+    // 6. FLOATING TOOLTIP (0 Hz idle-cost)
+    // ============================================================
+    if !root.ctx-menu-open && Tooltip.text != "" : FloatingTooltip {
+        host-width: root.width;
+        host-height: root.height;
+    }
     }
 }
