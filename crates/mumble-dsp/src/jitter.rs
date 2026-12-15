@@ -32,6 +32,7 @@ pub struct AdaptiveJitterBuffer {
     packets: BTreeMap<u64, QueuedPacket>,
     next_seq: Option<u64>,
     primed: bool,
+    unprimed_ticks: u32,
     target_delay_frames_10ms: u64,
     consecutive_plc: u32,
     max_packets: usize,
@@ -50,7 +51,8 @@ impl AdaptiveJitterBuffer {
             packets: BTreeMap::new(),
             next_seq: None,
             primed: false,
-            target_delay_frames_10ms: 2, // 20 ms initial cushion (1 standard packet)
+            unprimed_ticks: 0,
+            target_delay_frames_10ms: 4, // 40 ms initial cushion (2 standard 20 ms packets)
             consecutive_plc: 0,
             max_packets: 24,
             last_packet_frames: 2,
@@ -61,6 +63,7 @@ impl AdaptiveJitterBuffer {
         self.packets.clear();
         self.next_seq = None;
         self.primed = false;
+        self.unprimed_ticks = 0;
         self.consecutive_plc = 0;
     }
 
@@ -78,15 +81,17 @@ impl AdaptiveJitterBuffer {
                 self.packets.clear();
                 self.next_seq = Some(seq);
                 self.primed = false;
+                self.unprimed_ticks = 0;
                 self.consecutive_plc = 0;
             } else if seq < expected {
-                // Too late; adjust jitter cushion slightly upward
-                self.target_delay_frames_10ms = (self.target_delay_frames_10ms + 1).min(6);
+                // Too late; adjust jitter cushion upward
+                self.target_delay_frames_10ms = (self.target_delay_frames_10ms + 1).min(10);
                 return;
             }
         } else {
             self.next_seq = Some(seq);
             self.primed = false;
+            self.unprimed_ticks = 0;
             self.consecutive_plc = 0;
         }
 
@@ -121,9 +126,13 @@ impl AdaptiveJitterBuffer {
             let buffered_10ms: u64 = self.packets.values().map(|p| u64::from(p.frames_10ms)).sum();
             let has_last = self.packets.values().any(|p| p.is_last);
             if buffered_10ms < self.target_delay_frames_10ms && !has_last {
-                return JitterPop::Silence;
+                self.unprimed_ticks += 1;
+                if self.unprimed_ticks < 5 {
+                    return JitterPop::Silence;
+                }
             }
             self.primed = true;
+            self.unprimed_ticks = 0;
         }
 
         // Drop any stale packets behind expected
@@ -140,11 +149,12 @@ impl AdaptiveJitterBuffer {
             if pkt.is_last {
                 self.next_seq = None;
                 self.primed = false;
+                self.unprimed_ticks = 0;
             } else {
                 self.next_seq = Some(expected + u64::from(pkt.frames_10ms));
             }
-            // Gently decay target cushion down toward 20 ms during smooth reception
-            if self.target_delay_frames_10ms > 2 && self.packets.len() >= 3 {
+            // Gently decay target cushion down toward 40 ms during smooth reception
+            if self.target_delay_frames_10ms > 4 && self.packets.len() >= 4 {
                 self.target_delay_frames_10ms -= 1;
             }
             return JitterPop::Packet {
@@ -156,8 +166,8 @@ impl AdaptiveJitterBuffer {
 
         // Expected packet missing! Check if next sequential packet exists for FEC.
         self.consecutive_plc += 1;
-        if self.consecutive_plc > 15 {
-            // Talkspurt ended abruptly without terminator packet (>150 ms lost)
+        if self.consecutive_plc > 6 {
+            // Talkspurt ended abruptly without terminator packet (>120 ms lost)
             self.reset();
             return JitterPop::Silence;
         }
@@ -214,5 +224,64 @@ mod tests {
             other => panic!("expected p3, got {other:?}"),
         }
         assert!(matches!(jb.pop_next(), JitterPop::Silence));
+    }
+
+    #[test]
+    fn jitter_buffer_streams_20ms_packets_with_zero_plc_and_handles_jitter() {
+        let mut jb = AdaptiveJitterBuffer::new();
+        let total_packets = 25u64;
+        // Simulate sending 25 x 20ms packets (500ms) with arrival jitter up to ±15ms,
+        // sampled on a steady 10ms playback consumer clock once buffered.
+        let mut arrival_ticks: Vec<(u64, u64)> = (0..total_packets)
+            .map(|i| {
+                let nominal_tick = i * 2;
+                let jitter: i64 = match i % 5 {
+                    1 => 1,  // +10ms late
+                    2 => 1,  // +10ms late
+                    3 => 0,
+                    4 => 1,  // +10ms late
+                    _ => 0,
+                };
+                let tick = (nominal_tick as i64 + jitter).max(0) as u64;
+                (tick, i * 2)
+            })
+            .collect();
+        arrival_ticks.sort_by_key(|(tick, seq)| (*tick, *seq));
+
+        let mut next_push = 0usize;
+        let mut decoded_fifo_10ms = 0u8;
+        let mut popped_packets = Vec::new();
+        let mut plc_count = 0usize;
+
+        for tick in 0..80u64 {
+            while next_push < arrival_ticks.len() && arrival_ticks[next_push].0 <= tick {
+                let seq = arrival_ticks[next_push].1;
+                let is_last = seq == (total_packets - 1) * 2;
+                jb.push(seq, Bytes::from(vec![seq as u8]), 2, is_last);
+                next_push += 1;
+            }
+
+            if decoded_fifo_10ms == 0 {
+                match jb.pop_next() {
+                    JitterPop::Packet { payload, frames_10ms, .. } => {
+                        popped_packets.push(payload[0]);
+                        decoded_fifo_10ms += frames_10ms;
+                    }
+                    JitterPop::UseFec { missing_frames_10ms, .. } => {
+                        decoded_fifo_10ms += missing_frames_10ms;
+                    }
+                    JitterPop::Plc { frames_10ms } => {
+                        plc_count += 1;
+                        decoded_fifo_10ms += frames_10ms;
+                    }
+                    JitterPop::Silence => {}
+                }
+            }
+            decoded_fifo_10ms = decoded_fifo_10ms.saturating_sub(1);
+        }
+
+        assert_eq!(plc_count, 0, "expected 0 PLC frames under +/-10ms jitter");
+        let expected: Vec<u8> = (0..total_packets).map(|i| (i * 2) as u8).collect();
+        assert_eq!(popped_packets, expected, "expected 0 dropped or reordered packets");
     }
 }

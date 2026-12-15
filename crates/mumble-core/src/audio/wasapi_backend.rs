@@ -1,12 +1,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mumble_dsp::AtomicAudioDiagnostics;
 use wasapi::{
-    AudioClient, AudioClientProperties, DeviceCollection, DeviceEnumerator, Direction, SampleType,
-    StreamCategory, StreamMode, WasapiError, WaveFormat, deinitialize, initialize_mta,
+    AudioClient, DeviceCollection, DeviceEnumerator, Direction, SampleType, StreamMode,
+    WasapiError, WaveFormat, deinitialize, initialize_mta,
 };
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::{
@@ -16,6 +16,31 @@ use windows::core::w;
 
 use super::{AudioStreamChannels, AudioStreamConfig, AudioStreamController};
 use crate::model::{AudioDeviceInfo, AudioDeviceList};
+
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(uPeriod: u32) -> u32;
+    fn timeEndPeriod(uPeriod: u32) -> u32;
+}
+
+struct HighResTimerGuard(bool);
+
+impl HighResTimerGuard {
+    fn enter() -> Self {
+        let ok = unsafe { timeBeginPeriod(1) } == 0;
+        Self(ok)
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
 
 struct ComMtaGuard(bool);
 
@@ -140,10 +165,10 @@ pub fn start_wasapi_streams(
     diagnostics: Arc<AtomicAudioDiagnostics>,
 ) -> (AudioStreamController, AudioStreamChannels) {
     let shutdown = Arc::new(AtomicBool::new(false));
-    // Compact SPSC ring buffers (~170 ms @ 48 kHz mono/stereo, ~128 KB total) allocated once up front.
-    let (cap_tx, capture_rx) = rtrb::RingBuffer::<f32>::new(8_192);
-    let (ren_tx, render_rx) = rtrb::RingBuffer::<f32>::new(8_192);
-    let (playback_tx, play_rx) = rtrb::RingBuffer::<f32>::new(16_384);
+    // Compact SPSC ring buffers allocated once up front (~256 KB total).
+    let (cap_tx, capture_rx) = rtrb::RingBuffer::<f32>::new(16_384);
+    let (ren_tx, render_rx) = rtrb::RingBuffer::<f32>::new(16_384);
+    let (playback_tx, play_rx) = rtrb::RingBuffer::<f32>::new(32_768);
 
     let mut threads = Vec::with_capacity(3);
 
@@ -215,6 +240,21 @@ fn open_client_for_device(device_id: Option<&str>, direction: Direction) -> Resu
     }
 }
 
+fn open_loopback_client(device_id: Option<&str>) -> Result<AudioClient, String> {
+    let enumerator =
+        DeviceEnumerator::new().map_err(|e| format!("DeviceEnumerator error: {e}"))?;
+    let dev = match device_id.filter(|id| !id.is_empty()) {
+        Some(id) => enumerator
+            .get_device(id)
+            .map_err(|e| format!("Loopback device lookup failed: {e}"))?,
+        None => enumerator
+            .get_default_device(Direction::Render)
+            .map_err(|e| format!("Default render device lookup failed: {e}"))?,
+    };
+    dev.get_iaudioclient()
+        .map_err(|e| format!("loopback get_iaudioclient failed: {e}"))
+}
+
 fn capture_thread_main(
     device_id: Option<String>,
     mut prod: rtrb::Producer<f32>,
@@ -249,9 +289,6 @@ fn run_capture_session(
     shutdown: &AtomicBool,
 ) -> Result<(), String> {
     let mut client = open_client_for_device(device_id, Direction::Capture)?;
-    let _ = client.set_properties(
-        AudioClientProperties::new().set_category(StreamCategory::Communications),
-    );
     // Always query device native MixFormat in Shared Event-Driven mode (never exclusive by default).
     let mix_fmt = client
         .get_mixformat()
@@ -260,14 +297,15 @@ fn run_capture_session(
     let (def_period, _min_period) = client
         .get_device_period()
         .map_err(|e| format!("get_device_period failed: {e}"))?;
+    let buf_hns = (def_period * 4).max(400_000);
 
     client
         .initialize_client(
             &mix_fmt,
             Direction::Capture,
             StreamMode::EventsShared {
-                autoconvert: device_id.is_none(),
-                buffer_duration_hns: def_period,
+                autoconvert: false,
+                buffer_duration_hns: buf_hns,
             },
             None,
         )
@@ -368,7 +406,7 @@ fn run_loopback_session(
     shutdown: &AtomicBool,
 ) -> Result<(), String> {
     // Open render endpoint in capture direction -> wasapi automatically sets AUDCLNT_STREAMFLAGS_LOOPBACK.
-    let mut client = open_client_for_device(device_id, Direction::Render)?;
+    let mut client = open_loopback_client(device_id)?;
     let mix_fmt = client
         .get_mixformat()
         .map_err(|e| format!("loopback get_mixformat failed: {e}"))?;
@@ -376,14 +414,15 @@ fn run_loopback_session(
     let (def_period, _min_period) = client
         .get_device_period()
         .map_err(|e| format!("loopback get_device_period failed: {e}"))?;
+    let buf_hns = (def_period * 4).max(400_000);
 
     client
         .initialize_client(
             &mix_fmt,
             Direction::Capture,
             StreamMode::EventsShared {
-                autoconvert: device_id.is_none(),
-                buffer_duration_hns: def_period,
+                autoconvert: false,
+                buffer_duration_hns: buf_hns,
             },
             None,
         )
@@ -402,16 +441,16 @@ fn run_loopback_session(
     let cap_capacity_frames = buf_frames.max(2048) * 2;
     let mut raw_buf = vec![0u8; cap_capacity_frames * info.block_align];
     let mut mono_buf = vec![0.0f32; cap_capacity_frames];
-    let silence_10ms_len = ((info.sample_rate as usize) / 100).clamp(80, cap_capacity_frames);
 
     client
         .start_stream()
         .map_err(|e| format!("loopback start_stream failed: {e}"))?;
 
     let mut result = Ok(());
+    let mut last_audio_time = Instant::now();
     while !shutdown.load(Ordering::Acquire) {
         let mut got_packet = false;
-        let timed_out = match h_event.wait_for_event(20) {
+        let timed_out = match h_event.wait_for_event(15) {
             Ok(()) => false,
             Err(WasapiError::EventTimeout) => true,
             Err(err) => {
@@ -449,10 +488,19 @@ fn run_loopback_session(
             break;
         }
 
-        // When no system audio is playing, feed silence frames so AEC3 render clock stays aligned.
-        if !got_packet && timed_out {
-            mono_buf[..silence_10ms_len].fill(0.0);
-            push_rtrb_slice(prod, &mono_buf[..silence_10ms_len], None, false);
+        if got_packet {
+            last_audio_time = Instant::now();
+        } else if timed_out {
+            // Keep render clock locked 1:1 with wall time when no system audio is playing.
+            let elapsed_ms = last_audio_time.elapsed().as_millis();
+            let silence_frames =
+                ((elapsed_ms * u128::from(info.sample_rate)) / 1000) as usize;
+            let n = silence_frames.min(cap_capacity_frames);
+            if n > 0 {
+                mono_buf[..n].fill(0.0);
+                push_rtrb_slice(prod, &mono_buf[..n], None, false);
+                last_audio_time = Instant::now();
+            }
         }
     }
 
@@ -466,6 +514,7 @@ fn playback_thread_main(
     diagnostics: Arc<AtomicAudioDiagnostics>,
     shutdown: Arc<AtomicBool>,
 ) {
+    let _timer = HighResTimerGuard::enter();
     let _com = ComMtaGuard::enter();
     let _mmcss = MmcssProAudioGuard::enter();
 
@@ -488,9 +537,6 @@ fn run_playback_session(
     shutdown: &AtomicBool,
 ) -> Result<(), String> {
     let mut client = open_client_for_device(device_id, Direction::Render)?;
-    let _ = client.set_properties(
-        AudioClientProperties::new().set_category(StreamCategory::Communications),
-    );
     let mix_fmt = client
         .get_mixformat()
         .map_err(|e| format!("playback get_mixformat failed: {e}"))?;
@@ -498,14 +544,15 @@ fn run_playback_session(
     let (def_period, _min_period) = client
         .get_device_period()
         .map_err(|e| format!("playback get_device_period failed: {e}"))?;
+    let buf_hns = (def_period * 4).max(400_000);
 
     client
         .initialize_client(
             &mix_fmt,
             Direction::Render,
             StreamMode::EventsShared {
-                autoconvert: device_id.is_none(),
-                buffer_duration_hns: def_period,
+                autoconvert: false,
+                buffer_duration_hns: buf_hns,
             },
             None,
         )

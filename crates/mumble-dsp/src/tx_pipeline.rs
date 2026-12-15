@@ -1,3 +1,6 @@
+use aec3::audio_processing::gain_controller2::{
+    GainController2Config, InputVolumeControllerRuntimeConfig,
+};
 use aec3::graph::NodeControlState;
 use aec3::nodes::audio::AudioFormat;
 use aec3::pipelines::linear::{self, LinearPipeline};
@@ -33,13 +36,13 @@ impl Default for TxConfig {
     fn default() -> Self {
         Self {
             enable_hpf: true,
-            enable_aec3: true,
+            enable_aec3: false,
             enable_ns: true,
             enable_agc2: true,
             aec_initial_delay_ms: 40,
             transmit_mode: TransmitMode::Vad,
-            vad_threshold: 0.50,
-            vad_hangover_ms: 300,
+            vad_threshold: 0.35,
+            vad_hangover_ms: 420,
             bitrate_bps: 40_000,
             mic_gain_db: 0.0,
         }
@@ -53,11 +56,86 @@ pub struct TxEncodedPacket {
     pub is_last: bool,
 }
 
+/// Lightweight 2nd-order Butterworth 80 Hz high-pass biquad @ 48 kHz (zero allocations).
+#[derive(Debug, Clone)]
+struct SimpleHpf80Hz {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl SimpleHpf80Hz {
+    fn new() -> Self {
+        let w0 = std::f32::consts::TAU * 80.0 / INTERNAL_SAMPLE_RATE as f32;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / std::f32::consts::SQRT_2;
+        let a0 = 1.0 + alpha;
+        let b0 = ((1.0 + cos_w0) * 0.5) / a0;
+        let b1 = -(1.0 + cos_w0) / a0;
+        let b2 = b0;
+        let a1 = (-2.0 * cos_w0) / a0;
+        let a2 = (1.0 - alpha) / a0;
+        Self {
+            b0,
+            b1,
+            b2,
+            a1,
+            a2,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn process_frame(
+        &mut self,
+        input: &[f32; FRAME_SAMPLES_10MS],
+        output: &mut [f32; FRAME_SAMPLES_10MS],
+    ) {
+        let (b0, b1, b2, a1, a2) = (self.b0, self.b1, self.b2, self.a1, self.a2);
+        let (mut z1, mut z2) = (self.z1, self.z2);
+        for (&x, y_out) in input.iter().zip(output.iter_mut()) {
+            let y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            *y_out = if y.is_finite() { y } else { 0.0 };
+        }
+        self.z1 = if z1.is_finite() { z1 } else { 0.0 };
+        self.z2 = if z2.is_finite() { z2 } else { 0.0 };
+    }
+}
+
+#[inline]
+fn needs_linear_pipeline(cfg: &TxConfig) -> bool {
+    cfg.enable_aec3 || cfg.enable_ns || cfg.enable_agc2
+}
+
+fn build_linear_pipeline(cfg: &TxConfig) -> Result<LinearPipeline, String> {
+    let fmt = AudioFormat::ten_ms(INTERNAL_SAMPLE_RATE, 1);
+    let agc2_cfg = GainController2Config {
+        input_volume_controller: InputVolumeControllerRuntimeConfig { enabled: false },
+        ..GainController2Config::default()
+    };
+    let mut chain = linear::builder(fmt, fmt)
+        .initial_delay_ms(cfg.aec_initial_delay_ms)
+        .gain_controller2_config(agc2_cfg)
+        .enable_post_filter(false)
+        .export_metrics(cfg.enable_aec3)
+        .build()
+        .map_err(|e| format!("failed to build AEC3 linear pipeline: {e}"))?;
+    apply_node_toggles(&mut chain, cfg);
+    Ok(chain)
+}
+
 /// Complete TX DSP chain:
-/// Capture 48 kHz mono -> Mic Gain -> HPF -> AEC3 (with loopback ref) -> WebRTC NS -> AGC2 -> Earshot VAD -> 5ms ramp -> Opus (20 ms).
+/// Capture 48 kHz mono -> Mic Gain -> (Biquad HPF OR Lazy AEC3/WebRTC NS/AGC2) -> Earshot VAD -> 5ms ramp -> Opus (20 ms).
 pub struct TxPipeline {
     config: TxConfig,
-    aec_chain: LinearPipeline,
+    aec_chain: Option<LinearPipeline>,
+    simple_hpf: SimpleHpf80Hz,
     vad: EarshotVad,
     encoder: VoiceEncoder,
     scaled_capture_10ms: [f32; FRAME_SAMPLES_10MS],
@@ -75,14 +153,11 @@ impl TxPipeline {
     const RAMP_SAMPLES_5MS: usize = 240;
 
     pub fn new(config: TxConfig) -> Result<Self, String> {
-        let fmt = AudioFormat::ten_ms(INTERNAL_SAMPLE_RATE, 1);
-        let mut aec_chain = linear::builder(fmt, fmt)
-            .initial_delay_ms(config.aec_initial_delay_ms)
-            .export_metrics(true)
-            .build()
-            .map_err(|e| format!("failed to build AEC3 linear pipeline: {e}"))?;
-
-        apply_node_toggles(&mut aec_chain, &config);
+        let aec_chain = if needs_linear_pipeline(&config) {
+            Some(build_linear_pipeline(&config)?)
+        } else {
+            None
+        };
 
         let vad = EarshotVad::new(config.vad_threshold, config.vad_hangover_ms);
         let encoder = VoiceEncoder::new(config.bitrate_bps).map_err(|e| e.to_string())?;
@@ -90,6 +165,7 @@ impl TxPipeline {
         Ok(Self {
             config,
             aec_chain,
+            simple_hpf: SimpleHpf80Hz::new(),
             vad,
             encoder,
             scaled_capture_10ms: [0.0; FRAME_SAMPLES_10MS],
@@ -104,9 +180,24 @@ impl TxPipeline {
         })
     }
 
+    pub fn has_linear_pipeline(&self) -> bool {
+        self.aec_chain.is_some()
+    }
+
     pub fn update_config(&mut self, config: TxConfig) {
+        let aec_toggled = self.config.enable_aec3 != config.enable_aec3;
         self.config = config;
-        apply_node_toggles(&mut self.aec_chain, &config);
+        if needs_linear_pipeline(&config) {
+            if self.aec_chain.is_none() || aec_toggled {
+                if let Ok(chain) = build_linear_pipeline(&config) {
+                    self.aec_chain = Some(chain);
+                }
+            } else if let Some(chain) = self.aec_chain.as_mut() {
+                apply_node_toggles(chain, &config);
+            }
+        } else {
+            self.aec_chain = None;
+        }
         self.vad.set_params(config.vad_threshold, config.vad_hangover_ms);
         self.encoder.set_bitrate(config.bitrate_bps);
     }
@@ -122,8 +213,10 @@ impl TxPipeline {
 
     /// Feeds one 10 ms 48 kHz mono render reference frame (from loopback or mixer) into AEC3.
     pub fn feed_render_10ms(&mut self, render_48k_mono: &[f32; FRAME_SAMPLES_10MS]) {
-        if self.config.enable_aec3 {
-            let _ = self.aec_chain.handle_render_frame(render_48k_mono);
+        if self.config.enable_aec3
+            && let Some(chain) = self.aec_chain.as_mut()
+        {
+            let _ = chain.handle_render_frame(render_48k_mono);
         }
     }
 
@@ -195,31 +288,26 @@ impl TxPipeline {
             capture_48k_mono
         };
 
-        let any_frontend = self.config.enable_hpf
-            || self.config.enable_aec3
-            || self.config.enable_ns
-            || self.config.enable_agc2;
-
-        let produced = if any_frontend {
-            self.aec_chain
+        if let Some(chain) = self.aec_chain.as_mut() {
+            let produced = chain
                 .process_capture_frame(input_frame, &mut self.processed_10ms)
-                .unwrap_or(false)
+                .unwrap_or(false);
+            if !produced {
+                self.processed_10ms.copy_from_slice(input_frame);
+            }
+            if self.config.enable_aec3
+                && self.frame_counter.is_multiple_of(50)
+                && let Ok(Some(metrics_pkt)) = chain.try_pull_metrics()
+                && let Some(diag) = diagnostics
+            {
+                let m = metrics_pkt.payload();
+                diag.set_aec_metrics(m.echo_return_loss_enhancement as f32, m.delay_ms);
+            }
+        } else if self.config.enable_hpf {
+            self.simple_hpf
+                .process_frame(input_frame, &mut self.processed_10ms);
         } else {
-            false
-        };
-
-        if !produced {
             self.processed_10ms.copy_from_slice(input_frame);
-        }
-
-        if any_frontend
-            && self.config.enable_aec3
-            && self.frame_counter.is_multiple_of(10)
-            && let Ok(Some(metrics_pkt)) = self.aec_chain.try_pull_metrics()
-            && let Some(diag) = diagnostics
-        {
-            let m = metrics_pkt.payload();
-            diag.set_aec_metrics(m.echo_return_loss_enhancement as f32, m.delay_ms);
         }
 
         let (should_tx, vad_prob, vad_open, vad_just_opened) = match self.config.transmit_mode {
@@ -227,7 +315,9 @@ impl TxPipeline {
                 let d = self.vad.process_10ms(&self.processed_10ms);
                 (d.gate_open, d.probability, d.gate_open, d.just_opened)
             }
-            TransmitMode::PushToTalk => (ptt_active, if ptt_active { 1.0 } else { 0.0 }, ptt_active, false),
+            TransmitMode::PushToTalk => {
+                (ptt_active, if ptt_active { 1.0 } else { 0.0 }, ptt_active, false)
+            }
             TransmitMode::Continuous => (true, 1.0, true, false),
         };
 
@@ -250,10 +340,28 @@ impl TxPipeline {
         let just_started = !self.was_transmitting;
         if just_started {
             self.was_transmitting = true;
-            // On VAD onset, prepend buffered pre-roll frame if available
+            // On VAD onset, preserve full 20 ms pre-roll (p0 + p1) without losing processed_10ms
             if self.config.transmit_mode == TransmitMode::Vad && vad_just_opened {
-                let (_p0, p1, count) = self.vad.take_preroll();
-                if count >= 1 && self.accum_samples == 0 {
+                let (p0, p1, count) = self.vad.take_preroll();
+                if count >= 2 && self.accum_samples == 0 {
+                    self.frame_20ms_buf[..FRAME_SAMPLES_10MS].copy_from_slice(&p0);
+                    self.frame_20ms_buf[FRAME_SAMPLES_10MS..FRAME_SAMPLES_20MS]
+                        .copy_from_slice(&p1);
+                    let inv_ramp = 1.0 / Self::RAMP_SAMPLES_5MS as f32;
+                    for (i, s) in self.frame_20ms_buf[..Self::RAMP_SAMPLES_5MS]
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        *s *= i as f32 * inv_ramp;
+                    }
+                    let onset_pkt = self.encode_chunk(2, false);
+                    // Stage current processed_10ms as the first 10 ms of the next 20 ms packet
+                    self.frame_20ms_buf[..FRAME_SAMPLES_10MS]
+                        .copy_from_slice(&self.processed_10ms);
+                    self.accum_samples = FRAME_SAMPLES_10MS;
+                    self.last_tx_sample = p1[FRAME_SAMPLES_10MS - 1];
+                    return onset_pkt;
+                } else if count == 1 && self.accum_samples == 0 {
                     self.frame_20ms_buf[..FRAME_SAMPLES_10MS].copy_from_slice(&p1);
                     self.accum_samples = FRAME_SAMPLES_10MS;
                 }
@@ -419,5 +527,40 @@ mod tests {
 
         assert!(onset_rms < steady_boost_rms * 0.35, "expected soft onset: {onset_rms} vs {steady_boost_rms}");
         assert!(steady_boost_rms > steady_flat_rms * 2.5, "expected ~4x boost: {steady_boost_rms} vs {steady_flat_rms}");
+    }
+
+    #[test]
+    fn tx_pipeline_lazy_linear_pipeline_and_biquad_hpf_fallback() {
+        use std::f32::consts::TAU;
+
+        let hpf_only_cfg = TxConfig {
+            transmit_mode: TransmitMode::Continuous,
+            enable_hpf: true,
+            enable_aec3: false,
+            enable_ns: false,
+            enable_agc2: false,
+            ..TxConfig::default()
+        };
+        let mut tx = TxPipeline::new(hpf_only_cfg).unwrap();
+        assert!(!tx.has_linear_pipeline());
+
+        // DC + 20 Hz rumble should be attenuated by SimpleHpf80Hz, while Continuous emits packets
+        let mut low_rumble = [0.0f32; FRAME_SAMPLES_10MS];
+        for (i, s) in low_rumble.iter_mut().enumerate() {
+            *s = 0.25 + (TAU * 20.0 * i as f32 / 48_000.0).sin() * 0.1;
+        }
+        assert!(tx.process_capture_10ms(&low_rumble, false, false, None).is_none());
+        let pkt = tx.process_capture_10ms(&low_rumble, false, false, None).unwrap();
+        assert_eq!(pkt.frames_10ms, 2);
+
+        // Enabling NS initializes LinearPipeline on demand; disabling frees it again
+        tx.update_config(TxConfig {
+            enable_ns: true,
+            ..hpf_only_cfg
+        });
+        assert!(tx.has_linear_pipeline());
+
+        tx.update_config(hpf_only_cfg);
+        assert!(!tx.has_linear_pipeline());
     }
 }

@@ -1,12 +1,12 @@
 import {
-    Button,
-    CheckBox,
     ComboBox,
     LineEdit,
     ScrollView,
 } from "std-widgets.slint";
 import {
     AclRuleModel,
+    AppButton,
+    AppCheckBox,
     I18n,
     ModalBackdrop,
     ModalCloseBtn,
@@ -98,14 +98,18 @@ export component ChannelModal inherits Rectangle {
                     padding-left: 14px;
                     padding-right: 10px;
                     spacing: 8px;
-                    VectorIcon {
-                        y: (parent.height - self.height) / 2;
-                        name: "channel";
-                        icon-size: 16px;
-                        icon-color: Theme.accent;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        VectorIcon {
+                            name: "channel";
+                            icon-size: 16px;
+                            icon-color: Theme.accent;
+                        }
                     }
                     Text {
                         horizontal-stretch: 1;
+                        min-width: 0px;
                         text: (I18n.zh ? "频道: " : "Channel: ") + root.cm-name;
                         font-size: 14px;
                         font-weight: 700;
@@ -115,6 +119,7 @@ export component ChannelModal inherits Rectangle {
                     }
                     VerticalLayout {
                         alignment: center;
+                        horizontal-stretch: 0;
                         ModalCloseBtn { clicked => { root.close-clicked(); } }
                     }
                 }
@@ -133,6 +138,7 @@ export component ChannelModal inherits Rectangle {
 
                     VerticalLayout {
                         alignment: center;
+                        horizontal-stretch: 0;
                         TabChip {
                             text: I18n.zh ? "信息与收听" : "Info & Listen";
                             selected: root.cm-tab == 0;
@@ -141,6 +147,7 @@ export component ChannelModal inherits Rectangle {
                     }
                     VerticalLayout {
                         alignment: center;
+                        horizontal-stretch: 0;
                         TabChip {
                             text: I18n.zh ? "编辑 / 新建" : "Edit / Create";
                             selected: root.cm-tab == 1;
@@ -149,6 +156,7 @@ export component ChannelModal inherits Rectangle {
                     }
                     VerticalLayout {
                         alignment: center;
+                        horizontal-stretch: 0;
                         TabChip {
                             text: I18n.zh ? "权限控制 (ACL)" : "ACL Editor";
                             selected: root.cm-tab == 2;
@@ -214,20 +222,21 @@ export component ChannelModal inherits Rectangle {
                         HorizontalLayout {
                             spacing: 8px;
                             alignment: start;
-                            Button {
+                            AppButton {
                                 text: I18n.zh ? "进入频道" : "Join Channel";
                                 primary: true;
                                 clicked => { root.join-channel-clicked(root.cm-id); }
                             }
-                            Button {
+                            AppButton {
                                 text: I18n.zh ? "发消息至子树" : "Message Tree";
                                 clicked => { root.set-chat-tree(root.cm-id); }
                             }
-                            Button {
+                            AppButton {
                                 text: I18n.zh ? "设为耳语目标" : "Whisper Here";
                                 clicked => { root.set-whisper-channel(root.cm-id); }
                             }
-                            if root.cm-id != 0 : Button {
+                            if root.cm-id != 0 : AppButton {
+                                danger: true;
                                 text: I18n.zh ? "删除频道" : "Delete";
                                 clicked => { root.remove-channel-clicked(root.cm-id); }
                             }
@@ -237,10 +246,14 @@ export component ChannelModal inherits Rectangle {
                         SectionLabel { text: I18n.zh ? "多频道旁听 (Mumble 1.4+)" : "CHANNEL LISTENING (MUMBLE 1.4+)"; }
                         HorizontalLayout {
                             spacing: 10px;
-                            CheckBox {
-                                text: I18n.zh ? "同时旁听此频道" : "Listen to this channel";
-                                checked <=> root.cm-listening;
-                                toggled => { root.toggle-listen-channel(root.cm-id, self.checked); }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                AppCheckBox {
+                                    text: I18n.zh ? "同时旁听此频道" : "Listen to this channel";
+                                    checked <=> root.cm-listening;
+                                    toggled => { root.toggle-listen-channel(root.cm-id, self.checked); }
+                                }
                             }
                             Text {
                                 text: I18n.zh ? "旁听音量:" : "Vol:";
@@ -265,15 +278,16 @@ export component ChannelModal inherits Rectangle {
                                 spacing: 8px;
                                 ComboBox {
                                     horizontal-stretch: 1;
+                                    min-width: 0px;
                                     model: root.cm-other-channel-names;
                                     current-index <=> root.cm-link-target-idx;
                                     current-value <=> root.cm-link-target-val;
                                 }
-                                Button {
+                                AppButton {
                                     text: I18n.zh ? "链接" : "Link";
                                     clicked => { root.link-channel(root.cm-id, root.cm-link-target-idx, true); }
                                 }
-                                Button {
+                                AppButton {
                                     text: I18n.zh ? "断开" : "Unlink";
                                     clicked => { root.link-channel(root.cm-id, root.cm-link-target-idx, false); }
                                 }
@@ -285,7 +299,7 @@ export component ChannelModal inherits Rectangle {
                     if root.cm-tab == 1 : VerticalLayout {
                         spacing: 9px;
 
-                        CheckBox {
+                        AppCheckBox {
                             text: I18n.zh ? "新建子频道（不勾选则为编辑当前频道）" : "Create new subchannel (unchecked = edit current)";
                             checked <=> root.cm-create-mode;
                             toggled => {
@@ -302,57 +316,57 @@ export component ChannelModal inherits Rectangle {
                         HorizontalLayout {
                             spacing: 8px;
                             Text {
-                                width: 96px;
+                                width: 92px;
                                 text: I18n.zh ? "频道名称:" : "Name:";
                                 font-size: 12px;
                                 font-weight: 600;
                                 color: Theme.text;
                                 vertical-alignment: center;
                             }
-                            LineEdit { horizontal-stretch: 1; text <=> root.cm-edit-name; }
+                            LineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.cm-edit-name; }
                         }
 
                         HorizontalLayout {
                             spacing: 8px;
                             Text {
-                                width: 96px;
+                                width: 92px;
                                 text: I18n.zh ? "频道描述:" : "Description:";
                                 font-size: 12px;
                                 font-weight: 600;
                                 color: Theme.text;
                                 vertical-alignment: center;
                             }
-                            LineEdit { horizontal-stretch: 1; text <=> root.cm-edit-desc; }
+                            LineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.cm-edit-desc; }
                         }
 
                         HorizontalLayout {
                             spacing: 8px;
                             Text {
-                                width: 96px;
+                                width: 92px;
                                 text: I18n.zh ? "排序权重:" : "Position:";
                                 font-size: 12px;
                                 font-weight: 600;
                                 color: Theme.text;
                                 vertical-alignment: center;
                             }
-                            LineEdit { width: 90px; text <=> root.cm-edit-pos; }
+                            LineEdit { horizontal-stretch: 1; min-width: 60px; text <=> root.cm-edit-pos; }
                             Text {
                                 text: I18n.zh ? "最大人数 (0=不限):" : "Max Users (0=unlimited):";
                                 font-size: 12px;
                                 color: Theme.text;
                                 vertical-alignment: center;
                             }
-                            LineEdit { width: 80px; text <=> root.cm-edit-max-users; }
+                            LineEdit { width: 82px; text <=> root.cm-edit-max-users; }
                         }
 
-                        if root.cm-create-mode : CheckBox {
+                        if root.cm-create-mode : AppCheckBox {
                             text: I18n.zh ? "创建为临时频道 (无人后自动销毁)" : "Create as temporary channel";
                             checked <=> root.cm-edit-temp;
                         }
 
                         HorizontalLayout {
                             alignment: end;
-                            Button {
+                            AppButton {
                                 text: root.cm-create-mode
                                     ? (I18n.zh ? "创建子频道" : "Create Subchannel")
                                     : (I18n.zh ? "保存频道修改" : "Save Channel Changes");
@@ -368,12 +382,15 @@ export component ChannelModal inherits Rectangle {
 
                         HorizontalLayout {
                             spacing: 8px;
-                            CheckBox {
+                            VerticalLayout {
                                 horizontal-stretch: 1;
-                                text: I18n.zh ? "继承上级频道 ACL 规则" : "Inherit parent channel ACLs";
-                                checked <=> root.cm-acl-inherit;
+                                alignment: center;
+                                AppCheckBox {
+                                    text: I18n.zh ? "继承上级频道 ACL 规则" : "Inherit parent channel ACLs";
+                                    checked <=> root.cm-acl-inherit;
+                                }
                             }
-                            Button {
+                            AppButton {
                                 text: I18n.zh ? "刷新 ACL" : "Refresh ACL";
                                 clicked => { root.refresh-acl(root.cm-id); }
                             }
@@ -389,6 +406,7 @@ export component ChannelModal inherits Rectangle {
                                 spacing: 8px;
                                 VerticalLayout {
                                     horizontal-stretch: 1;
+                                    min-width: 0px;
                                     spacing: 2px;
                                     Text {
                                         text: rule.target + (rule.flags != "" ? " [" + rule.flags + "]" : "");
@@ -407,7 +425,10 @@ export component ChannelModal inherits Rectangle {
                                 }
                                 if !rule.inherited : VerticalLayout {
                                     alignment: center;
-                                    Button {
+                                    horizontal-stretch: 0;
+                                    AppButton {
+                                        btn-height: 25px;
+                                        danger: true;
                                         text: I18n.zh ? "移除" : "Remove";
                                         clicked => { root.remove-acl-rule(rule.index); }
                                     }
@@ -421,7 +442,7 @@ export component ChannelModal inherits Rectangle {
                         HorizontalLayout {
                             spacing: 8px;
                             Text {
-                                width: 64px;
+                                width: 56px;
                                 text: I18n.zh ? "对象:" : "Target:";
                                 font-size: 12px;
                                 color: Theme.text;
@@ -429,42 +450,52 @@ export component ChannelModal inherits Rectangle {
                             }
                             LineEdit {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
                                 text <=> root.acl-new-target;
                                 placeholder-text: "@all / @auth / admin / #user_id";
                             }
-                            CheckBox { text: I18n.zh ? "当前" : "Here"; checked <=> root.acl-new-here; }
-                            CheckBox { text: I18n.zh ? "子频道" : "Subs"; checked <=> root.acl-new-subs; }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                AppCheckBox { text: I18n.zh ? "当前" : "Here"; checked <=> root.acl-new-here; }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                AppCheckBox { text: I18n.zh ? "子频道" : "Subs"; checked <=> root.acl-new-subs; }
+                            }
                         }
 
                         GridLayout {
                             spacing-horizontal: 10px;
                             spacing-vertical: 4px;
                             Row {
-                                CheckBox { text: "Enter"; checked <=> root.acl-perm-enter; }
-                                CheckBox { text: "Speak"; checked <=> root.acl-perm-speak; }
-                                CheckBox { text: "Mute/Deaf"; checked <=> root.acl-perm-mute; }
-                                CheckBox { text: "Move"; checked <=> root.acl-perm-move; }
+                                AppCheckBox { text: "Enter"; checked <=> root.acl-perm-enter; }
+                                AppCheckBox { text: "Speak"; checked <=> root.acl-perm-speak; }
+                                AppCheckBox { text: "Mute/Deaf"; checked <=> root.acl-perm-mute; }
+                                AppCheckBox { text: "Move"; checked <=> root.acl-perm-move; }
                             }
                             Row {
-                                CheckBox { text: "MakeCh"; checked <=> root.acl-perm-make-ch; }
-                                CheckBox { text: "Text"; checked <=> root.acl-perm-text; }
-                                CheckBox { text: "Listen"; checked <=> root.acl-perm-listen; }
-                                CheckBox { text: "Write(Admin)"; checked <=> root.acl-perm-write; }
+                                AppCheckBox { text: "MakeCh"; checked <=> root.acl-perm-make-ch; }
+                                AppCheckBox { text: "Text"; checked <=> root.acl-perm-text; }
+                                AppCheckBox { text: "Listen"; checked <=> root.acl-perm-listen; }
+                                AppCheckBox { text: "Write(Admin)"; checked <=> root.acl-perm-write; }
                             }
                         }
 
                         HorizontalLayout {
                             spacing: 8px;
                             alignment: end;
-                            Button {
+                            AppButton {
+                                danger: true;
                                 text: I18n.zh ? "+ 拒绝 (Deny)" : "+ Deny";
                                 clicked => { root.add-acl-rule(false); }
                             }
-                            Button {
+                            AppButton {
                                 text: I18n.zh ? "+ 允许 (Allow)" : "+ Allow";
                                 clicked => { root.add-acl-rule(true); }
                             }
-                            Button {
+                            AppButton {
                                 text: I18n.zh ? "提交 ACL 到服务器" : "Save ACL to Server";
                                 primary: true;
                                 clicked => { root.save-acl-clicked(); }
@@ -486,7 +517,8 @@ export component ChannelModal inherits Rectangle {
                     alignment: end;
                     VerticalLayout {
                         alignment: center;
-                        Button {
+                        horizontal-stretch: 0;
+                        AppButton {
                             text: I18n.zh ? "关闭" : "Close";
                             primary: true;
                             clicked => { root.close-clicked(); }

@@ -1,11 +1,11 @@
 import {
-    Button,
-    CheckBox,
     ComboBox,
     LineEdit,
     ScrollView,
 } from "std-widgets.slint";
 import {
+    AppButton,
+    AppCheckBox,
     AvatarThumb,
     I18n,
     KnownCertModel,
@@ -48,7 +48,7 @@ export component SettingsModal inherits Rectangle {
     in property <bool> set-loopback-test: false;
 
     // Tab 1: DSP & High-Comfort Audio
-    in-out property <bool> set-aec: true;
+    in-out property <bool> set-aec: false;
     in-out property <bool> set-tx-ns: true;
     in-out property <bool> set-agc: true;
     in-out property <bool> set-hpf: true;
@@ -153,22 +153,28 @@ export component SettingsModal inherits Rectangle {
                     padding-left: 14px;
                     padding-right: 10px;
                     spacing: 8px;
-                    VectorIcon {
-                        y: (parent.height - self.height) / 2;
-                        name: "settings";
-                        icon-size: 16px;
-                        icon-color: Theme.accent;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        VectorIcon {
+                            name: "settings";
+                            icon-size: 16px;
+                            icon-color: Theme.accent;
+                        }
                     }
                     Text {
                         horizontal-stretch: 1;
+                        min-width: 0px;
                         text: I18n.zh ? "客户端设置" : "Settings";
                         font-size: 14px;
                         font-weight: 700;
                         color: Theme.text;
                         vertical-alignment: center;
+                        overflow: elide;
                     }
                     VerticalLayout {
                         alignment: center;
+                        horizontal-stretch: 0;
                         ModalCloseBtn { clicked => { root.close-clicked(); } }
                     }
                 }
@@ -187,18 +193,22 @@ export component SettingsModal inherits Rectangle {
 
                     VerticalLayout {
                         alignment: center;
+                        horizontal-stretch: 0;
                         TabChip { text: I18n.zh ? "音频设备" : "Audio"; selected: root.set-tab == 0; clicked => { root.set-tab = 0; } }
                     }
                     VerticalLayout {
                         alignment: center;
+                        horizontal-stretch: 0;
                         TabChip { text: I18n.zh ? "舒适音频与 DSP" : "DSP & Comfort"; selected: root.set-tab == 1; clicked => { root.set-tab = 1; } }
                     }
                     VerticalLayout {
                         alignment: center;
+                        horizontal-stretch: 0;
                         TabChip { text: I18n.zh ? "快捷键与外观" : "Hotkeys & UI"; selected: root.set-tab == 2; clicked => { root.set-tab = 2; } }
                     }
                     VerticalLayout {
                         alignment: center;
+                        horizontal-stretch: 0;
                         TabChip { text: I18n.zh ? "头像与网络证书" : "Profile & Net"; selected: root.set-tab == 3; clicked => { root.set-tab = 3; } }
                     }
                 }
@@ -223,95 +233,101 @@ export component SettingsModal inherits Rectangle {
 
                         SectionLabel { text: I18n.zh ? "WASAPI 音频输入与输出设备" : "AUDIO INPUT & OUTPUT"; }
 
-                        HorizontalLayout {
-                            spacing: 10px;
-                            Text { width: 130px; text: I18n.zh ? "输入麦克风:" : "Input Device:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
-                            ComboBox {
-                                horizontal-stretch: 1;
-                                model: root.set-in-devices;
-                                current-index <=> root.set-in-idx;
-                                current-value <=> root.set-in-val;
+                        GridLayout {
+                            spacing-horizontal: 10px;
+                            spacing-vertical: 8px;
+                            Row {
+                                Text { width: 124px; text: I18n.zh ? "输入麦克风:" : "Input Device:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    model: root.set-in-devices;
+                                    current-index <=> root.set-in-idx;
+                                    current-value <=> root.set-in-val;
+                                }
                             }
-                        }
-                        HorizontalLayout {
-                            spacing: 10px;
-                            Text { width: 130px; text: I18n.zh ? "输出扬声器:" : "Output Device:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
-                            ComboBox {
-                                horizontal-stretch: 1;
-                                model: root.set-out-devices;
-                                current-index <=> root.set-out-idx;
-                                current-value <=> root.set-out-val;
+                            Row {
+                                Text { text: I18n.zh ? "输出扬声器:" : "Output Device:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    model: root.set-out-devices;
+                                    current-index <=> root.set-out-idx;
+                                    current-value <=> root.set-out-val;
+                                }
                             }
-                        }
-                        HorizontalLayout {
-                            spacing: 10px;
-                            Text { width: 130px; text: I18n.zh ? "发送触发模式:" : "Transmit Mode:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
-                            ComboBox {
-                                horizontal-stretch: 1;
-                                model: root.set-tx-modes;
-                                current-index <=> root.set-tx-idx;
-                                current-value <=> root.set-tx-val;
+                            Row {
+                                Text { text: I18n.zh ? "发送触发模式:" : "Transmit Mode:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    model: root.set-tx-modes;
+                                    current-index <=> root.set-tx-idx;
+                                    current-value <=> root.set-tx-val;
+                                }
                             }
-                        }
-                        if root.set-tx-idx == 0 : HorizontalLayout {
-                            spacing: 10px;
-                            Text { width: 130px; text: I18n.zh ? "按键说话热键:" : "PTT Key (RawInput):"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
-                            ComboBox {
-                                horizontal-stretch: 1;
-                                model: root.set-ptt-options;
-                                current-index <=> root.set-ptt-idx;
-                                current-value <=> root.set-ptt-val;
+                            if root.set-tx-idx == 0 : Row {
+                                Text { text: I18n.zh ? "按键说话热键:" : "PTT Key (RawInput):"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    model: root.set-ptt-options;
+                                    current-index <=> root.set-ptt-idx;
+                                    current-value <=> root.set-ptt-val;
+                                }
                             }
-                        }
-                        if root.set-tx-idx == 1 : HorizontalLayout {
-                            spacing: 10px;
-                            Text { width: 130px; text: I18n.zh ? "免校准 VAD 灵敏度:" : "VAD Sensitivity:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
-                            ComboBox {
-                                horizontal-stretch: 1;
-                                model: root.set-vad-options;
-                                current-index <=> root.set-vad-idx;
-                                current-value <=> root.set-vad-val;
+                            if root.set-tx-idx == 1 : Row {
+                                Text { text: I18n.zh ? "免校准 VAD 灵敏度:" : "VAD Sensitivity:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    model: root.set-vad-options;
+                                    current-index <=> root.set-vad-idx;
+                                    current-value <=> root.set-vad-val;
+                                }
                             }
-                        }
-                        HorizontalLayout {
-                            spacing: 10px;
-                            Text { width: 130px; text: I18n.zh ? "Opus 编码码率:" : "Opus Bitrate:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
-                            ComboBox {
-                                horizontal-stretch: 1;
-                                model: root.set-bitrate-options;
-                                current-index <=> root.set-bitrate-idx;
-                                current-value <=> root.set-bitrate-val;
+                            Row {
+                                Text { text: I18n.zh ? "Opus 编码码率:" : "Opus Bitrate:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    model: root.set-bitrate-options;
+                                    current-index <=> root.set-bitrate-idx;
+                                    current-value <=> root.set-bitrate-val;
+                                }
                             }
-                        }
-                        HorizontalLayout {
-                            spacing: 10px;
-                            Text { width: 130px; text: I18n.zh ? "麦克风前级增益:" : "Mic Pre-Gain:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
-                            ComboBox {
-                                horizontal-stretch: 1;
-                                model: ["-6 dB", "0 dB", "+6 dB", "+12 dB", "+18 dB"];
-                                current-index <=> root.set-mic-gain-idx;
-                                current-value <=> root.set-mic-gain-val;
+                            Row {
+                                Text { text: I18n.zh ? "麦克风前级增益:" : "Mic Pre-Gain:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    model: ["-6 dB", "0 dB", "+6 dB", "+12 dB", "+18 dB"];
+                                    current-index <=> root.set-mic-gain-idx;
+                                    current-value <=> root.set-mic-gain-val;
+                                }
                             }
                         }
 
                         Rectangle { height: 1px; background: Theme.border-subtle; }
                         SectionLabel { text: I18n.zh ? "实时试麦与环回测试" : "SELF-DIAGNOSTICS"; }
                         HorizontalLayout {
-                            spacing: 10px;
+                            spacing: 8px;
                             alignment: start;
-                            Button {
+                            AppButton {
+                                primary: root.set-mic-preview;
                                 text: root.set-mic-preview
                                     ? (I18n.zh ? "停止电平预览" : "Stop Mic Meter")
                                     : (I18n.zh ? "开始实时电平预览" : "Start Mic Meter");
                                 clicked => { root.toggle-mic-preview(!root.set-mic-preview); }
                             }
-                            Button {
+                            AppButton {
+                                primary: root.set-loopback-test;
                                 text: root.set-loopback-test
                                     ? (I18n.zh ? "停止本地回放监听" : "Stop Loopback Test")
                                     : (I18n.zh ? "开启本地回放监听" : "Loopback Hear-Self");
                                 clicked => { root.toggle-loopback-test(!root.set-loopback-test); }
                             }
-                            Button {
+                            AppButton {
                                 text: I18n.zh ? "测试提示音" : "Test Cue";
                                 clicked => { root.test-cue-clicked(); }
                             }
@@ -325,21 +341,21 @@ export component SettingsModal inherits Rectangle {
                         SectionLabel { text: I18n.zh ? "发送端语音前端 (TX DSP)" : "TX FRONT-END DSP"; }
                         GridLayout {
                             spacing-horizontal: 12px;
-                            spacing-vertical: 5px;
+                            spacing-vertical: 6px;
                             Row {
-                                CheckBox { text: I18n.zh ? "AEC3 声学回声消除" : "AEC3 Echo Canceller"; checked <=> root.set-aec; }
-                                CheckBox { text: I18n.zh ? "轻量语音降噪 (NS)" : "Light TX Noise Suppression"; checked <=> root.set-tx-ns; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "AEC3 回声消除 (音箱模式开启)" : "AEC3 Echo Canceller (Speakers)"; checked <=> root.set-aec; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "轻量语音降噪 (NS)" : "Light TX Noise Suppression"; checked <=> root.set-tx-ns; }
                             }
                             Row {
-                                CheckBox { text: I18n.zh ? "TX 自动增益稳态 (AGC)" : "TX Auto Gain Control (AGC)"; checked <=> root.set-agc; }
-                                CheckBox { text: I18n.zh ? "提示音效 (入离/静音提示)" : "Audio Cue Chimes"; checked <=> root.set-cues; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "TX 自动增益稳态 (AGC)" : "TX Auto Gain Control (AGC)"; checked <=> root.set-agc; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "TX 高通低切 (HPF 80 Hz)" : "High-Pass Filter (HPF 80 Hz)"; checked <=> root.set-hpf; }
                             }
                         }
 
                         Rectangle { height: 1px; background: Theme.border-subtle; }
                         SectionLabel { text: I18n.zh ? "舒适音量区间自动平衡 (COMFORT AUTO-LEVEL)" : "COMFORT LOUDNESS WINDOW AUTO-LEVEL"; }
 
-                        CheckBox {
+                        AppCheckBox {
                             text: I18n.zh
                                 ? "自动把他人音量平滑调节至舒适区间（保留正常语调动态）"
                                 : "Auto-level other users smoothly into comfort window (Gated LUFS)";
@@ -348,18 +364,22 @@ export component SettingsModal inherits Rectangle {
 
                         GridLayout {
                             spacing-horizontal: 10px;
-                            spacing-vertical: 6px;
+                            spacing-vertical: 7px;
                             Row {
-                                Text { width: 112px; text: I18n.zh ? "舒适下限:" : "Comfort Floor:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                Text { width: 102px; text: I18n.zh ? "舒适下限:" : "Comfort Floor:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
                                 ComboBox {
                                     horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    preferred-width: 0px;
                                     model: ["-28 LUFS", "-24 LUFS", "-20 LUFS", "-16 LUFS"];
                                     current-index <=> root.set-lufs-floor-idx;
                                     current-value <=> root.set-lufs-floor-val;
                                 }
-                                Text { width: 112px; text: I18n.zh ? "舒适上限:" : "Comfort Ceiling:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                Text { width: 102px; text: I18n.zh ? "舒适上限:" : "Comfort Ceiling:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
                                 ComboBox {
                                     horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    preferred-width: 0px;
                                     model: ["-16 LUFS", "-14 LUFS", "-12 LUFS", "-10 LUFS"];
                                     current-index <=> root.set-lufs-ceil-idx;
                                     current-value <=> root.set-lufs-ceil-val;
@@ -369,6 +389,8 @@ export component SettingsModal inherits Rectangle {
                                 Text { text: I18n.zh ? "最大提声上限:" : "Max Boost Cap:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
                                 ComboBox {
                                     horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    preferred-width: 0px;
                                     model: ["+6 dB", "+12 dB", "+18 dB"];
                                     current-index <=> root.set-lufs-boost-idx;
                                     current-value <=> root.set-lufs-boost-val;
@@ -376,52 +398,61 @@ export component SettingsModal inherits Rectangle {
                                 Text { text: I18n.zh ? "跟随调节速度:" : "Track Speed:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
                                 ComboBox {
                                     horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    preferred-width: 0px;
                                     model: ["Slow", "Balanced", "Fast"];
                                     current-index <=> root.set-lufs-speed-idx;
                                     current-value <=> root.set-lufs-speed-val;
                                 }
                             }
-                        }
-
-                        Rectangle { height: 1px; background: Theme.border-subtle; }
-                        SectionLabel { text: I18n.zh ? "多人听感增强与防炸麦 (RX COMFORT)" : "LISTENING COMFORT & PROTECTION"; }
-
-                        GridLayout {
-                            spacing-horizontal: 10px;
-                            spacing-vertical: 6px;
                             Row {
-                                Text { width: 112px; text: I18n.zh ? "防炸麦限幅上限:" : "Limiter Ceiling:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                Text { text: I18n.zh ? "防炸麦限幅上限:" : "Limiter Ceiling:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
                                 ComboBox {
                                     horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    preferred-width: 0px;
                                     model: ["-1 dBTP", "-3 dBTP", "-6 dBTP"];
                                     current-index <=> root.set-limiter-ceil-idx;
                                     current-value <=> root.set-limiter-ceil-val;
                                 }
-                                Text { width: 112px; text: I18n.zh ? "人声听感 EQ:" : "Voice Comfort EQ:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                Text { text: I18n.zh ? "人声听感 EQ:" : "Voice Comfort EQ:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
                                 ComboBox {
                                     horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    preferred-width: 0px;
                                     model: ["Flat", "Voice Clarity", "Warm Soft"];
                                     current-index <=> root.set-eq-idx;
                                     current-value <=> root.set-eq-val;
                                 }
                             }
                             Row {
-                                Text { text: I18n.zh ? "自己说话闪避队友:" : "Self-TX Ducking:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                Text { text: I18n.zh ? "自己说话闪避:" : "Self-TX Ducking:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
                                 ComboBox {
                                     horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    preferred-width: 0px;
                                     model: ["Off", "-6 dB", "-10 dB", "-14 dB"];
                                     current-index <=> root.set-tx-duck-idx;
                                     current-value <=> root.set-tx-duck-val;
                                 }
-                                Text { text: ""; }
-                                CheckBox { text: I18n.zh ? "TX 高通低切 (HPF)" : "High-Pass Filter (HPF)"; checked <=> root.set-hpf; }
+                                Rectangle { width: 102px; }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    preferred-width: 0px;
+                                    alignment: center;
+                                    AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "提示音效 (入离/静音)" : "Audio Cue Chimes"; checked <=> root.set-cues; }
+                                }
                             }
                         }
 
-                        HorizontalLayout {
-                            spacing: 14px;
-                            CheckBox { text: I18n.zh ? "多人微声像分离 (±22%)" : "Spatial Separation (±22%)"; checked <=> root.set-spatial; }
-                            CheckBox { text: I18n.zh ? "优先发言人智能压低他人" : "Priority Smart Ducking"; checked <=> root.set-ducking; }
+                        GridLayout {
+                            spacing-horizontal: 12px;
+                            spacing-vertical: 6px;
+                            Row {
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "多人微声像分离 (±22%)" : "Spatial Separation (±22%)"; checked <=> root.set-spatial; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "优先发言人智能压低他人" : "Priority Smart Ducking"; checked <=> root.set-ducking; }
+                            }
                         }
                     }
 
@@ -435,57 +466,62 @@ export component SettingsModal inherits Rectangle {
                             spacing-horizontal: 10px;
                             spacing-vertical: 6px;
                             Row {
-                                Text { width: 118px; text: I18n.zh ? "静音麦克风:" : "Toggle Mute:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
-                                ComboBox { horizontal-stretch: 1; model: root.shortcut-key-names; current-index <=> root.set-hk-mute-idx; current-value <=> root.set-hk-mute-val; }
-                                Text { width: 118px; text: I18n.zh ? "闭麦 (停止收听):" : "Toggle Deafen:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
-                                ComboBox { horizontal-stretch: 1; model: root.shortcut-key-names; current-index <=> root.set-hk-deaf-idx; current-value <=> root.set-hk-deaf-val; }
+                                Text { width: 106px; text: I18n.zh ? "静音麦克风:" : "Toggle Mute:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; model: root.shortcut-key-names; current-index <=> root.set-hk-mute-idx; current-value <=> root.set-hk-mute-val; }
+                                Text { width: 106px; text: I18n.zh ? "闭麦 (停收听):" : "Toggle Deafen:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; model: root.shortcut-key-names; current-index <=> root.set-hk-deaf-idx; current-value <=> root.set-hk-deaf-val; }
                             }
                             Row {
                                 Text { text: I18n.zh ? "按住耳语:" : "Push-to-Whisper:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
-                                ComboBox { horizontal-stretch: 1; model: root.shortcut-key-names; current-index <=> root.set-hk-whisper-idx; current-value <=> root.set-hk-whisper-val; }
-                                Text { text: I18n.zh ? "按住静音 (PTM):" : "Push-to-Mute:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
-                                ComboBox { horizontal-stretch: 1; model: root.shortcut-key-names; current-index <=> root.set-hk-ptm-idx; current-value <=> root.set-hk-ptm-val; }
+                                ComboBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; model: root.shortcut-key-names; current-index <=> root.set-hk-whisper-idx; current-value <=> root.set-hk-whisper-val; }
+                                Text { text: I18n.zh ? "按住静音:" : "Push-to-Mute:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; model: root.shortcut-key-names; current-index <=> root.set-hk-ptm-idx; current-value <=> root.set-hk-ptm-val; }
                             }
                             Row {
-                                Text { text: I18n.zh ? "切换本地录音:" : "Toggle Record:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
-                                ComboBox { horizontal-stretch: 1; model: root.shortcut-key-names; current-index <=> root.set-hk-rec-idx; current-value <=> root.set-hk-rec-val; }
-                                Text { text: ""; }
-                                Text { text: ""; }
+                                Text { text: I18n.zh ? "切换录音:" : "Toggle Record:"; font-size: 11.5px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; model: root.shortcut-key-names; current-index <=> root.set-hk-rec-idx; current-value <=> root.set-hk-rec-val; }
+                                Rectangle { width: 106px; }
+                                Rectangle { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; }
                             }
                         }
 
                         Rectangle { height: 1px; background: Theme.border-subtle; }
                         SectionLabel { text: I18n.zh ? "耳语路由配置 (VOICE TARGET #1)" : "WHISPER TARGET (VOICE TARGET #1)"; }
 
-                        HorizontalLayout {
-                            spacing: 10px;
-                            Text { width: 120px; text: I18n.zh ? "耳语模式:" : "Whisper Mode:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
-                            ComboBox {
-                                horizontal-stretch: 1;
-                                model: ["Channel Tree", "User Sessions"];
-                                current-index <=> root.set-wh-mode-idx;
-                                current-value <=> root.set-wh-mode-val;
+                        GridLayout {
+                            spacing-horizontal: 10px;
+                            spacing-vertical: 6px;
+                            Row {
+                                Text { width: 106px; text: I18n.zh ? "耳语模式:" : "Whisper Mode:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    model: ["Channel Tree", "User Sessions"];
+                                    current-index <=> root.set-wh-mode-idx;
+                                    current-value <=> root.set-wh-mode-val;
+                                }
+                            }
+                            if root.set-wh-mode-idx == 0 : Row {
+                                Text { text: I18n.zh ? "目标频道:" : "Target Channel:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    model: root.whisper-channel-names;
+                                    current-index <=> root.set-wh-ch-idx;
+                                    current-value <=> root.set-wh-ch-val;
+                                }
+                            }
+                            if root.set-wh-mode-idx == 1 : Row {
+                                Text { text: I18n.zh ? "目标会话 ID:" : "Session IDs (CSV):"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                                LineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.set-wh-sessions; placeholder-text: "e.g. 12, 15, 21"; }
                             }
                         }
-                        if root.set-wh-mode-idx == 0 : HorizontalLayout {
-                            spacing: 10px;
-                            Text { width: 120px; text: I18n.zh ? "目标频道:" : "Target Channel:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
-                            ComboBox {
-                                horizontal-stretch: 1;
-                                model: root.whisper-channel-names;
-                                current-index <=> root.set-wh-ch-idx;
-                                current-value <=> root.set-wh-ch-val;
+                        if root.set-wh-mode-idx == 0 : GridLayout {
+                            spacing-horizontal: 12px;
+                            Row {
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "包含子频道" : "Include Subchannels"; checked <=> root.set-wh-subs; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "包含链接频道" : "Include Linked Channels"; checked <=> root.set-wh-links; }
                             }
-                        }
-                        if root.set-wh-mode-idx == 0 : HorizontalLayout {
-                            spacing: 14px;
-                            CheckBox { text: I18n.zh ? "包含子频道" : "Include Subchannels"; checked <=> root.set-wh-subs; }
-                            CheckBox { text: I18n.zh ? "包含链接频道" : "Include Linked Channels"; checked <=> root.set-wh-links; }
-                        }
-                        if root.set-wh-mode-idx == 1 : HorizontalLayout {
-                            spacing: 10px;
-                            Text { width: 120px; text: I18n.zh ? "目标 Session ID:" : "Session IDs (CSV):"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
-                            LineEdit { horizontal-stretch: 1; text <=> root.set-wh-sessions; placeholder-text: "e.g. 12, 15, 21"; }
                         }
 
                         Rectangle { height: 1px; background: Theme.border-subtle; }
@@ -495,27 +531,34 @@ export component SettingsModal inherits Rectangle {
                             spacing-horizontal: 12px;
                             spacing-vertical: 6px;
                             Row {
-                                CheckBox {
+                                AppCheckBox {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    preferred-width: 0px;
                                     text: I18n.zh ? "启用深色主题 (Dark Mode)" : "Dark Mode";
                                     checked <=> root.set-theme-dark;
                                     toggled => { root.theme-preview-toggled(self.checked); }
                                 }
-                                CheckBox {
+                                AppCheckBox {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    preferred-width: 0px;
                                     text: I18n.zh ? "简体中文界面 (关闭则切换为 English)" : "Chinese UI (Uncheck for English)";
                                     checked <=> root.set-lang-zh;
                                     toggled => { root.lang-preview-toggled(self.checked); }
                                 }
                             }
                             Row {
-                                CheckBox { text: I18n.zh ? "隐藏到托盘 (零显存挂机)" : "Minimize to Tray (0 MB VRAM)"; checked <=> root.set-minimize-tray; }
-                                CheckBox { text: I18n.zh ? "频道名旁显示在线人数" : "Show User Count on Channels"; checked <=> root.set-show-user-count; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "隐藏到托盘 (零显存挂机)" : "Minimize to Tray (0 MB VRAM)"; checked <=> root.set-minimize-tray; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "频道名旁显示在线人数" : "Show User Count on Channels"; checked <=> root.set-show-user-count; }
                             }
                         }
                         HorizontalLayout {
                             spacing: 10px;
-                            Text { width: 120px; text: I18n.zh ? "录音保存目录:" : "Recording Dir:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                            Text { width: 106px; text: I18n.zh ? "录音保存目录:" : "Recording Dir:"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
                             LineEdit {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
                                 text <=> root.set-recording-dir;
                                 placeholder-text: I18n.zh ? "默认 (config/recordings)" : "Default (config/recordings)";
                             }
@@ -536,17 +579,21 @@ export component SettingsModal inherits Rectangle {
                                 padding: 10px;
                                 spacing: 12px;
 
-                                AvatarThumb {
-                                    y: (parent.height - self.height) / 2;
-                                    thumb-size: 48px;
-                                    avatar: root.set-own-avatar;
-                                    has-avatar: root.set-has-own-avatar;
-                                    initial: root.set-own-initial;
-                                    is-self: true;
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 0;
+                                    AvatarThumb {
+                                        thumb-size: 48px;
+                                        avatar: root.set-own-avatar;
+                                        has-avatar: root.set-has-own-avatar;
+                                        initial: root.set-own-initial;
+                                        is-self: true;
+                                    }
                                 }
 
                                 VerticalLayout {
                                     horizontal-stretch: 1;
+                                    min-width: 0px;
                                     alignment: center;
                                     spacing: 3px;
                                     Text {
@@ -556,27 +603,28 @@ export component SettingsModal inherits Rectangle {
                                         font-size: 12px;
                                         font-weight: 600;
                                         color: Theme.text;
+                                        overflow: elide;
                                     }
                                     Text {
-                                        text: I18n.zh ? "自动缩放并压缩为 ≤ 128 KB PNG 同步至服务器" : "Auto-resized to PNG (<= 128 KB) and synced on connect";
+                                        text: I18n.zh ? "自动缩放并压缩为 <= 128 KB PNG 同步至服务器" : "Auto-resized to PNG (<= 128 KB) and synced on connect";
                                         font-size: 10.5px;
                                         color: Theme.text-muted;
+                                        overflow: elide;
                                     }
                                 }
 
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Button {
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 0;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        AppButton {
                                             text: I18n.zh ? "选择图片..." : "Choose Image...";
                                             primary: true;
                                             clicked => { root.pick-own-avatar(); }
                                         }
-                                    }
-                                    if root.set-has-own-avatar : VerticalLayout {
-                                        alignment: center;
-                                        Button {
+                                        if root.set-has-own-avatar : AppButton {
+                                            danger: true;
                                             text: I18n.zh ? "清除" : "Clear";
                                             clicked => { root.clear-own-avatar(); }
                                         }
@@ -591,15 +639,15 @@ export component SettingsModal inherits Rectangle {
                             spacing-horizontal: 12px;
                             spacing-vertical: 6px;
                             Row {
-                                CheckBox { text: I18n.zh ? "强制走 TCP 语音隧道 (禁用 UDP)" : "Force TCP Voice Tunnel (disable UDP)"; checked <=> root.set-force-tcp; }
-                                CheckBox { text: I18n.zh ? "断线自动重连" : "Auto-Reconnect on Drop"; checked <=> root.set-auto-reconnect; }
+                                AppCheckBox { text: I18n.zh ? "强制走 TCP 语音隧道 (禁用 UDP)" : "Force TCP Voice Tunnel (disable UDP)"; checked <=> root.set-force-tcp; }
+                                AppCheckBox { text: I18n.zh ? "断线自动重连" : "Auto-Reconnect on Drop"; checked <=> root.set-auto-reconnect; }
                             }
                             Row {
-                                CheckBox { text: I18n.zh ? "启动时自动连接首个书签" : "Auto-Connect Bookmark on Startup"; checked <=> root.set-auto-connect-startup; }
+                                AppCheckBox { text: I18n.zh ? "启动时自动连接首个书签" : "Auto-Connect Bookmark on Startup"; checked <=> root.set-auto-connect-startup; }
                                 HorizontalLayout {
                                     spacing: 6px;
                                     Text { text: I18n.zh ? "重连延迟 (秒):" : "Retry Delay (s):"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
-                                    LineEdit { width: 60px; text <=> root.set-reconnect-secs; }
+                                    LineEdit { width: 64px; text <=> root.set-reconnect-secs; }
                                 }
                             }
                         }
@@ -609,10 +657,11 @@ export component SettingsModal inherits Rectangle {
                             spacing: 8px;
                             SectionLabel {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
                                 vertical-alignment: center;
                                 text: I18n.zh ? "客户端身份证书 (P-256 / PKCS#8)" : "CLIENT IDENTITY CERTIFICATE (P-256 / PKCS#8)";
                             }
-                            Button { text: I18n.zh ? "重新生成证书" : "Regenerate Cert"; clicked => { root.regenerate-client-cert(); } }
+                            AppButton { btn-height: 26px; text: I18n.zh ? "重新生成证书" : "Regenerate Cert"; clicked => { root.regenerate-client-cert(); } }
                         }
 
                         Rectangle {
@@ -642,10 +691,11 @@ export component SettingsModal inherits Rectangle {
                             spacing: 8px;
                             SectionLabel {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
                                 vertical-alignment: center;
                                 text: I18n.zh ? "已信任服务器证书指纹 (TOFU)" : "TRUSTED SERVER CERTIFICATES (TOFU)";
                             }
-                            Button { text: I18n.zh ? "全部清除" : "Clear All"; clicked => { root.clear-known-certs(); } }
+                            AppButton { btn-height: 26px; text: I18n.zh ? "全部清除" : "Clear All"; clicked => { root.clear-known-certs(); } }
                         }
 
                         if root.known-certs.length == 0 : Text {
@@ -664,13 +714,15 @@ export component SettingsModal inherits Rectangle {
                                 spacing: 8px;
                                 VerticalLayout {
                                     horizontal-stretch: 1;
+                                    min-width: 0px;
                                     spacing: 2px;
                                     Text { text: cert.key; font-size: 11.5px; font-weight: 700; color: Theme.text; overflow: elide; }
                                     Text { text: cert.sha256-short + (cert.issuer != "" ? " · " + cert.issuer : ""); font-size: 10.5px; color: Theme.text-muted; overflow: elide; }
                                 }
                                 VerticalLayout {
                                     alignment: center;
-                                    Button { text: I18n.zh ? "移除" : "Remove"; clicked => { root.delete-known-cert(cert.key); } }
+                                    horizontal-stretch: 0;
+                                    AppButton { btn-height: 25px; danger: true; text: I18n.zh ? "移除" : "Remove"; clicked => { root.delete-known-cert(cert.key); } }
                                 }
                             }
                         }
@@ -692,14 +744,16 @@ export component SettingsModal inherits Rectangle {
 
                     VerticalLayout {
                         alignment: center;
-                        Button {
+                        horizontal-stretch: 0;
+                        AppButton {
                             text: I18n.zh ? "取消" : "Cancel";
                             clicked => { root.close-clicked(); }
                         }
                     }
                     VerticalLayout {
                         alignment: center;
-                        Button {
+                        horizontal-stretch: 0;
+                        AppButton {
                             text: I18n.zh ? "保存并生效" : "Save & Apply";
                             primary: true;
                             clicked => { root.save-clicked(); }

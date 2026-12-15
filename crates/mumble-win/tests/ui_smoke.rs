@@ -183,6 +183,46 @@ fn capture_and_save_png(app: &AppWindow, width: u32, height: u32, filename: &str
     out_path
 }
 
+fn tree_row_center_y(app: &AppWindow, is_channel: bool, target_id: i32) -> f32 {
+    let rows = app.get_tree_rows();
+    // Top bar (44) + hairline (1) + tree header (38) + hairline (1) + list top padding (4)
+    let mut y = 88.0f32;
+    for i in 0..rows.row_count() {
+        let row = rows.row_data(i).expect("tree row in bounds");
+        let h = if row.is_channel { 28.0f32 } else { 32.0f32 };
+        if row.is_channel == is_channel && row.id == target_id {
+            return y + h * 0.5;
+        }
+        y += h + 1.0;
+    }
+    panic!("tree row (is_channel={is_channel}, id={target_id}) not found in tree_rows");
+}
+
+fn dispatch_double_click(app: &AppWindow, x: f32, y: f32) {
+    let pos = slint::LogicalPosition::new(x, y);
+    let win = app.window();
+    win.dispatch_event(WindowEvent::PointerMoved { position: pos });
+    win.dispatch_event(WindowEvent::PointerPressed {
+        position: pos,
+        button: slint::platform::PointerEventButton::Left,
+    });
+    mock_elapsed_time(Duration::from_millis(40));
+    win.dispatch_event(WindowEvent::PointerReleased {
+        position: pos,
+        button: slint::platform::PointerEventButton::Left,
+    });
+    mock_elapsed_time(Duration::from_millis(60));
+    win.dispatch_event(WindowEvent::PointerPressed {
+        position: pos,
+        button: slint::platform::PointerEventButton::Left,
+    });
+    mock_elapsed_time(Duration::from_millis(40));
+    win.dispatch_event(WindowEvent::PointerReleased {
+        position: pos,
+        button: slint::platform::PointerEventButton::Left,
+    });
+}
+
 fn build_rich_config() -> AppConfig {
     let mut known_certs = HashMap::new();
     known_certs.insert(
@@ -1128,6 +1168,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert_eq!(app.get_active_modal().as_str(), "settings");
     app.set_set_tab(1);
     capture_and_save_png(&app, 960, 620, "07_settings_dsp_light_zh.png");
+    app.set_set_tab(2);
+    capture_and_save_png(&app, 960, 620, "07b_settings_hotkeys_ui_light_zh.png");
 
     app.invoke_apply_theme(true);
     app.invoke_apply_language(false);
@@ -1299,6 +1341,59 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert_eq!(app.get_active_modal().as_str(), "");
     assert_eq!(*captured_tofu.borrow(), Some(0));
 
+    // Real pointer double-click on Channel row 1 (Gaming Lobby, id = 1) with in-place sync_structural
+    {
+        sync_structural(
+            &app,
+            &snap,
+            &collapsed,
+            None,
+            true,
+            "",
+            true,
+            false,
+            &mut avatar_cache,
+        );
+        let double_clicks: Rc<RefCell<Vec<(bool, i32)>>> = Rc::new(RefCell::new(Vec::new()));
+        let dbl_cl = Rc::clone(&double_clicks);
+        app.on_tree_row_double_clicked(move |is_channel, id| {
+            dbl_cl.borrow_mut().push((is_channel, id));
+        });
+        let snap_cl = snap.clone();
+        let collapsed_cl = collapsed.clone();
+        let cache_cl = Rc::new(RefCell::new(HashMap::new()));
+        let app_w = app.as_weak();
+        app.on_tree_row_clicked(move |is_channel, id| {
+            if let Some(a) = app_w.upgrade() {
+                sync_structural(
+                    &a,
+                    &snap_cl,
+                    &collapsed_cl,
+                    Some((is_channel, id as u32)),
+                    true,
+                    "",
+                    true,
+                    false,
+                    &mut cache_cl.borrow_mut(),
+                );
+            }
+        });
+
+        app.window().set_size(PhysicalSize::new(960, 620));
+        app.show().expect("show app for channel double-click");
+        mock_elapsed_time(Duration::from_millis(50));
+        app.window().request_redraw();
+        let _ = app.window().take_snapshot();
+
+        let ch_y = tree_row_center_y(&app, true, 1);
+        dispatch_double_click(&app, 120.0, ch_y);
+        assert_eq!(
+            *double_clicks.borrow(),
+            vec![(true, 1)],
+            "real WindowEvent double-click on Channel row 1 must fire tree_row_double_clicked(true, 1)"
+        );
+    }
+
     let _ = fs::remove_dir_all(&cert_tmp_dir);
     drop(app);
 
@@ -1401,8 +1496,28 @@ fn slint_ui_interactive_and_visual_screenshots() {
             );
             thread::sleep(Duration::from_millis(25));
         }
-        live_app.invoke_close_modal();
-        assert_eq!(live_app.get_active_modal().as_str(), "");
+
+        // Real pointer double-click on Bookmark Row 0 (Click #1 fills fields in-place, Click #2 connects & closes modal)
+        live_app.set_server_host("before-click.example".into());
+        live_app.window().set_size(PhysicalSize::new(960, 620));
+        live_app.show().expect("show live_app for bookmark double-click");
+        mock_elapsed_time(Duration::from_millis(50));
+        live_app.window().request_redraw();
+        let _ = live_app.window().take_snapshot();
+        dispatch_double_click(&live_app, 320.0, 371.5);
+        assert_eq!(
+            live_app.get_server_host().as_str(),
+            "127.0.0.1",
+            "Click #1 on bookmark row 0 should fill server_host"
+        );
+        assert_eq!(
+            live_app.get_active_modal().as_str(),
+            "",
+            "Click #2 on bookmark row 0 should fire bookmark_connect_clicked and close modal"
+        );
+        live_app.invoke_disconnect_clicked();
+        thread::sleep(Duration::from_millis(60));
+        rt.refresh_from_core(&live_app);
 
         // 9b. Bookmark save & delete persist to config.toml
         live_app.invoke_open_connect();
@@ -1446,9 +1561,20 @@ fn slint_ui_interactive_and_visual_screenshots() {
         live_app.invoke_expand_all_channels();
         assert_eq!(live_app.get_tree_rows().row_count(), full_tree_count);
 
-        // Double-click Alice -> DM mode (2), then Exit DM -> Channel (0)
-        live_app.invoke_tree_row_double_clicked(false, 11);
-        assert_eq!(live_app.get_chat_target_mode(), 2);
+        // Real pointer double-click on Alice (user row id = 11) must preserve TouchArea across Click #1
+        // and switch chat target to DM mode (2) on Click #2, then Exit DM -> Channel (0).
+        live_app.window().set_size(PhysicalSize::new(960, 620));
+        live_app.show().expect("show live_app for tree double-click");
+        mock_elapsed_time(Duration::from_millis(50));
+        live_app.window().request_redraw();
+        let _ = live_app.window().take_snapshot();
+        let alice_y = tree_row_center_y(&live_app, false, 11);
+        dispatch_double_click(&live_app, 120.0, alice_y);
+        assert_eq!(
+            live_app.get_chat_target_mode(),
+            2,
+            "real WindowEvent double-click on user Alice should enter DM mode"
+        );
         live_app.invoke_exit_dm_chat();
         assert_eq!(live_app.get_chat_target_mode(), 0);
 

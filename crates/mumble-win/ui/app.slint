@@ -1,4 +1,4 @@
-import { Button, LineEdit, Palette, ScrollView } from "std-widgets.slint";
+import { LineEdit, Palette, ScrollView } from "std-widgets.slint";
 import {
     AclRuleModel,
     AvatarThumb,
@@ -423,7 +423,7 @@ export component AppWindow inherits Window {
         spacing: 0px;
 
         // ============================================================
-        // 1. UNIFIED TOP ACTION BAR
+        // 1. MINIMALIST TOP ACTION BAR
         // ============================================================
         Rectangle {
             height: 44px;
@@ -432,10 +432,11 @@ export component AppWindow inherits Window {
             HorizontalLayout {
                 padding-left: 10px;
                 padding-right: 10px;
+                padding-top: 8px;
+                padding-bottom: 8px;
                 spacing: 6px;
 
                 ToolbarChip {
-                    y: (parent.height - self.height) / 2;
                     icon-name: "connect";
                     text: root.connected
                         ? (root.wide ? (I18n.zh ? "切换" : "Switch") : "")
@@ -450,12 +451,9 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                if root.connected : ToolbarChip {
-                    y: (parent.height - self.height) / 2;
+                if root.connected : IconBtn {
                     icon-name: "close";
-                    text: root.wide ? (I18n.zh ? "断开" : "Disconnect") : "";
                     tone: 3;
-                    active: false;
                     clicked => { root.disconnect-clicked(); }
                     hover-changed(h) => {
                         root.hover-hint = h
@@ -465,7 +463,6 @@ export component AppWindow inherits Window {
                 }
 
                 ToolbarChip {
-                    y: (parent.height - self.height) / 2;
                     icon-name: "server";
                     text: root.wide ? (I18n.zh ? "服务器" : "Server") : "";
                     disabled: !root.connected;
@@ -478,24 +475,22 @@ export component AppWindow inherits Window {
                 }
 
                 ToolbarChip {
-                    y: (parent.height - self.height) / 2;
                     icon-name: "settings";
                     text: root.wide ? (I18n.zh ? "设置" : "Settings") : "";
                     clicked => { root.open-settings(); }
                     hover-changed(h) => {
                         root.hover-hint = h
-                            ? (I18n.zh ? "音频设备、舒适自动电平 DSP、快捷键、头像与外观设置" : "Audio devices, Comfort Auto-Level DSP, shortcuts, avatar & appearance")
+                            ? (I18n.zh ? "音频设备、舒适自动电平 DSP、快捷键、主题与头像" : "Audio devices, Comfort Auto-Level DSP, hotkeys, theme & avatar")
                             : "";
                     }
                 }
 
-                // Connection status pill
+                // Concise connection status pill
                 Rectangle {
                     horizontal-stretch: 1;
                     min-width: 60px;
                     clip: true;
                     height: 28px;
-                    y: (parent.height - self.height) / 2;
                     border-radius: 6px;
                     border-width: 1px;
                     background:
@@ -512,23 +507,24 @@ export component AppWindow inherits Window {
                         padding-right: 9px;
                         spacing: 6px;
 
-                        Rectangle {
-                            width: 8px;
-                            height: 8px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 4px;
-                            background:
-                                root.status-tone == 1 ? Theme.ok :
-                                (root.status-tone == 2 ? Theme.warn :
-                                (root.status-tone == 3 ? Theme.danger : Theme.text-subtle));
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background:
+                                    root.status-tone == 1 ? Theme.ok :
+                                    (root.status-tone == 2 ? Theme.warn :
+                                    (root.status-tone == 3 ? Theme.danger : Theme.text-subtle));
+                            }
                         }
 
                         Text {
                             horizontal-stretch: 1;
                             min-width: 0px;
-                            text: root.server-summary != ""
-                                ? (root.status-text + " · " + root.server-summary)
-                                : root.status-text;
+                            text: root.status-text;
                             font-size: 11.5px;
                             font-weight: 600;
                             vertical-alignment: center;
@@ -541,45 +537,9 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Dark / Light Mode toggle
-                IconBtn {
-                    y: (parent.height - self.height) / 2;
-                    icon-name: Theme.dark ? "sun" : "moon";
-                    active: Theme.dark;
-                    clicked => {
-                        root.apply-theme(!Theme.dark);
-                        root.theme-toggled(Theme.dark);
-                    }
-                    hover-changed(h) => {
-                        root.hover-hint = h
-                            ? (Theme.dark
-                                ? (I18n.zh ? "切换到浅色主题" : "Switch to Light theme")
-                                : (I18n.zh ? "切换到深色主题" : "Switch to Dark theme"))
-                            : "";
-                    }
-                }
-
-                // Language ZH / EN toggle
-                IconBtn {
-                    y: (parent.height - self.height) / 2;
-                    icon-name: "globe";
-                    label: I18n.zh ? "中" : "EN";
-                    clicked => {
-                        root.apply-language(!I18n.zh);
-                        root.language-toggled(I18n.zh);
-                    }
-                    hover-changed(h) => {
-                        root.hover-hint = h
-                            ? (I18n.zh ? "切换界面语言 (中文 / English)" : "Switch UI language (中文 / English)")
-                            : "";
-                    }
-                }
-
                 // Minimize to system tray (zero GPU VRAM)
                 if root.tray-available : IconBtn {
-                    y: (parent.height - self.height) / 2;
                     icon-name: "tray";
-                    label: root.wide ? (I18n.zh ? "托盘" : "Tray") : "";
                     clicked => { root.minimize-to-tray(); }
                     hover-changed(h) => {
                         root.hover-hint = h
@@ -593,7 +553,7 @@ export component AppWindow inherits Window {
         Rectangle { height: 1px; background: Theme.border; }
 
         // ============================================================
-        // 2. SPLIT CONTENT: CHANNEL TREE (LEFT) + CHAT FEED (RIGHT)
+        // 2. SPLIT CONTENT: CHANNEL TREE (LEFT) + UNIFIED CHAT (RIGHT)
         // ============================================================
         HorizontalLayout {
             vertical-stretch: 1;
@@ -616,13 +576,14 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             padding-left: 8px;
                             padding-right: 8px;
+                            padding-top: 6px;
+                            padding-bottom: 6px;
                             spacing: 5px;
 
                             LineEdit {
                                 horizontal-stretch: 1;
                                 min-width: 0px;
                                 height: 26px;
-                                y: (parent.height - self.height) / 2;
                                 font-size: 12px;
                                 text <=> root.tree-filter;
                                 placeholder-text: I18n.zh ? "筛选频道或用户..." : "Filter channels/users...";
@@ -630,7 +591,6 @@ export component AppWindow inherits Window {
                             }
 
                             IconBtn {
-                                y: (parent.height - self.height) / 2;
                                 btn-height: 26px;
                                 icon-size: 14px;
                                 icon-name: "expand-all";
@@ -643,7 +603,6 @@ export component AppWindow inherits Window {
                             }
 
                             IconBtn {
-                                y: (parent.height - self.height) / 2;
                                 btn-height: 26px;
                                 icon-size: 14px;
                                 icon-name: "collapse-all";
@@ -674,7 +633,7 @@ export component AppWindow inherits Window {
                             alignment: start;
 
                             for row in root.tree-rows : Rectangle {
-                                height: row.is-channel ? 28px : 31px;
+                                height: row.is-channel ? 28px : 32px;
                                 background: row.selected
                                     ? Theme.surface-selected
                                     : (row-ta.has-hover ? Theme.surface-hover : transparent);
@@ -716,59 +675,70 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
-                                // Row content layout
+                                // Row content layout (strictly VerticalLayout { alignment: center } on all fixed icons/avatars)
                                 HorizontalLayout {
                                     padding-left: 6px;
                                     padding-right: 6px;
                                     spacing: 5px;
 
-                                    if row.indent-px > 0px : Rectangle {
-                                        width: row.indent-px;
+                                    if row.indent-px > 0px || !row.is-channel : Rectangle {
+                                        width: row.indent-px + (row.is-channel ? 0px : 8px);
+                                        horizontal-stretch: 0;
                                     }
 
                                     // Channel disclosure chevron
-                                    if row.is-channel : Rectangle {
-                                        width: 16px;
-                                        height: 22px;
-                                        y: (parent.height - self.height) / 2;
-                                        background: transparent;
+                                    if row.is-channel : VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 0;
+                                        Rectangle {
+                                            width: 16px;
+                                            height: 22px;
+                                            background: transparent;
 
-                                        if row.has-children : VectorIcon {
-                                            x: (parent.width - self.width) / 2;
-                                            y: (parent.height - self.height) / 2;
-                                            name: row.expanded ? "chevron-down" : "chevron-right";
-                                            icon-size: 13px;
-                                            icon-color: Theme.text-muted;
-                                        }
+                                            if row.has-children : VectorIcon {
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                                name: row.expanded ? "chevron-down" : "chevron-right";
+                                                icon-size: 13px;
+                                                icon-color: Theme.text-muted;
+                                            }
 
-                                        TouchArea {
-                                            enabled: row.has-children;
-                                            mouse-cursor: row.has-children ? pointer : default;
-                                            clicked => { root.tree-row-expand-toggled(row.id); }
+                                            TouchArea {
+                                                enabled: row.has-children;
+                                                mouse-cursor: row.has-children ? pointer : default;
+                                                clicked => { root.tree-row-expand-toggled(row.id); }
+                                            }
                                         }
                                     }
 
                                     // Channel icon OR User 22x22 circular avatar
-                                    if row.is-channel : VectorIcon {
-                                        y: (parent.height - self.height) / 2;
-                                        name: "channel";
-                                        icon-size: 14px;
-                                        icon-color: row.selected ? Theme.accent : Theme.text-muted;
+                                    if row.is-channel : VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 0;
+                                        VectorIcon {
+                                            name: "channel";
+                                            icon-size: 14px;
+                                            icon-color: row.selected ? Theme.accent : Theme.text-muted;
+                                        }
                                     }
 
-                                    if !row.is-channel : AvatarThumb {
-                                        y: (parent.height - self.height) / 2;
-                                        thumb-size: 22px;
-                                        avatar: row.avatar;
-                                        has-avatar: row.has-avatar;
-                                        initial: row.initial;
-                                        speaking: row.speaking;
-                                        is-self: row.is-self;
+                                    if !row.is-channel : VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 0;
+                                        AvatarThumb {
+                                            thumb-size: 22px;
+                                            avatar: row.avatar;
+                                            has-avatar: row.has-avatar;
+                                            initial: row.initial;
+                                            speaking: row.speaking;
+                                            is-self: row.is-self;
+                                        }
                                     }
 
                                     // Row label
                                     Text {
                                         horizontal-stretch: 1;
+                                        min-width: 0px;
                                         text: row.name;
                                         font-size: row.is-channel ? 12px : 12.5px;
                                         font-weight: row.is-channel
@@ -781,109 +751,143 @@ export component AppWindow inherits Window {
                                             : (row.selected ? Theme.accent : (row.is-self ? Theme.accent : Theme.text));
                                     }
 
-                                    // User / Channel crisp status icons
-                                    if row.is-channel && row.badges != "" : Rectangle {
-                                        height: 17px;
-                                        y: (parent.height - self.height) / 2;
-                                        border-radius: 4px;
-                                        background: Theme.surface-alt;
-                                        border-width: 1px;
-                                        border-color: Theme.border-subtle;
-                                        HorizontalLayout {
-                                            padding-left: 5px;
-                                            padding-right: 5px;
-                                            Text {
-                                                text: row.badges;
-                                                font-size: 10px;
-                                                font-weight: 600;
-                                                vertical-alignment: center;
-                                                color: Theme.text-muted;
+                                    // Channel user count badge
+                                    if row.is-channel && row.badges != "" : VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 0;
+                                        Rectangle {
+                                            height: 17px;
+                                            border-radius: 4px;
+                                            background: Theme.surface-alt;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            HorizontalLayout {
+                                                padding-left: 5px;
+                                                padding-right: 5px;
+                                                Text {
+                                                    text: row.badges;
+                                                    font-size: 10px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                    color: Theme.text-muted;
+                                                }
                                             }
                                         }
                                     }
 
-                                    if !row.is-channel : HorizontalLayout {
-                                        spacing: 4px;
-                                        height: 16px;
-                                        y: (parent.height - self.height) / 2;
+                                    // User status icons
+                                    if !row.is-channel : VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 0;
+                                        HorizontalLayout {
+                                            spacing: 4px;
+                                            height: 16px;
 
-                                        if row.priority : VectorIcon {
-                                            y: (parent.height - self.height) / 2;
-                                            name: "star";
-                                            icon-size: 12px;
-                                            icon-color: Theme.warn;
-                                        }
-                                        if row.in-comfort-window && !row.is-self : VectorIcon {
-                                            y: (parent.height - self.height) / 2;
-                                            name: "check";
-                                            icon-size: 12px;
-                                            icon-color: Theme.ok;
-                                        }
-                                        if row.local-muted : VectorIcon {
-                                            y: (parent.height - self.height) / 2;
-                                            name: "volume-off";
-                                            icon-size: 12px;
-                                            icon-color: Theme.danger;
-                                        }
-                                        if row.ignore-messages : VectorIcon {
-                                            y: (parent.height - self.height) / 2;
-                                            name: "block";
-                                            icon-size: 12px;
-                                            icon-color: Theme.warn;
-                                        }
-                                        if row.self-muted || row.suppressed : VectorIcon {
-                                            y: (parent.height - self.height) / 2;
-                                            name: "mic-off";
-                                            icon-size: 12px;
-                                            icon-color: row.suppressed ? Theme.warn : Theme.danger;
-                                        }
-                                        if row.self-deaf : VectorIcon {
-                                            y: (parent.height - self.height) / 2;
-                                            name: "headset-off";
-                                            icon-size: 12px;
-                                            icon-color: Theme.danger;
-                                        }
-                                        if row.recording : VectorIcon {
-                                            y: (parent.height - self.height) / 2;
-                                            name: "record";
-                                            icon-size: 11px;
-                                            icon-color: Theme.danger;
-                                        }
-                                        if row.has-comment : VectorIcon {
-                                            y: (parent.height - self.height) / 2;
-                                            name: "note";
-                                            icon-size: 12px;
-                                            icon-color: Theme.accent;
+                                            if row.priority : VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 0;
+                                                VectorIcon {
+                                                    name: "star";
+                                                    icon-size: 12px;
+                                                    icon-color: Theme.warn;
+                                                }
+                                            }
+                                            if row.in-comfort-window && !row.is-self : VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 0;
+                                                VectorIcon {
+                                                    name: "check";
+                                                    icon-size: 12px;
+                                                    icon-color: Theme.ok;
+                                                }
+                                            }
+                                            if row.local-muted : VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 0;
+                                                VectorIcon {
+                                                    name: "volume-off";
+                                                    icon-size: 12px;
+                                                    icon-color: Theme.danger;
+                                                }
+                                            }
+                                            if row.ignore-messages : VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 0;
+                                                VectorIcon {
+                                                    name: "block";
+                                                    icon-size: 12px;
+                                                    icon-color: Theme.warn;
+                                                }
+                                            }
+                                            if row.self-muted || row.suppressed : VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 0;
+                                                VectorIcon {
+                                                    name: "mic-off";
+                                                    icon-size: 12px;
+                                                    icon-color: row.suppressed ? Theme.warn : Theme.danger;
+                                                }
+                                            }
+                                            if row.self-deaf : VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 0;
+                                                VectorIcon {
+                                                    name: "headset-off";
+                                                    icon-size: 12px;
+                                                    icon-color: Theme.danger;
+                                                }
+                                            }
+                                            if row.recording : VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 0;
+                                                VectorIcon {
+                                                    name: "record";
+                                                    icon-size: 11px;
+                                                    icon-color: Theme.danger;
+                                                }
+                                            }
+                                            if row.has-comment : VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 0;
+                                                VectorIcon {
+                                                    name: "note";
+                                                    icon-size: 12px;
+                                                    icon-color: Theme.accent;
+                                                }
+                                            }
                                         }
                                     }
 
                                     // Context menu quick button on hover/selection
-                                    more-btn := Rectangle {
-                                        width: row-ta.has-hover || row.selected || more-ta.has-hover ? 20px : 0px;
-                                        height: 20px;
-                                        y: (parent.height - self.height) / 2;
-                                        border-radius: 4px;
-                                        clip: true;
-                                        background: more-ta.has-hover ? Theme.accent-soft : transparent;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 0;
+                                        more-btn := Rectangle {
+                                            width: row-ta.has-hover || row.selected || more-ta.has-hover ? 20px : 0px;
+                                            height: 20px;
+                                            border-radius: 4px;
+                                            clip: true;
+                                            background: more-ta.has-hover ? Theme.accent-soft : transparent;
 
-                                        VectorIcon {
-                                            x: (parent.width - self.width) / 2;
-                                            y: (parent.height - self.height) / 2;
-                                            name: "more";
-                                            icon-size: 12px;
-                                            icon-color: more-ta.has-hover ? Theme.accent : Theme.text-muted;
-                                        }
+                                            VectorIcon {
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                                name: "more";
+                                                icon-size: 12px;
+                                                icon-color: more-ta.has-hover ? Theme.accent : Theme.text-muted;
+                                            }
 
-                                        more-ta := TouchArea {
-                                            enabled: row-ta.has-hover || row.selected || more-ta.has-hover;
-                                            mouse-cursor: pointer;
-                                            clicked => {
-                                                root.tree-row-context-requested(
-                                                    row.is-channel,
-                                                    row.id,
-                                                    self.absolute-position.x + self.width / 2,
-                                                    self.absolute-position.y + self.height
-                                                );
+                                            more-ta := TouchArea {
+                                                enabled: row-ta.has-hover || row.selected || more-ta.has-hover;
+                                                mouse-cursor: pointer;
+                                                clicked => {
+                                                    root.tree-row-context-requested(
+                                                        row.is-channel,
+                                                        row.id,
+                                                        self.absolute-position.x + self.width / 2,
+                                                        self.absolute-position.y + self.height
+                                                    );
+                                                }
                                             }
                                         }
                                     }
@@ -901,14 +905,18 @@ export component AppWindow inherits Window {
                             padding-left: 10px;
                             padding-right: 10px;
                             spacing: 6px;
-                            VectorIcon {
-                                y: (parent.height - self.height) / 2;
-                                name: "note";
-                                icon-size: 13px;
-                                icon-color: Theme.accent;
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                VectorIcon {
+                                    name: "note";
+                                    icon-size: 13px;
+                                    icon-color: Theme.accent;
+                                }
                             }
                             Text {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
                                 text: root.channel-desc-preview;
                                 font-size: 11px;
                                 color: Theme.text-muted;
@@ -923,10 +931,11 @@ export component AppWindow inherits Window {
             // Vertical divider
             Rectangle { width: 1px; background: Theme.border; }
 
-            // ---- RIGHT: TARGETED CHAT PANEL ----
+            // ---- RIGHT: UNIFIED TARGETED CHAT PANEL ----
             Rectangle {
                 horizontal-stretch: 1;
-                background: Theme.bg;
+                min-width: 0px;
+                background: Theme.surface;
 
                 VerticalLayout {
                     padding: 0px;
@@ -940,78 +949,97 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             padding-left: 10px;
                             padding-right: 10px;
+                            padding-top: 5px;
+                            padding-bottom: 5px;
                             spacing: 6px;
 
                             // Target indicator pill
-                            Rectangle {
+                            VerticalLayout {
+                                alignment: center;
                                 horizontal-stretch: 0;
-                                min-width: 0px;
-                                clip: true;
-                                height: 24px;
-                                y: (parent.height - self.height) / 2;
-                                border-radius: 5px;
-                                border-width: 1px;
-                                background: root.chat-target-mode == 2 ? Theme.accent-soft : Theme.surface;
-                                border-color: root.chat-target-mode == 2 ? Theme.accent-border : Theme.border;
+                                Rectangle {
+                                    min-width: 0px;
+                                    clip: true;
+                                    height: 24px;
+                                    border-radius: 5px;
+                                    border-width: 1px;
+                                    background: root.chat-target-mode == 2 ? Theme.accent-soft : Theme.surface;
+                                    border-color: root.chat-target-mode == 2 ? Theme.accent-border : Theme.border;
 
-                                HorizontalLayout {
-                                    padding-left: 8px;
-                                    padding-right: 8px;
-                                    spacing: 5px;
-                                    Text {
-                                        min-width: 0px;
-                                        text: root.chat-target-label;
-                                        font-size: 11.5px;
-                                        font-weight: 700;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                        color: root.chat-target-mode == 2 ? Theme.accent : Theme.text;
-                                    }
-                                    if root.wide && root.chat-target-sublabel != "" : Text {
-                                        text: "· " + root.chat-target-sublabel;
-                                        font-size: 11px;
-                                        vertical-alignment: center;
-                                        color: Theme.text-muted;
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        spacing: 5px;
+                                        Text {
+                                            min-width: 0px;
+                                            text: root.chat-target-label;
+                                            font-size: 11.5px;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            color: root.chat-target-mode == 2 ? Theme.accent : Theme.text;
+                                        }
+                                        if root.wide && root.chat-target-sublabel != "" : Text {
+                                            text: "· " + root.chat-target-sublabel;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                            color: Theme.text-muted;
+                                        }
                                     }
                                 }
                             }
 
                             Rectangle { horizontal-stretch: 1; min-width: 0px; }
 
-                            if root.chat-target-mode == 2 : ToolbarChip {
-                                y: (parent.height - self.height) / 2;
-                                text: I18n.zh ? "退出私聊" : "Exit DM";
-                                tone: 2;
-                                active: true;
-                                clicked => { root.exit-dm-chat(); }
+                            if root.chat-target-mode == 2 : VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                ToolbarChip {
+                                    height: 26px;
+                                    text: I18n.zh ? "退出私聊" : "Exit DM";
+                                    tone: 2;
+                                    active: true;
+                                    clicked => { root.exit-dm-chat(); }
+                                }
                             }
 
-                            ToolbarChip {
-                                y: (parent.height - self.height) / 2;
-                                text: I18n.zh ? "频道" : "Ch";
-                                active: root.chat-target-mode == 0;
-                                tone: root.chat-target-mode == 0 ? 4 : 0;
-                                clicked => { root.set-chat-mode(0); }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                ToolbarChip {
+                                    height: 26px;
+                                    text: I18n.zh ? "频道" : "Ch";
+                                    active: root.chat-target-mode == 0;
+                                    tone: root.chat-target-mode == 0 ? 4 : 0;
+                                    clicked => { root.set-chat-mode(0); }
+                                }
                             }
 
-                            ToolbarChip {
-                                y: (parent.height - self.height) / 2;
-                                text: I18n.zh ? "子树" : "Tree";
-                                active: root.chat-target-mode == 1;
-                                tone: root.chat-target-mode == 1 ? 4 : 0;
-                                clicked => { root.set-chat-mode(1); }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                ToolbarChip {
+                                    height: 26px;
+                                    text: I18n.zh ? "子树" : "Tree";
+                                    active: root.chat-target-mode == 1;
+                                    tone: root.chat-target-mode == 1 ? 4 : 0;
+                                    clicked => { root.set-chat-mode(1); }
+                                }
                             }
 
-                            IconBtn {
-                                y: (parent.height - self.height) / 2;
-                                btn-height: 26px;
-                                icon-size: 14px;
-                                icon-name: "clear";
-                                clicked => { root.clear-chat-clicked(); }
-                                hover-changed(h) => {
-                                    root.hover-hint = h
-                                        ? (I18n.zh ? "清空当前聊天记录" : "Clear chat history")
-                                        : "";
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                IconBtn {
+                                    btn-height: 26px;
+                                    icon-size: 14px;
+                                    icon-name: "clear";
+                                    clicked => { root.clear-chat-clicked(); }
+                                    hover-changed(h) => {
+                                        root.hover-hint = h
+                                            ? (I18n.zh ? "清空当前聊天记录" : "Clear chat history")
+                                            : "";
+                                    }
                                 }
                             }
                         }
@@ -1019,7 +1047,7 @@ export component AppWindow inherits Window {
 
                     Rectangle { height: 1px; background: Theme.border-subtle; }
 
-                    // Chat message stream
+                    // Unified Compact Chat Stream
                     chat-scroll := ScrollView {
                         vertical-stretch: 1;
                         horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
@@ -1027,29 +1055,34 @@ export component AppWindow inherits Window {
 
                         VerticalLayout {
                             x: 0px;
-                            width: max(120px, chat-scroll.visible-width - 10px);
-                            padding: 10px;
-                            spacing: 6px;
+                            width: max(120px, chat-scroll.visible-width - 4px);
+                            padding: 0px;
+                            spacing: 0px;
                             alignment: start;
 
                             for msg in root.chat-rows : Rectangle {
-                                border-radius: 7px;
-                                border-width: 1px;
-                                background: msg.is-system
-                                    ? Theme.surface-alt
-                                    : (msg.is-self ? Theme.accent-soft : Theme.surface);
-                                border-color: msg.is-system
-                                    ? Theme.border-subtle
-                                    : (msg.is-self ? Theme.accent-border : Theme.border);
+                                background: msg.is-self ? Theme.accent-soft : transparent;
+
+                                if msg.is-self : Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: 2px;
+                                    height: parent.height;
+                                    background: Theme.accent;
+                                }
 
                                 VerticalLayout {
-                                    padding: msg.is-system ? 7px : 9px;
-                                    spacing: 4px;
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    padding-top: msg.is-system ? 5px : 7px;
+                                    padding-bottom: msg.is-system ? 5px : 7px;
+                                    spacing: 3px;
 
                                     if !msg.is-system : HorizontalLayout {
                                         spacing: 6px;
 
                                         Rectangle {
+                                            horizontal-stretch: 0;
                                             height: 18px;
                                             border-radius: 3px;
                                             background: !msg.is-self && msg.sender-session >= 0 && sender-ta.has-hover
@@ -1059,7 +1092,7 @@ export component AppWindow inherits Window {
                                             HorizontalLayout {
                                                 Text {
                                                     text: msg.sender;
-                                                    font-size: 11.5px;
+                                                    font-size: 12px;
                                                     font-weight: 700;
                                                     vertical-alignment: center;
                                                     color: msg.is-self ? Theme.accent : Theme.text;
@@ -1073,27 +1106,30 @@ export component AppWindow inherits Window {
                                             }
                                         }
 
-                                        if msg.target != "" : Rectangle {
-                                            height: 16px;
-                                            y: (parent.height - self.height) / 2;
-                                            border-radius: 3px;
-                                            background: Theme.surface-alt;
-                                            border-width: 1px;
-                                            border-color: Theme.border-subtle;
-                                            HorizontalLayout {
-                                                padding-left: 5px;
-                                                padding-right: 5px;
-                                                Text {
-                                                    text: msg.target;
-                                                    font-size: 9.5px;
-                                                    font-weight: 600;
-                                                    vertical-alignment: center;
-                                                    color: Theme.text-muted;
+                                        if msg.target != "" : VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 0;
+                                            Rectangle {
+                                                height: 16px;
+                                                border-radius: 3px;
+                                                background: Theme.surface-alt;
+                                                border-width: 1px;
+                                                border-color: Theme.border-subtle;
+                                                HorizontalLayout {
+                                                    padding-left: 5px;
+                                                    padding-right: 5px;
+                                                    Text {
+                                                        text: msg.target;
+                                                        font-size: 9.5px;
+                                                        font-weight: 600;
+                                                        vertical-alignment: center;
+                                                        color: Theme.text-muted;
+                                                    }
                                                 }
                                             }
                                         }
 
-                                        Rectangle { horizontal-stretch: 1; }
+                                        Rectangle { horizontal-stretch: 1; min-width: 0px; }
 
                                         Text {
                                             text: msg.time;
@@ -1108,33 +1144,45 @@ export component AppWindow inherits Window {
                                         text: msg.is-system
                                             ? ("[" + msg.time + "] " + msg.body)
                                             : msg.body;
-                                        font-size: msg.is-system ? 11px : 12.5px;
-                                        color: msg.is-system ? Theme.text-muted : Theme.text;
+                                        font-size: msg.is-system ? 11.5px : 12.5px;
+                                        color: msg.is-system ? Theme.text-subtle : Theme.text;
                                         wrap: word-wrap;
                                     }
 
-                                    if msg.has-link && msg.first-url != "" : Rectangle {
-                                        height: 22px;
-                                        border-radius: 4px;
-                                        background: link-ta.has-hover ? Theme.accent-soft : Theme.surface-alt;
-                                        border-width: 1px;
-                                        border-color: Theme.accent-border;
-                                        HorizontalLayout {
-                                            padding-left: 7px;
-                                            padding-right: 7px;
-                                            Text {
-                                                text: msg.first-url;
-                                                font-size: 11px;
-                                                color: Theme.accent;
-                                                vertical-alignment: center;
-                                                overflow: elide;
+                                    if msg.has-link && msg.first-url != "" : HorizontalLayout {
+                                        alignment: start;
+                                        Rectangle {
+                                            horizontal-stretch: 0;
+                                            height: 22px;
+                                            border-radius: 4px;
+                                            background: link-ta.has-hover ? Theme.accent-soft : Theme.surface-alt;
+                                            border-width: 1px;
+                                            border-color: Theme.accent-border;
+                                            HorizontalLayout {
+                                                padding-left: 7px;
+                                                padding-right: 7px;
+                                                Text {
+                                                    text: msg.first-url;
+                                                    font-size: 11px;
+                                                    color: Theme.accent;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                            link-ta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.chat-link-clicked(msg.first-url); }
                                             }
                                         }
-                                        link-ta := TouchArea {
-                                            mouse-cursor: pointer;
-                                            clicked => { root.chat-link-clicked(msg.first-url); }
-                                        }
                                     }
+                                }
+
+                                Rectangle {
+                                    x: 0px;
+                                    y: parent.height - 1px;
+                                    width: 100%;
+                                    height: 1px;
+                                    background: Theme.border-subtle;
                                 }
                             }
                         }
@@ -1150,12 +1198,14 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             padding-left: 10px;
                             padding-right: 10px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
                             spacing: 8px;
 
                             LineEdit {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
                                 height: 30px;
-                                y: (parent.height - self.height) / 2;
                                 font-size: 12.5px;
                                 text <=> root.chat-draft;
                                 placeholder-text: root.chat-target-mode == 2
@@ -1169,10 +1219,10 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            ToolbarChip {
-                                y: (parent.height - self.height) / 2;
+                            IconBtn {
+                                btn-height: 30px;
+                                icon-size: 15px;
                                 icon-name: "send";
-                                text: root.wide ? (I18n.zh ? "发送" : "Send") : "";
                                 tone: 4;
                                 active: true;
                                 clicked => {
@@ -1180,6 +1230,11 @@ export component AppWindow inherits Window {
                                         root.send-chat(root.chat-draft);
                                         root.chat-draft = "";
                                     }
+                                }
+                                hover-changed(h) => {
+                                    root.hover-hint = h
+                                        ? (I18n.zh ? "发送聊天消息 (Enter)" : "Send chat message (Enter)")
+                                        : "";
                                 }
                             }
                         }
@@ -1191,7 +1246,7 @@ export component AppWindow inherits Window {
         Rectangle { height: 1px; background: Theme.border; }
 
         // ============================================================
-        // 3. BOTTOM AUDIO DOCK (VOICE CONTROLS + STUDIO DBFS METER)
+        // 3. BOTTOM AUDIO DOCK (ICON-ONLY CONTROLS + STUDIO DBFS METER)
         // ============================================================
         if root.silent-mic-alert : Rectangle {
             height: 28px;
@@ -1201,14 +1256,18 @@ export component AppWindow inherits Window {
                 padding-left: 12px;
                 padding-right: 12px;
                 spacing: 8px;
-                VectorIcon {
-                    y: (parent.height - self.height) / 2;
-                    name: "mic-off";
-                    icon-size: 14px;
-                    icon-color: Theme.warn;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    VectorIcon {
+                        name: "mic-off";
+                        icon-size: 14px;
+                        icon-color: Theme.warn;
+                    }
                 }
                 Text {
                     horizontal-stretch: 1;
+                    min-width: 0px;
                     text: root.silent-mic-reason;
                     font-size: 11.5px;
                     font-weight: 600;
@@ -1220,77 +1279,79 @@ export component AppWindow inherits Window {
         }
 
         Rectangle {
-            height: 58px;
+            height: 54px;
             background: Theme.surface;
 
             HorizontalLayout {
                 padding-left: 10px;
                 padding-right: 10px;
-                padding-top: 7px;
-                padding-bottom: 7px;
+                padding-top: 6px;
+                padding-bottom: 6px;
                 spacing: 10px;
 
-                // Voice Quick Controls grouped cleanly with the meter
-                HorizontalLayout {
-                    spacing: 5px;
-                    height: 28px;
-                    y: (parent.height - self.height) / 2;
+                // Icon-only Voice Quick Controls grouped cleanly with the meter
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    HorizontalLayout {
+                        spacing: 5px;
 
-                    ToolbarChip {
-                        icon-name: root.self-muted ? "mic-off" : "mic";
-                        text: root.wide
-                            ? (root.self-muted ? (I18n.zh ? "静音" : "Muted") : (I18n.zh ? "麦克风" : "Mic"))
-                            : "";
-                        active: root.self-muted;
-                        tone: root.self-muted ? 3 : 0;
-                        clicked => { root.toggle-mute(); }
-                        hover-changed(h) => {
-                            root.hover-hint = h
-                                ? (I18n.zh ? "切换麦克风静音 (Mute Mic)" : "Toggle microphone mute")
-                                : "";
+                        IconBtn {
+                            btn-height: 32px;
+                            icon-size: 16px;
+                            icon-name: root.self-muted ? "mic-off" : "mic";
+                            active: root.self-muted;
+                            tone: root.self-muted ? 3 : 0;
+                            clicked => { root.toggle-mute(); }
+                            hover-changed(h) => {
+                                root.hover-hint = h
+                                    ? (I18n.zh ? "切换麦克风静音 (Mute Mic)" : "Toggle microphone mute")
+                                    : "";
+                            }
                         }
-                    }
 
-                    ToolbarChip {
-                        icon-name: root.self-deafened ? "headset-off" : "headset";
-                        text: root.wide
-                            ? (root.self-deafened ? (I18n.zh ? "闭麦" : "Deaf") : (I18n.zh ? "耳机" : "Audio"))
-                            : "";
-                        active: root.self-deafened;
-                        tone: root.self-deafened ? 3 : 0;
-                        clicked => { root.toggle-deaf(); }
-                        hover-changed(h) => {
-                            root.hover-hint = h
-                                ? (I18n.zh ? "切换闭麦/关闭扬声器 (Deafen)" : "Toggle deafen (mutes mic & speakers)")
-                                : "";
+                        IconBtn {
+                            btn-height: 32px;
+                            icon-size: 16px;
+                            icon-name: root.self-deafened ? "headset-off" : "headset";
+                            active: root.self-deafened;
+                            tone: root.self-deafened ? 3 : 0;
+                            clicked => { root.toggle-deaf(); }
+                            hover-changed(h) => {
+                                root.hover-hint = h
+                                    ? (I18n.zh ? "切换闭麦/关闭扬声器 (Deafen)" : "Toggle deafen (mutes mic & speakers)")
+                                    : "";
+                            }
                         }
-                    }
 
-                    ToolbarChip {
-                        icon-name: "record";
-                        text: root.wide ? (I18n.zh ? "录制" : "Rec") : "";
-                        active: root.recording;
-                        tone: root.recording ? 3 : 0;
-                        clicked => { root.toggle-record(); }
-                        hover-changed(h) => {
-                            root.hover-hint = h
-                                ? (I18n.zh ? "声明/切换本地录音状态" : "Toggle local recording indicator")
-                                : "";
+                        IconBtn {
+                            btn-height: 32px;
+                            icon-size: 16px;
+                            icon-name: "record";
+                            active: root.recording;
+                            tone: root.recording ? 3 : 0;
+                            clicked => { root.toggle-record(); }
+                            hover-changed(h) => {
+                                root.hover-hint = h
+                                    ? (I18n.zh ? "开始/停止本地录音" : "Toggle local WAV recording")
+                                    : "";
+                            }
                         }
-                    }
 
-                    ToolbarChip {
-                        icon-name: "whisper";
-                        text: root.wide ? (I18n.zh ? "耳语" : "Whisper") : "";
-                        active: root.whisper-active;
-                        tone: root.whisper-active ? 2 : 0;
-                        clicked => { root.toggle-whisper(); }
-                        hover-changed(h) => {
-                            root.hover-hint = h
-                                ? (root.whisper-summary != ""
-                                    ? root.whisper-summary
-                                    : (I18n.zh ? "按设置目标开启/关闭耳语发送" : "Toggle whisper routing"))
-                                : "";
+                        IconBtn {
+                            btn-height: 32px;
+                            icon-size: 16px;
+                            icon-name: "whisper";
+                            active: root.whisper-active;
+                            tone: root.whisper-active ? 4 : 0;
+                            clicked => { root.toggle-whisper(); }
+                            hover-changed(h) => {
+                                root.hover-hint = h
+                                    ? (root.whisper-summary != ""
+                                        ? root.whisper-summary
+                                        : (I18n.zh ? "按设置目标开启/关闭耳语发送" : "Toggle whisper routing"))
+                                    : "";
+                            }
                         }
                     }
                 }
@@ -1298,115 +1359,122 @@ export component AppWindow inherits Window {
                 // Multi-zone studio dBFS meter + telemetry stack
                 VerticalLayout {
                     horizontal-stretch: 1;
+                    min-width: 0px;
                     spacing: 4px;
                     alignment: center;
 
                     // Meter Row
                     HorizontalLayout {
-                        height: 20px;
+                        height: 18px;
                         spacing: 7px;
 
                         // TX Mode Badge Pill
-                        Rectangle {
-                            height: 18px;
-                            min-width: 44px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 4px;
-                            border-width: 1px;
-                            background: root.self-muted || root.self-deafened
-                                ? Theme.danger-soft
-                                : (root.tx-active ? Theme.ok-soft : Theme.accent-soft);
-                            border-color: root.self-muted || root.self-deafened
-                                ? Theme.danger-border
-                                : (root.tx-active ? Theme.ok-border : Theme.accent-border);
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            Rectangle {
+                                height: 18px;
+                                min-width: 44px;
+                                border-radius: 4px;
+                                border-width: 1px;
+                                background: root.self-muted || root.self-deafened
+                                    ? Theme.danger-soft
+                                    : (root.tx-active ? Theme.ok-soft : Theme.accent-soft);
+                                border-color: root.self-muted || root.self-deafened
+                                    ? Theme.danger-border
+                                    : (root.tx-active ? Theme.ok-border : Theme.accent-border);
 
-                            HorizontalLayout {
-                                padding-left: 6px;
-                                padding-right: 6px;
-                                Text {
-                                    text: root.tx-mode-badge;
-                                    font-size: 10px;
-                                    font-weight: 700;
-                                    vertical-alignment: center;
-                                    horizontal-alignment: center;
-                                    color: root.self-muted || root.self-deafened
-                                        ? Theme.danger
-                                        : (root.tx-active ? Theme.ok : Theme.accent);
+                                HorizontalLayout {
+                                    padding-left: 6px;
+                                    padding-right: 6px;
+                                    Text {
+                                        text: root.tx-mode-badge;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: center;
+                                        color: root.self-muted || root.self-deafened
+                                            ? Theme.danger
+                                            : (root.tx-active ? Theme.ok : Theme.accent);
+                                    }
                                 }
                             }
                         }
 
                         // Multi-zone segmented meter bar (-60..-20 green, -20..-6 amber, -6..0 red)
-                        meter-bar := Rectangle {
+                        VerticalLayout {
                             horizontal-stretch: 1;
-                            height: 12px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 6px;
-                            border-width: 1px;
-                            border-color: Theme.border;
-                            background: Theme.meter-track;
-                            clip: true;
+                            min-width: 0px;
+                            alignment: center;
+                            meter-bar := Rectangle {
+                                height: 10px;
+                                border-radius: 5px;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                background: Theme.meter-track;
+                                clip: true;
 
-                            property <length> active-w: clamp(root.level-norm, 0.0, 1.0) * parent.width;
+                                property <length> active-w: clamp(root.level-norm, 0.0, 1.0) * parent.width;
 
-                            // Low/Safe zone: -60..-20 dB (0%..67%)
-                            if root.level-norm > 0.005 : Rectangle {
-                                x: 0px;
-                                y: 0px;
-                                width: min(meter-bar.active-w, meter-bar.width * 0.67);
-                                height: parent.height;
-                                background: root.self-muted ? Theme.text-subtle : Theme.meter-low;
-                            }
+                                // Low/Safe zone: -60..-20 dB (0%..67%)
+                                if root.level-norm > 0.005 : Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: min(meter-bar.active-w, meter-bar.width * 0.67);
+                                    height: parent.height;
+                                    background: root.self-muted ? Theme.text-subtle : Theme.meter-low;
+                                }
 
-                            // Normal Speech Target zone: -20..-6 dB (67%..90%)
-                            if root.level-norm > 0.67 : Rectangle {
-                                x: meter-bar.width * 0.67;
-                                y: 0px;
-                                width: max(0px, min(meter-bar.active-w, meter-bar.width * 0.90) - meter-bar.width * 0.67);
-                                height: parent.height;
-                                background: root.self-muted ? Theme.text-subtle : Theme.meter-mid;
-                            }
+                                // Normal Speech Target zone: -20..-6 dB (67%..90%)
+                                if root.level-norm > 0.67 : Rectangle {
+                                    x: meter-bar.width * 0.67;
+                                    y: 0px;
+                                    width: max(0px, min(meter-bar.active-w, meter-bar.width * 0.90) - meter-bar.width * 0.67);
+                                    height: parent.height;
+                                    background: root.self-muted ? Theme.text-subtle : Theme.meter-mid;
+                                }
 
-                            // Peak / Hot zone: -6..0 dB (90%..100%)
-                            if root.level-norm > 0.90 : Rectangle {
-                                x: meter-bar.width * 0.90;
-                                y: 0px;
-                                width: max(0px, meter-bar.active-w - meter-bar.width * 0.90);
-                                height: parent.height;
-                                background: root.self-muted ? Theme.text-subtle : Theme.meter-hot;
-                            }
+                                // Peak / Hot zone: -6..0 dB (90%..100%)
+                                if root.level-norm > 0.90 : Rectangle {
+                                    x: meter-bar.width * 0.90;
+                                    y: 0px;
+                                    width: max(0px, meter-bar.active-w - meter-bar.width * 0.90);
+                                    height: parent.height;
+                                    background: root.self-muted ? Theme.text-subtle : Theme.meter-hot;
+                                }
 
-                            // Calibrated dB grid tick marks (-40, -20, -6 dB)
-                            Rectangle {
-                                x: parent.width * 0.33;
-                                y: 0px;
-                                width: 1px;
-                                height: parent.height;
-                                background: Theme.dark ? #ffffff22 : #0000001e;
-                            }
-                            Rectangle {
-                                x: parent.width * 0.67;
-                                y: 0px;
-                                width: 1px;
-                                height: parent.height;
-                                background: Theme.dark ? #ffffff22 : #0000001e;
-                            }
-                            Rectangle {
-                                x: parent.width * 0.90;
-                                y: 0px;
-                                width: 1px;
-                                height: parent.height;
-                                background: Theme.dark ? #ffffff30 : #00000028;
-                            }
+                                // Calibrated dB grid tick marks (-40, -20, -6 dB)
+                                Rectangle {
+                                    x: parent.width * 0.33;
+                                    y: 0px;
+                                    width: 1px;
+                                    height: parent.height;
+                                    background: Theme.dark ? #ffffff22 : #0000001e;
+                                }
+                                Rectangle {
+                                    x: parent.width * 0.67;
+                                    y: 0px;
+                                    width: 1px;
+                                    height: parent.height;
+                                    background: Theme.dark ? #ffffff22 : #0000001e;
+                                }
+                                Rectangle {
+                                    x: parent.width * 0.90;
+                                    y: 0px;
+                                    width: 1px;
+                                    height: parent.height;
+                                    background: Theme.dark ? #ffffff30 : #00000028;
+                                }
 
-                            // Peak-hold needle
-                            if root.peak-norm > 0.02 : Rectangle {
-                                x: clamp(root.peak-norm, 0.0, 0.99) * parent.width - 1px;
-                                y: 1px;
-                                width: 2px;
-                                height: parent.height - 2px;
-                                border-radius: 1px;
-                                background: Theme.meter-peak;
+                                // Peak-hold needle
+                                if root.peak-norm > 0.02 : Rectangle {
+                                    x: clamp(root.peak-norm, 0.0, 0.99) * parent.width - 1px;
+                                    y: 1px;
+                                    width: 2px;
+                                    height: parent.height - 2px;
+                                    border-radius: 1px;
+                                    background: Theme.meter-peak;
+                                }
                             }
                         }
 

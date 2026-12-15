@@ -184,7 +184,7 @@ pub struct AudioSettings {
     pub loopback_aec_enabled: bool,
     #[serde(default = "default_true")]
     pub enable_hpf: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enable_aec3: bool,
     #[serde(default = "default_true")]
     pub enable_ns: bool,
@@ -247,14 +247,14 @@ impl Default for AudioSettings {
             output_device_id: None,
             loopback_aec_enabled: true,
             enable_hpf: true,
-            enable_aec3: true,
+            enable_aec3: false,
             enable_ns: true,
             enable_agc2: true,
             aec_initial_delay_ms: 40,
             transmit_mode: ConfigTransmitMode::Vad,
             ptt_key: PttKeyBind::RightCtrl,
-            vad_threshold: 0.50,
-            vad_hangover_ms: 300,
+            vad_threshold: 0.35,
+            vad_hangover_ms: 420,
             opus_bitrate_bps: 40_000,
             target_lufs: -20.0,
             auto_level_floor_lufs: -23.0,
@@ -550,10 +550,10 @@ fn default_aec_delay() -> i32 {
     40
 }
 fn default_vad_thresh() -> f32 {
-    0.50
+    0.35
 }
 fn default_hangover_ms() -> u32 {
-    300
+    420
 }
 fn default_bitrate() -> i32 {
     40_000

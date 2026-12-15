@@ -1,5 +1,4 @@
-import { Button } from "std-widgets.slint";
-import { I18n, ModalBackdrop, ModalCloseBtn, SectionLabel, Theme } from "common.slint";
+import { AppButton, I18n, ModalBackdrop, ModalCloseBtn, SectionLabel, Theme } from "common.slint";
 import { VectorIcon } from "icons.slint";
 
 export component TofuModal inherits Rectangle {
@@ -47,15 +46,19 @@ export component TofuModal inherits Rectangle {
                     padding-right: 10px;
                     spacing: 8px;
 
-                    VectorIcon {
-                        y: (parent.height - self.height) / 2;
-                        name: "shield";
-                        icon-size: 16px;
-                        icon-color: root.mismatch ? Theme.danger : Theme.accent;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        VectorIcon {
+                            name: "shield";
+                            icon-size: 16px;
+                            icon-color: root.mismatch ? Theme.danger : Theme.accent;
+                        }
                     }
 
                     Text {
                         horizontal-stretch: 1;
+                        min-width: 0px;
                         text: root.mismatch
                             ? (I18n.zh ? "警告：服务器证书指纹已变更" : "Warning: Server Certificate Changed")
                             : (I18n.zh ? "信任服务器 TLS 证书 (TOFU)" : "Verify Server Certificate (TOFU)");
@@ -68,6 +71,7 @@ export component TofuModal inherits Rectangle {
 
                     VerticalLayout {
                         alignment: center;
+                        horizontal-stretch: 0;
                         ModalCloseBtn { clicked => { root.reject-cert(root.prompt-id); } }
                     }
                 }
@@ -148,21 +152,25 @@ export component TofuModal inherits Rectangle {
 
                     VerticalLayout {
                         alignment: center;
-                        Button {
+                        horizontal-stretch: 0;
+                        AppButton {
+                            danger: true;
                             text: I18n.zh ? "拒绝并断开" : "Reject & Disconnect";
                             clicked => { root.reject-cert(root.prompt-id); }
                         }
                     }
                     VerticalLayout {
                         alignment: center;
-                        Button {
+                        horizontal-stretch: 0;
+                        AppButton {
                             text: I18n.zh ? "仅本次信任" : "Accept Once";
                             clicked => { root.accept-once(root.prompt-id); }
                         }
                     }
                     VerticalLayout {
                         alignment: center;
-                        Button {
+                        horizontal-stretch: 0;
+                        AppButton {
                             text: I18n.zh ? "永久固定信任" : "Trust Forever";
                             primary: true;
                             clicked => { root.trust-forever(root.prompt-id); }

@@ -154,9 +154,14 @@ impl AppController {
         if self.quitting.get() {
             return;
         }
-        let (snap, audio_active) = {
+        let (snap, cfg, audio_active, cfg_dir) = {
             let c = self.core.borrow();
-            (c.snapshot(), c.is_audio_active())
+            (
+                c.snapshot(),
+                c.config_copy(),
+                c.is_audio_active(),
+                c.config_dir().to_path_buf(),
+            )
         };
 
         if snap.pending_tofu.is_some() && self.live.borrow().is_none() {
@@ -165,7 +170,8 @@ impl AppController {
 
         let live_opt = self.live.borrow().clone();
         if let Some(live) = live_opt {
-            live.runtime.refresh_from_core(&live.app);
+            live.runtime
+                .refresh_from_core_with(&live.app, &snap, &cfg, audio_active, &cfg_dir);
         }
 
         #[cfg(windows)]

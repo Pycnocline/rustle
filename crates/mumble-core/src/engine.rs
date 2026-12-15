@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use mumble_client_protocol::{
@@ -576,9 +576,12 @@ fn rx_mixer_thread_main(
     let mut out_scratch = [0.0f32; 4096];
     let mut telemetry_scratch: Vec<RxTrackTelemetry> = Vec::with_capacity(32);
     let mut tick_count: u64 = 0;
+    let mut was_idle = true;
+    let mut next_tick = Instant::now();
 
     while !shutdown.load(Ordering::Acquire) {
         if playback_tx.is_none() || (!mixer.has_pending_work() && !cue_player.is_active()) {
+            was_idle = true;
             match msg_rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(msg) => {
                     if !apply_mixer_message(
@@ -618,18 +621,83 @@ fn rx_mixer_thread_main(
             out_resampler = StreamingResampler::new(INTERNAL_SAMPLE_RATE, play_rate, 2, 2048);
         }
 
+        {
+            let Some(play_tx) = playback_tx.as_mut() else {
+                was_idle = true;
+                continue;
+            };
+            if !mixer.has_pending_work() && !cue_player.is_active() {
+                was_idle = true;
+                continue;
+            }
+            if was_idle {
+                was_idle = false;
+                next_tick = Instant::now();
+                // Pre-fill 20 ms silence lead-in directly so WASAPI starts smoothly without draining jitter cushion
+                if !play_tx.is_abandoned() {
+                    let lead_in_samples = ((play_rate as usize * 20) / 1000) * 2;
+                    let current_queued = play_tx.buffer().capacity().saturating_sub(play_tx.slots());
+                    let missing = lead_in_samples.saturating_sub(current_queued);
+                    let to_fill = (missing.min(play_tx.slots()).min(out_scratch.len()) / 2) * 2;
+                    if to_fill > 0 {
+                        out_scratch[..to_fill].fill(0.0);
+                        if let Ok(mut chunk) = play_tx.write_chunk(to_fill) {
+                            let (s1, s2) = chunk.as_mut_slices();
+                            let n1 = s1.len();
+                            s1.copy_from_slice(&out_scratch[..n1]);
+                            if !s2.is_empty() {
+                                s2.copy_from_slice(&out_scratch[n1..to_fill]);
+                            }
+                            chunk.commit_all();
+                        }
+                    }
+                }
+            }
+        }
+
+        // Wait until next 10 ms tick while continuing to ingest arriving network/control messages immediately
+        while Instant::now() < next_tick {
+            match msg_rx.recv_deadline(next_tick) {
+                Ok(msg) => {
+                    if !apply_mixer_message(
+                        msg,
+                        &mut mixer,
+                        &mut playback_tx,
+                        &mut out_resampler,
+                        &mut telemetry_scratch,
+                        &mut cue_player,
+                        &mut recorder,
+                    ) {
+                        return;
+                    }
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => break,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+
+        let cur_play_rate = diagnostics.playback_sample_rate();
+        if cur_play_rate != play_rate && cur_play_rate >= 8_000 {
+            play_rate = cur_play_rate;
+            out_resampler = StreamingResampler::new(INTERNAL_SAMPLE_RATE, play_rate, 2, 2048);
+        }
+
         let Some(play_tx) = playback_tx.as_mut() else {
+            was_idle = true;
             continue;
         };
         if !mixer.has_pending_work() && !cue_player.is_active() {
+            was_idle = true;
             continue;
         }
 
-        // Keep ~35 ms target fill in playback rtrb
-        let target_buffer_samples = ((play_rate as usize * 35) / 1000) * 2;
+        let abandoned = play_tx.is_abandoned();
         let current_queued = play_tx.buffer().capacity().saturating_sub(play_tx.slots());
+        let low_water = ((play_rate as usize * 18) / 1000) * 2;
+        let high_water = ((play_rate as usize * 48) / 1000) * 2;
+        let overflow_water = ((play_rate as usize * 80) / 1000) * 2;
 
-        if current_queued < target_buffer_samples {
+        if abandoned || current_queued <= overflow_water {
             mixer.set_self_tx_active(diagnostics.is_tx_active());
             mixer.mix_10ms(&mut stereo_48k);
             cue_player.mix_into_stereo_10ms(&mut stereo_48k);
@@ -640,7 +708,7 @@ fn rx_mixer_thread_main(
 
             out_resampler.push_interleaved(&stereo_48k);
             let popped = out_resampler.pop_available(&mut out_scratch);
-            if popped > 0 {
+            if popped > 0 && !abandoned {
                 let writable = popped.min(play_tx.slots());
                 let aligned = (writable / 2) * 2;
                 if aligned > 0
@@ -657,7 +725,9 @@ fn rx_mixer_thread_main(
             }
 
             tick_count = tick_count.wrapping_add(1);
-            if tick_count.is_multiple_of(5) || (!mixer.has_pending_work() && !cue_player.is_active()) {
+            if tick_count.is_multiple_of(10)
+                || (!mixer.has_pending_work() && !cue_player.is_active())
+            {
                 mixer.collect_telemetry(&mut telemetry_scratch);
                 let mut changed = false;
                 if let Ok(mut snap) = snapshot.write() {
@@ -666,9 +736,7 @@ fn rx_mixer_thread_main(
                             telemetry_scratch.iter().find(|t| t.session_id == u.session)
                         {
                             if u.is_speaking != t.is_speaking
-                                || (u.lufs_gain_db - t.lufs_gain_db).abs() > 0.2
                                 || u.in_comfort_window != t.in_comfort_window
-                                || u.ns_suspended != t.ns_suspended
                             {
                                 changed = true;
                             }
@@ -689,8 +757,18 @@ fn rx_mixer_thread_main(
                     notify_structural(&snapshot_version, &ui_notify);
                 }
             }
+        }
+
+        let step = if !abandoned && current_queued < low_water {
+            Duration::from_micros(9_000)
+        } else if !abandoned && current_queued > high_water {
+            Duration::from_micros(11_000)
         } else {
-            thread::sleep(Duration::from_millis(5));
+            Duration::from_millis(10)
+        };
+        next_tick += step;
+        if Instant::now().saturating_duration_since(next_tick) > Duration::from_millis(50) {
+            next_tick = Instant::now() + step;
         }
     }
 }
@@ -1938,9 +2016,10 @@ async fn network_control_loop(
             Some(first_pkt) = tx_opus_rx.recv() => {
                 let mut route_pkt = |pkt: TxEncodedPacket| {
                     if loopback_test {
-                        loopback_seq = loopback_seq.wrapping_add(1);
+                        let seq = loopback_seq;
+                        loopback_seq = loopback_seq.wrapping_add(u64::from(pkt.frames_10ms.max(1)));
                         let _ = mixer_tx.send(MixerMessage::LoopbackPacket {
-                            seq: loopback_seq,
+                            seq,
                             payload: pkt.payload,
                             is_last: pkt.is_last,
                         });

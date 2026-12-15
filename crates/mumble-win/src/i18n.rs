@@ -143,15 +143,13 @@ pub fn format_diag_line(
     let play = format_khz(diag.playback_sample_rate);
     if zh {
         format!(
-            "TX {tx:.1} dBFS | {cap}→{play} | {aec} | 接收轨:{rx_tracks} | 欠载:{xr} 溢出:{or}",
-            tx = diag.input_rms_db,
+            "{cap}→{play} · {aec} · 接收:{rx_tracks} · 欠载:{xr} 溢出:{or}",
             xr = diag.playback_xruns,
             or = diag.capture_xruns,
         )
     } else {
         format!(
-            "TX {tx:.1} dBFS | {cap}->{play} | {aec} | RX:{rx_tracks} | XR:{xr} OR:{or}",
-            tx = diag.input_rms_db,
+            "{cap}->{play} · {aec} · RX:{rx_tracks} · XR:{xr} OR:{or}",
             xr = diag.playback_xruns,
             or = diag.capture_xruns,
         )

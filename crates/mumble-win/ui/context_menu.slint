@@ -39,7 +39,7 @@ export component ContextMenu inherits Rectangle {
         background: Theme.surface;
         drop-shadow-blur: 14px;
         drop-shadow-offset-y: 4px;
-        drop-shadow-color: Theme.dark ? #00000080 : #0f172a2a;
+        drop-shadow-color: Theme.dark ? #00000080 : #00000028;
 
         // Swallow inner clicks so backdrop doesn't dismiss prematurely.
         TouchArea { }
@@ -91,21 +91,25 @@ export component ContextMenu inherits Rectangle {
                         padding-right: 8px;
                         spacing: 8px;
 
-                        if item.icon != "" : VectorIcon {
-                            y: (parent.height - self.height) / 2;
-                            name: item.icon;
-                            icon-size: 14px;
-                            icon-color: item.danger
-                                ? Theme.danger
-                                : (item.checked ? Theme.accent : Theme.text-muted);
-                        }
-                        if item.icon == "" : Rectangle {
-                            width: 14px;
-                            height: 14px;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            if item.icon != "" : VectorIcon {
+                                name: item.icon;
+                                icon-size: 14px;
+                                icon-color: item.danger
+                                    ? Theme.danger
+                                    : (item.checked ? Theme.accent : Theme.text-muted);
+                            }
+                            if item.icon == "" : Rectangle {
+                                width: 14px;
+                                height: 14px;
+                            }
                         }
 
                         Text {
                             horizontal-stretch: 1;
+                            min-width: 0px;
                             text: item.label;
                             font-size: 12px;
                             font-weight: item.checked ? 700 : 500;
@@ -116,11 +120,14 @@ export component ContextMenu inherits Rectangle {
                                 : (item.checked ? Theme.accent : Theme.text);
                         }
 
-                        if item.checked : VectorIcon {
-                            y: (parent.height - self.height) / 2;
-                            name: "check";
-                            icon-size: 13px;
-                            icon-color: Theme.accent;
+                        if item.checked : VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            VectorIcon {
+                                name: "check";
+                                icon-size: 13px;
+                                icon-color: Theme.accent;
+                            }
                         }
                     }
 

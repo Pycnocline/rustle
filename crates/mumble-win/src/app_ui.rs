@@ -10,7 +10,7 @@ use mumble_core::{
     UiTheme, UserView, WhisperTargetMode, parse_mumble_url, prepare_upload_avatar_png,
     strip_html_basic,
 };
-use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 use crate::file_dialog::pick_image_file;
 use crate::i18n::{
@@ -18,6 +18,33 @@ use crate::i18n::{
     format_welcome_banner, is_zh, tr,
 };
 use crate::{AppWindow, ChatRowModel, ContextMenuItemModel, TreeRowModel};
+
+pub fn sync_model_rc<T: Clone + PartialEq + 'static>(
+    current: &ModelRc<T>,
+    next: Vec<T>,
+    setter: impl FnOnce(ModelRc<T>),
+) {
+    if let Some(vm) = current.as_any().downcast_ref::<VecModel<T>>() {
+        let old_len = vm.row_count();
+        let common = old_len.min(next.len());
+        for (i, item) in next.iter().take(common).enumerate() {
+            if vm.row_data(i).as_ref() != Some(item) {
+                vm.set_row_data(i, item.clone());
+            }
+        }
+        if next.len() > old_len {
+            for item in &next[old_len..] {
+                vm.push(item.clone());
+            }
+        } else {
+            while vm.row_count() > next.len() {
+                vm.remove(vm.row_count() - 1);
+            }
+        }
+    } else {
+        setter(ModelRc::new(VecModel::from(next)));
+    }
+}
 
 pub use crate::ui_modals::{
     BITRATE_CHOICES, LIMITER_CEIL_CHOICES, LUFS_BOOST_CHOICES, LUFS_CEIL_CHOICES,
@@ -65,7 +92,7 @@ impl Default for DiagBarMeta {
         Self {
             transmit_mode: ConfigTransmitMode::Vad,
             ptt_key: PttKeyBind::RightCtrl,
-            aec_enabled: true,
+            aec_enabled: false,
             is_audio_active: false,
             self_mute: false,
             self_deaf: false,
@@ -98,6 +125,7 @@ impl DiagBarMeta {
 
 #[derive(Debug, Clone, Default)]
 pub struct MeterCache {
+    pub initialized: bool,
     pub level_norm: f32,
     pub peak_norm: f32,
     pub zone: i32,
@@ -601,7 +629,7 @@ pub fn sync_structural(
         zh,
         avatar_cache,
     );
-    app.set_tree_rows(ModelRc::new(VecModel::from(tree_rows)));
+    sync_model_rc(&app.get_tree_rows(), tree_rows, |m| app.set_tree_rows(m));
 
     let desc_preview = match selected {
         Some((true, cid)) => snap
@@ -621,7 +649,7 @@ pub fn sync_structural(
     app.set_channel_desc_preview(desc_preview.into());
 
     let chat_rows = build_chat_rows(snap, zh);
-    app.set_chat_rows(ModelRc::new(VecModel::from(chat_rows)));
+    sync_model_rc(&app.get_chat_rows(), chat_rows, |m| app.set_chat_rows(m));
 }
 
 pub fn sync_diagnostics(
@@ -631,15 +659,17 @@ pub fn sync_diagnostics(
     cache: &mut MeterCache,
 ) {
     let muted = meta.self_mute || meta.self_deaf;
-    let level_norm = if muted || !meta.is_audio_active {
+    let level_norm = if muted || !meta.is_audio_active || diag.input_rms_db <= -54.0 {
         0.0
     } else {
-        ((diag.input_rms_db + 60.0) / 60.0).clamp(0.0, 1.0)
+        let raw = ((diag.input_rms_db + 60.0) / 60.0).clamp(0.0, 1.0);
+        (raw * 50.0).round() / 50.0
     };
-    let peak_norm = if muted || !meta.is_audio_active {
+    let peak_norm = if muted || !meta.is_audio_active || diag.input_peak_db <= -54.0 {
         0.0
     } else {
-        ((diag.input_peak_db + 60.0) / 60.0).clamp(0.0, 1.0)
+        let raw = ((diag.input_peak_db + 60.0) / 60.0).clamp(0.0, 1.0);
+        (raw * 50.0).round() / 50.0
     };
     let zone = if muted {
         3
@@ -653,7 +683,7 @@ pub fn sync_diagnostics(
     let tx_active = diag.tx_active && !muted && meta.is_audio_active;
     let silent_alert = meta.is_audio_active && diag.capture_silent_alert && !muted;
 
-    let db_text = if muted || !meta.is_audio_active || diag.input_rms_db <= -59.5 {
+    let db_text = if muted || !meta.is_audio_active || diag.input_rms_db <= -54.0 {
         "-∞ dB".to_owned()
     } else {
         format!("{:.0} dB", diag.input_rms_db.clamp(-60.0, 0.0))
@@ -668,35 +698,38 @@ pub fn sync_diagnostics(
         meta.rx_active_count,
     );
 
-    if (cache.level_norm - level_norm).abs() > 0.004 || app.get_level_norm() != level_norm {
+    let first = !cache.initialized;
+    cache.initialized = true;
+
+    if first || (cache.level_norm - level_norm).abs() > 0.001 {
         cache.level_norm = level_norm;
         app.set_level_norm(level_norm);
     }
-    if (cache.peak_norm - peak_norm).abs() > 0.004 || app.get_peak_norm() != peak_norm {
+    if first || (cache.peak_norm - peak_norm).abs() > 0.001 {
         cache.peak_norm = peak_norm;
         app.set_peak_norm(peak_norm);
     }
-    if cache.zone != zone {
+    if first || cache.zone != zone {
         cache.zone = zone;
         app.set_meter_zone(zone);
     }
-    if cache.tx_active != tx_active {
+    if first || cache.tx_active != tx_active {
         cache.tx_active = tx_active;
         app.set_tx_active(tx_active);
     }
-    if cache.db_text != db_text {
+    if first || cache.db_text != db_text {
         cache.db_text = db_text.clone();
         app.set_level_db_text(db_text.into());
     }
-    if cache.badge != badge {
+    if first || cache.badge != badge {
         cache.badge = badge;
         app.set_tx_mode_badge(badge.into());
     }
-    if cache.diag_text != diag_text {
+    if first || cache.diag_text != diag_text {
         cache.diag_text = diag_text.clone();
         app.set_diag_text(diag_text.into());
     }
-    if cache.silent_alert != silent_alert {
+    if first || cache.silent_alert != silent_alert {
         cache.silent_alert = silent_alert;
         app.set_silent_mic_alert(silent_alert);
         if silent_alert {
@@ -970,6 +1003,17 @@ impl UiRuntime {
                 c.config_dir().to_path_buf(),
             )
         };
+        self.refresh_from_core_with(app, &snap, &cfg, active, &cfg_dir);
+    }
+
+    pub fn refresh_from_core_with(
+        &self,
+        app: &AppWindow,
+        snap: &UiSnapshot,
+        cfg: &AppConfig,
+        active: bool,
+        cfg_dir: &std::path::Path,
+    ) {
         let zh = is_zh(cfg.ui.language);
         let dark = matches!(cfg.ui.theme, UiTheme::Dark);
         if app.get_set_theme_dark() != dark {
@@ -1018,7 +1062,7 @@ impl UiRuntime {
 
         let (collapsed, selected, filter, chat_target, mut meta) = {
             let mut st = self.state.borrow_mut();
-            st.meta = DiagBarMeta::from_snapshot(&snap, active);
+            st.meta = DiagBarMeta::from_snapshot(snap, active);
             st.meta.zh = zh;
             (
                 st.collapsed_channels.clone(),
@@ -1035,7 +1079,7 @@ impl UiRuntime {
             let mut st = self.state.borrow_mut();
             sync_structural(
                 app,
-                &snap,
+                snap,
                 &collapsed,
                 selected,
                 tray_avail,
@@ -1048,14 +1092,14 @@ impl UiRuntime {
             let cache = &mut st.meter_cache;
             sync_diagnostics(app, &diag, &meta, cache);
         }
-        update_chat_target_ui(app, &snap, chat_target, zh);
+        update_chat_target_ui(app, snap, chat_target, zh);
 
         let modal = app.get_active_modal();
         if modal == "connect" {
             let sel_bm = self.state.borrow().selected_bookmark;
-            sync_bookmarks_model(app, &cfg, &snap, sel_bm);
+            sync_bookmarks_model(app, cfg, snap, sel_bm);
         } else if modal == "settings" {
-            sync_settings_device_models(app, &snap.devices, &cfg, &cfg_dir);
+            sync_settings_device_models(app, &snap.devices, cfg, cfg_dir);
         } else if modal == "user-menu" {
             let sid = app.get_um_session() as u32;
             if let Some(u) = snap.users.get(&sid) {
@@ -1069,11 +1113,11 @@ impl UiRuntime {
                 let plain_comment = u.comment.as_deref().map(strip_html_basic).unwrap_or_default();
                 app.set_um_comment(plain_comment.into());
             }
-            sync_user_stats_text(app, &snap);
+            sync_user_stats_text(app, snap);
         } else if modal == "channel-menu" {
             let cid = app.get_cm_id() as u32;
             if let Some(ch) = snap.channels.get(&cid) {
-                sync_channel_modal_live(app, &snap, ch);
+                sync_channel_modal_live(app, snap, ch);
             }
             if let Some(acl) = snap.active_acl.as_ref().filter(|a| a.channel_id == cid) {
                 let need_sync = {
@@ -1098,7 +1142,7 @@ impl UiRuntime {
                     st.editing_bans = snap.ban_list.clone();
                 }
             }
-            sync_server_hub_models(app, &snap);
+            sync_server_hub_models(app, snap);
             let editing_bans = self.state.borrow().editing_bans.clone();
             sync_ban_list_model(app, &editing_bans);
         }
@@ -1114,7 +1158,7 @@ impl UiRuntime {
             let app_weak = app.as_weak();
             self.diag_timer.start(
                 TimerMode::Repeated,
-                std::time::Duration::from_millis(33),
+                std::time::Duration::from_millis(80),
                 move || {
                     let Some(app) = app_weak.upgrade() else {
                         timer_tick.stop();

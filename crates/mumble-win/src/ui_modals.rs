@@ -11,6 +11,7 @@ use mumble_core::{
 };
 use slint::{ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
+use crate::app_ui::sync_model_rc;
 use crate::i18n::{format_ping_badge, is_zh};
 use crate::{
     AclRuleModel, AppWindow, BanEntryModel, BookmarkRowModel, ContextActionRowModel, KnownCertModel,
@@ -60,9 +61,9 @@ pub const SHORTCUT_KEY_CHOICES: &[(Option<PttKeyBind>, &str)] = &[
 ];
 
 pub const VAD_CHOICES: &[(f32, &str)] = &[
-    (0.35, "Sensitive"),
-    (0.50, "Balanced"),
-    (0.75, "Strict"),
+    (0.25, "Sensitive"),
+    (0.35, "Balanced"),
+    (0.55, "Strict"),
 ];
 
 pub const BITRATE_CHOICES: &[(i32, &str)] = &[
@@ -315,7 +316,7 @@ pub fn sync_bookmarks_model(
             }
         })
         .collect();
-    app.set_bookmarks(ModelRc::new(VecModel::from(models)));
+    sync_model_rc(&app.get_bookmarks(), models, |m| app.set_bookmarks(m));
 }
 
 pub fn fill_connect_fields_from_bookmark(app: &AppWindow, srv: &SavedServer) {
@@ -433,7 +434,7 @@ pub fn sync_known_certs_model(app: &AppWindow, cfg: &AppConfig) {
             }
         })
         .collect();
-    app.set_known_certs(ModelRc::new(VecModel::from(models)));
+    sync_model_rc(&app.get_known_certs(), models, |m| app.set_known_certs(m));
 }
 
 pub fn open_settings_modal(
@@ -1138,10 +1139,10 @@ pub fn sync_acl_model(app: &AppWindow, acl: Option<&AclView>) {
             .enumerate()
             .map(|(i, r)| format_acl_rule_model(i, r))
             .collect();
-        app.set_acl_rules(ModelRc::new(VecModel::from(rules)));
+        sync_model_rc(&app.get_acl_rules(), rules, |m| app.set_acl_rules(m));
     } else {
         app.set_cm_acl_inherit(true);
-        app.set_acl_rules(ModelRc::new(VecModel::default()));
+        sync_model_rc(&app.get_acl_rules(), Vec::new(), |m| app.set_acl_rules(m));
     }
 }
 
@@ -1221,7 +1222,7 @@ pub fn sync_ban_list_model(app: &AppWindow, bans: &[BanView]) {
             duration_text: SharedString::from(format_ban_duration(b.duration)),
         })
         .collect();
-    app.set_ban_entries(ModelRc::new(VecModel::from(models)));
+    sync_model_rc(&app.get_ban_entries(), models, |m| app.set_ban_entries(m));
 }
 
 pub fn sync_server_hub_models(app: &AppWindow, snap: &UiSnapshot) {
@@ -1279,7 +1280,9 @@ pub fn sync_server_hub_models(app: &AppWindow, snap: &UiSnapshot) {
         .iter()
         .map(|t| SharedString::from(t.as_str()))
         .collect();
-    app.set_access_tokens(ModelRc::new(VecModel::from(tokens)));
+    sync_model_rc(&app.get_access_tokens(), tokens, |m| {
+        app.set_access_tokens(m)
+    });
 
     sync_ban_list_model(app, &snap.ban_list);
 
@@ -1292,7 +1295,9 @@ pub fn sync_server_hub_models(app: &AppWindow, snap: &UiSnapshot) {
             last_seen: SharedString::from(u.last_seen.as_str()),
         })
         .collect();
-    app.set_registered_users(ModelRc::new(VecModel::from(reg_models)));
+    sync_model_rc(&app.get_registered_users(), reg_models, |m| {
+        app.set_registered_users(m)
+    });
 
     let ctx_models: Vec<ContextActionRowModel> = snap
         .context_actions
@@ -1320,7 +1325,9 @@ pub fn sync_server_hub_models(app: &AppWindow, snap: &UiSnapshot) {
             }
         })
         .collect();
-    app.set_context_actions(ModelRc::new(VecModel::from(ctx_models)));
+    sync_model_rc(&app.get_context_actions(), ctx_models, |m| {
+        app.set_context_actions(m)
+    });
 }
 
 pub fn open_server_hub_modal(app: &AppWindow, snap: &UiSnapshot) {
