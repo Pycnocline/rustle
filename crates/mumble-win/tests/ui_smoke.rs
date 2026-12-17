@@ -187,15 +187,15 @@ fn capture_and_save_png(app: &AppWindow, width: u32, height: u32, filename: &str
 
 fn tree_row_center_y(app: &AppWindow, is_channel: bool, target_id: i32) -> f32 {
     let rows = app.get_tree_rows();
-    // Top bar (44) + hairline (1) + tree header (38) + hairline (1) + list top padding (4)
-    let mut y = 88.0f32;
+    // Menu bar (48) + hairline (1) + collapsed search row (0) + list top padding (6)
+    let mut y = 55.0f32;
     for i in 0..rows.row_count() {
         let row = rows.row_data(i).expect("tree row in bounds");
-        let h = if row.is_channel { 28.0f32 } else { 34.0f32 };
+        let h = if row.is_channel { 32.0f32 } else { 34.0f32 };
         if row.is_channel == is_channel && row.id == target_id {
             return y + h * 0.5;
         }
-        y += h + 1.0;
+        y += h;
     }
     panic!("tree row (is_channel={is_channel}, id={target_id}) not found in tree_rows");
 }
@@ -1095,6 +1095,27 @@ fn slint_ui_interactive_and_visual_screenshots() {
 
     // Screenshot 1: 01_main_light_zh.png (960x620, Light, ZH, avatars + meter + rich chat + URL badge)
     capture_and_save_png(&app, 960, 620, "01_main_light_zh.png");
+
+    // Stitch menu bar: 配置 dropdown, footer speaking-mode dropdown, compact mode + hide-empty
+    app.set_bar_menu_x(250.0);
+    app.set_bar_menu_y(44.0);
+    app.set_bar_menu("config".into());
+    capture_and_save_png(&app, 960, 620, "01c_menu_config_light_zh.png");
+    app.set_bar_menu_x(300.0);
+    app.set_bar_menu_y(420.0);
+    app.set_bar_menu("txmode".into());
+    capture_and_save_png(&app, 960, 620, "01d_menu_txmode_light_zh.png");
+    app.set_bar_menu("".into());
+    app.set_compact_mode(true);
+    app.set_hide_empty_channels(true);
+    app.set_tree_search_open(true);
+    capture_and_save_png(&app, 600, 620, "01e_compact_light_zh.png");
+    app.set_compact_mode(false);
+    app.set_hide_empty_channels(false);
+    app.set_tree_search_open(false);
+    app.set_active_modal("about".into());
+    capture_and_save_png(&app, 960, 620, "01f_about_light_zh.png");
+    app.set_active_modal("".into());
 
     // Screenshot 1b: 01b_main_tooltip_dark_zh.png (960x620, Dark, ZH, real PointerMoved hover Tooltip)
     app.invoke_apply_theme(true);

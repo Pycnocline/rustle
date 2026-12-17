@@ -8,6 +8,7 @@ export component ContextMenu inherits Rectangle {
     in property <length> anchor-y: 40px;
     in property <string> menu-title: "";
     in property <[ContextMenuItemModel]> items: [];
+    in property <length> menu-width: 232px;
 
     callback item-clicked(string);
     callback close-requested();
@@ -32,13 +33,13 @@ export component ContextMenu inherits Rectangle {
 
         x: clamped-x;
         y: clamped-y;
-        width: 232px;
+        width: root.menu-width;
         height: min(content-layout.preferred-height, root.host-height - 16px);
         clip: true;
         border-radius: 8px;
         border-width: 1px;
         border-color: Theme.border;
-        background: Theme.surface;
+        background: Theme.surface-raised;
         drop-shadow-blur: 14px;
         drop-shadow-offset-y: 4px;
         drop-shadow-color: Theme.dark ? #00000080 : #00000028;
@@ -61,8 +62,8 @@ export component ContextMenu inherits Rectangle {
                 Text {
                     text: root.menu-title;
                     font-size: 11px;
-                    font-weight: 700;
-                    color: Theme.accent;
+                    font-weight: 600;
+                    color: Theme.text-muted;
                     overflow: elide;
                 }
                 Rectangle {
@@ -81,11 +82,11 @@ export component ContextMenu inherits Rectangle {
                 }
 
                 Rectangle {
-                    height: 28px;
+                    height: 30px;
                     clip: true;
-                    border-radius: 5px;
+                    border-radius: 4px;
                     background: row-ta.has-hover && !item.disabled
-                        ? (item.danger ? Theme.danger-soft : Theme.surface-hover)
+                        ? (item.danger ? Theme.danger-soft : Theme.surface-alt)
                         : transparent;
                     opacity: item.disabled ? 0.5 : 1.0;
 
@@ -114,13 +115,13 @@ export component ContextMenu inherits Rectangle {
                             horizontal-stretch: 1;
                             min-width: 0px;
                             text: item.label;
-                            font-size: 12px;
-                            font-weight: item.checked ? 700 : 500;
+                            font-size: 13px;
+                            font-weight: item.checked ? 600 : 400;
                             vertical-alignment: center;
                             overflow: elide;
                             color: item.danger
                                 ? Theme.danger
-                                : (item.checked ? Theme.accent : Theme.text);
+                                : (item.checked ? Theme.accent-soft-text : Theme.text);
                         }
 
                         if item.checked : VerticalLayout {

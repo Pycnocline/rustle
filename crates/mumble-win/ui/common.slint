@@ -8,54 +8,69 @@ export global I18n {
 export global Theme {
     in-out property <bool> dark: false;
 
-    // Unified neutral monochrome grayscale palette (RGB-equal grays)
-    out property <color> bg: root.dark ? #121212 : #f4f4f4;
-    out property <color> surface: root.dark ? #1a1a1a : #ffffff;
-    out property <color> surface-alt: root.dark ? #222222 : #f8f8f8;
-    out property <color> surface-hover: root.dark ? #2b2b2b : #efefef;
-    out property <color> surface-selected: root.dark ? #282828 : #e8e8e8;
+    // Stitch "Mumble Lite" design tokens (surface ladder + single steel-blue primary)
+    out property <color> bg: root.dark ? #0C0E12 : #E4E7EE;                // surface-dim (window backdrop)
+    out property <color> surface: root.dark ? #101418 : #F6F7FA;           // surface (menu bar, tree, dock)
+    out property <color> surface-alt: root.dark ? #161A1F : #F2F4F8;       // surface-container-low
+    out property <color> surface-raised: root.dark ? #000000 : #FFFFFF;    // surface-container-lowest (chat, inputs, popovers)
+    out property <color> surface-hover: root.dark ? #1B2026 : #E5E9F0;     // surface-container-high
+    out property <color> surface-selected: root.dark ? #21262D : #DCE1EA;  // surface-container-highest
     out property <color> backdrop: root.dark ? #000000b4 : #00000066;
 
     // Borders & hairlines
-    out property <color> border: root.dark ? #333333 : #dcdcdc;
-    out property <color> border-subtle: root.dark ? #262626 : #e8e8e8;
+    out property <color> border: root.dark ? #434850 : #E2E6EE;            // outline-variant
+    out property <color> border-subtle: root.dark ? #21262D : #ECEFF4;
+    out property <color> outline: root.dark ? #70767E : #767B83;
 
     // Typography hierarchy
-    out property <color> text: root.dark ? #f0f0f0 : #171717;
-    out property <color> text-muted: root.dark ? #a0a0a0 : #5c5c5c;
-    out property <color> text-subtle: root.dark ? #707070 : #8a8a8a;
+    out property <color> text: root.dark ? #E1E6EF : #1F242D;              // on-surface
+    out property <color> text-muted: root.dark ? #A6ABB4 : #5C6470;        // on-surface-variant
+    out property <color> text-subtle: root.dark ? #70767E : #767B83;       // outline
 
-    // Strictly ONE unified brand accent across main window + all 6 modals
-    out property <color> accent: root.dark ? #3b82f6 : #2563eb;
-    out property <color> accent-hover: root.dark ? #60a5fa : #1d4ed8;
-    out property <color> accent-soft: root.dark ? #3b82f624 : #2563eb16;
-    out property <color> accent-border: root.dark ? #3b82f670 : #2563eb55;
-    out property <color> on-accent: #ffffff;
+    // Single primary accent
+    out property <color> accent: root.dark ? #ACC9EA : #3A6287;
+    out property <color> accent-hover: root.dark ? #C4DAF2 : #2F5476;
+    out property <color> accent-soft: root.dark ? #385571 : #E3EEFA;       // primary-container
+    out property <color> accent-soft-text: root.dark ? #D0E5FF : #1E486C;  // on-primary-container
+    out property <color> accent-border: root.dark ? #ACC9EA66 : #3A628740;
+    out property <color> on-accent: root.dark ? #25425D : #F7F9FF;
 
-    // Restrained semantic status colors
-    out property <color> ok: root.dark ? #22c55e : #16a34a;
-    out property <color> ok-soft: root.dark ? #22c55e1e : #dcfce7;
-    out property <color> ok-border: root.dark ? #22c55e55 : #86efac;
+    // Semantic status colors
+    out property <color> ok: root.dark ? #62DF7D : #15803D;
+    out property <color> ok-soft: root.dark ? #005320 : #E6F4EA;
+    out property <color> ok-text: root.dark ? #7FFC97 : #0F5132;
+    out property <color> ok-border: root.dark ? #62DF7D66 : #15803D66;
 
-    out property <color> warn: root.dark ? #f59e0b : #b45309;
-    out property <color> warn-soft: root.dark ? #f59e0b1e : #fef3c7;
-    out property <color> warn-border: root.dark ? #f59e0b55 : #fcd34d;
+    out property <color> warn: root.dark ? #FFB77D : #B45309;
+    out property <color> warn-soft: root.dark ? #6E3900 : #FEF3C7;
+    out property <color> warn-text: root.dark ? #FFDCC3 : #78350F;
+    out property <color> warn-border: root.dark ? #FFB77D66 : #B4530966;
 
-    out property <color> danger: root.dark ? #ef4444 : #dc2626;
-    out property <color> danger-soft: root.dark ? #ef444422 : #fee2e2;
-    out property <color> danger-border: root.dark ? #ef444466 : #fca5a5;
+    out property <color> danger: root.dark ? #FA746F : #B42318;
+    out property <color> danger-soft: root.dark ? #871F21 : #FEE4E2;
+    out property <color> danger-text: root.dark ? #FF9993 : #7A271A;
+    out property <color> danger-border: root.dark ? #FA746F66 : #B4231866;
+    out property <color> on-danger: root.dark ? #490006 : #FFF7F6;
 
-    // Whisper halo (warm orange)
-    out property <color> whisper: #f97316;
-    out property <color> whisper-soft: #f9731648;
-    out property <color> ok-halo: #22c55e44;
+    // Whisper halo (warm orange, reuses warning hue)
+    out property <color> whisper: root.dark ? #FFB77D : #B45309;
+    out property <color> whisper-soft: root.dark ? #FFB77D40 : #B4530938;
+    out property <color> ok-halo: root.dark ? #62DF7D44 : #15803D38;
 
     // Meter scale colors
-    out property <color> meter-track: root.dark ? #242424 : #e5e5e5;
-    out property <color> meter-low: #22c55e;
-    out property <color> meter-mid: #f59e0b;
-    out property <color> meter-hot: #ef4444;
-    out property <color> meter-peak: root.dark ? #f0f0f0 : #171717;
+    out property <color> meter-track: root.dark ? #1B2026 : #E5E9F0;
+    out property <color> meter-low: root.dark ? #62DF7D : #15803D;
+    out property <color> meter-mid: root.dark ? #FFB77D : #B45309;
+    out property <color> meter-hot: root.dark ? #FA746F : #B42318;
+    out property <color> meter-peak: root.dark ? #A6ABB4 : #5C6470;
+
+    // Typography scale (Stitch: label-sm 12 / label-md 13 / body-sm 14 / body-md 15 / title-sm 15)
+    out property <length> fs-label-sm: 12px;
+    out property <length> fs-label-md: 13px;
+    out property <length> fs-body-sm: 14px;
+    out property <length> fs-body-md: 15px;
+    out property <length> fs-title-sm: 15px;
+    out property <length> fs-title-md: 16px;
 }
 
 export global Tooltip {
@@ -115,6 +130,7 @@ export struct TreeRowModel {
     in-comfort-window: bool,
     hover-tip: string,
     hover-subtip: string,
+    empty-subtree: bool, // channel with no users anywhere in its subtree
 }
 
 export struct ChatRowModel {
@@ -288,7 +304,7 @@ export component ToolbarChip inherits Rectangle {
             root.tone == 2 ? Theme.warn-soft :
             root.tone == 1 ? Theme.ok-soft :
             Theme.accent-soft
-        ) : (ta.has-hover ? Theme.surface-hover : Theme.surface)));
+        ) : (ta.has-hover ? Theme.surface-hover : Theme.surface-raised)));
 
     border-color:
         root.tone == 4 && root.active ? Theme.accent :
@@ -297,7 +313,7 @@ export component ToolbarChip inherits Rectangle {
             root.tone == 2 ? Theme.warn-border :
             root.tone == 1 ? Theme.ok-border :
             Theme.accent-border
-        ) : (ta.has-hover ? Theme.accent-border : Theme.border));
+        ) : Theme.border);
 
     HorizontalLayout {
         padding-left: 9px;
@@ -380,6 +396,8 @@ export component IconBtn inherits Rectangle {
     in property <length> icon-size: 15px;
     in property <string> tooltip: "";
     in property <string> tooltip-sub: "";
+    // Ghost = borderless + transparent until hovered (Stitch toolbar/menu-bar style)
+    in property <bool> ghost: false;
 
     callback clicked();
     callback hover-changed(bool);
@@ -387,27 +405,31 @@ export component IconBtn inherits Rectangle {
     property <color> fg:
         root.disabled ? Theme.text-subtle :
         (root.active && root.tone == 4 ? Theme.on-accent :
+        (root.active && root.tone == 3 ? Theme.danger-text :
+        (root.active && root.tone == 2 ? Theme.warn-text :
+        (root.active && root.tone == 1 ? Theme.ok-text :
+        (root.active ? Theme.accent-soft-text :
         (root.tone == 4 ? Theme.accent :
         (root.tone == 3 ? Theme.danger :
         (root.tone == 2 ? Theme.warn :
         (root.tone == 1 ? Theme.ok :
-        (ta.has-hover ? Theme.text : Theme.text-muted))))));
+        (ta.has-hover ? Theme.text : Theme.text-muted))))))))));
 
     horizontal-stretch: 0;
     height: root.btn-height;
     min-width: root.label == "" ? root.btn-height : 0px;
-    border-radius: 6px;
-    border-width: 1px;
+    border-radius: root.ghost ? 4px : 6px;
+    border-width: root.ghost && !root.active ? 0px : 1px;
     opacity: root.disabled ? 0.55 : 1.0;
 
     background:
-        root.disabled ? Theme.surface-alt :
+        root.disabled ? (root.ghost ? transparent : Theme.surface-alt) :
         (root.active && root.tone == 4 ? (ta.has-hover ? Theme.accent-hover : Theme.accent) :
         (root.active && root.tone == 3 ? Theme.danger-soft :
         (root.active && root.tone == 2 ? Theme.warn-soft :
         (root.active && root.tone == 1 ? Theme.ok-soft :
         (root.active ? Theme.accent-soft :
-        (ta.has-hover ? Theme.surface-hover : Theme.surface))))));
+        (ta.has-hover ? Theme.surface-hover : (root.ghost ? transparent : Theme.surface-raised)))))));
     border-color:
         root.disabled ? Theme.border :
         (root.active && root.tone == 4 ? Theme.accent :
@@ -415,8 +437,7 @@ export component IconBtn inherits Rectangle {
         (root.active && root.tone == 2 ? Theme.warn-border :
         (root.active && root.tone == 1 ? Theme.ok-border :
         (root.active ? Theme.accent-border :
-        (ta.has-hover && root.tone == 3 ? Theme.danger-border :
-        (ta.has-hover ? Theme.accent-border : Theme.border)))))));
+        (ta.has-hover && root.tone == 3 ? Theme.danger-border : Theme.border))))));
 
     HorizontalLayout {
         padding-left: root.label == "" ? 0px : 8px;
@@ -489,14 +510,13 @@ export component AppButton inherits Rectangle {
     background:
         root.disabled ? Theme.surface-alt :
         (root.primary ? (ta.has-hover ? Theme.accent-hover : Theme.accent) :
-        (root.danger ? (ta.has-hover ? Theme.danger-soft : Theme.surface-alt) :
-        (ta.has-hover ? Theme.surface-hover : Theme.surface-alt)));
+        (root.danger ? (ta.has-hover ? Theme.danger-soft : Theme.surface-raised) :
+        (ta.has-hover ? Theme.surface-hover : Theme.surface-raised)));
 
     border-color:
         root.disabled ? Theme.border :
         (root.primary ? Theme.accent :
-        (root.danger ? (ta.has-hover ? Theme.danger : Theme.danger-border) :
-        (ta.has-hover ? Theme.accent-border : Theme.border)));
+        (root.danger ? (ta.has-hover ? Theme.danger : Theme.danger-border) : Theme.border));
 
     HorizontalLayout {
         padding-left: 11px;
@@ -570,7 +590,7 @@ export component AppCheckBox inherits Rectangle {
                 height: 16px;
                 border-radius: 4px;
                 border-width: 1.5px;
-                background: root.checked ? Theme.accent : Theme.surface;
+                background: root.checked ? Theme.accent : Theme.surface-raised;
                 border-color: root.checked
                     ? Theme.accent
                     : (ta.has-hover && !root.disabled ? Theme.accent-border : Theme.border);
@@ -669,7 +689,7 @@ export component AppSlider inherits Rectangle {
         border-radius: self.width / 2;
         background: ta.has-hover || ta.pressed ? Theme.accent-hover : Theme.accent;
         border-width: 2px;
-        border-color: Theme.surface;
+        border-color: Theme.surface-raised;
     }
 
     ta := TouchArea {
@@ -718,12 +738,12 @@ export component AppLineEdit inherits Rectangle {
     preferred-width: 120px;
     border-radius: 6px;
     border-width: ti.has-focus && root.enabled ? 1.5px : 1px;
-    background: root.enabled ? Theme.surface : Theme.surface-alt;
+    background: root.enabled ? Theme.surface-raised : Theme.surface-alt;
     border-color: !root.enabled
         ? Theme.border-subtle
         : (ti.has-focus
             ? Theme.accent
-            : (hover-ta.has-hover ? Theme.accent-border : Theme.border));
+            : (hover-ta.has-hover ? Theme.outline : Theme.border));
     clip: true;
     forward-focus: ti;
     opacity: root.enabled ? 1.0 : 0.6;
@@ -846,10 +866,10 @@ export component AppComboBox inherits Rectangle {
     border-width: 1px;
     background: !root.enabled
         ? Theme.surface-alt
-        : (ta.has-hover ? Theme.surface-hover : Theme.surface);
+        : (ta.has-hover ? Theme.surface-hover : Theme.surface-raised);
     border-color: !root.enabled
         ? Theme.border-subtle
-        : (ta.has-hover ? Theme.accent-border : Theme.border);
+        : (ta.has-hover ? Theme.outline : Theme.border);
     opacity: root.enabled ? 1.0 : 0.6;
     clip: true;
 
@@ -911,7 +931,7 @@ export component AppComboBox inherits Rectangle {
             border-radius: 7px;
             border-width: 1px;
             border-color: Theme.border;
-            background: Theme.surface;
+            background: Theme.surface-raised;
             clip: true;
             drop-shadow-blur: 14px;
             drop-shadow-offset-y: 4px;
@@ -949,7 +969,7 @@ export component AppComboBox inherits Rectangle {
                                 font-weight: idx == root.current-index ? 700 : 400;
                                 vertical-alignment: center;
                                 overflow: elide;
-                                color: idx == root.current-index ? Theme.accent : Theme.text;
+                                color: idx == root.current-index ? Theme.accent-soft-text : Theme.text;
                             }
                             if idx == root.current-index : VerticalLayout {
                                 alignment: center;
@@ -957,7 +977,7 @@ export component AppComboBox inherits Rectangle {
                                 VectorIcon {
                                     name: "check";
                                     icon-size: 12px;
-                                    icon-color: Theme.accent;
+                                    icon-color: Theme.accent-soft-text;
                                 }
                             }
                         }
@@ -987,8 +1007,8 @@ export component TabChip inherits Rectangle {
     height: 29px;
     border-radius: 6px;
     border-width: 1px;
-    background: root.selected ? Theme.accent : (ta.has-hover ? Theme.surface-hover : Theme.surface-alt);
-    border-color: root.selected ? Theme.accent : (ta.has-hover ? Theme.accent-border : Theme.border);
+    background: root.selected ? Theme.accent-soft : (ta.has-hover ? Theme.surface-hover : Theme.surface-raised);
+    border-color: root.selected ? Theme.accent-border : Theme.border;
 
     HorizontalLayout {
         padding-left: 11px;
@@ -1000,7 +1020,7 @@ export component TabChip inherits Rectangle {
             vertical-alignment: center;
             horizontal-alignment: center;
             overflow: elide;
-            color: root.selected ? Theme.on-accent : Theme.text;
+            color: root.selected ? Theme.accent-soft-text : Theme.text-muted;
         }
     }
 
@@ -1088,8 +1108,8 @@ export component FloatingTooltip inherits Rectangle {
     height: root.tip-h;
     border-radius: 6px;
     border-width: 1px;
-    border-color: Theme.border;
-    background: Theme.surface;
+    border-color: Theme.dark ? Theme.border : Theme.text;
+    background: Theme.dark ? Theme.surface-selected : Theme.text;
     drop-shadow-blur: 12px;
     drop-shadow-offset-y: 3px;
     drop-shadow-color: Theme.dark ? #00000090 : #00000028;
@@ -1105,14 +1125,14 @@ export component FloatingTooltip inherits Rectangle {
             text: Tooltip.text;
             font-size: 11px;
             font-weight: 600;
-            color: Theme.text;
+            color: Theme.dark ? Theme.text : Theme.surface;
             wrap: word-wrap;
         }
 
         if Tooltip.subtext != "" : Text {
             text: Tooltip.subtext;
-            font-size: 10px;
-            color: Theme.text-muted;
+            font-size: 10.5px;
+            color: Theme.dark ? Theme.text-muted : Theme.border;
             wrap: word-wrap;
         }
     }

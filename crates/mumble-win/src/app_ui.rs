@@ -431,6 +431,7 @@ pub fn build_filtered_tree_rows(
             in_comfort_window: false,
             hover_tip: SharedString::from(hover_tip),
             hover_subtip: SharedString::from(hover_subtip),
+            empty_subtree: false,
         });
 
         if is_collapsed {
@@ -568,6 +569,7 @@ pub fn build_filtered_tree_rows(
                 in_comfort_window: u.in_comfort_window,
                 hover_tip: SharedString::from(hover_tip),
                 hover_subtip: SharedString::from(u_sub.join(" · ")),
+                empty_subtree: false,
             });
         }
 
@@ -641,6 +643,23 @@ pub fn build_filtered_tree_rows(
             &mut seen_ch,
             &mut out,
         );
+    }
+
+    // Channels that contain a user anywhere in their subtree (walk each user's channel up).
+    let mut non_empty: HashSet<u32> = HashSet::new();
+    for u in snap.users.values() {
+        let mut cur = Some(u.channel_id);
+        let mut guard = 0usize;
+        while let Some(id) = cur {
+            if guard > 64 || !non_empty.insert(id) {
+                break;
+            }
+            cur = snap.channels.get(&id).and_then(|c| c.parent);
+            guard += 1;
+        }
+    }
+    for row in out.iter_mut().filter(|r| r.is_channel) {
+        row.empty_subtree = !non_empty.contains(&(row.id as u32));
     }
     out
 }
@@ -1444,6 +1463,26 @@ impl UiRuntime {
         }
         if app.get_set_lang_zh() != zh {
             app.invoke_apply_language(zh);
+        }
+        // Footer speaking-mode dropdown + About dialog
+        let tx_idx = match cfg.audio.transmit_mode {
+            ConfigTransmitMode::PushToTalk => 0,
+            ConfigTransmitMode::Continuous => 2,
+            _ => 1,
+        };
+        if app.get_tx_mode_idx() != tx_idx {
+            app.set_tx_mode_idx(tx_idx);
+        }
+        let ptt_name = PTT_KEY_CHOICES
+            .iter()
+            .find(|(k, _)| *k == cfg.audio.ptt_key)
+            .map(|(_, n)| *n)
+            .unwrap_or("Ctrl");
+        if app.get_ptt_key_name().as_str() != ptt_name {
+            app.set_ptt_key_name(ptt_name.into());
+        }
+        if app.get_app_version().is_empty() {
+            app.set_app_version(env!("CARGO_PKG_VERSION").into());
         }
 
         let mut missing_tex = Vec::new();
@@ -2852,6 +2891,42 @@ pub fn bind_app_window(
                 new_shortcuts,
             );
             app.set_active_modal("".into());
+            rt.refresh_from_core(&app);
+        });
+    }
+
+    // Footer speaking-mode dropdown: switch PTT / VAD / Continuous without opening Settings.
+    app.set_app_version(env!("CARGO_PKG_VERSION").into());
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        let hotkeys_cb = Rc::clone(&hooks.on_hotkeys_changed);
+        app.on_quick_tx_mode(move |idx| {
+            let Some(app) = app_w.upgrade() else { return };
+            let cfg = core.borrow().config_copy();
+            let mode = match idx {
+                0 => ConfigTransmitMode::PushToTalk,
+                2 => ConfigTransmitMode::Continuous,
+                _ => ConfigTransmitMode::Vad,
+            };
+            let mut new_audio = cfg.audio.clone();
+            new_audio.transmit_mode = mode;
+            core.borrow()
+                .send(CoreCommand::UpdateAudioSettings(new_audio.clone()));
+            rt.state.borrow_mut().meta.transmit_mode = mode;
+            hotkeys_cb(
+                mode == ConfigTransmitMode::PushToTalk,
+                new_audio.ptt_key,
+                cfg.shortcuts,
+            );
+            // Keep the Settings modal combobox in sync.
+            let modes = app.get_set_tx_modes();
+            if let Some(label) = modes.row_data(idx.max(0) as usize) {
+                app.set_set_tx_idx(idx);
+                app.set_set_tx_val(label);
+            }
+            app.set_tx_mode_idx(idx);
             rt.refresh_from_core(&app);
         });
     }
