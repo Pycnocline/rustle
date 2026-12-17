@@ -14,6 +14,12 @@ pub struct LookaheadSoftLimiter {
     gain: f32,
     attack_coeff: f32,
     release_coeff: f32,
+    deque_vals: Vec<f32>,
+    deque_idx: Vec<u64>,
+    deque_mask: usize,
+    deque_head: usize,
+    deque_tail: usize,
+    sample_index: u64,
 }
 
 impl LookaheadSoftLimiter {
@@ -25,6 +31,7 @@ impl LookaheadSoftLimiter {
         // ~50 ms release at sample rate.
         let release_samples = (sample_rate as f32 * 0.050).max(1.0);
         let release_coeff = 1.0 - (-1.0 / release_samples).exp();
+        let deque_cap = (lookahead + 1).next_power_of_two();
 
         Self {
             channels,
@@ -34,6 +41,12 @@ impl LookaheadSoftLimiter {
             gain: 1.0,
             attack_coeff,
             release_coeff,
+            deque_vals: vec![0.0; deque_cap],
+            deque_idx: vec![0; deque_cap],
+            deque_mask: deque_cap - 1,
+            deque_head: 0,
+            deque_tail: 0,
+            sample_index: 0,
         }
     }
 
@@ -41,6 +54,9 @@ impl LookaheadSoftLimiter {
         self.delay.fill([0.0; 2]);
         self.write_idx = 0;
         self.gain = 1.0;
+        self.deque_head = 0;
+        self.deque_tail = 0;
+        self.sample_index = 0;
     }
 
     pub fn set_ceiling_dbtp(&mut self, dbtp: f32) {
@@ -52,6 +68,40 @@ impl LookaheadSoftLimiter {
     }
 
     #[inline]
+    fn push_and_window_peak(&mut self, mag: f32) -> f32 {
+        let mask = self.deque_mask;
+        let cur_idx = self.sample_index;
+        while self.deque_head != self.deque_tail {
+            let back_slot = self.deque_tail.wrapping_sub(1) & mask;
+            if self.deque_vals[back_slot] <= mag {
+                self.deque_tail = self.deque_tail.wrapping_sub(1);
+            } else {
+                break;
+            }
+        }
+        let push_slot = self.deque_tail & mask;
+        self.deque_vals[push_slot] = mag;
+        self.deque_idx[push_slot] = cur_idx;
+        self.deque_tail = self.deque_tail.wrapping_add(1);
+
+        let lookahead = self.delay.len() as u64;
+        if cur_idx >= lookahead {
+            let expired = cur_idx - lookahead;
+            while self.deque_head != self.deque_tail {
+                let front_slot = self.deque_head & mask;
+                if self.deque_idx[front_slot] <= expired {
+                    self.deque_head = self.deque_head.wrapping_add(1);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        self.sample_index = cur_idx + 1;
+        self.deque_vals[self.deque_head & mask]
+    }
+
+    #[inline]
     pub fn process_mono_in_place(&mut self, samples: &mut [f32]) {
         debug_assert_eq!(self.channels, 1);
         for s in samples.iter_mut() {
@@ -60,13 +110,7 @@ impl LookaheadSoftLimiter {
             self.delay[self.write_idx][0] = x;
             self.write_idx = (self.write_idx + 1) % self.delay.len();
 
-            let mut window_peak = 0.0f32;
-            for frame in &self.delay {
-                let a = frame[0].abs();
-                if a > window_peak {
-                    window_peak = a;
-                }
-            }
+            let window_peak = self.push_and_window_peak(x.abs());
 
             let target_gain = if window_peak > self.ceiling {
                 self.ceiling / window_peak
@@ -96,13 +140,7 @@ impl LookaheadSoftLimiter {
             self.delay[self.write_idx] = [l, r];
             self.write_idx = (self.write_idx + 1) % self.delay.len();
 
-            let mut window_peak = 0.0f32;
-            for frame in &self.delay {
-                let a = frame[0].abs().max(frame[1].abs());
-                if a > window_peak {
-                    window_peak = a;
-                }
-            }
+            let window_peak = self.push_and_window_peak(l.abs().max(r.abs()));
 
             let target_gain = if window_peak > self.ceiling {
                 self.ceiling / window_peak
@@ -184,6 +222,32 @@ mod tests {
         lim.process_stereo_interleaved_in_place(&mut stereo);
         for &v in &stereo {
             assert!(v.abs() <= expected_max, "peak {v} exceeded -6 dBTP ({expected_max})");
+        }
+    }
+
+    #[test]
+    fn monotonic_deque_window_peak_matches_bruteforce_scan() {
+        let mut lim = LookaheadSoftLimiter::new(48_000, 1);
+        let lookahead = lim.delay.len();
+        let mut delay_ref = vec![0.0f32; lookahead];
+        let mut idx_ref = 0usize;
+
+        for i in 0..600usize {
+            let x = if i % 97 == 15 {
+                2.8
+            } else if i % 37 == 5 {
+                -1.4
+            } else {
+                ((i as f32) * 0.17).sin() * 0.6
+            };
+            delay_ref[idx_ref] = x;
+            idx_ref = (idx_ref + 1) % lookahead;
+            let expected_peak = delay_ref.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let got_peak = lim.push_and_window_peak(x.abs());
+            assert!(
+                (got_peak - expected_peak).abs() < 1e-6,
+                "mismatch at sample {i}: got {got_peak}, expected {expected_peak}"
+            );
         }
     }
 }

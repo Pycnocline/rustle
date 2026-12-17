@@ -241,7 +241,108 @@ fn b64_val(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_base64_ascii(input: &str, max_encoded_bytes: usize) -> Option<Vec<u8>> {
+/// Decoded aspect-preserving chat image bitmap safe for Slint display and saving to disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub orig_width: u32,
+    pub orig_height: u32,
+    pub raw_bytes: Vec<u8>,
+    pub ext: String,
+}
+
+fn format_extension(fmt: image::ImageFormat) -> Option<&'static str> {
+    match fmt {
+        image::ImageFormat::Png => Some("png"),
+        image::ImageFormat::Jpeg => Some("jpg"),
+        image::ImageFormat::Gif => Some("gif"),
+        image::ImageFormat::WebP => Some("webp"),
+        image::ImageFormat::Bmp => Some("bmp"),
+        _ => None,
+    }
+}
+
+fn normalize_mime_ext(hint: Option<&str>) -> String {
+    match hint.unwrap_or("png").to_ascii_lowercase().as_str() {
+        "jpeg" | "jpg" => "jpg".to_owned(),
+        "png" => "png".to_owned(),
+        "gif" => "gif".to_owned(),
+        "webp" => "webp".to_owned(),
+        "bmp" | "x-ms-bmp" => "bmp".to_owned(),
+        _ => "png".to_owned(),
+    }
+}
+
+/// Decodes PNG/JPEG/GIF/WebP/BMP chat media bytes while preserving aspect ratio (no square cropping).
+pub fn decode_chat_image(bytes: &[u8], max_dim: u32, mime_hint: Option<&str>) -> Option<ChatImage> {
+    const MAX_RAW_BYTES: usize = 4 * 1024 * 1024;
+    if bytes.is_empty() || bytes.len() > MAX_RAW_BYTES || max_dim == 0 {
+        return None;
+    }
+
+    let guessed_ext = image::guess_format(bytes).ok().and_then(format_extension);
+    let ext = guessed_ext
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| normalize_mime_ext(mime_hint));
+
+    let img = image::load_from_memory(bytes).ok()?;
+    let (orig_width, orig_height) = img.dimensions();
+    if orig_width == 0 || orig_height == 0 || orig_width > 4096 || orig_height > 4096 {
+        return None;
+    }
+
+    let scaled = if orig_width > max_dim || orig_height > max_dim {
+        img.resize(max_dim, max_dim, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba_img = scaled.to_rgba8();
+    let (width, height) = rgba_img.dimensions();
+
+    Some(ChatImage {
+        width,
+        height,
+        rgba: rgba_img.into_raw(),
+        orig_width,
+        orig_height,
+        raw_bytes: bytes.to_vec(),
+        ext,
+    })
+}
+
+pub fn encode_base64_ascii(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0usize;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        let triple = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if i + 1 < input.len() {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if i + 2 < input.len() {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        i += 3;
+    }
+    out
+}
+
+fn decode_base64_ascii(
+    input: &str,
+    max_encoded_bytes: usize,
+    max_decoded_bytes: usize,
+) -> Option<Vec<u8>> {
     if input.len() > max_encoded_bytes {
         return None;
     }
@@ -279,7 +380,7 @@ fn decode_base64_ascii(input: &str, max_encoded_bytes: usize) -> Option<Vec<u8>>
             if pad_count == 0 {
                 out.push((quartet[2] << 6) | quartet[3]);
             }
-            if out.len() > 512 * 1024 {
+            if out.len() > max_decoded_bytes {
                 return None;
             }
             qlen = 0;
@@ -293,31 +394,83 @@ fn decode_base64_ascii(input: &str, max_encoded_bytes: usize) -> Option<Vec<u8>>
     (!out.is_empty()).then_some(out)
 }
 
+fn find_data_uri_end(html: &str, start: usize) -> usize {
+    let rest_orig = &html[start..];
+    let prev_char = html[..start].chars().next_back();
+    match prev_char {
+        Some('"') => rest_orig.find('"'),
+        Some('\'') => rest_orig.find('\''),
+        _ => rest_orig.find(|c: char| c.is_whitespace() || c == '>'),
+    }
+    .unwrap_or(rest_orig.len())
+}
+
+/// Extracts and decodes all inline `<img src="data:image/...;base64,...">` images (up to 4),
+/// including Qt `QUrl::toEncoded()` percent-escaped base64 payloads used by official Mumble clients.
+pub fn extract_inline_chat_images(html: &str) -> Vec<std::sync::Arc<ChatImage>> {
+    const MAX_IMAGES: usize = 4;
+    const MAX_ENCODED_BYTES: usize = 2_000_000;
+    const MAX_DECODED_BYTES: usize = 1_500_000;
+
+    let lower = html.to_ascii_lowercase();
+    let mut images = Vec::new();
+    let mut search_from = 0usize;
+
+    while images.len() < MAX_IMAGES
+        && let Some(rel_idx) = lower[search_from..].find("data:image/")
+    {
+        let start = search_from + rel_idx;
+        let end_rel = find_data_uri_end(html, start);
+        let uri_lower = &lower[start..start + end_rel];
+        let uri_orig = &html[start..start + end_rel];
+
+        if let Some(b64_marker) = uri_lower.find(";base64,") {
+            let mime_subtype = uri_lower[..b64_marker]
+                .strip_prefix("data:image/")
+                .and_then(|s| s.split(';').next());
+            let raw_b64 = &uri_orig[b64_marker + ";base64,".len()..];
+            let unescaped = if raw_b64.contains('%') || raw_b64.contains("&amp;") {
+                std::borrow::Cow::Owned(percent_decode(&raw_b64.replace("&amp;", "&")))
+            } else {
+                std::borrow::Cow::Borrowed(raw_b64)
+            };
+
+            if let Some(bytes) =
+                decode_base64_ascii(unescaped.as_ref(), MAX_ENCODED_BYTES, MAX_DECODED_BYTES)
+                && let Some(decoded) = decode_chat_image(&bytes, 720, mime_subtype)
+            {
+                images.push(std::sync::Arc::new(decoded));
+            }
+        }
+
+        search_from = start + "data:image/".len();
+    }
+
+    images
+}
+
 /// Extracts and decodes the first `<img src="data:image/...;base64,...">` thumbnail from Mumble HTML text.
 pub fn extract_inline_data_uri_image(html: &str) -> Option<std::sync::Arc<DecodedAvatar>> {
     const MAX_ENCODED_BYTES: usize = 700_000;
+    const MAX_DECODED_BYTES: usize = 512 * 1024;
     let lower = html.to_ascii_lowercase();
     let mut search_from = 0usize;
 
     while let Some(rel_idx) = lower[search_from..].find("data:image/") {
         let start = search_from + rel_idx;
-        let rest_lower = &lower[start..];
-        let rest_orig = &html[start..];
+        let end_rel = find_data_uri_end(html, start);
+        let uri_lower = &lower[start..start + end_rel];
+        let uri_orig = &html[start..start + end_rel];
 
-        // Determine delimiter around the src URI if quoted, otherwise whitespace/'>'.
-        let prev_char = html[..start].chars().next_back();
-        let end_rel = match prev_char {
-            Some('"') => rest_orig.find('"'),
-            Some('\'') => rest_orig.find('\''),
-            _ => rest_orig.find(|c: char| c.is_whitespace() || c == '>'),
-        }
-        .unwrap_or(rest_orig.len());
-
-        let uri_lower = &rest_lower[..end_rel];
-        let uri_orig = &rest_orig[..end_rel];
         if let Some(b64_marker) = uri_lower.find(";base64,") {
-            let b64_payload = &uri_orig[b64_marker + ";base64,".len()..];
-            if let Some(bytes) = decode_base64_ascii(b64_payload, MAX_ENCODED_BYTES)
+            let raw_b64 = &uri_orig[b64_marker + ";base64,".len()..];
+            let unescaped = if raw_b64.contains('%') || raw_b64.contains("&amp;") {
+                std::borrow::Cow::Owned(percent_decode(&raw_b64.replace("&amp;", "&")))
+            } else {
+                std::borrow::Cow::Borrowed(raw_b64)
+            };
+            if let Some(bytes) =
+                decode_base64_ascii(unescaped.as_ref(), MAX_ENCODED_BYTES, MAX_DECODED_BYTES)
                 && let Some(decoded) = decode_avatar_rgba(&bytes, 240)
             {
                 return Some(std::sync::Arc::new(decoded));
@@ -327,6 +480,262 @@ pub fn extract_inline_data_uri_image(html: &str) -> Option<std::sync::Arc<Decode
     }
 
     None
+}
+
+fn escape_html_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Converts plain outgoing chat text into safe Mumble HTML (escaping HTML, turning newlines into `<br/>`,
+/// and wrapping `http://`/`https://`/`mumble://` URLs in clickable `<a>` anchors when `allow_html` is true).
+pub fn format_outgoing_text_html(plain: &str, allow_html: bool) -> String {
+    if !allow_html {
+        return plain.to_owned();
+    }
+
+    let mut out = String::with_capacity(plain.len() + 32);
+    let lines: Vec<&str> = plain.split('\n').collect();
+    for (li, line) in lines.iter().enumerate() {
+        if li > 0 {
+            out.push_str("<br/>");
+        }
+        let line = line.trim_end_matches('\r');
+        let mut cursor = 0usize;
+        let bytes = line.as_bytes();
+        while cursor < line.len() {
+            if bytes[cursor].is_ascii_whitespace() {
+                out.push(bytes[cursor] as char);
+                cursor += 1;
+                continue;
+            }
+            let next_ws = line[cursor..]
+                .find(char::is_whitespace)
+                .map_or(line.len(), |rel| cursor + rel);
+            let token = &line[cursor..next_ws];
+
+            let leading_trim = token
+                .char_indices()
+                .find(|&(_, c)| !matches!(c, '(' | '[' | '<'))
+                .map_or(token.len(), |(idx, _)| idx);
+            let core_and_trail = &token[leading_trim..];
+            let trailing_trim = core_and_trail
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| !matches!(c, '.' | ',' | ';' | ')' | ']' | '>'))
+                .map_or(0, |(idx, c)| idx + c.len_utf8());
+            let lead = &token[..leading_trim];
+            let core = &core_and_trail[..trailing_trim];
+            let trail = &core_and_trail[trailing_trim..];
+
+            let core_lower = core.to_ascii_lowercase();
+            let is_url = (core_lower.starts_with("http://") && core.len() > 7)
+                || (core_lower.starts_with("https://") && core.len() > 8)
+                || (core_lower.starts_with("mumble://") && core.len() > 9);
+
+            if is_url {
+                out.push_str(&escape_html_text(lead));
+                let esc_url = escape_html_text(core);
+                out.push_str("<a href=\"");
+                out.push_str(&esc_url);
+                out.push_str("\">");
+                out.push_str(&esc_url);
+                out.push_str("</a>");
+                out.push_str(&escape_html_text(trail));
+            } else {
+                out.push_str(&escape_html_text(token));
+            }
+            cursor = next_ws;
+        }
+    }
+    out
+}
+
+/// Encodes an arbitrary image + optional text caption into a Mumble `<img src="data:image/...;base64,..."/>` HTML payload
+/// guaranteed to fit within `max_html_bytes`, returning the wire HTML and decoded preview `ChatImage`.
+pub fn encode_chat_image_html(
+    raw_bytes: &[u8],
+    caption_plain: &str,
+    allow_html: bool,
+    max_html_bytes: usize,
+) -> Result<(String, std::sync::Arc<ChatImage>), String> {
+    if !allow_html {
+        return Err("Server does not allow HTML or image messages.".to_owned());
+    }
+    if max_html_bytes == 0 {
+        return Err("Server image message length limit is 0 bytes.".to_owned());
+    }
+    const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+    if raw_bytes.is_empty() {
+        return Err("Image payload is empty.".to_owned());
+    }
+    if raw_bytes.len() > MAX_SOURCE_BYTES {
+        return Err("Source image exceeds 16 MB limit.".to_owned());
+    }
+
+    let img = image::load_from_memory(raw_bytes)
+        .map_err(|e| format!("Unsupported image format: {e}"))?;
+    let (orig_w, orig_h) = img.dimensions();
+    if orig_w == 0 || orig_h == 0 || orig_w > 8192 || orig_h > 8192 {
+        return Err("Invalid image dimensions.".to_owned());
+    }
+
+    let trimmed_cap = caption_plain.trim();
+    let caption_prefix = if trimmed_cap.is_empty() {
+        String::new()
+    } else {
+        format!("{}<br/>", format_outgoing_text_html(trimmed_cap, true))
+    };
+
+    let wrap_img = |mime: &str, payload: &[u8]| -> String {
+        format!(
+            "{caption_prefix}<img src=\"data:image/{mime};base64,{}\"/>",
+            encode_base64_ascii(payload)
+        )
+    };
+
+    if let Ok(fmt) = image::guess_format(raw_bytes)
+        && orig_w <= 1280
+        && orig_h <= 1280
+    {
+        let mime = match fmt {
+            image::ImageFormat::Png => Some(("png", "png")),
+            image::ImageFormat::Jpeg => Some(("jpeg", "jpg")),
+            image::ImageFormat::Gif => Some(("gif", "gif")),
+            image::ImageFormat::WebP => Some(("webp", "webp")),
+            _ => None,
+        };
+        if let Some((mime_str, ext_str)) = mime {
+            let candidate_html = wrap_img(mime_str, raw_bytes);
+            if candidate_html.len() <= max_html_bytes
+                && let Some(decoded) = decode_chat_image(raw_bytes, 720, Some(ext_str))
+            {
+                return Ok((candidate_html, std::sync::Arc::new(decoded)));
+            }
+        }
+    }
+
+    if img.color().has_alpha() {
+        for dim in [800u32, 640, 480] {
+            let resized = if orig_w > dim || orig_h > dim {
+                img.resize(dim, dim, FilterType::Triangle)
+            } else {
+                img.clone()
+            };
+            let rgba = resized.to_rgba8();
+            let (rw, rh) = rgba.dimensions();
+            let mut buf = Vec::with_capacity(64 * 1024);
+            if PngEncoder::new(&mut buf)
+                .write_image(rgba.as_raw(), rw, rh, ExtendedColorType::Rgba8)
+                .is_ok()
+            {
+                let html = wrap_img("png", &buf);
+                if html.len() <= max_html_bytes
+                    && let Some(decoded) = decode_chat_image(&buf, 720, Some("png"))
+                {
+                    return Ok((html, std::sync::Arc::new(decoded)));
+                }
+            }
+        }
+    }
+
+    for &(dim, quality) in &[
+        (1280u32, 82u8),
+        (1024, 78),
+        (800, 74),
+        (640, 68),
+        (480, 62),
+        (320, 55),
+        (240, 48),
+    ] {
+        let resized = if orig_w > dim || orig_h > dim {
+            img.resize(dim, dim, FilterType::Triangle)
+        } else {
+            img.clone()
+        };
+        let rgb = resized.to_rgb8();
+        let (rw, rh) = rgb.dimensions();
+        let mut buf = Vec::with_capacity(64 * 1024);
+        if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality)
+            .write_image(rgb.as_raw(), rw, rh, ExtendedColorType::Rgb8)
+            .is_ok()
+        {
+            let html = wrap_img("jpeg", &buf);
+            if html.len() <= max_html_bytes
+                && let Some(decoded) = decode_chat_image(&buf, 720, Some("jpg"))
+            {
+                return Ok((html, std::sync::Arc::new(decoded)));
+            }
+        }
+    }
+
+    Err(format!(
+        "Image exceeds server message limit ({max_html_bytes} bytes) even after compression."
+    ))
+}
+
+/// Converts a Windows `CF_DIB` clipboard payload into a self-contained BMP file buffer by prepending a `BITMAPFILEHEADER`.
+pub fn dib_to_bmp_bytes(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < 12 {
+        return None;
+    }
+    let bi_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]);
+    if bi_size < 12 || (bi_size as usize) > dib.len() {
+        return None;
+    }
+
+    let (palette_bytes, mask_bytes) = if bi_size >= 40 && dib.len() >= 40 {
+        let bit_count = u16::from_le_bytes([dib[14], dib[15]]);
+        let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+        let clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]);
+        let palette = if clr_used > 0 {
+            clr_used.min(256).saturating_mul(4)
+        } else if bit_count <= 8 {
+            (1u32 << bit_count).saturating_mul(4)
+        } else {
+            0
+        };
+        let masks = if bi_size == 40 && compression == 3 {
+            12u32
+        } else {
+            0
+        };
+        (palette, masks)
+    } else if bi_size == 12 {
+        let bit_count = u16::from_le_bytes([dib[10], dib[11]]);
+        let palette = if bit_count <= 8 {
+            (1u32 << bit_count).saturating_mul(3)
+        } else {
+            0
+        };
+        (palette, 0u32)
+    } else {
+        (0u32, 0u32)
+    };
+
+    let pixel_offset = 14u32.checked_add(bi_size)?.checked_add(palette_bytes)?.checked_add(mask_bytes)?;
+    let total_size = u32::try_from(14usize.checked_add(dib.len())?).ok()?;
+    if (pixel_offset as usize) > (total_size as usize) {
+        return None;
+    }
+
+    let mut bmp = Vec::with_capacity(total_size as usize);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&total_size.to_le_bytes());
+    bmp.extend_from_slice(&[0u8; 4]); // bfReserved1 + bfReserved2
+    bmp.extend_from_slice(&pixel_offset.to_le_bytes());
+    bmp.extend_from_slice(dib);
+    Some(bmp)
 }
 
 #[cfg(test)]
@@ -404,7 +813,7 @@ mod tests {
         PngEncoder::new(&mut png)
             .write_image(&rgba, 32, 32, ExtendedColorType::Rgba8)
             .unwrap();
-        let b64 = encode_base64_for_test(&png);
+        let b64 = encode_base64_ascii(&png);
         let html = format!(
             "<p>Check this screenshot: <img src=\"data:image/png;base64,{b64}\" /></p>"
         );
@@ -417,21 +826,110 @@ mod tests {
         assert!(extract_inline_data_uri_image("<img src=\"data:image/png;base64,!!!not-b64!!!\"/>").is_none());
     }
 
-    fn encode_base64_for_test(input: &[u8]) -> String {
-        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        let mut i = 0;
-        while i < input.len() {
-            let b0 = input[i];
-            let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
-            let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
-            let triple = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-            out.push(if i + 1 < input.len() { TABLE[((triple >> 6) & 0x3f) as usize] as char } else { '=' });
-            out.push(if i + 2 < input.len() { TABLE[(triple & 0x3f) as usize] as char } else { '=' });
-            i += 3;
+    #[test]
+    fn extracts_percent_encoded_official_mumble_images_preserving_aspect_ratio() {
+        let mut rgba = vec![0u8; 160 * 80 * 4];
+        for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px.copy_from_slice(&[((i * 17) & 0xff) as u8, 120, 220, 255]);
         }
-        out
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&rgba, 160, 80, ExtendedColorType::Rgba8)
+            .unwrap();
+        let b64 = encode_base64_ascii(&png);
+        // Qt QUrl::toEncoded() escapes +, /, = and may inject %0A newlines
+        let qt_b64 = b64
+            .replace('+', "%2B")
+            .replace('/', "%2F")
+            .replace('=', "%3D");
+        let split_at = qt_b64.len() / 2;
+        let qt_with_nl = format!("{}%0A{}", &qt_b64[..split_at], &qt_b64[split_at..]);
+        let html = format!("<p><img src=\"data:image/png;base64,{qt_with_nl}\"/></p>");
+
+        let imgs = extract_inline_chat_images(&html);
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].width, 160);
+        assert_eq!(imgs[0].height, 80);
+        assert_eq!(imgs[0].orig_width, 160);
+        assert_eq!(imgs[0].orig_height, 80);
+        assert_eq!(imgs[0].ext, "png");
+        assert!(extract_inline_data_uri_image(&html).is_some());
+    }
+
+    #[test]
+    fn extracts_multiple_inline_images_from_single_message() {
+        let mut png1 = Vec::new();
+        PngEncoder::new(&mut png1)
+            .write_image(&vec![255u8; 40 * 20 * 4], 40, 20, ExtendedColorType::Rgba8)
+            .unwrap();
+        let mut png2 = Vec::new();
+        PngEncoder::new(&mut png2)
+            .write_image(&vec![128u8; 20 * 50 * 4], 20, 50, ExtendedColorType::Rgba8)
+            .unwrap();
+        let html = format!(
+            "<img src=\"data:image/png;base64,{}\"/> and <img src='data:image/png;base64,{}'/>",
+            encode_base64_ascii(&png1),
+            encode_base64_ascii(&png2)
+        );
+        let imgs = extract_inline_chat_images(&html);
+        assert_eq!(imgs.len(), 2);
+        assert_eq!((imgs[0].width, imgs[0].height), (40, 20));
+        assert_eq!((imgs[1].width, imgs[1].height), (20, 50));
+    }
+
+    #[test]
+    fn encodes_and_compresses_chat_image_within_server_limit_and_roundtrips() {
+        let mut rgb = vec![0u8; 1600 * 900 * 3];
+        for (i, px) in rgb.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            px.copy_from_slice(&[((i * 7) & 0xff) as u8, ((i * 13) & 0xff) as u8, 190]);
+        }
+        let mut huge_png = Vec::new();
+        PngEncoder::new(&mut huge_png)
+            .write_image(&rgb, 1600, 900, ExtendedColorType::Rgb8)
+            .unwrap();
+
+        let (html, preview) =
+            encode_chat_image_html(&huge_png, "Look <now> & https://mumble.info", true, 131_072)
+                .expect("large image should compress to fit server limit");
+        assert!(html.len() <= 131_072);
+        assert!(html.contains("&lt;now&gt; &amp; <a href=\"https://mumble.info\">"));
+        assert!(preview.width <= 720 && preview.height <= 720);
+        assert!(preview.width > preview.height);
+
+        let re_extracted = extract_inline_chat_images(&html);
+        assert_eq!(re_extracted.len(), 1);
+        assert_eq!(re_extracted[0].width, preview.width);
+        assert_eq!(re_extracted[0].height, preview.height);
+    }
+
+    #[test]
+    fn converts_cf_dib_bytes_to_decodable_bmp() {
+        let mut rgba = vec![0u8; 16 * 12 * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[20, 180, 90, 255]);
+        }
+        let mut bmp_file = Vec::new();
+        image::codecs::bmp::BmpEncoder::new(&mut bmp_file)
+            .write_image(&rgba, 16, 12, ExtendedColorType::Rgba8)
+            .unwrap();
+        // Strip the 14-byte BITMAPFILEHEADER to simulate Windows CF_DIB clipboard payload
+        let dib = &bmp_file[14..];
+        let rebuilt = dib_to_bmp_bytes(dib).expect("CF_DIB converts back to BMP");
+        let decoded = decode_chat_image(&rebuilt, 720, Some("bmp")).expect("BMP decodes");
+        assert_eq!((decoded.width, decoded.height), (16, 12));
+        assert_eq!(decoded.ext, "bmp");
+    }
+
+    #[test]
+    fn formats_outgoing_text_html_escapes_and_autolinks() {
+        let out = format_outgoing_text_html("hi <b> & (https://mumble.info/docs).\nline 2", true);
+        assert_eq!(
+            out,
+            "hi &lt;b&gt; &amp; (<a href=\"https://mumble.info/docs\">https://mumble.info/docs</a>).<br/>line 2"
+        );
+        assert_eq!(
+            format_outgoing_text_html("raw <tag>", false),
+            "raw <tag>"
+        );
     }
 }

@@ -4,8 +4,9 @@ use std::net::IpAddr;
 use mumble_core::cert::inspect_client_identity;
 use mumble_core::{
     AclRuleView, AclView, AppConfig, AudioDeviceList, AudioSettings, BanView, ChannelView,
-    ConfigRxEqPreset, ConfigTransmitMode, DecodedAvatar, NetworkSettings, PttKeyBind,
-    RxNoiseSuppressionMode, SavedServer, ShortcutsConfig, TofuPrompt, TofuReason, UiLanguage,
+    ChatImage, ConfigRxEqPreset, ConfigTransmitMode, ConfigTxNsLevel, DecodedAvatar,
+    NetworkSettings, PttKeyBind, RxNoiseSuppressionMode, SavedServer, ShortcutsConfig,
+    TofuPrompt, TofuReason, UiLanguage,
     UiSettings, UiSnapshot, UiTheme, UserStatsView, UserView, WhisperConfig, WhisperTargetMode,
     parse_mumble_url, strip_html_basic,
 };
@@ -27,7 +28,18 @@ pub const USER_VOL_CHOICES: &[(f32, &str)] = &[
     (2.0, "200%"),
 ];
 
-pub const USER_NS_LABELS: &[&str] = &["Off", "Light WebRTC", "DeepFilter3"];
+#[cfg(feature = "deep-filter")]
+pub const USER_NS_LABELS: &[&str] = &["Off", "Light WebRTC (12 dB)", "DeepFilter3"];
+#[cfg(not(feature = "deep-filter"))]
+pub const USER_NS_LABELS: &[&str] = &["Off", "Light WebRTC (12 dB)", "Strong WebRTC (21 dB)"];
+
+pub const TX_NS_CHOICES: &[(ConfigTxNsLevel, &str)] = &[
+    (ConfigTxNsLevel::Off, "Off"),
+    (ConfigTxNsLevel::Light12dB, "Light (12 dB)"),
+    (ConfigTxNsLevel::Moderate18dB, "Balanced (18 dB)"),
+    (ConfigTxNsLevel::Aggressive21dB, "Strong (21 dB)"),
+];
+
 pub const TX_MODE_LABELS: &[&str] = &["Push-to-Talk", "Neural VAD", "Continuous"];
 
 pub const PTT_KEY_CHOICES: &[(PttKeyBind, &str)] = &[
@@ -109,9 +121,9 @@ pub const LUFS_SPEED_CHOICES: &[(u8, &str)] = &[
 
 pub const TX_DUCK_CHOICES: &[(f32, &str)] = &[
     (0.0, "Off"),
-    (-6.0, "-6 dB"),
-    (-10.0, "-10 dB"),
-    (-14.0, "-14 dB"),
+    (6.0, "-6 dB"),
+    (10.0, "-10 dB"),
+    (14.0, "-14 dB"),
 ];
 
 pub const LIMITER_CEIL_CHOICES: &[(f32, &str)] = &[
@@ -131,6 +143,17 @@ pub fn decoded_avatar_to_slint(av: &DecodedAvatar) -> slint::Image {
         return slint::Image::default();
     }
     let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&av.rgba, av.width, av.height);
+    slint::Image::from_rgba8(buf)
+}
+
+pub fn chat_image_to_slint(img: &ChatImage) -> slint::Image {
+    if img.width == 0
+        || img.height == 0
+        || img.rgba.len() != (img.width * img.height * 4) as usize
+    {
+        return slint::Image::default();
+    }
+    let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&img.rgba, img.width, img.height);
     slint::Image::from_rgba8(buf)
 }
 
@@ -496,10 +519,20 @@ pub fn open_settings_modal(
 
     // DSP & Comfort Auto-Level
     app.set_set_aec(cfg.audio.enable_aec3 && cfg.audio.loopback_aec_enabled);
-    app.set_set_tx_ns(cfg.audio.enable_ns);
+    let effective_tx_ns = if !cfg.audio.enable_ns {
+        ConfigTxNsLevel::Off
+    } else {
+        cfg.audio.tx_ns_level
+    };
+    let ns_idx = TX_NS_CHOICES
+        .iter()
+        .position(|(lvl, _)| *lvl == effective_tx_ns)
+        .unwrap_or(2);
+    app.set_set_tx_ns_idx(ns_idx as i32);
+    app.set_set_tx_ns_val(TX_NS_CHOICES[ns_idx].1.into());
     app.set_set_agc(cfg.audio.enable_agc2);
     app.set_set_hpf(cfg.audio.enable_hpf);
-    app.set_set_rx_lufs(cfg.audio.auto_level_max_boost_db > 0.1);
+    app.set_set_rx_lufs(cfg.audio.rx_auto_level_enabled);
 
     let (fl_idx, fl_val) =
         nearest_f32_choice(cfg.audio.auto_level_floor_lufs, LUFS_FLOOR_CHOICES, 1);
@@ -520,7 +553,8 @@ pub fn open_settings_modal(
     app.set_set_lufs_speed_idx(sp_idx as i32);
     app.set_set_lufs_speed_val(LUFS_SPEED_CHOICES[sp_idx].1.into());
 
-    let (td_idx, td_val) = nearest_f32_choice(cfg.audio.tx_ducking_db, TX_DUCK_CHOICES, 0);
+    let (td_idx, td_val) =
+        nearest_f32_choice(cfg.audio.tx_ducking_db.abs(), TX_DUCK_CHOICES, 0);
     app.set_set_tx_duck_idx(td_idx);
     app.set_set_tx_duck_val(td_val);
 
@@ -659,7 +693,11 @@ pub fn read_settings_from_ui(
     let aec = app.get_set_aec();
     audio.enable_aec3 = aec;
     audio.loopback_aec_enabled = aec;
-    audio.enable_ns = app.get_set_tx_ns();
+    let ns_i = app
+        .get_set_tx_ns_idx()
+        .clamp(0, (TX_NS_CHOICES.len() - 1) as i32) as usize;
+    audio.tx_ns_level = TX_NS_CHOICES[ns_i].0;
+    audio.enable_ns = audio.tx_ns_level != ConfigTxNsLevel::Off;
     audio.enable_agc2 = app.get_set_agc();
     audio.enable_hpf = app.get_set_hpf();
 
@@ -676,11 +714,8 @@ pub fn read_settings_from_ui(
     let mb_i = app
         .get_set_lufs_boost_idx()
         .clamp(0, (LUFS_BOOST_CHOICES.len() - 1) as i32) as usize;
-    audio.auto_level_max_boost_db = if app.get_set_rx_lufs() {
-        LUFS_BOOST_CHOICES[mb_i].0
-    } else {
-        0.0
-    };
+    audio.rx_auto_level_enabled = app.get_set_rx_lufs();
+    audio.auto_level_max_boost_db = LUFS_BOOST_CHOICES[mb_i].0;
     audio.target_lufs = (audio.auto_level_floor_lufs + audio.auto_level_ceiling_lufs) * 0.5;
 
     let sp_i = app
@@ -815,13 +850,29 @@ pub fn format_user_telemetry(user: &UserView) -> String {
     } else {
         "LUFS auto-level off".to_owned()
     };
+    #[cfg(feature = "deep-filter")]
+    let heavy_active_label = "NS: DeepFilter3";
+    #[cfg(feature = "deep-filter")]
+    let heavy_idle_label = "NS: DeepFilter3 (idle)";
+    #[cfg(not(feature = "deep-filter"))]
+    let heavy_active_label = "NS: Strong 21dB";
+    #[cfg(not(feature = "deep-filter"))]
+    let heavy_idle_label = "NS: Strong 21dB (idle)";
+
     let ns_state = match user.prefs.ns_mode {
         RxNoiseSuppressionMode::Off => "NS: off",
-        RxNoiseSuppressionMode::LightWebRtc | RxNoiseSuppressionMode::HeavyDeepFilter => {
+        RxNoiseSuppressionMode::LightWebRtc => {
             if user.ns_suspended {
-                "NS: idle suspended"
+                "NS: Light 12dB (idle)"
             } else {
-                "NS: active"
+                "NS: Light 12dB"
+            }
+        }
+        RxNoiseSuppressionMode::HeavyDeepFilter => {
+            if user.ns_suspended {
+                heavy_idle_label
+            } else {
+                heavy_active_label
             }
         }
     };

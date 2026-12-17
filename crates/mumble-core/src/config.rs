@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use mumble_dsp::{AutoLevelConfig, RxEqPreset, RxNoiseSuppressionMode, TransmitMode, TxConfig};
+use mumble_dsp::{
+    AutoLevelConfig, RxEqPreset, RxNoiseSuppressionMode, TransmitMode, TxConfig, TxNsLevel,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -172,6 +174,37 @@ impl From<RxNoiseSuppressionMode> for ConfigNsMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ConfigTxNsLevel {
+    Off,
+    Light12dB,
+    #[default]
+    Moderate18dB,
+    Aggressive21dB,
+}
+
+impl From<ConfigTxNsLevel> for TxNsLevel {
+    fn from(level: ConfigTxNsLevel) -> Self {
+        match level {
+            ConfigTxNsLevel::Off => TxNsLevel::Off,
+            ConfigTxNsLevel::Light12dB => TxNsLevel::Light12dB,
+            ConfigTxNsLevel::Moderate18dB => TxNsLevel::Moderate18dB,
+            ConfigTxNsLevel::Aggressive21dB => TxNsLevel::Aggressive21dB,
+        }
+    }
+}
+
+impl From<TxNsLevel> for ConfigTxNsLevel {
+    fn from(level: TxNsLevel) -> Self {
+        match level {
+            TxNsLevel::Off => ConfigTxNsLevel::Off,
+            TxNsLevel::Light12dB => ConfigTxNsLevel::Light12dB,
+            TxNsLevel::Moderate18dB => ConfigTxNsLevel::Moderate18dB,
+            TxNsLevel::Aggressive21dB => ConfigTxNsLevel::Aggressive21dB,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AudioSettings {
     /// None = Default device with Windows Automatic Stream Routing.
@@ -188,6 +221,8 @@ pub struct AudioSettings {
     pub enable_aec3: bool,
     #[serde(default = "default_true")]
     pub enable_ns: bool,
+    #[serde(default)]
+    pub tx_ns_level: ConfigTxNsLevel,
     #[serde(default = "default_true")]
     pub enable_agc2: bool,
     #[serde(default = "default_aec_delay")]
@@ -202,6 +237,8 @@ pub struct AudioSettings {
     pub vad_hangover_ms: u32,
     #[serde(default = "default_bitrate")]
     pub opus_bitrate_bps: i32,
+    #[serde(default = "default_true")]
+    pub rx_auto_level_enabled: bool,
     #[serde(default = "default_target_lufs")]
     pub target_lufs: f32,
     #[serde(default = "default_auto_level_floor")]
@@ -249,6 +286,7 @@ impl Default for AudioSettings {
             enable_hpf: true,
             enable_aec3: false,
             enable_ns: true,
+            tx_ns_level: ConfigTxNsLevel::Moderate18dB,
             enable_agc2: true,
             aec_initial_delay_ms: 40,
             transmit_mode: ConfigTransmitMode::Vad,
@@ -256,6 +294,7 @@ impl Default for AudioSettings {
             vad_threshold: 0.35,
             vad_hangover_ms: 420,
             opus_bitrate_bps: 40_000,
+            rx_auto_level_enabled: true,
             target_lufs: -20.0,
             auto_level_floor_lufs: -23.0,
             auto_level_ceiling_lufs: -17.0,
@@ -280,10 +319,16 @@ impl Default for AudioSettings {
 
 impl AudioSettings {
     pub fn to_tx_config(&self) -> TxConfig {
+        let ns_level = if !self.enable_ns {
+            TxNsLevel::Off
+        } else {
+            self.tx_ns_level.into()
+        };
         TxConfig {
             enable_hpf: self.enable_hpf,
             enable_aec3: self.enable_aec3,
-            enable_ns: self.enable_ns,
+            enable_ns: ns_level != TxNsLevel::Off,
+            ns_level,
             enable_agc2: self.enable_agc2,
             aec_initial_delay_ms: self.aec_initial_delay_ms,
             transmit_mode: self.transmit_mode.into(),
@@ -296,6 +341,7 @@ impl AudioSettings {
 
     pub fn to_auto_level_config(&self) -> AutoLevelConfig {
         AutoLevelConfig {
+            enabled: self.rx_auto_level_enabled,
             floor_lufs: self.auto_level_floor_lufs,
             ceiling_lufs: self.auto_level_ceiling_lufs,
             max_boost_db: self.auto_level_max_boost_db,
@@ -685,6 +731,8 @@ last_username = "LegacyUser"
 "#;
         let decoded: AppConfig = toml::from_str(legacy).unwrap();
         assert!(decoded.audio.audio_cues_enabled);
+        assert!(decoded.audio.rx_auto_level_enabled);
+        assert_eq!(decoded.audio.tx_ns_level, ConfigTxNsLevel::Moderate18dB);
         assert_eq!(decoded.audio.auto_level_floor_lufs, -23.0);
         assert_eq!(decoded.audio.auto_level_ceiling_lufs, -17.0);
         assert_eq!(decoded.audio.auto_level_max_boost_db, 14.0);
@@ -698,5 +746,35 @@ last_username = "LegacyUser"
         assert!(!decoded.network.force_tcp);
         assert!(decoded.ui.show_user_count);
         assert_eq!(decoded.shortcuts, ShortcutsConfig::default());
+    }
+
+    #[test]
+    fn legacy_enable_ns_maps_to_tx_ns_level_cleanly() {
+        let legacy_off = r#"
+[audio]
+enable_ns = false
+"#;
+        let cfg_off: AppConfig = toml::from_str(legacy_off).unwrap();
+        let tx_off = cfg_off.audio.to_tx_config();
+        assert!(!tx_off.enable_ns);
+        assert_eq!(tx_off.ns_level, TxNsLevel::Off);
+
+        let legacy_on = r#"
+[audio]
+enable_ns = true
+"#;
+        let cfg_on: AppConfig = toml::from_str(legacy_on).unwrap();
+        let tx_on = cfg_on.audio.to_tx_config();
+        assert!(tx_on.enable_ns);
+        assert_eq!(tx_on.ns_level, TxNsLevel::Moderate18dB);
+
+        let mut custom = AppConfig::default();
+        custom.audio.tx_ns_level = ConfigTxNsLevel::Aggressive21dB;
+        custom.audio.rx_auto_level_enabled = false;
+        let serialized = toml::to_string_pretty(&custom).unwrap();
+        let roundtrip: AppConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip.audio.tx_ns_level, ConfigTxNsLevel::Aggressive21dB);
+        assert!(!roundtrip.audio.rx_auto_level_enabled);
+        assert!(!roundtrip.audio.to_auto_level_config().enabled);
     }
 }

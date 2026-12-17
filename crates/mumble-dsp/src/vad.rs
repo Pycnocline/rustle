@@ -27,8 +27,8 @@ pub struct EarshotVad {
     hangover_frames: u32,
     hangover_remaining: u32,
     prev_open: bool,
-    /// 20 ms (2 x 10 ms) pre-roll ring buffer to preserve initial consonant onsets.
-    preroll: [[f32; FRAME_SAMPLES_10MS]; 2],
+    /// 30 ms (3 x 10 ms) pre-roll ring buffer to preserve initial consonant onsets.
+    preroll: [[f32; FRAME_SAMPLES_10MS]; 3],
     preroll_count: usize,
 }
 
@@ -45,7 +45,7 @@ impl EarshotVad {
             hangover_frames: (hangover_ms / 10).clamp(5, 100),
             hangover_remaining: 0,
             prev_open: false,
-            preroll: [[0.0; FRAME_SAMPLES_10MS]; 2],
+            preroll: [[0.0; FRAME_SAMPLES_10MS]; 3],
             preroll_count: 0,
         }
     }
@@ -100,10 +100,11 @@ impl EarshotVad {
         self.prev_open = gate_open;
 
         if !gate_open {
-            // Keep rolling 20 ms pre-roll while closed
+            // Keep rolling 30 ms pre-roll while closed
             self.preroll[0] = self.preroll[1];
-            self.preroll[1] = *frame_48k;
-            self.preroll_count = (self.preroll_count + 1).min(2);
+            self.preroll[1] = self.preroll[2];
+            self.preroll[2] = *frame_48k;
+            self.preroll_count = (self.preroll_count + 1).min(3);
         }
 
         VadDecision {
@@ -115,11 +116,14 @@ impl EarshotVad {
         }
     }
 
-    /// Returns stored pre-roll frames when `just_opened` fires, and clears pre-roll count.
-    pub fn take_preroll(&mut self) -> ([f32; FRAME_SAMPLES_10MS], [f32; FRAME_SAMPLES_10MS], usize) {
-        let count = self.preroll_count;
+    /// Returns stored pre-roll frames left-aligned at `out[0..count]` and clears pre-roll count.
+    pub fn take_preroll(&mut self) -> ([[f32; FRAME_SAMPLES_10MS]; 3], usize) {
+        let count = self.preroll_count.min(3);
         self.preroll_count = 0;
-        (self.preroll[0], self.preroll[1], count)
+        let mut out = [[0.0f32; FRAME_SAMPLES_10MS]; 3];
+        let start = 3 - count;
+        out[..count].copy_from_slice(&self.preroll[start..(start + count)]);
+        (out, count)
     }
 }
 

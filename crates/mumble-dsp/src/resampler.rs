@@ -1,7 +1,7 @@
 use std::f64::consts::PI;
 
-const SINC_HALF_WIDTH: usize = 4;
-const SINC_TAPS: usize = SINC_HALF_WIDTH * 2; // 8-tap Blackman-windowed sinc
+const SINC_HALF_WIDTH: usize = 8;
+const SINC_TAPS: usize = SINC_HALF_WIDTH * 2; // 16-tap Blackman-windowed sinc
 const PHASE_COUNT: usize = 256;
 
 type PolyphaseLut = [[f32; SINC_TAPS]; PHASE_COUNT];
@@ -37,7 +37,7 @@ impl StreamingResampler {
         let out_rate = out_rate.max(8_000);
         let channels = channels.clamp(1, 2);
         let step = in_rate as f64 / out_rate as f64;
-        let cutoff = (out_rate as f64 / in_rate as f64).min(1.0);
+        let cutoff = (out_rate as f64 / in_rate as f64).min(1.0) * 0.92;
         let cap_frames = capacity_frames.max(1024) + SINC_TAPS * 4;
 
         let is_passthrough = in_rate == out_rate;
@@ -432,5 +432,33 @@ mod tests {
         let elapsed = start.elapsed();
         assert!(produced_frames >= 990);
         assert!(elapsed.as_millis() < 1000, "LUT resampling took too long: {elapsed:?}");
+    }
+
+    #[test]
+    fn resamples_96000_to_48000_anti_aliases_high_frequencies() {
+        let mut r_lo = StreamingResampler::new(96_000, 48_000, 1, 4096);
+        let in_lo: Vec<f32> = (0..9600)
+            .map(|n| (2.0 * PI * 1000.0 * (n as f64) / 96_000.0).sin() as f32 * 0.5)
+            .collect();
+        r_lo.push_interleaved(&in_lo);
+        let mut out_lo = vec![0.0f32; 4800];
+        let n_lo = r_lo.pop_available(&mut out_lo);
+        let rms_lo = (out_lo[480..n_lo].iter().map(|s| s * s).sum::<f32>()
+            / (n_lo - 480) as f32)
+            .sqrt();
+
+        let mut r_hi = StreamingResampler::new(96_000, 48_000, 1, 4096);
+        let in_hi: Vec<f32> = (0..9600)
+            .map(|n| (2.0 * PI * 40_000.0 * (n as f64) / 96_000.0).sin() as f32 * 0.5)
+            .collect();
+        r_hi.push_interleaved(&in_hi);
+        let mut out_hi = vec![0.0f32; 4800];
+        let n_hi = r_hi.pop_available(&mut out_hi);
+        let rms_hi = (out_hi[480..n_hi].iter().map(|s| s * s).sum::<f32>()
+            / (n_hi - 480) as f32)
+            .sqrt();
+
+        assert!(rms_lo > 0.30, "1 kHz passband RMS too low: {rms_lo}");
+        assert!(rms_hi < 0.03, "40 kHz above-Nyquist stopband leaked: {rms_hi}");
     }
 }

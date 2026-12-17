@@ -491,15 +491,19 @@ fn run_loopback_session(
         if got_packet {
             last_audio_time = Instant::now();
         } else if timed_out {
-            // Keep render clock locked 1:1 with wall time when no system audio is playing.
-            let elapsed_ms = last_audio_time.elapsed().as_millis();
+            // Keep render clock locked to nanosecond wall time when no system audio is playing.
+            let elapsed_ns = last_audio_time.elapsed().as_nanos();
             let silence_frames =
-                ((elapsed_ms * u128::from(info.sample_rate)) / 1000) as usize;
+                ((elapsed_ns * u128::from(info.sample_rate)) / 1_000_000_000) as usize;
             let n = silence_frames.min(cap_capacity_frames);
             if n > 0 {
                 mono_buf[..n].fill(0.0);
                 push_rtrb_slice(prod, &mono_buf[..n], None, false);
-                last_audio_time = Instant::now();
+                let advanced_ns = (n as u128 * 1_000_000_000) / u128::from(info.sample_rate);
+                last_audio_time += Duration::from_nanos(advanced_ns as u64);
+                if last_audio_time.elapsed() > Duration::from_millis(200) {
+                    last_audio_time = Instant::now();
+                }
             }
         }
     }
@@ -592,6 +596,8 @@ fn run_playback_session(
         .map_err(|e| format!("playback start_stream failed: {e}"))?;
 
     let mut result = Ok(());
+    let mut last_stereo = [0.0f32; 2];
+    let mut was_underrun = false;
     while !shutdown.load(Ordering::Acquire) {
         if let Err(err) = h_event.wait_for_event(50)
             && !matches!(err, WasapiError::EventTimeout)
@@ -616,13 +622,62 @@ fn run_playback_session(
         let read_samples = pop_rtrb_slice(cons, &mut stereo_in[..needed_stereo]);
 
         if read_samples == 0 {
-            // Fast-path: zero output bytes directly without float->PCM conversion loops
-            out_bytes[..out_byte_len].fill(0);
+            if last_stereo[0].abs() > 1e-6 || last_stereo[1].abs() > 1e-6 {
+                let ramp_frames = avail.min(96);
+                let inv_ramp = 1.0 / ramp_frames.max(1) as f32;
+                for f in 0..ramp_frames {
+                    let g = 1.0 - (f + 1) as f32 * inv_ramp;
+                    stereo_in[f * 2] = last_stereo[0] * g;
+                    stereo_in[f * 2 + 1] = last_stereo[1] * g;
+                }
+                stereo_in[ramp_frames * 2..needed_stereo].fill(0.0);
+                last_stereo = [0.0, 0.0];
+                encode_stereo_f32_to_pcm(
+                    &stereo_in[..needed_stereo],
+                    info,
+                    &mut out_bytes[..out_byte_len],
+                );
+            } else {
+                // Fast-path: zero output bytes directly without float->PCM conversion loops
+                out_bytes[..out_byte_len].fill(0);
+            }
+            was_underrun = true;
         } else {
+            let read_frames = read_samples / 2;
+            if was_underrun {
+                let fade_in_frames = read_frames.min(96);
+                let inv_ramp = 1.0 / fade_in_frames.max(1) as f32;
+                for f in 0..fade_in_frames {
+                    let g = (f + 1) as f32 * inv_ramp;
+                    stereo_in[f * 2] *= g;
+                    stereo_in[f * 2 + 1] *= g;
+                }
+                was_underrun = false;
+            }
             if read_samples < needed_stereo {
                 // Partial frame underrun while audio was actively playing
                 diagnostics.inc_playback_xrun();
-                stereo_in[read_samples..needed_stereo].fill(0.0);
+                let rem_frames = avail - read_frames;
+                if read_frames > 0 && rem_frames > 0 {
+                    let tail_l = stereo_in[read_samples - 2];
+                    let tail_r = stereo_in[read_samples - 1];
+                    let ramp_frames = rem_frames.min(96);
+                    let inv_ramp = 1.0 / ramp_frames as f32;
+                    for f in 0..ramp_frames {
+                        let g = 1.0 - (f + 1) as f32 * inv_ramp;
+                        stereo_in[(read_frames + f) * 2] = tail_l * g;
+                        stereo_in[(read_frames + f) * 2 + 1] = tail_r * g;
+                    }
+                    if ramp_frames < rem_frames {
+                        stereo_in[(read_frames + ramp_frames) * 2..needed_stereo].fill(0.0);
+                    }
+                } else {
+                    stereo_in[read_samples..needed_stereo].fill(0.0);
+                }
+                last_stereo = [0.0, 0.0];
+                was_underrun = true;
+            } else {
+                last_stereo = [stereo_in[needed_stereo - 2], stereo_in[needed_stereo - 1]];
             }
             encode_stereo_f32_to_pcm(
                 &stereo_in[..needed_stereo],

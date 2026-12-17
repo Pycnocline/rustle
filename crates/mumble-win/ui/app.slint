@@ -27,6 +27,7 @@ import { ServerModal } from "server_modal.slint";
 import { ChannelModal } from "channel_modal.slint";
 import { UserModal } from "user_modal.slint";
 import { TofuModal } from "tofu_modal.slint";
+import { ImageViewerModal } from "image_viewer_modal.slint";
 
 export {
     I18n,
@@ -96,6 +97,16 @@ export component AppWindow inherits Window {
     in property <int> chat-target-mode: 0; // 0=channel, 1=tree, 2=dm
     in property <[ChatRowModel]> chat-rows: [];
     in-out property <string> chat-draft: "";
+    in-out property <bool> pending-chat-image-ready: false;
+    in-out property <image> pending-chat-image;
+    in-out property <string> pending-chat-image-label: "";
+
+    // ---- Image Viewer Modal Props ----
+    in-out property <image> iv-image;
+    in-out property <string> iv-title: "";
+    in-out property <string> iv-meta: "";
+    in-out property <int> iv-idx: 0;
+    in-out property <int> iv-total: 1;
 
     // ---- Bottom Audio Dock & Multi-Zone Meter ----
     in-out property <bool> self-muted: false;
@@ -256,7 +267,9 @@ export component AppWindow inherits Window {
     in property <bool> set-mic-preview: false;
     in property <bool> set-loopback-test: false;
     in-out property <bool> set-aec: true;
-    in-out property <bool> set-tx-ns: true;
+    in property <[string]> set-tx-ns-options: ["Off", "Light (12 dB)", "Balanced (18 dB)", "Strong (21 dB)"];
+    in-out property <int> set-tx-ns-idx: 2;
+    in-out property <string> set-tx-ns-val: "Balanced (18 dB)";
     in-out property <bool> set-agc: true;
     in-out property <bool> set-hpf: true;
     in-out property <bool> set-rx-lufs: true;
@@ -345,6 +358,14 @@ export component AppWindow inherits Window {
     callback chat-sender-clicked(int);
     callback chat-link-clicked(string);
     callback send-chat(string);
+    callback pick-chat-image();
+    callback paste-chat-image-clicked();
+    callback try-paste-chat-image() -> bool;
+    callback clear-pending-chat-image();
+    callback chat-image-clicked(int);
+    callback viewer-prev-image();
+    callback viewer-next-image();
+    callback viewer-save-image();
 
     // Connect modal callbacks
     callback connect-submitted(string, string, string, string, string, string);
@@ -418,6 +439,14 @@ export component AppWindow inherits Window {
         y: 0px;
         width: 100%;
         height: 100%;
+        capture-key-pressed(event) => {
+            if (event.modifiers.control && (event.text == "v" || event.text == "V")) {
+                if (root.active-modal == "" && root.try-paste-chat-image()) {
+                    return accept;
+                }
+            }
+            reject
+        }
         key-pressed(event) => {
             if (event.modifiers.control && (event.text == "f" || event.text == "F")) {
                 if (root.active-modal == "") {
@@ -1301,16 +1330,53 @@ export component AppWindow inherits Window {
                                         Rectangle {
                                             border-radius: 6px;
                                             border-width: 1px;
-                                            border-color: Theme.border;
+                                            border-color: img-ta.has-hover ? Theme.accent : Theme.border;
                                             background: Theme.surface-alt;
                                             clip: true;
                                             HorizontalLayout {
                                                 padding: 4px;
                                                 Image {
-                                                    max-width: 220px;
-                                                    max-height: 150px;
+                                                    width: max(36px, msg.inline-image-w * 1px);
+                                                    height: max(36px, msg.inline-image-h * 1px);
                                                     source: msg.inline-image;
                                                     image-fit: contain;
+                                                }
+                                            }
+                                            if msg.extra-image-count > 0 : Rectangle {
+                                                x: parent.width - self.width - 8px;
+                                                y: parent.height - self.height - 8px;
+                                                width: 28px;
+                                                height: 18px;
+                                                border-radius: 4px;
+                                                background: Theme.backdrop;
+                                                Text {
+                                                    text: "+" + msg.extra-image-count;
+                                                    font-size: 10px;
+                                                    font-weight: 700;
+                                                    color: Theme.on-accent;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            img-ta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                changed has-hover => {
+                                                    if (self.has-hover) {
+                                                        Tooltip.show(
+                                                            I18n.zh ? "点击查看大图 / 保存" : "Click to view full image / Save",
+                                                            msg.inline-image-info,
+                                                            self.absolute-position.x,
+                                                            self.absolute-position.y,
+                                                            self.width,
+                                                            self.height
+                                                        );
+                                                    } else {
+                                                        Tooltip.hide();
+                                                    }
+                                                }
+                                                clicked => {
+                                                    Tooltip.hide();
+                                                    root.chat-image-clicked(msg.chat-index);
                                                 }
                                             }
                                         }
@@ -1372,6 +1438,60 @@ export component AppWindow inherits Window {
 
                     Rectangle { height: 1px; background: Theme.border-subtle; }
 
+                    if root.pending-chat-image-ready : Rectangle {
+                        height: 46px;
+                        background: Theme.surface-alt;
+                        clip: true;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            padding-top: 5px;
+                            padding-bottom: 5px;
+                            spacing: 8px;
+
+                            Rectangle {
+                                width: 36px;
+                                height: 36px;
+                                border-radius: 4px;
+                                border-width: 1px;
+                                border-color: Theme.accent-border;
+                                background: Theme.surface;
+                                clip: true;
+                                Image {
+                                    width: 100%;
+                                    height: 100%;
+                                    source: root.pending-chat-image;
+                                    image-fit: contain;
+                                }
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                text: root.pending-chat-image-label;
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                IconBtn {
+                                    btn-height: 26px;
+                                    icon-size: 13px;
+                                    icon-name: "close";
+                                    tooltip: I18n.zh ? "移除待发送图片" : "Remove attached image";
+                                    clicked => { root.clear-pending-chat-image(); }
+                                }
+                            }
+                        }
+                    }
+                    if root.pending-chat-image-ready : Rectangle { height: 1px; background: Theme.border-subtle; }
+
                     // Composer bar
                     Rectangle {
                         height: 46px;
@@ -1384,6 +1504,22 @@ export component AppWindow inherits Window {
                             padding-bottom: 8px;
                             spacing: 8px;
 
+                            IconBtn {
+                                btn-height: 30px;
+                                icon-size: 15px;
+                                icon-name: "image";
+                                tooltip: I18n.zh ? "附加图片文件 (PNG/JPG/GIF/WebP/BMP)" : "Attach image file (PNG/JPG/GIF/WebP/BMP)";
+                                clicked => { root.pick-chat-image(); }
+                            }
+
+                            IconBtn {
+                                btn-height: 30px;
+                                icon-size: 15px;
+                                icon-name: "clipboard";
+                                tooltip: I18n.zh ? "粘贴剪贴板图片 / 截图 (Ctrl+V)" : "Paste image from clipboard (Ctrl+V)";
+                                clicked => { root.paste-chat-image-clicked(); }
+                            }
+
                             AppLineEdit {
                                 horizontal-stretch: 1;
                                 input-height: 30px;
@@ -1391,9 +1527,9 @@ export component AppWindow inherits Window {
                                 text <=> root.chat-draft;
                                 placeholder-text: root.chat-target-mode == 2
                                     ? (I18n.zh ? "发送私信消息..." : "Send direct message...")
-                                    : (I18n.zh ? "向当前频道发送文字消息..." : "Type a message to channel...");
+                                    : (I18n.zh ? "向当前频道发送文字或粘贴图片..." : "Type a message or paste an image...");
                                 accepted(txt) => {
-                                    if (txt != "") {
+                                    if (txt != "" || root.pending-chat-image-ready) {
                                         root.send-chat(txt);
                                         root.chat-draft = "";
                                     }
@@ -1408,7 +1544,7 @@ export component AppWindow inherits Window {
                                 active: true;
                                 tooltip: I18n.zh ? "发送消息 (Enter)" : "Send chat message (Enter)";
                                 clicked => {
-                                    if (root.chat-draft != "") {
+                                    if (root.chat-draft != "" || root.pending-chat-image-ready) {
                                         root.send-chat(root.chat-draft);
                                         root.chat-draft = "";
                                     }
@@ -1961,7 +2097,9 @@ export component AppWindow inherits Window {
         set-mic-preview: root.set-mic-preview;
         set-loopback-test: root.set-loopback-test;
         set-aec <=> root.set-aec;
-        set-tx-ns <=> root.set-tx-ns;
+        set-tx-ns-options: root.set-tx-ns-options;
+        set-tx-ns-idx <=> root.set-tx-ns-idx;
+        set-tx-ns-val <=> root.set-tx-ns-val;
         set-agc <=> root.set-agc;
         set-hpf <=> root.set-hpf;
         set-rx-lufs <=> root.set-rx-lufs;
@@ -2039,6 +2177,20 @@ export component AppWindow inherits Window {
             root.apply-language(z);
             root.language-toggled(z);
         }
+    }
+
+    if root.active-modal == "image-viewer" : ImageViewerModal {
+        host-width: root.width;
+        host-height: root.height;
+        viewer-image: root.iv-image;
+        viewer-title: root.iv-title;
+        viewer-meta: root.iv-meta;
+        viewer-idx: root.iv-idx;
+        viewer-total: root.iv-total;
+        close-clicked => { root.close-modal(); }
+        prev-clicked => { root.viewer-prev-image(); }
+        next-clicked => { root.viewer-next-image(); }
+        save-clicked => { root.viewer-save-image(); }
     }
 
     // ============================================================

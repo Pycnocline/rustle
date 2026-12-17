@@ -51,7 +51,9 @@ export component SettingsModal inherits Rectangle {
 
     // Tab 1: DSP & High-Comfort Audio
     in-out property <bool> set-aec: false;
-    in-out property <bool> set-tx-ns: true;
+    in property <[string]> set-tx-ns-options: ["Off", "Light (12 dB)", "Balanced (18 dB)", "Strong (21 dB)"];
+    in-out property <int> set-tx-ns-idx: 2;
+    in-out property <string> set-tx-ns-val: "Balanced (18 dB)";
     in-out property <bool> set-agc: true;
     in-out property <bool> set-hpf: true;
     in-out property <bool> set-rx-lufs: true;
@@ -398,11 +400,38 @@ export component SettingsModal inherits Rectangle {
                             spacing-vertical: 6px;
                             Row {
                                 AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "AEC3 回声消除 (音箱模式开启)" : "AEC3 Echo Canceller (Speakers)"; checked <=> root.set-aec; }
-                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "轻量语音降噪 (NS)" : "Light TX Noise Suppression"; checked <=> root.set-tx-ns; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "TX 自动增益稳态 (AGC)" : "TX Auto Gain Control (AGC)"; checked <=> root.set-agc; }
                             }
                             Row {
-                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "TX 自动增益稳态 (AGC)" : "TX Auto Gain Control (AGC)"; checked <=> root.set-agc; }
-                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "TX 高通低切 (HPF 80 Hz)" : "High-Pass Filter (HPF 80 Hz)"; checked <=> root.set-hpf; }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    preferred-width: 0px;
+                                    alignment: center;
+                                    AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "TX 高通低切 (HPF 80 Hz)" : "High-Pass Filter (HPF 80 Hz)"; checked <=> root.set-hpf; }
+                                }
+                                HorizontalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    preferred-width: 0px;
+                                    spacing: 8px;
+                                    Text {
+                                        horizontal-stretch: 0;
+                                        text: I18n.zh ? "发送降噪:" : "TX NS:";
+                                        font-size: 11.5px;
+                                        color: Theme.text;
+                                        vertical-alignment: center;
+                                    }
+                                    AppComboBox {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        preferred-width: 0px;
+                                        input-height: 28px;
+                                        model: root.set-tx-ns-options;
+                                        current-index <=> root.set-tx-ns-idx;
+                                        current-value <=> root.set-tx-ns-val;
+                                    }
+                                }
                             }
                         }
 
@@ -489,8 +518,8 @@ export component SettingsModal inherits Rectangle {
                                     current-index <=> root.set-tx-duck-idx;
                                     current-value <=> root.set-tx-duck-val;
                                 }
-                                Rectangle { width: 102px; }
                                 VerticalLayout {
+                                    colspan: 2;
                                     horizontal-stretch: 1;
                                     min-width: 0px;
                                     preferred-width: 0px;

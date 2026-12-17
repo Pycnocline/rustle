@@ -34,5 +34,5 @@ pub use mixer::{LOOPBACK_SESSION_ID, MixerConfig, SpatialMixer};
 pub use recorder::WavRecorder;
 pub use resampler::{Decimator3to1, StreamingResampler};
 pub use rx_track::{RxNoiseSuppressionMode, RxTrackTelemetry, RxUserTrack, UserRxPrefs};
-pub use tx_pipeline::{TransmitMode, TxConfig, TxEncodedPacket, TxPipeline};
+pub use tx_pipeline::{TransmitMode, TxConfig, TxEncodedPacket, TxNsLevel, TxPipeline};
 pub use vad::{EarshotVad, VadDecision};

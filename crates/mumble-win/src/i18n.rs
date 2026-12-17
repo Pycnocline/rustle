@@ -213,9 +213,18 @@ pub fn format_diag_tooltip(
     } else {
         tr(zh, "AEC3 关闭", "AEC3 Off").to_owned()
     };
+    let ns_part = if diag.tx_ns_reduction_db >= 0.5 {
+        if zh {
+            format!(" · 发送降噪 -{:.1} dB", diag.tx_ns_reduction_db)
+        } else {
+            format!(" · TX NS -{:.1} dB", diag.tx_ns_reduction_db)
+        }
+    } else {
+        String::new()
+    };
     if zh {
         format!(
-            "采集 {cap}/{}ch → 播放 {play}/{}ch · {aec} · VAD {vad_pct}% · 活跃收听 {rx_tracks} 路 · 欠载 {}/溢出 {}",
+            "采集 {cap}/{}ch → 播放 {play}/{}ch · {aec}{ns_part} · VAD {vad_pct}% · 活跃收听 {rx_tracks} 路 · 欠载 {}/溢出 {}",
             diag.capture_channels,
             diag.playback_channels,
             diag.playback_xruns,
@@ -223,7 +232,7 @@ pub fn format_diag_tooltip(
         )
     } else {
         format!(
-            "Capture {cap}/{}ch -> Playback {play}/{}ch · {aec} · VAD {vad_pct}% · Active RX {rx_tracks} · XRuns {}/{}",
+            "Capture {cap}/{}ch -> Playback {play}/{}ch · {aec}{ns_part} · VAD {vad_pct}% · Active RX {rx_tracks} · XRuns {}/{}",
             diag.capture_channels,
             diag.playback_channels,
             diag.playback_xruns,

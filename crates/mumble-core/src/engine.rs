@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use mumble_client_protocol::{
@@ -23,7 +23,8 @@ use crate::audio::{
     AudioStreamConfig, AudioStreamController, enumerate_audio_devices, start_audio_streams,
 };
 use crate::avatar::{
-    DecodedAvatar, clear_own_avatar, decode_avatar_rgba, load_own_avatar, save_own_avatar,
+    DecodedAvatar, clear_own_avatar, decode_avatar_rgba, encode_chat_image_html,
+    extract_inline_chat_images, format_outgoing_text_html, load_own_avatar, save_own_avatar,
 };
 use crate::cert::{
     TofuCheckResult, TofuDecision, TofuPrompt, check_tofu, load_or_generate_identity,
@@ -31,8 +32,9 @@ use crate::cert::{
 };
 use crate::config::{AppConfig, AudioSettings, SavedServer, SavedUserPrefs};
 use crate::model::{
-    ChannelView, ChatEntry, ConnectionStatus, ContextActionScope, ContextActionView, CoreCommand,
-    ServerInfoView, TransportKind, UiSnapshot, UserView, strip_html_basic,
+    ChannelView, ChatEntry, ChatMessageTarget, ConnectionStatus, ContextActionScope,
+    ContextActionView, CoreCommand, ServerInfoView, TransportKind, UiSnapshot, UserView,
+    strip_chat_html_for_display, strip_html_basic,
 };
 
 pub type UiNotifyCallback = Arc<dyn Fn() + Send + Sync>;
@@ -125,7 +127,7 @@ impl CoreEngine {
                 is_system: true,
                 target_mode: crate::model::ChatTargetMode::System,
                 target_label: "System".to_owned(),
-                inline_image: None,
+                inline_images: Vec::new(),
             }],
             ..Default::default()
         };
@@ -138,6 +140,7 @@ impl CoreEngine {
         let whisper_active = Arc::new(AtomicBool::new(false));
         let push_to_mute = Arc::new(AtomicBool::new(false));
         let audio_active = Arc::new(AtomicBool::new(false));
+        let tx_loss_hint = Arc::new(AtomicI32::new(5));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel::<CoreCommand>();
@@ -156,6 +159,7 @@ impl CoreEngine {
             let ptt = Arc::clone(&ptt_active);
             let whisper = Arc::clone(&whisper_active);
             let ptm = Arc::clone(&push_to_mute);
+            let loss_hint = Arc::clone(&tx_loss_hint);
             let snap = Arc::clone(&snapshot);
             let snap_ver = Arc::clone(&snapshot_version);
             let notify = Arc::clone(&ui_notify);
@@ -172,6 +176,7 @@ impl CoreEngine {
                         ptt,
                         whisper,
                         ptm,
+                        loss_hint,
                         snap,
                         snap_ver,
                         notify,
@@ -220,6 +225,7 @@ impl CoreEngine {
             let diag = Arc::clone(&diagnostics);
             let audio_act = Arc::clone(&audio_active);
             let whisper_net = Arc::clone(&whisper_active);
+            let loss_hint = Arc::clone(&tx_loss_hint);
             let notify = Arc::clone(&ui_notify);
             let shut = Arc::clone(&shutdown);
             let mixer_tx_net = mixer_tx.clone();
@@ -240,6 +246,7 @@ impl CoreEngine {
                         diag,
                         audio_act,
                         whisper_net,
+                        loss_hint,
                         notify,
                         cmd_rx,
                         tx_opus_rx,
@@ -393,6 +400,7 @@ fn tx_dsp_thread_main(
     ptt_active: Arc<AtomicBool>,
     whisper_active: Arc<AtomicBool>,
     push_to_mute: Arc<AtomicBool>,
+    tx_loss_hint: Arc<AtomicI32>,
     snapshot: Arc<RwLock<UiSnapshot>>,
     snapshot_version: Arc<AtomicU64>,
     ui_notify: UiNotifyCallback,
@@ -409,6 +417,8 @@ fn tx_dsp_thread_main(
 
     let mut streams: Option<(rtrb::Consumer<f32>, rtrb::Consumer<f32>)> = None;
     let mut self_muted = false;
+    let mut last_loss_hint = tx_loss_hint.load(Ordering::Relaxed);
+    pipeline.set_packet_loss_hint(last_loss_hint);
     let mut cap_rate = diagnostics.capture_sample_rate();
     let mut ren_rate = diagnostics.render_sample_rate();
     let mut cap_resampler = StreamingResampler::new(cap_rate, INTERNAL_SAMPLE_RATE, 1, 2048);
@@ -432,7 +442,14 @@ fn tx_dsp_thread_main(
             pipeline.update_config(tx_cfg);
         }
 
+        let loss_hint = tx_loss_hint.load(Ordering::Relaxed);
+        if loss_hint != last_loss_hint {
+            last_loss_hint = loss_hint;
+            pipeline.set_packet_loss_hint(loss_hint);
+        }
+
         let Some((capture_rx, render_rx)) = streams.as_mut() else {
+            diagnostics.clear_tx_processed();
             if prev_self_speaking || prev_self_whispering {
                 prev_self_speaking = false;
                 prev_self_whispering = false;
@@ -483,9 +500,6 @@ fn tx_dsp_thread_main(
             }
             chunk.commit_all();
         }
-        while ren_resampler.pop_exact(&mut frame_ren) {
-            pipeline.feed_render_10ms(&frame_ren);
-        }
 
         // Drain capture microphone input
         let cap_avail = capture_rx.slots().min(2048);
@@ -500,15 +514,33 @@ fn tx_dsp_thread_main(
             chunk.commit_all();
         }
 
+        // Lock render reference 1:1 with each 10 ms capture frame for tight AEC3 alignment
         let mut processed_any = false;
         while cap_resampler.pop_exact(&mut frame_cap) {
             processed_any = true;
+            if tx_cfg.enable_aec3
+                && !effective_muted
+                && !ptt_idle
+                && ren_resampler.pop_exact(&mut frame_ren)
+            {
+                pipeline.feed_render_10ms(&frame_ren);
+            }
             let ptt = ptt_active.load(Ordering::Relaxed) || whisper_active.load(Ordering::Relaxed);
             let muted_now = self_muted || push_to_mute.load(Ordering::Relaxed);
             if let Some(pkt) =
                 pipeline.process_capture_10ms(&frame_cap, ptt, muted_now, Some(&diagnostics))
             {
                 let _ = opus_tx.try_send(pkt);
+                while let Some(extra) = pipeline.take_pending_packet() {
+                    let _ = opus_tx.try_send(extra);
+                }
+            }
+        }
+        if tx_cfg.enable_aec3 && !effective_muted && !ptt_idle {
+            while ren_resampler.available_samples() > FRAME_SAMPLES_10MS * 2
+                && ren_resampler.pop_exact(&mut frame_ren)
+            {
+                pipeline.feed_render_10ms(&frame_ren);
             }
         }
 
@@ -902,8 +934,159 @@ fn sync_audio_streams(
         }
         diagnostics.reset_silent_monitor();
         diagnostics.set_tx_state(0.0, false, false, false);
+        diagnostics.clear_tx_processed();
         audio_active.store(false, Ordering::Release);
         notify_structural(snapshot_version, ui_notify);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_send_rich_message(
+    target: ChatMessageTarget,
+    text: String,
+    image_bytes: Option<Vec<u8>>,
+    active: Option<&ActiveSession>,
+    config: &Arc<Mutex<AppConfig>>,
+    snapshot: &Arc<RwLock<UiSnapshot>>,
+    snapshot_version: &Arc<AtomicU64>,
+    ui_notify: &UiNotifyCallback,
+) {
+    let clean_text = text.trim();
+    if clean_text.is_empty() && image_bytes.is_none() {
+        return;
+    }
+    let Some(sess) = active else {
+        if image_bytes.is_some() {
+            push_system_log(snapshot, "Not connected to a server.");
+            notify_structural(snapshot_version, ui_notify);
+        }
+        return;
+    };
+
+    let (allow_html, max_img_len) = snapshot
+        .read()
+        .ok()
+        .and_then(|s| {
+            s.server_info
+                .as_ref()
+                .map(|si| (si.allow_html, si.max_image_message_length.unwrap_or(131_072)))
+        })
+        .unwrap_or((true, 131_072));
+
+    let st = sess.handle.state();
+    let own_name = st.own_user().map(|u| u.name.clone()).unwrap_or_else(|| {
+        config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_username
+            .clone()
+    });
+
+    let (text_target, target_mode, target_label) = match target {
+        ChatMessageTarget::Channel(channel_id) => {
+            let target_ch = channel_id.unwrap_or_else(|| {
+                snapshot
+                    .read()
+                    .ok()
+                    .and_then(|s| s.own_channel_id)
+                    .unwrap_or(0)
+            });
+            let ch_label = st
+                .channels
+                .get(&target_ch)
+                .map(|c| format!("#{}", c.name))
+                .unwrap_or_else(|| format!("#Channel {target_ch}"));
+            (
+                TextTarget::channel(target_ch),
+                crate::model::ChatTargetMode::Channel,
+                ch_label,
+            )
+        }
+        ChatMessageTarget::Tree(channel_id) => {
+            let ch_name = st
+                .channels
+                .get(&channel_id)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| format!("Channel {channel_id}"));
+            (
+                TextTarget {
+                    sessions: Vec::new(),
+                    channels: Vec::new(),
+                    trees: vec![channel_id],
+                },
+                crate::model::ChatTargetMode::Tree,
+                format!("Tree: #{ch_name}"),
+            )
+        }
+        ChatMessageTarget::DirectUser(session) => {
+            let peer_name = st
+                .users
+                .get(&session)
+                .map(|u| u.name.clone())
+                .unwrap_or_else(|| format!("Session {session}"));
+            (
+                TextTarget {
+                    sessions: vec![session],
+                    channels: Vec::new(),
+                    trees: Vec::new(),
+                },
+                crate::model::ChatTargetMode::DirectUser,
+                format!("DM -> {peer_name}"),
+            )
+        }
+    };
+
+    if let Some(raw) = image_bytes {
+        match encode_chat_image_html(&raw, clean_text, allow_html, max_img_len as usize) {
+            Err(reason) => {
+                push_system_log(snapshot, &format!("Image not sent: {reason}"));
+                notify_structural(snapshot_version, ui_notify);
+            }
+            Ok((wire_html, decoded_img)) => {
+                match sess.handle.send_text(&text_target, &wire_html) {
+                    Ok(()) => {
+                        if let Ok(mut s) = snapshot.write() {
+                            s.chat_log.push(ChatEntry {
+                                timestamp: now_hms(),
+                                sender: own_name,
+                                text: clean_text.to_owned(),
+                                is_system: false,
+                                target_mode,
+                                target_label,
+                                inline_images: vec![decoded_img],
+                            });
+                            if s.chat_log.len() > 200 {
+                                s.chat_log.remove(0);
+                            }
+                        }
+                        notify_structural(snapshot_version, ui_notify);
+                    }
+                    Err(e) => {
+                        push_system_log(snapshot, &format!("Failed to send image: {e}"));
+                        notify_structural(snapshot_version, ui_notify);
+                    }
+                }
+            }
+        }
+    } else {
+        let wire_html = format_outgoing_text_html(clean_text, allow_html);
+        if sess.handle.send_text(&text_target, &wire_html).is_ok() {
+            if let Ok(mut s) = snapshot.write() {
+                s.chat_log.push(ChatEntry {
+                    timestamp: now_hms(),
+                    sender: own_name,
+                    text: clean_text.to_owned(),
+                    is_system: false,
+                    target_mode,
+                    target_label,
+                    inline_images: Vec::new(),
+                });
+                if s.chat_log.len() > 200 {
+                    s.chat_log.remove(0);
+                }
+            }
+            notify_structural(snapshot_version, ui_notify);
+        }
     }
 }
 
@@ -928,6 +1111,7 @@ async fn network_control_loop(
     diagnostics: Arc<AtomicAudioDiagnostics>,
     audio_active: Arc<AtomicBool>,
     whisper_active: Arc<AtomicBool>,
+    tx_loss_hint: Arc<AtomicI32>,
     ui_notify: UiNotifyCallback,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<CoreCommand>,
     mut tx_opus_rx: tokio_mpsc::Receiver<TxEncodedPacket>,
@@ -1093,6 +1277,7 @@ async fn network_control_loop(
                         if let Some(sess) = active.take() {
                             sess.handle.disconnect();
                         }
+                        tx_loss_hint.store(5, std::sync::atomic::Ordering::Relaxed);
                         proto_events = None;
                         voice_events = None;
                         let _ = mixer_tx.send(MixerMessage::ClearAllTracks);
@@ -1145,120 +1330,56 @@ async fn network_control_loop(
                         }
                     }
                     CoreCommand::SendText { channel_id, message } => {
-                        let trimmed = message.trim();
-                        if !trimmed.is_empty()
-                            && let Some(sess) = &active {
-                                let target_ch = channel_id.unwrap_or_else(|| {
-                                    snapshot.read().ok().and_then(|s| s.own_channel_id).unwrap_or(0)
-                                });
-                                if sess.handle.send_text(&TextTarget::channel(target_ch), trimmed).is_ok() {
-                                    let ch_label = sess
-                                        .handle
-                                        .state()
-                                        .channels
-                                        .get(&target_ch)
-                                        .map(|c| format!("#{}", c.name))
-                                        .unwrap_or_else(|| format!("#Channel {target_ch}"));
-                                    let own_name = config
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .last_username
-                                        .clone();
-                                    if let Ok(mut s) = snapshot.write() {
-                                        s.chat_log.push(ChatEntry {
-                                            timestamp: now_hms(),
-                                            sender: own_name,
-                                            text: trimmed.to_owned(),
-                                            is_system: false,
-                                            target_mode: crate::model::ChatTargetMode::Channel,
-                                            target_label: ch_label,
-                                            inline_image: None,
-                                        });
-                                        if s.chat_log.len() > 200 {
-                                            s.chat_log.remove(0);
-                                        }
-                                    }
-                                    notify_structural(&snapshot_version, &ui_notify);
-                                }
-                            }
+                        handle_send_rich_message(
+                            ChatMessageTarget::Channel(channel_id),
+                            message,
+                            None,
+                            active.as_ref(),
+                            &config,
+                            &snapshot,
+                            &snapshot_version,
+                            &ui_notify,
+                        );
                     }
                     CoreCommand::SendTreeText { channel_id, message } => {
-                        let clean = message.trim();
-                        if !clean.is_empty()
-                            && let Some(sess) = &active
-                        {
-                            let target = TextTarget {
-                                sessions: Vec::new(),
-                                channels: Vec::new(),
-                                trees: vec![channel_id],
-                            };
-                            if sess.handle.send_text(&target, clean).is_ok() {
-                                let state = sess.handle.state();
-                                let sender = state
-                                    .own_user()
-                                    .map(|u| u.name.clone())
-                                    .unwrap_or_else(|| "You".to_owned());
-                                let ch_name = state
-                                    .channels
-                                    .get(&channel_id)
-                                    .map(|c| c.name.clone())
-                                    .unwrap_or_else(|| format!("Channel {channel_id}"));
-                                if let Ok(mut s) = snapshot.write() {
-                                    s.chat_log.push(ChatEntry {
-                                        timestamp: now_hms(),
-                                        sender,
-                                        text: clean.to_owned(),
-                                        is_system: false,
-                                        target_mode: crate::model::ChatTargetMode::Tree,
-                                        target_label: format!("Tree: #{ch_name}"),
-                                        inline_image: None,
-                                    });
-                                    if s.chat_log.len() > 200 {
-                                        s.chat_log.remove(0);
-                                    }
-                                }
-                                notify_structural(&snapshot_version, &ui_notify);
-                            }
-                        }
+                        handle_send_rich_message(
+                            ChatMessageTarget::Tree(channel_id),
+                            message,
+                            None,
+                            active.as_ref(),
+                            &config,
+                            &snapshot,
+                            &snapshot_version,
+                            &ui_notify,
+                        );
                     }
                     CoreCommand::SendDirectText { session, message } => {
-                        let clean = message.trim();
-                        if !clean.is_empty()
-                            && let Some(sess) = &active
-                        {
-                            let target = TextTarget {
-                                sessions: vec![session],
-                                channels: Vec::new(),
-                                trees: Vec::new(),
-                            };
-                            if sess.handle.send_text(&target, clean).is_ok() {
-                                let state = sess.handle.state();
-                                let sender = state
-                                    .own_user()
-                                    .map(|u| u.name.clone())
-                                    .unwrap_or_else(|| "You".to_owned());
-                                let peer_name = state
-                                    .users
-                                    .get(&session)
-                                    .map(|u| u.name.clone())
-                                    .unwrap_or_else(|| format!("Session {session}"));
-                                if let Ok(mut s) = snapshot.write() {
-                                    s.chat_log.push(ChatEntry {
-                                        timestamp: now_hms(),
-                                        sender,
-                                        text: clean.to_owned(),
-                                        is_system: false,
-                                        target_mode: crate::model::ChatTargetMode::DirectUser,
-                                        target_label: format!("DM -> {peer_name}"),
-                                        inline_image: None,
-                                    });
-                                    if s.chat_log.len() > 200 {
-                                        s.chat_log.remove(0);
-                                    }
-                                }
-                                notify_structural(&snapshot_version, &ui_notify);
-                            }
-                        }
+                        handle_send_rich_message(
+                            ChatMessageTarget::DirectUser(session),
+                            message,
+                            None,
+                            active.as_ref(),
+                            &config,
+                            &snapshot,
+                            &snapshot_version,
+                            &ui_notify,
+                        );
+                    }
+                    CoreCommand::SendRichMessage {
+                        target,
+                        text,
+                        image_bytes,
+                    } => {
+                        handle_send_rich_message(
+                            target,
+                            text,
+                            image_bytes,
+                            active.as_ref(),
+                            &config,
+                            &snapshot,
+                            &snapshot_version,
+                            &ui_notify,
+                        );
                     }
                     CoreCommand::RequestUserStats { session, stats_only } => {
                         if let Some(sess) = &active {
@@ -1609,11 +1730,8 @@ async fn network_control_loop(
                                 notify_structural(&snapshot_version, &ui_notify);
                             } else {
                                 let rec_dir = cfg_now.effective_recording_dir(&config_dir);
-                                let secs = SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_secs();
-                                let path = rec_dir.join(format!("mumble-lite-{secs}.wav"));
+                                let stamp = now_local_filename_stamp();
+                                let path = rec_dir.join(format!("mumble-lite-{stamp}.wav"));
                                 match std::fs::create_dir_all(&rec_dir) {
                                     Ok(()) => {
                                         recording_active = true;
@@ -2047,6 +2165,7 @@ async fn network_control_loop(
                             &mut requested_avatar_hashes,
                         );
                         if was_active && active.is_none() {
+                            tx_loss_hint.store(5, Ordering::Relaxed);
                             requested_avatar_hashes.clear();
                             let cfg_now = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
                             if stream_ctrl.is_some()
@@ -2144,6 +2263,12 @@ async fn network_control_loop(
                         let tr = map_transport(st.transport);
                         let rtt = st.rtt.map(|d| d.as_millis() as u32);
                         let loss = st.loss * 100.0;
+                        let loss_hint = if loss.is_finite() {
+                            (loss.round() as i32).clamp(5, 30)
+                        } else {
+                            5
+                        };
+                        tx_loss_hint.store(loss_hint, Ordering::Relaxed);
                         let whisper_now = whisper_active.load(Ordering::Relaxed);
                         let mut changed = false;
                         if let Ok(mut s) = snapshot.write()
@@ -2433,6 +2558,7 @@ async fn attempt_connect(
                 max_users: state.server.max_users,
                 allow_html: state.server.allow_html.unwrap_or(true),
                 max_message_length: state.server.message_length,
+                max_image_message_length: state.server.image_message_length,
                 recording_allowed: state.server.recording_allowed.unwrap_or(true),
                 welcome_text: state.server.welcome_text.as_deref().map(strip_html_basic),
                 cert_sha256: seen_cert.as_ref().map(|c| c.sha256_hex.clone()),
@@ -2629,9 +2755,9 @@ fn handle_protocol_event(
                 .as_ref()
                 .map(|u| u.name.clone())
                 .unwrap_or_else(|| "Server".to_owned());
-            let text = strip_html_basic(&tm.message);
-            let inline_image = crate::avatar::extract_inline_data_uri_image(&tm.message);
-            if !text.is_empty() || inline_image.is_some() {
+            let inline_images = extract_inline_chat_images(&tm.message);
+            let text = strip_chat_html_for_display(&tm.message, !inline_images.is_empty());
+            if !text.is_empty() || !inline_images.is_empty() {
                 let (own_session, target_mode, target_label) = if let Some(sess) = active {
                     let st = sess.handle.state();
                     let (mode, label) = if !tm.target.sessions.is_empty() {
@@ -2674,7 +2800,7 @@ fn handle_protocol_event(
                         is_system: tm.actor.is_none(),
                         target_mode,
                         target_label,
-                        inline_image,
+                        inline_images,
                     });
                     if s.chat_log.len() > 200 {
                         s.chat_log.remove(0);
@@ -2732,7 +2858,11 @@ fn handle_protocol_event(
                     name: b.name.clone().unwrap_or_default(),
                     hash: b.hash.clone().unwrap_or_default(),
                     reason: b.reason.clone().unwrap_or_default(),
-                    start: b.start.clone().unwrap_or_default(),
+                    start: b
+                        .start
+                        .as_deref()
+                        .map(format_rfc3339_to_local)
+                        .unwrap_or_default(),
                     duration: b.duration,
                 })
                 .collect();
@@ -2749,8 +2879,7 @@ fn handle_protocol_event(
                     name: u.name.clone().unwrap_or_default(),
                     last_seen: u
                         .last_seen
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| format!("{}s unix", d.as_secs()))
+                        .map(format_system_time_local)
                         .unwrap_or_default(),
                     last_channel: u.last_channel,
                 })
@@ -2784,6 +2913,7 @@ fn handle_protocol_event(
                 si.max_users = info.max_users;
                 si.allow_html = info.allow_html.unwrap_or(si.allow_html);
                 si.max_message_length = info.message_length;
+                si.max_image_message_length = info.image_message_length;
                 si.recording_allowed = info.recording_allowed.unwrap_or(si.recording_allowed);
                 if let Some(w) = &info.welcome_text {
                     si.welcome_text = Some(strip_html_basic(w));
@@ -3389,7 +3519,7 @@ fn push_system_log(snapshot: &Arc<RwLock<UiSnapshot>>, text: &str) {
             is_system: true,
             target_mode: crate::model::ChatTargetMode::System,
             target_label: "System".to_owned(),
-            inline_image: None,
+            inline_images: Vec::new(),
         });
         if s.chat_log.len() > 200 {
             s.chat_log.remove(0);
@@ -3398,21 +3528,35 @@ fn push_system_log(snapshot: &Arc<RwLock<UiSnapshot>>, text: &str) {
 }
 
 fn now_hms() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        % 86_400;
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    format!("{h:02}:{m:02}:{s:02}")
+    chrono::Local::now().format("%H:%M:%S").to_string()
+}
+
+fn now_local_filename_stamp() -> String {
+    chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
+}
+
+fn format_system_time_local(t: SystemTime) -> String {
+    chrono::DateTime::<chrono::Local>::from(t)
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
+}
+
+fn format_rfc3339_to_local(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        dt.with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string()
+    } else {
+        raw.to_owned()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    use std::time::UNIX_EPOCH;
 
     #[test]
     fn headless_core_starts_and_shuts_down_cleanly() {
@@ -3710,6 +3854,65 @@ mod tests {
         thread::sleep(Duration::from_millis(60));
         assert!((engine.snapshot().audio_settings.master_volume - 1.65).abs() < 0.001);
         assert!((engine.config_copy().audio.master_volume - 1.65).abs() < 0.001);
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn now_hms_matches_local_clock_format() {
+        let local_before = chrono::Local::now();
+        let hms = now_hms();
+        let local_after = chrono::Local::now();
+        let valid = hms == local_before.format("%H:%M:%S").to_string()
+            || hms == local_after.format("%H:%M:%S").to_string();
+        assert!(valid, "expected local HH:MM:SS clock time, got {hms}");
+    }
+
+    #[test]
+    fn formats_rfc3339_and_system_time_in_local_timezone() {
+        let rfc = "2026-12-17T12:34:56Z";
+        let expected_rfc = chrono::DateTime::parse_from_rfc3339(rfc)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
+        assert_eq!(format_rfc3339_to_local(rfc), expected_rfc);
+        assert_eq!(format_rfc3339_to_local("not-a-timestamp"), "not-a-timestamp");
+
+        let sys = UNIX_EPOCH + Duration::from_secs(1_765_974_896);
+        let expected_sys = chrono::DateTime::<chrono::Local>::from(sys)
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
+        assert_eq!(format_system_time_local(sys), expected_sys);
+    }
+
+    #[test]
+    fn headless_core_logs_notice_when_sending_rich_image_offline() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("mumble_core_rich_{nonce}"));
+        let mut engine = CoreEngine::start(dir.clone(), Arc::new(|| {}));
+
+        engine.send(CoreCommand::SendRichMessage {
+            target: ChatMessageTarget::Channel(None),
+            text: "screenshot".to_owned(),
+            image_bytes: Some(vec![1, 2, 3, 4]),
+        });
+        thread::sleep(Duration::from_millis(60));
+        let snap = engine.snapshot();
+        assert!(
+            snap.chat_log
+                .iter()
+                .any(|e| e.is_system && e.text.contains("Not connected")),
+            "expected offline notice in system log, got {:?}",
+            snap.chat_log
+                .iter()
+                .map(|e| &e.text)
+                .collect::<Vec<_>>()
+        );
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

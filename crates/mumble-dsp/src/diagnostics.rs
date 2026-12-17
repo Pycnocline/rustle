@@ -23,13 +23,19 @@ pub struct AudioDiagnosticsSnapshot {
     pub playback_xruns: u64,
     pub aec_erle_db: f32,
     pub aec_delay_ms: i32,
+    /// Estimated TX noise suppression attenuation in dB (0.0 when inactive/off).
+    pub tx_ns_reduction_db: f32,
 }
 
 /// Lock-free, allocation-free diagnostics shared between WASAPI RT threads, DSP threads, and UI.
 #[derive(Debug)]
 pub struct AtomicAudioDiagnostics {
-    input_rms_db_bits: AtomicU32,
-    input_peak_db_bits: AtomicU32,
+    raw_input_rms_db_bits: AtomicU32,
+    raw_input_peak_db_bits: AtomicU32,
+    processed_input_rms_db_bits: AtomicU32,
+    processed_input_peak_db_bits: AtomicU32,
+    has_processed_tx: AtomicBool,
+    tx_ns_reduction_db_bits: AtomicU32,
     output_peak_db_bits: AtomicU32,
     vad_prob_bits: AtomicU32,
     vad_active: AtomicBool,
@@ -68,8 +74,12 @@ impl AtomicAudioDiagnostics {
     pub fn new() -> Self {
         let floor_bits = Self::FLOOR_DB.to_bits();
         Self {
-            input_rms_db_bits: AtomicU32::new(floor_bits),
-            input_peak_db_bits: AtomicU32::new(floor_bits),
+            raw_input_rms_db_bits: AtomicU32::new(floor_bits),
+            raw_input_peak_db_bits: AtomicU32::new(floor_bits),
+            processed_input_rms_db_bits: AtomicU32::new(floor_bits),
+            processed_input_peak_db_bits: AtomicU32::new(floor_bits),
+            has_processed_tx: AtomicBool::new(false),
+            tx_ns_reduction_db_bits: AtomicU32::new(0.0f32.to_bits()),
             output_peak_db_bits: AtomicU32::new(floor_bits),
             vad_prob_bits: AtomicU32::new(0.0f32.to_bits()),
             vad_active: AtomicBool::new(false),
@@ -152,9 +162,9 @@ impl AtomicAudioDiagnostics {
             (sum_sq / mono_samples.len() as f32).sqrt()
         };
 
-        self.input_rms_db_bits
+        self.raw_input_rms_db_bits
             .store(linear_to_dbfs(rms, Self::FLOOR_DB).to_bits(), Ordering::Relaxed);
-        self.input_peak_db_bits
+        self.raw_input_peak_db_bits
             .store(linear_to_dbfs(peak, Self::FLOOR_DB).to_bits(), Ordering::Relaxed);
 
         if any_nonzero {
@@ -174,6 +184,46 @@ impl AtomicAudioDiagnostics {
                 self.capture_silent_alert.store(true, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Observe post-DSP TX samples and noise suppression attenuation without racing capture.
+    #[inline]
+    pub fn observe_tx_processed(&self, post_samples: &[f32], ns_reduction_db: f32) {
+        if post_samples.is_empty() {
+            return;
+        }
+        let mut peak = 0.0f32;
+        let mut sum_sq = 0.0f32;
+        for &s in post_samples {
+            if s.is_finite() {
+                let a = s.abs();
+                if a > peak {
+                    peak = a;
+                }
+                sum_sq += s * s;
+            }
+        }
+        let rms = (sum_sq / post_samples.len() as f32).sqrt();
+        self.processed_input_rms_db_bits
+            .store(linear_to_dbfs(rms, Self::FLOOR_DB).to_bits(), Ordering::Relaxed);
+        self.processed_input_peak_db_bits
+            .store(linear_to_dbfs(peak, Self::FLOOR_DB).to_bits(), Ordering::Relaxed);
+        let ns_clean = if ns_reduction_db.is_finite() {
+            ns_reduction_db.clamp(0.0, 48.0)
+        } else {
+            0.0
+        };
+        self.tx_ns_reduction_db_bits
+            .store(ns_clean.to_bits(), Ordering::Relaxed);
+        self.has_processed_tx.store(true, Ordering::Release);
+    }
+
+    /// Reverts input meter readout back to raw capture when TX DSP is bypassed/idle.
+    #[inline]
+    pub fn clear_tx_processed(&self) {
+        self.has_processed_tx.store(false, Ordering::Release);
+        self.tx_ns_reduction_db_bits
+            .store(0.0f32.to_bits(), Ordering::Relaxed);
     }
 
     #[inline]
@@ -238,9 +288,21 @@ impl AtomicAudioDiagnostics {
     }
 
     pub fn snapshot(&self) -> AudioDiagnosticsSnapshot {
+        let use_proc = self.has_processed_tx.load(Ordering::Acquire);
+        let (input_rms_db, input_peak_db) = if use_proc {
+            (
+                f32::from_bits(self.processed_input_rms_db_bits.load(Ordering::Relaxed)),
+                f32::from_bits(self.processed_input_peak_db_bits.load(Ordering::Relaxed)),
+            )
+        } else {
+            (
+                f32::from_bits(self.raw_input_rms_db_bits.load(Ordering::Relaxed)),
+                f32::from_bits(self.raw_input_peak_db_bits.load(Ordering::Relaxed)),
+            )
+        };
         AudioDiagnosticsSnapshot {
-            input_rms_db: f32::from_bits(self.input_rms_db_bits.load(Ordering::Relaxed)),
-            input_peak_db: f32::from_bits(self.input_peak_db_bits.load(Ordering::Relaxed)),
+            input_rms_db,
+            input_peak_db,
             output_peak_db: f32::from_bits(self.output_peak_db_bits.load(Ordering::Relaxed)),
             vad_probability: f32::from_bits(self.vad_prob_bits.load(Ordering::Relaxed)),
             vad_active: self.vad_active.load(Ordering::Relaxed),
@@ -258,6 +320,7 @@ impl AtomicAudioDiagnostics {
             playback_xruns: self.playback_xruns.load(Ordering::Relaxed),
             aec_erle_db: f32::from_bits(self.aec_erle_db_bits.load(Ordering::Relaxed)),
             aec_delay_ms: self.aec_delay_ms.load(Ordering::Relaxed),
+            tx_ns_reduction_db: f32::from_bits(self.tx_ns_reduction_db_bits.load(Ordering::Relaxed)),
         }
     }
 }
@@ -310,5 +373,34 @@ mod tests {
             diag.observe_capture_samples(&non_zero, true);
         }
         assert!(diag.snapshot().capture_silent_alert);
+    }
+
+    #[test]
+    fn tx_processed_diagnostics_do_not_clobber_raw_silent_monitor() {
+        let diag = AtomicAudioDiagnostics::new();
+        diag.set_capture_format(48_000, 1);
+
+        let noisy_raw = [0.2f32; 480];
+        diag.observe_capture_samples(&noisy_raw, false);
+        let raw_snap = diag.snapshot();
+        assert!(raw_snap.input_peak_db > -16.0);
+
+        let quiet_post = [0.02f32; 480];
+        diag.observe_tx_processed(&quiet_post, 14.5);
+        let proc_snap = diag.snapshot();
+        assert!(proc_snap.input_peak_db < -30.0);
+        assert!((proc_snap.tx_ns_reduction_db - 14.5).abs() < 1e-4);
+
+        // Raw silent monitoring keeps working independently
+        let zeros = [0.0f32; 480];
+        for _ in 0..150 {
+            diag.observe_capture_samples(&zeros, false);
+        }
+        assert!(diag.snapshot().capture_silent_alert);
+
+        diag.clear_tx_processed();
+        let cleared = diag.snapshot();
+        assert_eq!(cleared.tx_ns_reduction_db, 0.0);
+        assert_eq!(cleared.input_rms_db, -96.0);
     }
 }

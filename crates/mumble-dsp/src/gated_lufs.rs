@@ -45,6 +45,7 @@ impl Biquad {
 /// Configuration for the Earshot-gated LUFS comfort-window auto-leveler.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AutoLevelConfig {
+    pub enabled: bool,
     pub floor_lufs: f32,
     pub ceiling_lufs: f32,
     pub max_boost_db: f32,
@@ -56,6 +57,7 @@ pub struct AutoLevelConfig {
 impl Default for AutoLevelConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             floor_lufs: -23.0,
             ceiling_lufs: -17.0,
             max_boost_db: 14.0,
@@ -71,6 +73,7 @@ impl AutoLevelConfig {
         let min_ceil = (floor + 2.0).max(-30.0);
         let ceiling = self.ceiling_lufs.clamp(min_ceil, -10.0);
         Self {
+            enabled: self.enabled,
             floor_lufs: floor,
             ceiling_lufs: ceiling,
             max_boost_db: self.max_boost_db.clamp(0.0, 24.0),
@@ -249,8 +252,9 @@ impl GatedLufsNormalizer {
         frame_48k: &mut [f32; FRAME_SAMPLES_10MS],
         has_active_packet: bool,
     ) {
-        if !self.enabled {
+        if !self.enabled || !self.config.enabled {
             self.frozen = true;
+            self.in_comfort_window = true;
             return;
         }
 
@@ -372,6 +376,7 @@ mod tests {
     #[test]
     fn comfort_window_deadband_math_boosts_quiet_attenuates_loud_and_keeps_middle_flat() {
         let cfg = AutoLevelConfig {
+            enabled: true,
             floor_lufs: -23.0,
             ceiling_lufs: -17.0,
             max_boost_db: 12.0,

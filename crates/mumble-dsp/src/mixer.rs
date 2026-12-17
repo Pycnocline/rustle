@@ -229,8 +229,9 @@ impl SpatialMixer {
                 *active && *is_prio && *sid != LOOPBACK_SESSION_ID && !self.config.self_deaf
             });
         let prio_duck_target = 10.0f32.powf(-self.config.ducking_db.clamp(0.0, 18.0) / 20.0);
-        let self_tx_duck_target = if self.self_tx_active && self.config.tx_ducking_db > 0.1 {
-            10.0f32.powf(-self.config.tx_ducking_db.clamp(0.0, 18.0) / 20.0)
+        let tx_duck_db = self.config.tx_ducking_db.abs();
+        let self_tx_duck_target = if self.self_tx_active && tx_duck_db > 0.1 {
+            10.0f32.powf(-tx_duck_db.clamp(0.0, 18.0) / 20.0)
         } else {
             1.0
         };
@@ -482,6 +483,26 @@ mod tests {
         }
         let released = mixer.tracks[&5].duck_gain;
         assert!(released > 0.85, "expected ducking release toward 1.0, got {released}");
+    }
+
+    #[test]
+    fn self_tx_ducking_accepts_negative_or_positive_db_config() {
+        let cfg = MixerConfig {
+            tx_ducking_db: -10.0,
+            ..MixerConfig::default()
+        };
+        let mut mixer = SpatialMixer::new(cfg);
+        let p = make_opus_packet(440.0);
+
+        mixer.set_self_tx_active(true);
+        let mut stereo = [0.0f32; FRAME_SAMPLES_20MS];
+        for k in 0..16u64 {
+            mixer.push_voice_packet(6, k * 2, p.clone(), false);
+            mixer.mix_10ms(&mut stereo);
+            mixer.mix_10ms(&mut stereo);
+        }
+        let ducked = mixer.tracks[&6].duck_gain;
+        assert!(ducked < 0.42, "expected ~-10dB ducking (~0.316), got {ducked}");
     }
 
     #[test]

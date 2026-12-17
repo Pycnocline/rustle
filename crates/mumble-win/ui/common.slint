@@ -118,6 +118,7 @@ export struct TreeRowModel {
 }
 
 export struct ChatRowModel {
+    chat-index: int,
     sender: string,
     sender-session: int,
     time: string,
@@ -129,6 +130,10 @@ export struct ChatRowModel {
     first-url: string,
     has-inline-image: bool,
     inline-image: image,
+    inline-image-w: float,
+    inline-image-h: float,
+    inline-image-info: string,
+    extra-image-count: int,
 }
 
 export struct BookmarkRowModel {

@@ -1,18 +1,19 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use mumble_core::cert::regenerate_client_identity;
 use mumble_core::{
-    AclView, AppConfig, AudioDiagnosticsSnapshot, BanView, ChannelView, ChatEntry, ChatTargetMode,
-    ConfigTransmitMode, ContextActionScope, CoreCommand, CoreEngine, CueKind, PttKeyBind,
-    RxNoiseSuppressionMode, SavedServer, ShortcutsConfig, TofuDecision, UiLanguage, UiSnapshot,
-    UiTheme, UserView, WhisperTargetMode, parse_mumble_url, prepare_upload_avatar_png,
-    strip_html_basic,
+    AclView, AppConfig, AudioDiagnosticsSnapshot, BanView, ChannelView, ChatEntry, ChatImage,
+    ChatMessageTarget, ChatTargetMode, ConfigTransmitMode, ContextActionScope, CoreCommand,
+    CoreEngine, CueKind, PttKeyBind, RxNoiseSuppressionMode, SavedServer, ShortcutsConfig,
+    TofuDecision, UiLanguage, UiSnapshot, UiTheme, UserView, WhisperTargetMode, decode_chat_image,
+    parse_mumble_url, prepare_upload_avatar_png, strip_html_basic,
 };
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
-use crate::file_dialog::pick_image_file;
+use crate::file_dialog::{pick_image_file, read_clipboard_image_bytes, save_image_file};
 use crate::i18n::{
     format_connection_status, format_connection_tooltip, format_diag_line, format_diag_tooltip,
     format_silent_mic_reason, format_tx_mode_badge, format_welcome_banner, is_zh, tr,
@@ -50,15 +51,16 @@ pub use crate::ui_modals::{
     BITRATE_CHOICES, LIMITER_CEIL_CHOICES, LUFS_BOOST_CHOICES, LUFS_CEIL_CHOICES,
     LUFS_FLOOR_CHOICES, LUFS_SPEED_CHOICES, MIC_GAIN_CHOICES, PTT_KEY_CHOICES, RX_EQ_CHOICES,
     SHORTCUT_KEY_CHOICES, TX_DUCK_CHOICES, TX_MODE_LABELS, USER_NS_LABELS, USER_VOL_CHOICES,
-    VAD_CHOICES, bind_from_hotkey_idx, child_channel_ids, decoded_avatar_to_slint,
-    fill_connect_fields_from_bookmark, format_acl_rule_model, format_ban_duration,
-    format_user_badges_summary, format_user_stats, format_user_telemetry, hotkey_idx_from_bind,
-    name_initial, open_channel_modal, open_connect_modal, open_server_hub_modal,
-    open_settings_modal, open_tofu_modal, open_user_modal, ordered_channels, parse_ban_inputs,
-    parse_channel_path, parse_connect_inputs, parse_tokens_csv, perm_mask_labels,
-    read_new_acl_rule_from_ui, read_settings_from_ui, sync_acl_model, sync_ban_list_model,
-    sync_bookmarks_model, sync_channel_modal_live, sync_known_certs_model, sync_server_hub_models,
-    sync_settings_device_models, sync_user_stats_text,
+    VAD_CHOICES, bind_from_hotkey_idx, chat_image_to_slint, child_channel_ids,
+    decoded_avatar_to_slint, fill_connect_fields_from_bookmark, format_acl_rule_model,
+    format_ban_duration, format_user_badges_summary, format_user_stats, format_user_telemetry,
+    hotkey_idx_from_bind, name_initial, open_channel_modal, open_connect_modal,
+    open_server_hub_modal, open_settings_modal, open_tofu_modal, open_user_modal,
+    ordered_channels, parse_ban_inputs, parse_channel_path, parse_connect_inputs,
+    parse_tokens_csv, perm_mask_labels, read_new_acl_rule_from_ui, read_settings_from_ui,
+    sync_acl_model, sync_ban_list_model, sync_bookmarks_model, sync_channel_modal_live,
+    sync_known_certs_model, sync_server_hub_models, sync_settings_device_models,
+    sync_user_stats_text,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +166,10 @@ pub struct UiState {
     pub context_target: Option<ContextMenuTarget>,
     pub avatar_cache: HashMap<String, slint::Image>,
     pub requested_textures: HashSet<u32>,
+    pub pending_chat_image: Option<Arc<ChatImage>>,
+    pub viewer_images: Vec<Arc<ChatImage>>,
+    pub viewer_index: usize,
+    pub viewer_title: String,
 }
 
 impl Default for UiState {
@@ -188,6 +194,10 @@ impl Default for UiState {
             context_target: None,
             avatar_cache: HashMap::new(),
             requested_textures: HashSet::new(),
+            pending_chat_image: None,
+            viewer_images: Vec::new(),
+            viewer_index: 0,
+            viewer_title: String::new(),
         }
     }
 }
@@ -644,6 +654,79 @@ fn chat_target_badge(zh: bool, mode: ChatTargetMode) -> SharedString {
     }
 }
 
+fn fit_chat_thumb_dims(w: u32, h: u32) -> (f32, f32) {
+    let fw = w.max(1) as f32;
+    let fh = h.max(1) as f32;
+    let down = (260.0 / fw).min(180.0 / fh).min(1.0);
+    let mut sw = fw * down;
+    let mut sh = fh * down;
+    if sw < 36.0 && sh < 36.0 {
+        let up = (36.0 / sw).min(36.0 / sh);
+        sw *= up;
+        sh *= up;
+    }
+    (sw.round().max(36.0), sh.round().max(36.0))
+}
+
+pub fn format_chat_image_info(img: &ChatImage) -> String {
+    format!(
+        "{}×{} · {} · {} KB",
+        img.orig_width,
+        img.orig_height,
+        img.ext.to_ascii_uppercase(),
+        img.raw_bytes.len().div_ceil(1024)
+    )
+}
+
+pub fn stage_pending_chat_image(
+    app: &AppWindow,
+    state: &mut UiState,
+    raw_bytes: &[u8],
+    zh: bool,
+) -> bool {
+    let Some(decoded) = decode_chat_image(raw_bytes, 720, None) else {
+        return false;
+    };
+    let info = format_chat_image_info(&decoded);
+    let preview = chat_image_to_slint(&decoded);
+    let label = if zh {
+        format!("已附加图片 · {info}")
+    } else {
+        format!("Attached image · {info}")
+    };
+    state.pending_chat_image = Some(Arc::new(decoded));
+    app.set_pending_chat_image(preview);
+    app.set_pending_chat_image_label(label.into());
+    app.set_pending_chat_image_ready(true);
+    true
+}
+
+pub fn clear_pending_chat_image_ui(app: &AppWindow, state: &mut UiState) {
+    state.pending_chat_image = None;
+    app.set_pending_chat_image_ready(false);
+    app.set_pending_chat_image(slint::Image::default());
+    app.set_pending_chat_image_label("".into());
+}
+
+pub fn sync_image_viewer_ui(app: &AppWindow, state: &UiState) {
+    let total = state.viewer_images.len();
+    let idx = if total == 0 {
+        0
+    } else {
+        state.viewer_index.min(total - 1)
+    };
+    if let Some(img) = state.viewer_images.get(idx) {
+        app.set_iv_image(chat_image_to_slint(img));
+        app.set_iv_meta(format_chat_image_info(img).into());
+    } else {
+        app.set_iv_image(slint::Image::default());
+        app.set_iv_meta("".into());
+    }
+    app.set_iv_title(state.viewer_title.clone().into());
+    app.set_iv_idx(idx as i32);
+    app.set_iv_total(total.max(1) as i32);
+}
+
 pub fn build_chat_rows(
     snap: &UiSnapshot,
     zh: bool,
@@ -656,27 +739,33 @@ pub fn build_chat_rows(
 
     snap.chat_log
         .iter()
-        .map(|e: &ChatEntry| {
+        .enumerate()
+        .map(|(chat_idx, e): (usize, &ChatEntry)| {
             let sender_user = snap.users.values().find(|u| u.name == e.sender);
             let sender_session = sender_user.map_or(-1, |u| u.session as i32);
             let is_self = !e.is_system && self_name == Some(e.sender.as_str());
             let first_url = extract_first_url(&e.text);
-            let (has_inline_image, inline_image) = if let Some(img) = &e.inline_image {
-                let key = format!(
-                    "chatimg:{:p}:{}x{}",
-                    std::sync::Arc::as_ptr(img),
-                    img.width,
-                    img.height
-                );
-                let cached = avatar_cache
-                    .entry(key)
-                    .or_insert_with(|| decoded_avatar_to_slint(img))
-                    .clone();
-                (true, cached)
-            } else {
-                (false, slint::Image::default())
-            };
+            let (has_inline_image, inline_image, inline_image_w, inline_image_h, inline_image_info, extra_image_count) =
+                if let Some(img) = e.inline_images.first() {
+                    let key = format!(
+                        "chatimg:{:p}:{}x{}",
+                        std::sync::Arc::as_ptr(img),
+                        img.width,
+                        img.height
+                    );
+                    let cached = avatar_cache
+                        .entry(key)
+                        .or_insert_with(|| chat_image_to_slint(img))
+                        .clone();
+                    let (w, h) = fit_chat_thumb_dims(img.width, img.height);
+                    let info = format_chat_image_info(img);
+                    let extra = e.inline_images.len().saturating_sub(1) as i32;
+                    (true, cached, w, h, info, extra)
+                } else {
+                    (false, slint::Image::default(), 0.0, 0.0, String::new(), 0)
+                };
             ChatRowModel {
+                chat_index: chat_idx as i32,
                 sender: SharedString::from(e.sender.as_str()),
                 sender_session,
                 time: SharedString::from(e.timestamp.as_str()),
@@ -688,6 +777,10 @@ pub fn build_chat_rows(
                 first_url: SharedString::from(first_url.as_deref().unwrap_or("")),
                 has_inline_image,
                 inline_image,
+                inline_image_w,
+                inline_image_h,
+                inline_image_info: SharedString::from(inline_image_info),
+                extra_image_count,
             }
         })
         .collect()
@@ -1189,6 +1282,28 @@ pub fn build_context_menu_for_user(
             icon: SharedString::from("check"),
             separator_before: false,
             checked: u.prefs.gated_lufs_enabled,
+            danger: false,
+            disabled: false,
+        });
+        #[cfg(feature = "deep-filter")]
+        let heavy_ns_label = tr(zh, "DeepFilter3 深度", "DeepFilter3");
+        #[cfg(not(feature = "deep-filter"))]
+        let heavy_ns_label = tr(zh, "强力 21dB", "Strong 21dB");
+        let ns_mode_name = match u.prefs.ns_mode {
+            RxNoiseSuppressionMode::Off => tr(zh, "关", "Off"),
+            RxNoiseSuppressionMode::LightWebRtc => tr(zh, "轻量 12dB", "Light 12dB"),
+            RxNoiseSuppressionMode::HeavyDeepFilter => heavy_ns_label,
+        };
+        items.push(ContextMenuItemModel {
+            id: SharedString::from(format!("u:ns:{sid}")),
+            label: SharedString::from(if zh {
+                format!("接收降噪: {ns_mode_name}")
+            } else {
+                format!("RX Noise Supp: {ns_mode_name}")
+            }),
+            icon: SharedString::from("mic"),
+            separator_before: false,
+            checked: u.prefs.ns_mode != RxNoiseSuppressionMode::Off,
             danger: false,
             disabled: false,
         });
@@ -2125,6 +2240,19 @@ pub fn bind_app_window(
                             });
                         }
                     }
+                    "ns" => {
+                        if let Some(u) = snap.users.get(&sid) {
+                            let next_mode = match u.prefs.ns_mode {
+                                RxNoiseSuppressionMode::Off => RxNoiseSuppressionMode::LightWebRtc,
+                                RxNoiseSuppressionMode::LightWebRtc => RxNoiseSuppressionMode::HeavyDeepFilter,
+                                RxNoiseSuppressionMode::HeavyDeepFilter => RxNoiseSuppressionMode::Off,
+                            };
+                            c.send(CoreCommand::SetUserNsMode {
+                                session: sid,
+                                mode: next_mode,
+                            });
+                        }
+                    }
                     "ignore" => {
                         if let Some(u) = snap.users.get(&sid) {
                             c.send(CoreCommand::SetUserIgnoreMessages {
@@ -2326,37 +2454,202 @@ pub fn bind_app_window(
     {
         let core = Rc::clone(&core);
         let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
         app.on_send_chat(move |message| {
             let body = message.trim();
-            if body.is_empty() {
+            let pending_bytes = {
+                let mut st = rt.state.borrow_mut();
+                let bytes = st.pending_chat_image.take().map(|img| img.raw_bytes.clone());
+                if bytes.is_some()
+                    && let Some(app) = app_w.upgrade()
+                {
+                    clear_pending_chat_image_ui(&app, &mut st);
+                }
+                bytes
+            };
+            if body.is_empty() && pending_bytes.is_none() {
                 return;
             }
             let c = core.borrow();
             let snap = c.snapshot();
             let target = rt.state.borrow().chat_target;
-            match target {
-                ChatSendTarget::CurrentChannel => {
-                    let cid = snap
-                        .own_session
-                        .and_then(|sid| snap.users.get(&sid))
-                        .map(|u| u.channel_id);
-                    c.send(CoreCommand::SendText {
-                        channel_id: cid,
-                        message: body.to_owned(),
-                    });
+            if let Some(image_bytes) = pending_bytes {
+                let cmd_target = match target {
+                    ChatSendTarget::CurrentChannel => {
+                        let cid = snap
+                            .own_session
+                            .and_then(|sid| snap.users.get(&sid))
+                            .map(|u| u.channel_id);
+                        ChatMessageTarget::Channel(cid)
+                    }
+                    ChatSendTarget::ChannelTree(cid) => ChatMessageTarget::Tree(cid),
+                    ChatSendTarget::DirectUser(sid) => ChatMessageTarget::DirectUser(sid),
+                };
+                c.send(CoreCommand::SendRichMessage {
+                    target: cmd_target,
+                    text: body.to_owned(),
+                    image_bytes: Some(image_bytes),
+                });
+            } else {
+                match target {
+                    ChatSendTarget::CurrentChannel => {
+                        let cid = snap
+                            .own_session
+                            .and_then(|sid| snap.users.get(&sid))
+                            .map(|u| u.channel_id);
+                        c.send(CoreCommand::SendText {
+                            channel_id: cid,
+                            message: body.to_owned(),
+                        });
+                    }
+                    ChatSendTarget::ChannelTree(cid) => {
+                        c.send(CoreCommand::SendTreeText {
+                            channel_id: cid,
+                            message: body.to_owned(),
+                        });
+                    }
+                    ChatSendTarget::DirectUser(sid) => {
+                        c.send(CoreCommand::SendDirectText {
+                            session: sid,
+                            message: body.to_owned(),
+                        });
+                    }
                 }
-                ChatSendTarget::ChannelTree(cid) => {
-                    c.send(CoreCommand::SendTreeText {
-                        channel_id: cid,
-                        message: body.to_owned(),
-                    });
-                }
-                ChatSendTarget::DirectUser(sid) => {
-                    c.send(CoreCommand::SendDirectText {
-                        session: sid,
-                        message: body.to_owned(),
-                    });
-                }
+            }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_pick_chat_image(move || {
+            let zh = is_zh(core.borrow().config_copy().ui.language);
+            let title = tr(zh, "选择要发送的图片 (PNG / JPG / GIF / WebP)", "Select Image to Send");
+            if let Some(path) = pick_image_file(title)
+                && let Ok(raw) = std::fs::read(&path)
+                && let Some(app) = app_w.upgrade()
+            {
+                let mut st = rt.state.borrow_mut();
+                let _ = stage_pending_chat_image(&app, &mut st, &raw, zh);
+            }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_paste_chat_image_clicked(move || {
+            let zh = is_zh(core.borrow().config_copy().ui.language);
+            if let Some(raw) = read_clipboard_image_bytes()
+                && let Some(app) = app_w.upgrade()
+            {
+                let mut st = rt.state.borrow_mut();
+                let _ = stage_pending_chat_image(&app, &mut st, &raw, zh);
+            }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_try_paste_chat_image(move || {
+            let zh = is_zh(core.borrow().config_copy().ui.language);
+            if let Some(raw) = read_clipboard_image_bytes()
+                && let Some(app) = app_w.upgrade()
+            {
+                let mut st = rt.state.borrow_mut();
+                return stage_pending_chat_image(&app, &mut st, &raw, zh);
+            }
+            false
+        });
+    }
+
+    {
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_clear_pending_chat_image(move || {
+            if let Some(app) = app_w.upgrade() {
+                let mut st = rt.state.borrow_mut();
+                clear_pending_chat_image_ui(&app, &mut st);
+            }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_chat_image_clicked(move |chat_idx| {
+            if chat_idx < 0 {
+                return;
+            }
+            let Some(app) = app_w.upgrade() else { return };
+            let snap = core.borrow().snapshot();
+            let Some(entry) = snap.chat_log.get(chat_idx as usize) else {
+                return;
+            };
+            if entry.inline_images.is_empty() {
+                return;
+            }
+            let title = format!("{} · {}", entry.sender, entry.timestamp);
+            let mut st = rt.state.borrow_mut();
+            st.viewer_images = entry.inline_images.clone();
+            st.viewer_index = 0;
+            st.viewer_title = title;
+            sync_image_viewer_ui(&app, &st);
+            app.set_active_modal("image-viewer".into());
+        });
+    }
+
+    {
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_viewer_prev_image(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            let mut st = rt.state.borrow_mut();
+            if st.viewer_index > 0 {
+                st.viewer_index -= 1;
+                sync_image_viewer_ui(&app, &st);
+            }
+        });
+    }
+
+    {
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_viewer_next_image(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            let mut st = rt.state.borrow_mut();
+            if st.viewer_index + 1 < st.viewer_images.len() {
+                st.viewer_index += 1;
+                sync_image_viewer_ui(&app, &st);
+            }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        app.on_viewer_save_image(move || {
+            let img_opt = {
+                let st = rt.state.borrow();
+                st.viewer_images.get(st.viewer_index).cloned()
+            };
+            let Some(img) = img_opt else { return };
+            let zh = is_zh(core.borrow().config_copy().ui.language);
+            let title = tr(zh, "保存聊天图片", "Save Chat Image");
+            let ext = if img.ext.is_empty() {
+                "png"
+            } else {
+                img.ext.as_str()
+            };
+            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+            let default_name = format!("mumble-image-{stamp}.{ext}");
+            if let Some(path) = save_image_file(title, &default_name, ext) {
+                let _ = std::fs::write(&path, &img.raw_bytes);
             }
         });
     }
@@ -3292,6 +3585,11 @@ pub fn bind_app_window(
                     prompt_id: id,
                     decision: TofuDecision::Reject,
                 });
+            } else if current == "image-viewer" {
+                let mut st = rt.state.borrow_mut();
+                st.viewer_images.clear();
+                st.viewer_index = 0;
+                st.viewer_title.clear();
             }
         });
     }

@@ -1,0 +1,163 @@
+import { AppButton, I18n, ModalBackdrop, ModalCloseBtn, Theme, Tooltip } from "common.slint";
+import { VectorIcon } from "icons.slint";
+
+export component ImageViewerModal inherits Rectangle {
+    in property <length> host-width: 960px;
+    in property <length> host-height: 620px;
+
+    in property <image> viewer-image;
+    in property <string> viewer-title: "";
+    in property <string> viewer-meta: "";
+    in property <int> viewer-idx: 0;
+    in property <int> viewer-total: 1;
+
+    callback close-clicked();
+    callback prev-clicked();
+    callback next-clicked();
+    callback save-clicked();
+
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    ModalBackdrop { }
+
+    Rectangle {
+        width: min(820px, host-width - 36px);
+        height: min(560px, host-height - 36px);
+        x: (host-width - self.width) / 2;
+        y: (host-height - self.height) / 2;
+        border-radius: 10px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        clip: true;
+
+        VerticalLayout {
+            spacing: 0px;
+
+            // Header
+            Rectangle {
+                height: 44px;
+                clip: true;
+                background: Theme.surface-alt;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 10px;
+                    spacing: 8px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        VectorIcon {
+                            name: "image";
+                            icon-size: 16px;
+                            icon-color: Theme.accent;
+                        }
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: root.viewer-title != "" ? root.viewer-title : (I18n.zh ? "图片预览" : "Image Viewer");
+                        font-size: 13.5px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        ModalCloseBtn { clicked => { Tooltip.hide(); root.close-clicked(); } }
+                    }
+                }
+            }
+            Rectangle { height: 1px; background: Theme.border; }
+
+            // Image viewport
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 120px;
+                background: Theme.bg;
+                clip: true;
+
+                VerticalLayout {
+                    padding: 14px;
+                    alignment: center;
+                    Image {
+                        horizontal-stretch: 1;
+                        vertical-stretch: 1;
+                        source: root.viewer-image;
+                        image-fit: contain;
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border; }
+
+            // Footer
+            Rectangle {
+                height: 48px;
+                clip: true;
+                background: Theme.surface-alt;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 8px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: root.viewer-meta + (root.viewer-total > 1 ? (" · " + (root.viewer-idx + 1) + " / " + root.viewer-total) : "");
+                        font-size: 11.5px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    if root.viewer-total > 1 : VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        AppButton {
+                            text: I18n.zh ? "上一张" : "Prev";
+                            disabled: root.viewer-idx <= 0;
+                            clicked => { Tooltip.hide(); root.prev-clicked(); }
+                        }
+                    }
+
+                    if root.viewer-total > 1 : VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        AppButton {
+                            text: I18n.zh ? "下一张" : "Next";
+                            disabled: root.viewer-idx + 1 >= root.viewer-total;
+                            clicked => { Tooltip.hide(); root.next-clicked(); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        AppButton {
+                            icon-name: "download";
+                            text: I18n.zh ? "保存图片..." : "Save Image...";
+                            primary: true;
+                            clicked => { Tooltip.hide(); root.save-clicked(); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        AppButton {
+                            text: I18n.zh ? "关闭" : "Close";
+                            clicked => { Tooltip.hide(); root.close-clicked(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

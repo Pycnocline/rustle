@@ -23,6 +23,7 @@ pub enum JitterPop {
     },
     Plc {
         frames_10ms: u8,
+        consecutive: u32,
     },
     Silence,
 }
@@ -35,6 +36,7 @@ pub struct AdaptiveJitterBuffer {
     unprimed_ticks: u32,
     target_delay_frames_10ms: u64,
     consecutive_plc: u32,
+    clean_in_order_packets: u32,
     max_packets: usize,
     last_packet_frames: u8,
 }
@@ -54,6 +56,7 @@ impl AdaptiveJitterBuffer {
             unprimed_ticks: 0,
             target_delay_frames_10ms: 4, // 40 ms initial cushion (2 standard 20 ms packets)
             consecutive_plc: 0,
+            clean_in_order_packets: 0,
             max_packets: 24,
             last_packet_frames: 2,
         }
@@ -65,6 +68,7 @@ impl AdaptiveJitterBuffer {
         self.primed = false;
         self.unprimed_ticks = 0;
         self.consecutive_plc = 0;
+        self.clean_in_order_packets = 0;
     }
 
     pub fn is_active(&self) -> bool {
@@ -83,9 +87,11 @@ impl AdaptiveJitterBuffer {
                 self.primed = false;
                 self.unprimed_ticks = 0;
                 self.consecutive_plc = 0;
+                self.clean_in_order_packets = 0;
             } else if seq < expected {
                 // Too late; adjust jitter cushion upward
                 self.target_delay_frames_10ms = (self.target_delay_frames_10ms + 1).min(10);
+                self.clean_in_order_packets = 0;
                 return;
             }
         } else {
@@ -93,6 +99,7 @@ impl AdaptiveJitterBuffer {
             self.primed = false;
             self.unprimed_ticks = 0;
             self.consecutive_plc = 0;
+            self.clean_in_order_packets = 0;
         }
 
         self.packets.insert(
@@ -109,9 +116,10 @@ impl AdaptiveJitterBuffer {
             if let Some((&oldest_seq, _)) = self.packets.iter().next() {
                 self.packets.remove(&oldest_seq);
                 if let Some(next) = self.next_seq
-                    && oldest_seq >= next {
-                        self.next_seq = Some(oldest_seq + 1);
-                    }
+                    && oldest_seq >= next
+                {
+                    self.next_seq = self.packets.keys().next().copied();
+                }
             }
         }
     }
@@ -150,12 +158,14 @@ impl AdaptiveJitterBuffer {
                 self.next_seq = None;
                 self.primed = false;
                 self.unprimed_ticks = 0;
+                self.clean_in_order_packets = 0;
             } else {
                 self.next_seq = Some(expected + u64::from(pkt.frames_10ms));
-            }
-            // Gently decay target cushion down toward 40 ms during smooth reception
-            if self.target_delay_frames_10ms > 4 && self.packets.len() >= 4 {
-                self.target_delay_frames_10ms -= 1;
+                self.clean_in_order_packets = self.clean_in_order_packets.saturating_add(1);
+                if self.target_delay_frames_10ms > 4 && self.clean_in_order_packets >= 50 {
+                    self.target_delay_frames_10ms -= 1;
+                    self.clean_in_order_packets = 0;
+                }
             }
             return JitterPop::Packet {
                 payload: pkt.payload,
@@ -165,6 +175,7 @@ impl AdaptiveJitterBuffer {
         }
 
         // Expected packet missing! Check if next sequential packet exists for FEC.
+        self.clean_in_order_packets = 0;
         self.consecutive_plc += 1;
         if self.consecutive_plc > 6 {
             // Talkspurt ended abruptly without terminator packet (>120 ms lost)
@@ -186,13 +197,17 @@ impl AdaptiveJitterBuffer {
         if let Some((&ahead_seq, _)) = self.packets.iter().next() {
             let gap = (ahead_seq - expected).min(u64::from(self.last_packet_frames)) as u8;
             self.next_seq = Some(expected + u64::from(gap));
-            return JitterPop::Plc { frames_10ms: gap };
+            return JitterPop::Plc {
+                frames_10ms: gap,
+                consecutive: self.consecutive_plc,
+            };
         }
 
         // Buffer ran dry mid-stream -> short PLC until packet arrives or timeout resets
         self.next_seq = Some(expected + step);
         JitterPop::Plc {
             frames_10ms: self.last_packet_frames,
+            consecutive: self.consecutive_plc,
         }
     }
 }
@@ -270,7 +285,7 @@ mod tests {
                     JitterPop::UseFec { missing_frames_10ms, .. } => {
                         decoded_fifo_10ms += missing_frames_10ms;
                     }
-                    JitterPop::Plc { frames_10ms } => {
+                    JitterPop::Plc { frames_10ms, .. } => {
                         plc_count += 1;
                         decoded_fifo_10ms += frames_10ms;
                     }
@@ -283,5 +298,43 @@ mod tests {
         assert_eq!(plc_count, 0, "expected 0 PLC frames under +/-10ms jitter");
         let expected: Vec<u8> = (0..total_packets).map(|i| (i * 2) as u8).collect();
         assert_eq!(popped_packets, expected, "expected 0 dropped or reordered packets");
+    }
+
+    #[test]
+    fn overflow_drop_preserves_even_20ms_packet_alignment() {
+        let mut jb = AdaptiveJitterBuffer::new();
+        for i in 0..30u64 {
+            let seq = i * 2;
+            jb.push(seq, Bytes::from(vec![seq as u8]), 2, false);
+        }
+        // Buffer kept newest 24 even packets (seq 12..=58), next_seq should align on 12!
+        match jb.pop_next() {
+            JitterPop::Packet { payload, .. } => assert_eq!(payload[0], 12),
+            other => panic!("expected aligned packet seq=12 without PLC, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn jitter_cushion_decays_after_smooth_reception() {
+        let mut jb = AdaptiveJitterBuffer::new();
+        // Force target delay up via late packets
+        jb.push(10, Bytes::from_static(b"a"), 2, false);
+        let _ = jb.pop_next();
+        jb.push(8, Bytes::from_static(b"late1"), 2, false);
+        jb.push(8, Bytes::from_static(b"late2"), 2, false);
+        assert_eq!(jb.target_delay_frames_10ms, 6);
+
+        // Stream 52 clean in-order packets (cushion kept shallow < 4 packets, yet must decay!)
+        for i in 0..52u64 {
+            let seq = 12 + i * 2;
+            jb.push(seq, Bytes::from_static(b"ok"), 2, false);
+            jb.push(seq + 2, Bytes::from_static(b"ok"), 2, false);
+            assert!(matches!(jb.pop_next(), JitterPop::Packet { .. }));
+        }
+        assert!(
+            jb.target_delay_frames_10ms < 6,
+            "expected jitter cushion decay, got {}",
+            jb.target_delay_frames_10ms
+        );
     }
 }

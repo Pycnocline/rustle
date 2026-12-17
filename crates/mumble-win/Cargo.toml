@@ -21,6 +21,7 @@ codec-libopus-dred = ["mumble-core/codec-libopus-dred"]
 deep-filter = ["mumble-core/deep-filter"]
 
 [dependencies]
+chrono = { workspace = true }
 mumble-core = { workspace = true }
 mumble-dsp = { workspace = true }
 slint = { workspace = true }
@@ -37,9 +38,11 @@ i-slint-backend-testing = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Threading",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input",

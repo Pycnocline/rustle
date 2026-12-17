@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use mumble_dsp::{AudioDiagnosticsSnapshot, CueKind, RxNoiseSuppressionMode, UserRxPrefs};
 
-use crate::avatar::DecodedAvatar;
+use crate::avatar::{ChatImage, DecodedAvatar};
 use crate::cert::{TofuDecision, TofuPrompt};
 use crate::config::{AudioSettings, NetworkSettings, ShortcutsConfig, WhisperConfig};
 
@@ -103,7 +103,7 @@ pub struct ChatEntry {
     pub is_system: bool,
     pub target_mode: ChatTargetMode,
     pub target_label: String,
-    pub inline_image: Option<Arc<DecodedAvatar>>,
+    pub inline_images: Vec<Arc<ChatImage>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +130,7 @@ pub struct ServerInfoView {
     pub max_users: Option<u32>,
     pub allow_html: bool,
     pub max_message_length: Option<u32>,
+    pub max_image_message_length: Option<u32>,
     pub recording_allowed: bool,
     pub welcome_text: Option<String>,
     pub cert_sha256: Option<String>,
@@ -378,6 +379,13 @@ fn append_channel_rows(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatMessageTarget {
+    Channel(Option<u32>),
+    Tree(u32),
+    DirectUser(u32),
+}
+
 #[derive(Debug, Clone)]
 pub enum CoreCommand {
     Connect {
@@ -401,6 +409,11 @@ pub enum CoreCommand {
     SendDirectText {
         session: u32,
         message: String,
+    },
+    SendRichMessage {
+        target: ChatMessageTarget,
+        text: String,
+        image_bytes: Option<Vec<u8>>,
     },
     SetSelfMute(bool),
     SetSelfDeaf(bool),
@@ -527,29 +540,83 @@ pub enum CoreCommand {
     Shutdown,
 }
 
-fn extract_href(tag: &str) -> Option<String> {
+fn extract_attr(tag: &str, attr_name: &str) -> Option<String> {
     let lower = tag.to_ascii_lowercase();
-    let idx = lower.find("href")?;
-    let after = tag[idx + 4..].trim_start();
-    let after_eq = after.strip_prefix('=')?.trim_start();
-    let url = if let Some(rest) = after_eq.strip_prefix('"') {
+    let needle = attr_name.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    let found_eq = loop {
+        let rel = lower[search_from..].find(&needle)?;
+        let pos = search_from + rel;
+        let boundary_ok = pos == 0 || lower[..pos].ends_with(char::is_whitespace);
+        let after = tag[pos + needle.len()..].trim_start();
+        if boundary_ok && let Some(rest) = after.strip_prefix('=') {
+            break rest.trim_start();
+        }
+        search_from = pos + needle.len();
+    };
+    let url = if let Some(rest) = found_eq.strip_prefix('"') {
         rest.split('"').next()?
-    } else if let Some(rest) = after_eq.strip_prefix('\'') {
+    } else if let Some(rest) = found_eq.strip_prefix('\'') {
         rest.split('\'').next()?
     } else {
-        after_eq.split_whitespace().next()?
+        found_eq.split_whitespace().next()?
     };
-    let clean = url.trim();
-    let lc = clean.to_ascii_lowercase();
-    if lc.starts_with("http://") || lc.starts_with("https://") || lc.starts_with("mumble://") {
-        Some(clean.to_owned())
-    } else {
-        None
-    }
+    Some(url.trim().to_owned())
 }
 
-/// Converts simple Mumble HTML messages into readable plain text for the minimalist chat log.
-pub fn strip_html_basic(input: &str) -> String {
+fn is_http_or_mumble_url(url: &str) -> bool {
+    let lc = url.to_ascii_lowercase();
+    lc.starts_with("http://") || lc.starts_with("https://") || lc.starts_with("mumble://")
+}
+
+fn is_http_url(url: &str) -> bool {
+    let lc = url.to_ascii_lowercase();
+    lc.starts_with("http://") || lc.starts_with("https://")
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';').filter(|&i| i > 0 && i <= 12) {
+            let entity = &after[..semi];
+            let decoded: Option<char> = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => entity[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Converts Mumble HTML messages into readable plain text, preserving clickable HTTP(S)/mumble URLs,
+/// external media links, and HTML entities, while optionally omitting redundant `[Image]` tags when
+/// inline data-URI images are rendered separately in the UI.
+pub fn strip_chat_html_for_display(input: &str, suppress_data_img_placeholder: bool) -> String {
     let mut out = String::with_capacity(input.len());
     let mut in_tag = false;
     let mut tag_buf = String::new();
@@ -565,9 +632,44 @@ pub fn strip_html_basic(input: &str) -> String {
                 in_tag = false;
                 let t = tag_buf.trim().to_ascii_lowercase();
                 if t == "img" || t.starts_with("img ") {
-                    out.push_str("[Image]");
+                    let src = extract_attr(&tag_buf, "src").map(|s| decode_html_entities(&s));
+                    match src {
+                        Some(url) if is_http_url(&url) => {
+                            if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                                out.push(' ');
+                            }
+                            out.push_str("[Image] (");
+                            out.push_str(&url);
+                            out.push(')');
+                        }
+                        _ => {
+                            if !suppress_data_img_placeholder {
+                                out.push_str("[Image]");
+                            }
+                        }
+                    }
+                } else if t == "video"
+                    || t.starts_with("video ")
+                    || t == "audio"
+                    || t.starts_with("audio ")
+                    || t == "source"
+                    || t.starts_with("source ")
+                {
+                    if let Some(src) = extract_attr(&tag_buf, "src").map(|s| decode_html_entities(&s))
+                        && is_http_url(&src)
+                    {
+                        if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                            out.push(' ');
+                        }
+                        out.push_str("[Media] (");
+                        out.push_str(&src);
+                        out.push(')');
+                    }
                 } else if t == "a" || t.starts_with("a ") {
-                    active_href = extract_href(&tag_buf).map(|url| (out.len(), url));
+                    active_href = extract_attr(&tag_buf, "href")
+                        .map(|u| decode_html_entities(&u))
+                        .filter(|u| is_http_or_mumble_url(u))
+                        .map(|url| (out.len(), url));
                 } else if t == "/a" {
                     if let Some((start_idx, url)) = active_href.take() {
                         let text_slice = &out[start_idx..];
@@ -594,14 +696,12 @@ pub fn strip_html_basic(input: &str) -> String {
         }
     }
 
-    out.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ")
-        .trim()
-        .to_owned()
+    decode_html_entities(&out).trim().to_owned()
+}
+
+/// Converts simple Mumble HTML messages into readable plain text for the minimalist chat log.
+pub fn strip_html_basic(input: &str) -> String {
+    strip_chat_html_for_display(input, false)
 }
 
 #[cfg(test)]
@@ -693,6 +793,18 @@ mod tests {
         assert_eq!(
             strip_html_basic("<a href=\"mumble://voice.example.org/Lobby\">mumble://voice.example.org/Lobby</a>"),
             "mumble://voice.example.org/Lobby"
+        );
+        assert_eq!(
+            strip_html_basic("Emoji &#128512; &#x1F680; &apos;ok&apos; <img src=\"https://cdn.example.com/pic.png\"/> <video src=\"https://cdn.example.com/clip.mp4\"></video>"),
+            "Emoji 😀 🚀 'ok' [Image] (https://cdn.example.com/pic.png) [Media] (https://cdn.example.com/clip.mp4)"
+        );
+        assert_eq!(
+            strip_chat_html_for_display("<img src=\"data:image/png;base64,AAA\"/>", true),
+            ""
+        );
+        assert_eq!(
+            strip_chat_html_for_display("<p>Caption</p><img src=\"data:image/png;base64,AAA\"/>", true),
+            "Caption"
         );
     }
 }

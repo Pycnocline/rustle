@@ -13,19 +13,21 @@ use i_slint_backend_testing::{TestingBackend, TestingBackendOptions, mock_elapse
 use mumble_core::cert::load_or_generate_identity;
 use mumble_core::{
     AclGroupView, AclRuleView, AclView, AppConfig, AudioDeviceInfo, AudioDeviceList,
-    AudioDiagnosticsSnapshot, AudioSettings, BanView, ChannelView, ChatEntry, ChatTargetMode,
-    ConfigRxEqPreset, ConfigTransmitMode, ConnectionStatus, ContextActionView,
-    CoreEngine, DecodedAvatar, NetworkSettings, PinnedCert, PttKeyBind, RegisteredUserView,
-    RxNoiseSuppressionMode, SavedServer, ServerInfoView, ServerPingView, ShortcutsConfig,
-    TofuPrompt, TofuReason, TransportKind, UiLanguage, UiSettings, UiSnapshot, UiTheme,
-    UserRxPrefs, UserStatsView, UserView, WhisperConfig, WhisperTargetMode, decode_avatar_rgba,
+    AudioDiagnosticsSnapshot, AudioSettings, BanView, ChannelView, ChatEntry, ChatImage,
+    ChatTargetMode, ConfigRxEqPreset, ConfigTransmitMode, ConfigTxNsLevel, ConnectionStatus,
+    ContextActionView, CoreEngine, DecodedAvatar, NetworkSettings, PinnedCert, PttKeyBind,
+    RegisteredUserView, RxNoiseSuppressionMode, SavedServer, ServerInfoView, ServerPingView,
+    ShortcutsConfig, TofuPrompt, TofuReason, TransportKind, UiLanguage, UiSettings, UiSnapshot,
+    UiTheme, UserRxPrefs, UserStatsView, UserView, WhisperConfig, WhisperTargetMode,
+    decode_avatar_rgba, decode_chat_image,
 };
 use mumble_win::app_ui::{
     ChatSendTarget, DiagBarMeta, MeterCache, UiHostHooks, bind_app_window,
     build_context_menu_for_channel, build_context_menu_for_user, open_channel_modal,
     open_connect_modal, open_server_hub_modal, open_settings_modal, open_tofu_modal,
     open_user_modal, parse_connect_inputs, read_new_acl_rule_from_ui, read_settings_from_ui,
-    sync_acl_model, sync_diagnostics, sync_structural, update_chat_target_ui,
+    stage_pending_chat_image, sync_acl_model, sync_diagnostics, sync_structural,
+    update_chat_target_ui,
 };
 use mumble_win::{AppWindow, I18n, Theme, Tooltip};
 use slint::platform::WindowEvent;
@@ -295,7 +297,7 @@ fn build_rich_config() -> AppConfig {
             auto_level_ceiling_lufs: -14.0,
             auto_level_max_boost_db: 18.0,
             auto_level_speed: 1,
-            tx_ducking_db: -10.0,
+            tx_ducking_db: 10.0,
             mic_gain_db: 6.0,
             limiter_ceiling_dbtp: -1.0,
             rx_eq_preset: ConfigRxEqPreset::VoiceClarity,
@@ -541,6 +543,24 @@ fn build_rich_snapshot() -> UiSnapshot {
         },
     );
 
+    let mut wide_rgba = vec![0u8; 160 * 90 * 4];
+    for y in 0..90u32 {
+        for x in 0..160u32 {
+            let idx = ((y * 160 + x) * 4) as usize;
+            wide_rgba[idx] = (30 + (x * 180 / 160)) as u8;
+            wide_rgba[idx + 1] = (100 + (y * 120 / 90)) as u8;
+            wide_rgba[idx + 2] = 225;
+            wide_rgba[idx + 3] = 255;
+        }
+    }
+    let wide_png = encode_rgba8_png(160, 90, &wide_rgba);
+    let chat_img_wide: Arc<ChatImage> = Arc::new(
+        decode_chat_image(&wide_png, 720, Some("png")).expect("valid widescreen chat image"),
+    );
+    let chat_img_badge: Arc<ChatImage> = Arc::new(
+        decode_chat_image(&own_png, 720, Some("png")).expect("valid secondary chat image"),
+    );
+
     let chat_log = vec![
         ChatEntry {
             timestamp: "09:30:12".to_owned(),
@@ -550,7 +570,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             is_system: true,
             target_mode: ChatTargetMode::System,
             target_label: "System".to_owned(),
-            inline_image: None,
+            inline_images: Vec::new(),
         },
         ChatEntry {
             timestamp: "09:31:04".to_owned(),
@@ -559,7 +579,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             is_system: false,
             target_mode: ChatTargetMode::Channel,
             target_label: "#游戏开黑大厅 / Gaming Lobby".to_owned(),
-            inline_image: None,
+            inline_images: Vec::new(),
         },
         ChatEntry {
             timestamp: "09:31:28".to_owned(),
@@ -569,7 +589,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             is_system: false,
             target_mode: ChatTargetMode::Tree,
             target_label: "Tree #游戏开黑大厅".to_owned(),
-            inline_image: None,
+            inline_images: Vec::new(),
         },
         ChatEntry {
             timestamp: "09:31:45".to_owned(),
@@ -579,7 +599,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             is_system: false,
             target_mode: ChatTargetMode::DirectUser,
             target_label: "@测试玩家_Me".to_owned(),
-            inline_image: None,
+            inline_images: Vec::new(),
         },
         ChatEntry {
             timestamp: "09:32:05".to_owned(),
@@ -589,16 +609,16 @@ fn build_rich_snapshot() -> UiSnapshot {
             is_system: true,
             target_mode: ChatTargetMode::System,
             target_label: "System".to_owned(),
-            inline_image: None,
+            inline_images: Vec::new(),
         },
         ChatEntry {
             timestamp: "09:32:18".to_owned(),
             sender: "Alice_优先指挥官".to_owned(),
-            text: "[Image] 内联图片缩略图与超长链接省略验证 https://mumble.info/docs/releases/v1.5/very-long-changelog-segment-for-overflow-elide-verification".to_owned(),
+            text: "内联图片缩略图与超长链接省略验证 https://mumble.info/docs/releases/v1.5/very-long-changelog-segment-for-overflow-elide-verification".to_owned(),
             is_system: false,
             target_mode: ChatTargetMode::Channel,
             target_label: "#游戏开黑大厅 / Gaming Lobby".to_owned(),
-            inline_image: Some(Arc::clone(&own_avatar)),
+            inline_images: vec![chat_img_wide, chat_img_badge],
         },
     ];
 
@@ -677,6 +697,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             playback_xruns: 0,
             aec_erle_db: 14.3,
             aec_delay_ms: 40,
+            tx_ns_reduction_db: 11.4,
         },
         pending_tofu: None,
         audio_settings: AudioSettings {
@@ -689,7 +710,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             auto_level_ceiling_lufs: -14.0,
             auto_level_max_boost_db: 18.0,
             auto_level_speed: 1,
-            tx_ducking_db: -10.0,
+            tx_ducking_db: 10.0,
             mic_gain_db: 6.0,
             limiter_ceiling_dbtp: -1.0,
             rx_eq_preset: ConfigRxEqPreset::VoiceClarity,
@@ -717,6 +738,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             max_users: Some(64),
             allow_html: true,
             max_message_length: Some(5000),
+            max_image_message_length: Some(131_072),
             recording_allowed: true,
             welcome_text: Some(
                 "<p>Welcome to <b>Pycnocline Mumble</b>! Low-latency Opus 40kbps active.</p>"
@@ -1059,10 +1081,17 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert!(!ch2_row.badges.contains('L') && !ch2_row.badges.contains('⇄'));
 
     let chat_model = app.get_chat_rows();
+    let rich_row = (0..chat_model.row_count())
+        .filter_map(|i| chat_model.row_data(i))
+        .find(|r| r.has_inline_image)
+        .expect("chat feed must include inline image entry");
     assert!(
-        (0..chat_model.row_count()).any(|i| chat_model.row_data(i).is_some_and(|r| r.has_inline_image)),
-        "chat feed must include inline image entry"
+        rich_row.inline_image_w > rich_row.inline_image_h,
+        "widescreen 160x90 chat image must preserve landscape aspect ratio ({}x{})",
+        rich_row.inline_image_w,
+        rich_row.inline_image_h
     );
+    assert_eq!(rich_row.extra_image_count, 1);
 
     // Screenshot 1: 01_main_light_zh.png (960x620, Light, ZH, avatars + meter + rich chat + URL badge)
     capture_and_save_png(&app, 960, 620, "01_main_light_zh.png");
@@ -1292,7 +1321,11 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert_eq!(app.get_active_modal().as_str(), "");
 
     open_settings_modal(&app, &cfg, &snap.devices, &snap, &cert_tmp_dir);
+    assert_eq!(app.get_set_tx_ns_idx(), 2);
+    assert!(app.get_set_rx_lufs());
     app.set_set_tx_idx(0); // PushToTalk
+    app.set_set_tx_ns_idx(3); // Strong (21 dB)
+    app.set_set_rx_lufs(false);
     app.set_set_lufs_floor_idx(2); // -20 LUFS
     app.set_set_lufs_ceil_idx(1); // -14 LUFS
     app.set_set_lufs_boost_idx(2); // +18 dB
@@ -1315,11 +1348,14 @@ fn slint_ui_interactive_and_visual_screenshots() {
         .clone()
         .expect("settings submit recorded");
     assert_eq!(saved.0.transmit_mode, ConfigTransmitMode::PushToTalk);
+    assert_eq!(saved.0.tx_ns_level, ConfigTxNsLevel::Aggressive21dB);
+    assert!(saved.0.enable_ns);
+    assert!(!saved.0.rx_auto_level_enabled);
     assert!((saved.0.auto_level_floor_lufs - (-20.0)).abs() < 0.01);
     assert!((saved.0.auto_level_ceiling_lufs - (-14.0)).abs() < 0.01);
     assert!((saved.0.auto_level_max_boost_db - 18.0).abs() < 0.01);
     assert_eq!(saved.0.auto_level_speed, 2);
-    assert!((saved.0.tx_ducking_db - (-10.0)).abs() < 0.01);
+    assert!((saved.0.tx_ducking_db - 10.0).abs() < 0.01);
     assert!((saved.0.mic_gain_db - 12.0).abs() < 0.01);
     assert!((saved.0.limiter_ceiling_dbtp - (-3.0)).abs() < 0.01);
     assert_eq!(saved.0.rx_eq_preset, ConfigRxEqPreset::WarmSoft);
@@ -1623,13 +1659,60 @@ fn slint_ui_interactive_and_visual_screenshots() {
         live_app.invoke_close_modal();
         assert_eq!(live_app.get_active_modal().as_str(), "");
 
-        // 9c. Seed snapshot into CoreEngine -> test theme/lang, collapse/expand, DM, clear chat, context menu
+        // 9c. Seed snapshot into CoreEngine -> test image viewer, pending attach/send, theme/lang, collapse/expand, DM, clear chat, context menu
         core.borrow().seed_snapshot_for_test(build_rich_snapshot());
         rt.refresh_from_core(&live_app);
         assert!(live_app.get_connected());
         live_app.invoke_status_pill_clicked();
         assert_eq!(live_app.get_active_modal().as_str(), "server");
         live_app.invoke_close_modal();
+
+        live_app.invoke_theme_toggled(true);
+        live_app.invoke_language_toggled(true);
+        live_app.invoke_chat_image_clicked(5);
+        assert_eq!(live_app.get_active_modal().as_str(), "image-viewer");
+        assert_eq!(live_app.get_iv_total(), 2);
+        assert_eq!(live_app.get_iv_idx(), 0);
+        capture_and_save_png(&live_app, 960, 620, "13_image_viewer_dark_zh.png");
+        live_app.invoke_viewer_next_image();
+        assert_eq!(live_app.get_iv_idx(), 1);
+        live_app.invoke_viewer_prev_image();
+        assert_eq!(live_app.get_iv_idx(), 0);
+        mock_elapsed_time(Duration::from_millis(16));
+        live_app.window().dispatch_event(WindowEvent::KeyPressed {
+            text: slint::platform::Key::Escape.into(),
+        });
+        assert_eq!(live_app.get_active_modal().as_str(), "");
+
+        // Pending chat image stage / clear / SendRichMessage dispatch
+        let (stage_png, _) = make_emblem_avatar([37, 99, 235], [16, 185, 129]);
+        assert!(stage_pending_chat_image(
+            &live_app,
+            &mut rt.state.borrow_mut(),
+            &stage_png,
+            true
+        ));
+        assert!(live_app.get_pending_chat_image_ready());
+        live_app.invoke_clear_pending_chat_image();
+        assert!(!live_app.get_pending_chat_image_ready());
+        assert!(stage_pending_chat_image(
+            &live_app,
+            &mut rt.state.borrow_mut(),
+            &stage_png,
+            true
+        ));
+        live_app.invoke_send_chat("看这张图".into());
+        assert!(!live_app.get_pending_chat_image_ready());
+        thread::sleep(Duration::from_millis(60));
+        rt.refresh_from_core(&live_app);
+        assert!(
+            core.borrow()
+                .snapshot()
+                .chat_log
+                .iter()
+                .any(|e| e.is_system && e.text.contains("Not connected")),
+            "sending rich message without live TCP session should emit offline system notice"
+        );
 
         live_app.invoke_theme_toggled(true);
         live_app.invoke_language_toggled(false);
@@ -1674,6 +1757,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         assert!(self_menu.iter().any(|i| i.id == "u:self_avatar:10"));
         let (_, remote_menu) = build_context_menu_for_user(&pre_snap, 11, true);
         assert!(remote_menu.iter().any(|i| i.id == "u:whisper:11"));
+        assert!(remote_menu.iter().any(|i| i.id == "u:ns:11"));
         assert!(remote_menu.iter().any(|i| i.id == "u:reset_lufs:11"));
         assert!(remote_menu.iter().any(|i| i.id == "u:admin:11"));
         let (_, ch2_menu) = build_context_menu_for_channel(&pre_snap, 2, true);
@@ -1684,18 +1768,33 @@ fn slint_ui_interactive_and_visual_screenshots() {
         assert_eq!(wh_cfg.mode, WhisperTargetMode::Users);
         assert_eq!(wh_cfg.target_sessions, vec![11]);
 
-        // Right-click ContextMenu -> u:mute:11 & u:ignore:11 update CoreEngine + persist
+        // Right-click ContextMenu -> u:mute:11, u:ignore:11 & u:ns:11 update CoreEngine + persist
+        let alice_ns_before = core
+            .borrow()
+            .snapshot()
+            .users
+            .get(&11)
+            .expect("seeded Alice before")
+            .prefs
+            .ns_mode;
+        let alice_ns_expected = match alice_ns_before {
+            RxNoiseSuppressionMode::Off => RxNoiseSuppressionMode::LightWebRtc,
+            RxNoiseSuppressionMode::LightWebRtc => RxNoiseSuppressionMode::HeavyDeepFilter,
+            RxNoiseSuppressionMode::HeavyDeepFilter => RxNoiseSuppressionMode::Off,
+        };
         live_app.invoke_tree_row_context_requested(false, 11, 190.0, 155.0);
         assert!(live_app.get_ctx_menu_open());
         assert!(live_app.get_ctx_menu_items().row_count() >= 5);
         live_app.invoke_context_menu_action("u:mute:11".into());
         live_app.invoke_context_menu_action("u:ignore:11".into());
+        live_app.invoke_context_menu_action("u:ns:11".into());
         thread::sleep(Duration::from_millis(80));
         rt.refresh_from_core(&live_app);
         let live_snap = core.borrow().snapshot();
         let live_alice = live_snap.users.get(&11).expect("seeded Alice");
         assert!(live_alice.prefs.local_mute);
         assert!(live_alice.ignore_messages);
+        assert_eq!(live_alice.prefs.ns_mode, alice_ns_expected);
 
         // Clear chat clears live CoreEngine chat_log
         assert!(!live_snap.chat_log.is_empty());
@@ -1708,6 +1807,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         live_app.invoke_open_settings();
         assert_eq!(live_app.get_active_modal().as_str(), "settings");
         live_app.set_set_tx_idx(0); // PushToTalk
+        live_app.set_set_tx_ns_idx(1); // Light (12 dB)
+        live_app.set_set_rx_lufs(false);
         live_app.set_set_lufs_floor_idx(2); // -20 LUFS
         live_app.set_set_lufs_ceil_idx(1); // -14 LUFS
         live_app.set_set_lufs_boost_idx(2); // +18 dB
@@ -1728,11 +1829,14 @@ fn slint_ui_interactive_and_visual_screenshots() {
         thread::sleep(Duration::from_millis(80));
         let persisted = AppConfig::load_from_dir(&e2e_dir);
         assert_eq!(persisted.audio.transmit_mode, ConfigTransmitMode::PushToTalk);
+        assert_eq!(persisted.audio.tx_ns_level, ConfigTxNsLevel::Light12dB);
+        assert!(persisted.audio.enable_ns);
+        assert!(!persisted.audio.rx_auto_level_enabled);
         assert!((persisted.audio.auto_level_floor_lufs - (-20.0)).abs() < 0.01);
         assert!((persisted.audio.auto_level_ceiling_lufs - (-14.0)).abs() < 0.01);
         assert!((persisted.audio.auto_level_max_boost_db - 18.0).abs() < 0.01);
         assert_eq!(persisted.audio.auto_level_speed, 2);
-        assert!((persisted.audio.tx_ducking_db - (-10.0)).abs() < 0.01);
+        assert!((persisted.audio.tx_ducking_db - 10.0).abs() < 0.01);
         assert!((persisted.audio.mic_gain_db - 12.0).abs() < 0.01);
         assert!((persisted.audio.limiter_ceiling_dbtp - (-3.0)).abs() < 0.01);
         assert_eq!(persisted.audio.rx_eq_preset, ConfigRxEqPreset::WarmSoft);

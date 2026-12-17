@@ -2,7 +2,6 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 static CRASH_LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 
@@ -30,8 +29,8 @@ pub fn install_crash_handlers(config_dir: &Path) {
         };
 
         let entry = format!(
-            "[unix:{}] PANIC on thread '{thread_name}' at {loc}: {payload}\n",
-            unix_secs()
+            "[{}] PANIC on thread '{thread_name}' at {loc}: {payload}\n",
+            local_timestamp()
         );
         append_crash_line(&entry);
         eprintln!("{entry}");
@@ -62,11 +61,8 @@ fn append_crash_line(text: &str) {
     }
 }
 
-fn unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+fn local_timestamp() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z").to_string()
 }
 
 #[cfg(windows)]
@@ -95,8 +91,8 @@ unsafe extern "system" fn win_unhandled_exception_filter(
         if !rec_ptr.is_null() {
             let rec = unsafe { &*rec_ptr };
             let entry = format!(
-                "[unix:{}] WIN32 EXCEPTION code=0x{:08X} addr=0x{:X} thread='{}'\n",
-                unix_secs(),
+                "[{}] WIN32 EXCEPTION code=0x{:08X} addr=0x{:X} thread='{}'\n",
+                local_timestamp(),
                 rec.ExceptionCode.0 as u32,
                 rec.ExceptionAddress as usize,
                 std::thread::current().name().unwrap_or("unnamed"),

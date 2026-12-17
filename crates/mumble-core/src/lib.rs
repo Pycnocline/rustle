@@ -6,25 +6,28 @@ pub mod engine;
 pub mod model;
 
 pub use avatar::{
-    DecodedAvatar, ParsedMumbleUrl, decode_avatar_rgba, parse_mumble_url, prepare_upload_avatar_png,
+    ChatImage, DecodedAvatar, ParsedMumbleUrl, decode_avatar_rgba, decode_chat_image,
+    dib_to_bmp_bytes, encode_chat_image_html, extract_inline_chat_images,
+    format_outgoing_text_html, parse_mumble_url, prepare_upload_avatar_png,
 };
 pub use cert::{
     ClientCertSummary, TofuDecision, TofuPrompt, TofuReason, inspect_client_identity,
     regenerate_client_identity,
 };
 pub use config::{
-    AppConfig, AudioSettings, ConfigNsMode, ConfigRxEqPreset, ConfigTransmitMode, NetworkSettings,
-    PinnedCert, PttKeyBind, SavedServer, SavedUserPrefs, ShortcutsConfig, UiLanguage, UiSettings,
-    UiTheme, WhisperConfig, WhisperTargetMode,
+    AppConfig, AudioSettings, ConfigNsMode, ConfigRxEqPreset, ConfigTransmitMode, ConfigTxNsLevel,
+    NetworkSettings, PinnedCert, PttKeyBind, SavedServer, SavedUserPrefs, ShortcutsConfig,
+    UiLanguage, UiSettings, UiTheme, WhisperConfig, WhisperTargetMode,
 };
 pub use engine::{CoreEngine, UiNotifyCallback};
 pub use model::{
     AclGroupView, AclRuleView, AclView, AudioDeviceInfo, AudioDeviceList, BanView, ChannelView,
-    ChatEntry, ChatTargetMode, ConnectionStatus, ContextActionScope, ContextActionView,
-    CoreCommand, RegisteredUserView, ServerInfoView, ServerPingView, TransportKind, TreeRow,
-    UiSnapshot, UserStatsView, UserView, build_tree_rows, strip_html_basic,
+    ChatEntry, ChatMessageTarget, ChatTargetMode, ConnectionStatus, ContextActionScope,
+    ContextActionView, CoreCommand, RegisteredUserView, ServerInfoView, ServerPingView,
+    TransportKind, TreeRow, UiSnapshot, UserStatsView, UserView, build_tree_rows,
+    strip_chat_html_for_display, strip_html_basic,
 };
 pub use mumble_dsp::{
     AtomicAudioDiagnostics, AudioDiagnosticsSnapshot, AutoLevelConfig, CueKind, RxEqPreset,
-    RxNoiseSuppressionMode, TransmitMode, UserRxPrefs,
+    RxNoiseSuppressionMode, TransmitMode, TxNsLevel, UserRxPrefs,
 };
