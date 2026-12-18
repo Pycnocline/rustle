@@ -122,7 +122,10 @@ pub struct ParsedMumbleUrl {
 /// Parses a `mumble://[user[:pass]@]host[:port][/chan/sub][?query]` link into connection parts.
 pub fn parse_mumble_url(input: &str) -> Option<ParsedMumbleUrl> {
     let trimmed = input.trim();
-    if trimmed.len() < 9 || !trimmed[..9].eq_ignore_ascii_case("mumble://") {
+    if !trimmed
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("mumble://"))
+    {
         return None;
     }
     let after_scheme = &trimmed[9..];
@@ -241,9 +244,12 @@ fn b64_val(b: u8) -> Option<u8> {
     }
 }
 
+static NEXT_CHAT_IMAGE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Decoded aspect-preserving chat image bitmap safe for Slint display and saving to disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatImage {
+    pub id: u64,
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
@@ -302,6 +308,7 @@ pub fn decode_chat_image(bytes: &[u8], max_dim: u32, mime_hint: Option<&str>) ->
     let (width, height) = rgba_img.dimensions();
 
     Some(ChatImage {
+        id: NEXT_CHAT_IMAGE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         width,
         height,
         rgba: rgba_img.into_raw(),
@@ -512,11 +519,12 @@ pub fn format_outgoing_text_html(plain: &str, allow_html: bool) -> String {
         }
         let line = line.trim_end_matches('\r');
         let mut cursor = 0usize;
-        let bytes = line.as_bytes();
         while cursor < line.len() {
-            if bytes[cursor].is_ascii_whitespace() {
-                out.push(bytes[cursor] as char);
-                cursor += 1;
+            if let Some(ch) = line[cursor..].chars().next()
+                && ch.is_whitespace()
+            {
+                out.push(ch);
+                cursor += ch.len_utf8();
                 continue;
             }
             let next_ws = line[cursor..]
@@ -572,10 +580,12 @@ pub fn encode_chat_image_html(
     if !allow_html {
         return Err("Server does not allow HTML or image messages.".to_owned());
     }
-    if max_html_bytes == 0 {
-        return Err("Server image message length limit is 0 bytes.".to_owned());
-    }
     const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+    let effective_limit = if max_html_bytes == 0 {
+        10 * 1024 * 1024
+    } else {
+        max_html_bytes
+    };
     if raw_bytes.is_empty() {
         return Err("Image payload is empty.".to_owned());
     }
@@ -617,7 +627,7 @@ pub fn encode_chat_image_html(
         };
         if let Some((mime_str, ext_str)) = mime {
             let candidate_html = wrap_img(mime_str, raw_bytes);
-            if candidate_html.len() <= max_html_bytes
+            if candidate_html.len() <= effective_limit
                 && let Some(decoded) = decode_chat_image(raw_bytes, 720, Some(ext_str))
             {
                 return Ok((candidate_html, std::sync::Arc::new(decoded)));
@@ -640,7 +650,7 @@ pub fn encode_chat_image_html(
                 .is_ok()
             {
                 let html = wrap_img("png", &buf);
-                if html.len() <= max_html_bytes
+                if html.len() <= effective_limit
                     && let Some(decoded) = decode_chat_image(&buf, 720, Some("png"))
                 {
                     return Ok((html, std::sync::Arc::new(decoded)));
@@ -671,7 +681,7 @@ pub fn encode_chat_image_html(
             .is_ok()
         {
             let html = wrap_img("jpeg", &buf);
-            if html.len() <= max_html_bytes
+            if html.len() <= effective_limit
                 && let Some(decoded) = decode_chat_image(&buf, 720, Some("jpg"))
             {
                 return Ok((html, std::sync::Arc::new(decoded)));
@@ -680,7 +690,7 @@ pub fn encode_chat_image_html(
     }
 
     Err(format!(
-        "Image exceeds server message limit ({max_html_bytes} bytes) even after compression."
+        "Image exceeds server message limit ({effective_limit} bytes) even after compression."
     ))
 }
 
@@ -931,5 +941,29 @@ mod tests {
             format_outgoing_text_html("raw <tag>", false),
             "raw <tag>"
         );
+    }
+
+    #[test]
+    fn unicode_whitespace_multibyte_urls_and_unlimited_image_size_do_not_hang_or_panic() {
+        let html = format_outgoing_text_html(
+            "你好\u{3000}https://example.com/?a=1&b=2\u{00A0}世界",
+            true,
+        );
+        assert_eq!(
+            html,
+            "你好\u{3000}<a href=\"https://example.com/?a=1&amp;b=2\">https://example.com/?a=1&amp;b=2</a>\u{00A0}世界"
+        );
+
+        assert!(parse_mumble_url("你好世界测试").is_none());
+        assert!(parse_mumble_url("   中文链接 ").is_none());
+
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&[42u8; 8 * 8 * 4], 8, 8, ExtendedColorType::Rgba8)
+            .unwrap();
+        let (img_html, decoded) = encode_chat_image_html(&png, "test", true, 0)
+            .expect("max_html_bytes == 0 means unlimited in Murmur");
+        assert!(img_html.contains("data:image/png;base64,"));
+        assert!(decoded.id > 0);
     }
 }

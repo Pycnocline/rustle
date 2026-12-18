@@ -11,6 +11,7 @@ use mumble_core::{
     TofuDecision, UiLanguage, UiSnapshot, UiTheme, UserView, WhisperTargetMode, decode_chat_image,
     parse_mumble_url, prepare_upload_avatar_png, strip_html_basic,
 };
+use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 use crate::file_dialog::{pick_image_file, read_clipboard_image_bytes, save_image_file};
@@ -160,7 +161,11 @@ pub struct UiState {
     pub last_acl_snapshot: Option<AclView>,
     pub editing_bans: Vec<BanView>,
     pub last_ban_snapshot: Vec<BanView>,
+    pub bans_dirty: bool,
     pub pending_tofu_id: Option<u64>,
+    pub answered_tofu_id: Option<u64>,
+    pub last_chat_seq: u64,
+    pub settings_choices: crate::ui_modals::SettingsModalChoices,
     pub mic_preview: bool,
     pub loopback_test: bool,
     pub context_target: Option<ContextMenuTarget>,
@@ -188,7 +193,11 @@ impl Default for UiState {
             last_acl_snapshot: None,
             editing_bans: Vec::new(),
             last_ban_snapshot: Vec::new(),
+            bans_dirty: false,
             pending_tofu_id: None,
+            answered_tofu_id: None,
+            last_chat_seq: 0,
+            settings_choices: crate::ui_modals::SettingsModalChoices::default(),
             mic_preview: false,
             loopback_test: false,
             context_target: None,
@@ -259,12 +268,14 @@ fn snapshot_own_channel_id(snap: &UiSnapshot) -> Option<u32> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_filtered_tree_rows(
     snap: &UiSnapshot,
     collapsed: &HashSet<u32>,
     selected: Option<(bool, u32)>,
     filter: &str,
     show_user_count: bool,
+    hide_empty_channels: bool,
     zh: bool,
     avatar_cache: &mut HashMap<String, slint::Image>,
 ) -> Vec<TreeRowModel> {
@@ -298,6 +309,40 @@ pub fn build_filtered_tree_rows(
         list.sort_by_key(|a| a.name.to_lowercase());
     }
 
+    // Channels that contain a user anywhere in their subtree (walk each user's channel up).
+    let mut non_empty: HashSet<u32> = HashSet::new();
+    let mark_ancestors = |start: u32, set: &mut HashSet<u32>| {
+        let mut cur = Some(start);
+        let mut guard = 0usize;
+        while let Some(id) = cur {
+            if guard > 64 || !set.insert(id) {
+                break;
+            }
+            cur = snap.channels.get(&id).and_then(|c| c.parent);
+            guard += 1;
+        }
+    };
+    for u in snap.users.values() {
+        mark_ancestors(u.channel_id, &mut non_empty);
+    }
+
+    let mut keep_when_hiding: HashSet<u32> = non_empty.clone();
+    if snap.channels.contains_key(&0) {
+        keep_when_hiding.insert(0);
+    }
+    if let Some(own_cid) = own_channel_id {
+        mark_ancestors(own_cid, &mut keep_when_hiding);
+    }
+    match selected {
+        Some((true, sel_cid)) => mark_ancestors(sel_cid, &mut keep_when_hiding),
+        Some((false, sel_sid)) => {
+            if let Some(u) = snap.users.get(&sel_sid) {
+                mark_ancestors(u.channel_id, &mut keep_when_hiding);
+            }
+        }
+        None => {}
+    }
+
     let mut force_show_channel: HashSet<u32> = HashSet::new();
     if filtering {
         for ch in snap.channels.values() {
@@ -306,15 +351,7 @@ pub fn build_filtered_tree_rows(
                 .get(&ch.id)
                 .is_some_and(|v| v.iter().any(|u| u.name.to_lowercase().contains(&needle)));
             if ch_matches || any_user_matches {
-                let mut cur = Some(ch.id);
-                let mut guard = 0usize;
-                while let Some(id) = cur {
-                    if guard > 64 || !force_show_channel.insert(id) {
-                        break;
-                    }
-                    cur = snap.channels.get(&id).and_then(|c| c.parent);
-                    guard += 1;
-                }
+                mark_ancestors(ch.id, &mut force_show_channel);
             }
         }
     }
@@ -331,6 +368,9 @@ pub fn build_filtered_tree_rows(
         filtering: bool,
         needle: &str,
         force_show: &HashSet<u32>,
+        hide_active: bool,
+        keep_when_hiding: &HashSet<u32>,
+        non_empty: &HashSet<u32>,
         users_by_ch: &HashMap<u32, Vec<&UserView>>,
         show_user_count: bool,
         zh: bool,
@@ -347,8 +387,14 @@ pub fn build_filtered_tree_rows(
         if filtering && !force_show.contains(&cid) {
             return;
         }
+        if hide_active && !keep_when_hiding.contains(&cid) {
+            return;
+        }
 
-        let children = child_channel_ids(snap, cid);
+        let children: Vec<u32> = child_channel_ids(snap, cid)
+            .into_iter()
+            .filter(|child_id| !hide_active || keep_when_hiding.contains(child_id))
+            .collect();
         let users_here = users_by_ch.get(&cid).map(Vec::as_slice).unwrap_or(&[]);
         let has_children = !children.is_empty() || !users_here.is_empty();
         let is_collapsed = !filtering && collapsed.contains(&cid);
@@ -431,7 +477,7 @@ pub fn build_filtered_tree_rows(
             in_comfort_window: false,
             hover_tip: SharedString::from(hover_tip),
             hover_subtip: SharedString::from(hover_subtip),
-            empty_subtree: false,
+            empty_subtree: !non_empty.contains(&cid),
         });
 
         if is_collapsed {
@@ -585,6 +631,9 @@ pub fn build_filtered_tree_rows(
                 filtering,
                 needle,
                 force_show,
+                hide_active,
+                keep_when_hiding,
+                non_empty,
                 users_by_ch,
                 show_user_count,
                 zh,
@@ -595,6 +644,7 @@ pub fn build_filtered_tree_rows(
         }
     }
 
+    let hide_active = hide_empty_channels && !filtering;
     let mut out = Vec::new();
     let mut seen_ch = HashSet::new();
     if snap.channels.contains_key(&0) {
@@ -609,6 +659,9 @@ pub fn build_filtered_tree_rows(
             filtering,
             &needle,
             &force_show_channel,
+            hide_active,
+            &keep_when_hiding,
+            &non_empty,
             &users_by_ch,
             show_user_count,
             zh,
@@ -636,6 +689,9 @@ pub fn build_filtered_tree_rows(
             filtering,
             &needle,
             &force_show_channel,
+            hide_active,
+            &keep_when_hiding,
+            &non_empty,
             &users_by_ch,
             show_user_count,
             zh,
@@ -643,23 +699,6 @@ pub fn build_filtered_tree_rows(
             &mut seen_ch,
             &mut out,
         );
-    }
-
-    // Channels that contain a user anywhere in their subtree (walk each user's channel up).
-    let mut non_empty: HashSet<u32> = HashSet::new();
-    for u in snap.users.values() {
-        let mut cur = Some(u.channel_id);
-        let mut guard = 0usize;
-        while let Some(id) = cur {
-            if guard > 64 || !non_empty.insert(id) {
-                break;
-            }
-            cur = snap.channels.get(&id).and_then(|c| c.parent);
-            guard += 1;
-        }
-    }
-    for row in out.iter_mut().filter(|r| r.is_channel) {
-        row.empty_subtree = !non_empty.contains(&(row.id as u32));
     }
     out
 }
@@ -755,8 +794,10 @@ pub fn build_chat_rows(
         .own_session
         .and_then(|sid| snap.users.get(&sid))
         .map(|u| u.name.as_str());
+    let mut active_chat_img_keys: HashSet<String> = HashSet::new();
 
-    snap.chat_log
+    let rows: Vec<ChatRowModel> = snap
+        .chat_log
         .iter()
         .enumerate()
         .map(|(chat_idx, e): (usize, &ChatEntry)| {
@@ -764,25 +805,27 @@ pub fn build_chat_rows(
             let sender_session = sender_user.map_or(-1, |u| u.session as i32);
             let is_self = !e.is_system && self_name == Some(e.sender.as_str());
             let first_url = extract_first_url(&e.text);
-            let (has_inline_image, inline_image, inline_image_w, inline_image_h, inline_image_info, extra_image_count) =
-                if let Some(img) = e.inline_images.first() {
-                    let key = format!(
-                        "chatimg:{:p}:{}x{}",
-                        std::sync::Arc::as_ptr(img),
-                        img.width,
-                        img.height
-                    );
-                    let cached = avatar_cache
-                        .entry(key)
-                        .or_insert_with(|| chat_image_to_slint(img))
-                        .clone();
-                    let (w, h) = fit_chat_thumb_dims(img.width, img.height);
-                    let info = format_chat_image_info(img);
-                    let extra = e.inline_images.len().saturating_sub(1) as i32;
-                    (true, cached, w, h, info, extra)
-                } else {
-                    (false, slint::Image::default(), 0.0, 0.0, String::new(), 0)
-                };
+            let (
+                has_inline_image,
+                inline_image,
+                inline_image_w,
+                inline_image_h,
+                inline_image_info,
+                extra_image_count,
+            ) = if let Some(img) = e.inline_images.first() {
+                let key = format!("chatimg:{}", img.id);
+                active_chat_img_keys.insert(key.clone());
+                let cached = avatar_cache
+                    .entry(key)
+                    .or_insert_with(|| chat_image_to_slint(img))
+                    .clone();
+                let (w, h) = fit_chat_thumb_dims(img.width, img.height);
+                let info = format_chat_image_info(img);
+                let extra = e.inline_images.len().saturating_sub(1) as i32;
+                (true, cached, w, h, info, extra)
+            } else {
+                (false, slint::Image::default(), 0.0, 0.0, String::new(), 0)
+            };
             ChatRowModel {
                 chat_index: chat_idx as i32,
                 sender: SharedString::from(e.sender.as_str()),
@@ -802,7 +845,9 @@ pub fn build_chat_rows(
                 extra_image_count,
             }
         })
-        .collect()
+        .collect();
+    avatar_cache.retain(|k, _| !k.starts_with("chatimg:") || active_chat_img_keys.contains(k));
+    rows
 }
 
 pub fn update_chat_target_ui(app: &AppWindow, snap: &UiSnapshot, target: ChatSendTarget, zh: bool) {
@@ -850,11 +895,12 @@ pub fn sync_structural(
     filter: &str,
     show_user_count: bool,
     zh: bool,
+    last_chat_seq: &mut u64,
     avatar_cache: &mut HashMap<String, slint::Image>,
 ) {
     app.set_tray_available(tray_available);
 
-    let (status_text, status_tone, connected, _in_progress) = format_connection_status(
+    let (status_text, status_tone, connected, in_progress) = format_connection_status(
         zh,
         &snap.status,
         snap.transport,
@@ -865,6 +911,7 @@ pub fn sync_structural(
     app.set_status_tooltip(format_connection_tooltip(zh, snap).into());
     app.set_status_tone(status_tone);
     app.set_connected(connected);
+    app.set_connecting(in_progress);
     app.set_server_summary(format_welcome_banner(zh, snap).into());
 
     app.set_self_muted(snap.self_mute);
@@ -894,12 +941,14 @@ pub fn sync_structural(
         app.set_own_avatar_kb(0);
     }
 
+    let hide_empty = app.get_hide_empty_channels();
     let tree_rows = build_filtered_tree_rows(
         snap,
         collapsed,
         selected,
         filter,
         show_user_count,
+        hide_empty,
         zh,
         avatar_cache,
     );
@@ -926,9 +975,10 @@ pub fn sync_structural(
     let chat_rows = build_chat_rows(snap, zh, avatar_cache);
     let new_chat_len = chat_rows.len();
     sync_model_rc(&app.get_chat_rows(), chat_rows, |m| app.set_chat_rows(m));
-    if new_chat_len > prev_chat_len {
+    if (snap.chat_seq > 0 && snap.chat_seq != *last_chat_seq) || new_chat_len > prev_chat_len {
         app.invoke_scroll_chat_to_bottom();
     }
+    *last_chat_seq = snap.chat_seq;
 }
 
 pub fn sync_diagnostics(
@@ -950,7 +1000,7 @@ pub fn sync_diagnostics(
         let raw = ((diag.input_peak_db + 60.0) / 60.0).clamp(0.0, 1.0);
         (raw * 50.0).round() / 50.0
     };
-    let zone = if muted {
+    let zone = if muted || !meta.is_audio_active {
         3
     } else if diag.input_rms_db >= -6.0 {
         2
@@ -1508,7 +1558,7 @@ impl UiRuntime {
         if let Some(prompt) = &snap.pending_tofu {
             let need_open = {
                 let mut st = self.state.borrow_mut();
-                if st.pending_tofu_id != Some(prompt.id) {
+                if st.answered_tofu_id != Some(prompt.id) && st.pending_tofu_id != Some(prompt.id) {
                     st.pending_tofu_id = Some(prompt.id);
                     true
                 } else {
@@ -1519,13 +1569,29 @@ impl UiRuntime {
                 open_tofu_modal(app, prompt);
             }
         } else {
-            self.state.borrow_mut().pending_tofu_id = None;
+            {
+                let mut st = self.state.borrow_mut();
+                st.pending_tofu_id = None;
+                st.answered_tofu_id = None;
+            }
+            if app.get_active_modal() == "tofu" {
+                app.set_active_modal("".into());
+            }
         }
 
         let (collapsed, selected, filter, chat_target, mut meta) = {
             let mut st = self.state.borrow_mut();
             st.meta = DiagBarMeta::from_snapshot(snap, active);
             st.meta.zh = zh;
+            let stale_target = !matches!(snap.status, mumble_core::ConnectionStatus::Connected { .. })
+                || match st.chat_target {
+                    ChatSendTarget::CurrentChannel => false,
+                    ChatSendTarget::ChannelTree(cid) => !snap.channels.contains_key(&cid),
+                    ChatSendTarget::DirectUser(sid) => !snap.users.contains_key(&sid),
+                };
+            if stale_target {
+                st.chat_target = ChatSendTarget::CurrentChannel;
+            }
             (
                 st.collapsed_channels.clone(),
                 st.selected,
@@ -1539,6 +1605,7 @@ impl UiRuntime {
         let tray_avail = app.get_tray_available();
         {
             let mut st = self.state.borrow_mut();
+            let mut last_seq = st.last_chat_seq;
             sync_structural(
                 app,
                 snap,
@@ -1548,8 +1615,10 @@ impl UiRuntime {
                 &filter,
                 cfg.ui.show_user_count,
                 zh,
+                &mut last_seq,
                 &mut st.avatar_cache,
             );
+            st.last_chat_seq = last_seq;
             let diag = snap.diagnostics;
             let cache = &mut st.meter_cache;
             sync_diagnostics(app, &diag, &meta, cache);
@@ -1557,15 +1626,8 @@ impl UiRuntime {
         update_chat_target_ui(app, snap, chat_target, zh);
 
         let hotkey_suffix = |bind: Option<PttKeyBind>| -> String {
-            let idx = hotkey_idx_from_bind(bind);
-            if idx > 0 {
-                SHORTCUT_KEY_CHOICES
-                    .get(idx)
-                    .map(|(_, label)| format!(" ({label})"))
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            }
+            bind.map(|b| format!(" ({})", crate::ui_modals::ptt_key_label(b)))
+                .unwrap_or_default()
         };
         let mic_tip = if snap.self_mute {
             tr(zh, "取消麦克风静音", "Unmute Microphone")
@@ -1648,18 +1710,33 @@ impl UiRuntime {
             let sel_bm = self.state.borrow().selected_bookmark;
             sync_bookmarks_model(app, cfg, snap, sel_bm);
         } else if modal == "settings" {
-            sync_settings_device_models(app, &snap.devices, cfg, cfg_dir);
+            sync_settings_device_models(app, &snap.devices, cfg, cfg_dir, true);
         } else if modal == "user-menu" {
             let sid = app.get_um_session() as u32;
             if let Some(u) = snap.users.get(&sid) {
                 app.set_um_telemetry(format_user_telemetry(u).into());
                 app.set_um_in_comfort_window(u.in_comfort_window);
                 app.set_um_badges(format_user_badges_summary(u).into());
+                app.set_um_registered(u.user_id.is_some());
                 if let Some(av) = &u.avatar {
                     app.set_um_avatar(decoded_avatar_to_slint(av));
                     app.set_um_has_avatar(true);
+                } else {
+                    app.set_um_avatar(slint::Image::default());
+                    app.set_um_has_avatar(false);
                 }
-                let plain_comment = u.comment.as_deref().map(strip_html_basic).unwrap_or_default();
+                let plain_comment = u
+                    .comment
+                    .as_deref()
+                    .map(strip_html_basic)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        u.local_comment
+                            .as_deref()
+                            .map(strip_html_basic)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_default();
                 app.set_um_comment(plain_comment.into());
             }
             sync_user_stats_text(app, snap);
@@ -1686,7 +1763,7 @@ impl UiRuntime {
         } else if modal == "server" || modal == "server-hub" {
             {
                 let mut st = self.state.borrow_mut();
-                if st.last_ban_snapshot != snap.ban_list {
+                if !st.bans_dirty && st.last_ban_snapshot != snap.ban_list {
                     st.last_ban_snapshot = snap.ban_list.clone();
                     st.editing_bans = snap.ban_list.clone();
                 }
@@ -1769,6 +1846,8 @@ pub fn bind_app_window(
         let cfg = core.borrow().config_copy();
         app.invoke_apply_theme(matches!(cfg.ui.theme, UiTheme::Dark));
         app.invoke_apply_language(is_zh(cfg.ui.language));
+        app.set_compact_mode(cfg.ui.compact_mode);
+        app.set_hide_empty_channels(cfg.ui.hide_empty_channels);
     }
 
     // ---- Top Bar & Theme / Language / Tray ----
@@ -1805,33 +1884,51 @@ pub fn bind_app_window(
 
     {
         let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         app.on_open_settings(move || {
             let Some(app) = app_w.upgrade() else { return };
             let c = core.borrow();
             let cfg = c.config_copy();
             let snap = c.snapshot();
-            open_settings_modal(&app, &cfg, &snap.devices, &snap, c.config_dir());
+            let choices = open_settings_modal(&app, &cfg, &snap.devices, &snap, c.config_dir());
+            rt.state.borrow_mut().settings_choices = choices;
         });
     }
 
     {
         let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         app.on_open_server_hub(move || {
             let Some(app) = app_w.upgrade() else { return };
             let snap = core.borrow().snapshot();
+            {
+                let mut st = rt.state.borrow_mut();
+                st.bans_dirty = false;
+                st.last_ban_snapshot = snap.ban_list.clone();
+                st.editing_bans = snap.ban_list.clone();
+            }
+            app.set_sh_ban_error("".into());
             open_server_hub_modal(&app, &snap);
         });
     }
 
     {
         let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         app.on_status_pill_clicked(move || {
             let Some(app) = app_w.upgrade() else { return };
             if app.get_connected() {
                 let snap = core.borrow().snapshot();
+                {
+                    let mut st = rt.state.borrow_mut();
+                    st.bans_dirty = false;
+                    st.last_ban_snapshot = snap.ban_list.clone();
+                    st.editing_bans = snap.ban_list.clone();
+                }
+                app.set_sh_ban_error("".into());
                 open_server_hub_modal(&app, &snap);
             } else {
                 app.invoke_open_connect();
@@ -1869,6 +1966,34 @@ pub fn bind_app_window(
         app.on_language_toggled(move |zh| {
             core.borrow().update_ui_settings(|cfg| {
                 cfg.ui.language = if zh { UiLanguage::Zh } else { UiLanguage::En };
+            });
+            if let Some(app) = app_w.upgrade() {
+                rt.refresh_from_core(&app);
+            }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_compact_mode_toggled(move |compact| {
+            core.borrow().update_ui_settings(|cfg| {
+                cfg.ui.compact_mode = compact;
+            });
+            if let Some(app) = app_w.upgrade() {
+                rt.refresh_from_core(&app);
+            }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_hide_empty_toggled(move |hide_empty| {
+            core.borrow().update_ui_settings(|cfg| {
+                cfg.ui.hide_empty_channels = hide_empty;
             });
             if let Some(app) = app_w.upgrade() {
                 rt.refresh_from_core(&app);
@@ -2202,6 +2327,9 @@ pub fn bind_app_window(
                             app.set_cm_create_mode(true);
                             app.set_cm_edit_name("".into());
                             app.set_cm_edit_desc("".into());
+                            app.set_cm_edit_pos("0".into());
+                            app.set_cm_edit_max_users("0".into());
+                            app.set_cm_edit_temp(false);
                         }
                     }
                     "del" => c.send(CoreCommand::RemoveChannel(cid)),
@@ -2465,6 +2593,11 @@ pub fn bind_app_window(
                     let cfg = c.config_copy();
                     let snap = c.snapshot();
                     open_connect_modal(&app, &cfg, &snap);
+                    app.set_conn_name("".into());
+                    app.set_server_pass("".into());
+                    app.set_server_tokens("".into());
+                    app.set_conn_auto_connect(false);
+                    app.set_connect_error("".into());
                     app.set_server_host(parsed.host.into());
                     app.set_server_port(parsed.port.to_string().into());
                     if let Some(u) = parsed.username {
@@ -2475,12 +2608,26 @@ pub fn bind_app_window(
                     }
                     app.set_server_channel(parsed.channel_path.join("/").into());
                 }
-            } else if raw.starts_with("https://") || raw.starts_with("http://") {
+            } else if raw.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+                || raw.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+            {
                 #[cfg(windows)]
                 {
-                    let _ = std::process::Command::new("cmd")
-                        .args(["/C", "start", "", raw])
-                        .spawn();
+                    use windows::Win32::UI::Shell::ShellExecuteW;
+                    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+                    use windows::core::PCWSTR;
+                    let op_w: Vec<u16> = "open\0".encode_utf16().collect();
+                    let url_w: Vec<u16> = raw.encode_utf16().chain(std::iter::once(0)).collect();
+                    unsafe {
+                        let _ = ShellExecuteW(
+                            None,
+                            PCWSTR(op_w.as_ptr()),
+                            PCWSTR(url_w.as_ptr()),
+                            PCWSTR::null(),
+                            PCWSTR::null(),
+                            SW_SHOWNORMAL,
+                        );
+                    }
                 }
                 #[cfg(not(windows))]
                 {
@@ -2565,12 +2712,50 @@ pub fn bind_app_window(
         app.on_pick_chat_image(move || {
             let zh = is_zh(core.borrow().config_copy().ui.language);
             let title = tr(zh, "选择要发送的图片 (PNG / JPG / GIF / WebP)", "Select Image to Send");
-            if let Some(path) = pick_image_file(title)
-                && let Ok(raw) = std::fs::read(&path)
-                && let Some(app) = app_w.upgrade()
-            {
-                let mut st = rt.state.borrow_mut();
-                let _ = stage_pending_chat_image(&app, &mut st, &raw, zh);
+            if let Some(path) = pick_image_file(title) {
+                const MAX_PICK_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+                let meta_len = std::fs::metadata(&path).map(|m| m.len()).ok();
+                if meta_len.is_some_and(|len| len > MAX_PICK_IMAGE_BYTES) {
+                    core.borrow().push_system_notice(tr(
+                        zh,
+                        "图片文件超过 16 MB 上限，无法加载。",
+                        "Image file exceeds 16 MB limit.",
+                    ));
+                    return;
+                }
+                match std::fs::read(&path) {
+                    Ok(raw) => {
+                        if raw.len() as u64 > MAX_PICK_IMAGE_BYTES {
+                            core.borrow().push_system_notice(tr(
+                                zh,
+                                "图片文件超过 16 MB 上限，无法加载。",
+                                "Image file exceeds 16 MB limit.",
+                            ));
+                            return;
+                        }
+                        if let Some(app) = app_w.upgrade() {
+                            let staged = {
+                                let mut st = rt.state.borrow_mut();
+                                stage_pending_chat_image(&app, &mut st, &raw, zh)
+                            };
+                            if staged {
+                                app.invoke_focus_chat_input();
+                            } else {
+                                core.borrow().push_system_notice(tr(
+                                    zh,
+                                    "无法解码所选图片文件。",
+                                    "Failed to decode selected image file.",
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        core.borrow().push_system_notice(&format!(
+                            "{}: {e}",
+                            tr(zh, "读取图片文件失败", "Failed to read image file")
+                        ));
+                    }
+                }
             }
         });
     }
@@ -2584,8 +2769,13 @@ pub fn bind_app_window(
             if let Some(raw) = read_clipboard_image_bytes()
                 && let Some(app) = app_w.upgrade()
             {
-                let mut st = rt.state.borrow_mut();
-                let _ = stage_pending_chat_image(&app, &mut st, &raw, zh);
+                let staged = {
+                    let mut st = rt.state.borrow_mut();
+                    stage_pending_chat_image(&app, &mut st, &raw, zh)
+                };
+                if staged {
+                    app.invoke_focus_chat_input();
+                }
             }
         });
     }
@@ -2599,8 +2789,14 @@ pub fn bind_app_window(
             if let Some(raw) = read_clipboard_image_bytes()
                 && let Some(app) = app_w.upgrade()
             {
-                let mut st = rt.state.borrow_mut();
-                return stage_pending_chat_image(&app, &mut st, &raw, zh);
+                let staged = {
+                    let mut st = rt.state.borrow_mut();
+                    stage_pending_chat_image(&app, &mut st, &raw, zh)
+                };
+                if staged {
+                    app.invoke_focus_chat_input();
+                    return true;
+                }
             }
             false
         });
@@ -2852,15 +3048,16 @@ pub fn bind_app_window(
                 let c = core.borrow();
                 (c.config_copy(), c.snapshot())
             };
+            let choices = rt.state.borrow().settings_choices.clone();
             let (new_audio, new_shortcuts, new_whisper, new_network, new_ui) =
-                read_settings_from_ui(&app, &cfg, &snap.devices, &snap);
+                read_settings_from_ui(&app, &cfg, &snap.devices, &snap, &choices);
 
             {
                 let c = core.borrow();
                 c.update_ui_settings(|cfg_mut| {
                     cfg_mut.ui = new_ui;
                 });
-                c.send(CoreCommand::UpdateAudioSettings(new_audio.clone()));
+                c.update_audio_config(new_audio.clone());
                 c.send(CoreCommand::UpdateShortcutsConfig(new_shortcuts));
                 c.send(CoreCommand::UpdateWhisperConfig(new_whisper));
                 c.send(CoreCommand::UpdateNetworkConfig(new_network));
@@ -2912,8 +3109,7 @@ pub fn bind_app_window(
             };
             let mut new_audio = cfg.audio.clone();
             new_audio.transmit_mode = mode;
-            core.borrow()
-                .send(CoreCommand::UpdateAudioSettings(new_audio.clone()));
+            core.borrow().update_audio_config(new_audio.clone());
             rt.state.borrow_mut().meta.transmit_mode = mode;
             hotkeys_cb(
                 mode == ConfigTransmitMode::PushToTalk,
@@ -2982,6 +3178,8 @@ pub fn bind_app_window(
                         }
                     }
                     Err(e) => {
+                        core.borrow()
+                            .push_system_notice(&format!("Avatar upload failed: {e}"));
                         if let Some(app) = app_w.upgrade() {
                             app.set_cert_status(e.into());
                         }
@@ -3057,7 +3255,15 @@ pub fn bind_app_window(
         let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         app.on_accept_tofu_once(move |_id| {
-            if let Some(id) = rt.state.borrow_mut().pending_tofu_id.take() {
+            let took = {
+                let mut st = rt.state.borrow_mut();
+                let id = st.pending_tofu_id.take();
+                if let Some(pid) = id {
+                    st.answered_tofu_id = Some(pid);
+                }
+                id
+            };
+            if let Some(id) = took {
                 core.borrow().send(CoreCommand::RespondTofu {
                     prompt_id: id,
                     decision: TofuDecision::TrustOnce,
@@ -3073,7 +3279,15 @@ pub fn bind_app_window(
         let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         app.on_trust_tofu_forever(move |_id| {
-            if let Some(id) = rt.state.borrow_mut().pending_tofu_id.take() {
+            let took = {
+                let mut st = rt.state.borrow_mut();
+                let id = st.pending_tofu_id.take();
+                if let Some(pid) = id {
+                    st.answered_tofu_id = Some(pid);
+                }
+                id
+            };
+            if let Some(id) = took {
                 core.borrow().send(CoreCommand::RespondTofu {
                     prompt_id: id,
                     decision: TofuDecision::TrustAndPin,
@@ -3089,7 +3303,15 @@ pub fn bind_app_window(
         let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         app.on_reject_tofu_cert(move |_id| {
-            if let Some(id) = rt.state.borrow_mut().pending_tofu_id.take() {
+            let took = {
+                let mut st = rt.state.borrow_mut();
+                let id = st.pending_tofu_id.take();
+                if let Some(pid) = id {
+                    st.answered_tofu_id = Some(pid);
+                }
+                id
+            };
+            if let Some(id) = took {
                 core.borrow().send(CoreCommand::RespondTofu {
                     prompt_id: id,
                     decision: TofuDecision::Reject,
@@ -3397,6 +3619,45 @@ pub fn bind_app_window(
 
     {
         let core = Rc::clone(&core);
+        let app_w = app.as_weak();
+        app.on_channel_create_mode_toggled(move |create_mode| {
+            let Some(app) = app_w.upgrade() else { return };
+            if create_mode {
+                app.set_cm_edit_name("".into());
+                app.set_cm_edit_desc("".into());
+                app.set_cm_edit_pos("0".into());
+                app.set_cm_edit_max_users("0".into());
+                app.set_cm_edit_temp(false);
+            } else {
+                let cid = app.get_cm_id() as u32;
+                let snap = core.borrow().snapshot();
+                if let Some(ch) = snap.channels.get(&cid) {
+                    app.set_cm_edit_name(ch.name.clone().into());
+                    app.set_cm_edit_desc(ch.description.clone().unwrap_or_default().into());
+                    app.set_cm_edit_pos(ch.position.to_string().into());
+                    app.set_cm_edit_max_users(ch.max_users.unwrap_or(0).to_string().into());
+                    app.set_cm_edit_temp(false);
+                }
+            }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let app_w = app.as_weak();
+        app.on_channel_tab_changed(move |tab| {
+            if tab == 2
+                && let Some(app) = app_w.upgrade()
+                && !app.get_cm_acl_loaded()
+            {
+                let cid = app.get_cm_id() as u32;
+                core.borrow().send(CoreCommand::QueryAcl(cid));
+            }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
         let rt = Rc::clone(&runtime);
         app.on_refresh_acl(move |cid| {
             rt.state.borrow_mut().last_acl_snapshot = None;
@@ -3533,8 +3794,16 @@ pub fn bind_app_window(
     {
         let core = Rc::clone(&core);
         let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
         app.on_refresh_ban_list(move || {
-            rt.state.borrow_mut().last_ban_snapshot.clear();
+            {
+                let mut st = rt.state.borrow_mut();
+                st.bans_dirty = false;
+                st.last_ban_snapshot.clear();
+            }
+            if let Some(app) = app_w.upgrade() {
+                app.set_sh_ban_error("".into());
+            }
             core.borrow().send(CoreCommand::QueryBanList);
         });
     }
@@ -3548,7 +3817,9 @@ pub fn bind_app_window(
             let mut st = rt.state.borrow_mut();
             if i < st.editing_bans.len() {
                 st.editing_bans.remove(i);
+                st.bans_dirty = true;
             }
+            app.set_sh_ban_error("".into());
             sync_ban_list_model(&app, &st.editing_bans);
         });
     }
@@ -3558,13 +3829,20 @@ pub fn bind_app_window(
         let app_w = app.as_weak();
         app.on_add_ban_clicked(move |name, addr, mask, reason, mins| {
             let Some(app) = app_w.upgrade() else { return };
-            if let Ok(ban) = parse_ban_inputs(&name, &addr, &mask, &reason, &mins) {
-                let mut st = rt.state.borrow_mut();
-                st.editing_bans.push(ban);
-                sync_ban_list_model(&app, &st.editing_bans);
-                app.set_sh_ban_name("".into());
-                app.set_sh_ban_addr("".into());
-                app.set_sh_ban_reason("".into());
+            match parse_ban_inputs(&name, &addr, &mask, &reason, &mins) {
+                Ok(ban) => {
+                    let mut st = rt.state.borrow_mut();
+                    st.editing_bans.push(ban);
+                    st.bans_dirty = true;
+                    sync_ban_list_model(&app, &st.editing_bans);
+                    app.set_sh_ban_name("".into());
+                    app.set_sh_ban_addr("".into());
+                    app.set_sh_ban_reason("".into());
+                    app.set_sh_ban_error("".into());
+                }
+                Err(msg) => {
+                    app.set_sh_ban_error(msg.into());
+                }
             }
         });
     }
@@ -3572,8 +3850,16 @@ pub fn bind_app_window(
     {
         let core = Rc::clone(&core);
         let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
         app.on_save_ban_list(move || {
-            let bans = rt.state.borrow().editing_bans.clone();
+            let bans = {
+                let mut st = rt.state.borrow_mut();
+                st.bans_dirty = false;
+                st.editing_bans.clone()
+            };
+            if let Some(app) = app_w.upgrade() {
+                app.set_sh_ban_error("".into());
+            }
             core.borrow().send(CoreCommand::SendBanList(bans));
         });
     }
@@ -3669,13 +3955,88 @@ pub fn bind_app_window(
         });
     }
 
+    // ---- Frameless Custom Window Controls & Close ----
+    {
+        let app_w = app.as_weak();
+        app.on_window_drag_start(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            app.window().with_winit_window(|w| {
+                let _ = w.drag_window();
+            });
+        });
+    }
+
+    {
+        let app_w = app.as_weak();
+        app.on_window_show_system_menu(move |x, y| {
+            let Some(app) = app_w.upgrade() else { return };
+            app.window().with_winit_window(|w| {
+                w.show_window_menu(winit::dpi::LogicalPosition::new(f64::from(x), f64::from(y)));
+            });
+        });
+    }
+
+    {
+        let app_w = app.as_weak();
+        app.on_window_minimize(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            app.window().set_minimized(true);
+        });
+    }
+
+    {
+        let app_w = app.as_weak();
+        app.on_window_toggle_maximize(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            let cur = app
+                .window()
+                .with_winit_window(|w| w.is_maximized())
+                .unwrap_or_else(|| app.get_window_maximized());
+            let next = !cur;
+            app.window().set_maximized(next);
+            app.set_window_maximized(next);
+        });
+    }
+
+    {
+        let app_w = app.as_weak();
+        app.window().on_winit_window_event(move |win, ev| {
+            if let Some(app) = app_w.upgrade() {
+                match ev {
+                    winit::event::WindowEvent::Resized(_)
+                    | winit::event::WindowEvent::Moved(_) => {
+                        let max = win
+                            .with_winit_window(|w| w.is_maximized())
+                            .unwrap_or_else(|| win.is_maximized());
+                        if app.get_window_maximized() != max {
+                            app.set_window_maximized(max);
+                        }
+                    }
+                    winit::event::WindowEvent::Focused(focused) => {
+                        if app.get_window_focused() != *focused {
+                            app.set_window_focused(*focused);
+                        }
+                        let max = win
+                            .with_winit_window(|w| w.is_maximized())
+                            .unwrap_or_else(|| win.is_maximized());
+                        if app.get_window_maximized() != max {
+                            app.set_window_maximized(max);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            EventResult::Propagate
+        });
+    }
+
     {
         let core = Rc::clone(&core);
         let rt = Rc::clone(&runtime);
         let hide_cb = Rc::clone(&hooks.on_hide_to_tray);
         let quit_cb = Rc::clone(&hooks.on_quit);
         let tray_avail = hooks.tray_available;
-        app.window().on_close_requested(move || {
+        let perform_close = Rc::new(move || {
             rt.stop_timers_and_preview();
             let minimize = core.borrow().config_copy().ui.minimize_to_tray;
             if minimize && tray_avail {
@@ -3683,6 +4044,15 @@ pub fn bind_app_window(
             } else {
                 quit_cb();
             }
+        });
+
+        let close_btn_cb = Rc::clone(&perform_close);
+        app.on_window_close(move || {
+            close_btn_cb();
+        });
+
+        app.window().on_close_requested(move || {
+            perform_close();
             CloseRequestResponse::HideWindow
         });
     }

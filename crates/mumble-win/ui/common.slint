@@ -12,7 +12,8 @@ export global Theme {
     out property <color> bg: root.dark ? #0C0E12 : #E4E7EE;                // surface-dim (window backdrop)
     out property <color> surface: root.dark ? #101418 : #F6F7FA;           // surface (menu bar, tree, dock)
     out property <color> surface-alt: root.dark ? #161A1F : #F2F4F8;       // surface-container-low
-    out property <color> surface-raised: root.dark ? #000000 : #FFFFFF;    // surface-container-lowest (chat, inputs, popovers)
+    out property <color> surface-raised: root.dark ? #1B2026 : #FFFFFF;    // elevated controls, inputs, popovers
+    out property <color> surface-canvas: root.dark ? #0C0E12 : #FFFFFF;    // chat canvas container-lowest
     out property <color> surface-hover: root.dark ? #1B2026 : #E5E9F0;     // surface-container-high
     out property <color> surface-selected: root.dark ? #21262D : #DCE1EA;  // surface-container-highest
     out property <color> backdrop: root.dark ? #000000b4 : #00000066;
@@ -284,10 +285,14 @@ export component ToolbarChip inherits Rectangle {
     property <color> fg:
         root.disabled ? Theme.text-subtle :
         (root.tone == 4 && root.active ? Theme.on-accent :
+        (root.active && root.tone == 3 ? Theme.danger-text :
+        (root.active && root.tone == 2 ? Theme.warn-text :
+        (root.active && root.tone == 1 ? Theme.ok-text :
+        (root.active ? Theme.accent-soft-text :
         (root.tone == 4 ? Theme.accent :
         (root.tone == 3 ? Theme.danger :
         (root.tone == 2 ? Theme.warn :
-        (root.tone == 1 ? Theme.ok : Theme.text)))));
+        (root.tone == 1 ? Theme.ok : Theme.text)))))))));
 
     horizontal-stretch: 0;
     height: 28px;
@@ -499,7 +504,7 @@ export component AppButton inherits Rectangle {
     property <color> fg:
         root.disabled ? Theme.text-subtle :
         (root.primary ? Theme.on-accent :
-        (root.danger ? Theme.danger : Theme.text));
+        (root.danger ? (ta.has-hover ? Theme.danger-text : Theme.danger) : Theme.text));
 
     horizontal-stretch: 0;
     height: root.btn-height;
@@ -704,6 +709,9 @@ export component AppSlider inherits Rectangle {
                     root.changed(root.value);
                     root.released(root.value);
                 }
+            }
+            if (!root.disabled && ev.kind == PointerEventKind.cancel) {
+                root.released(root.value);
             }
         }
         moved => {
@@ -1049,7 +1057,7 @@ export component ModalCloseBtn inherits Rectangle {
         y: (parent.height - self.height) / 2;
         name: "close";
         icon-size: 13px;
-        icon-color: ta.has-hover ? Theme.danger : Theme.text-muted;
+        icon-color: ta.has-hover ? Theme.danger-text : Theme.text-muted;
     }
 
     ta := TouchArea {

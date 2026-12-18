@@ -30,6 +30,7 @@ export component ServerModal inherits Rectangle {
     in-out property <string> sh-ban-mask: "32";
     in-out property <string> sh-ban-reason: "";
     in-out property <string> sh-ban-mins: "0";
+    in property <string> sh-ban-error: "";
     in property <[RegisteredUserModel]> registered-users: [];
     in-out property <int> sh-reg-rename-idx: -1;
     in-out property <string> sh-reg-rename-name: "";
@@ -358,6 +359,24 @@ export component ServerModal inherits Rectangle {
                                             );
                                         }
                                     }
+                                }
+                            }
+                        }
+
+                        if root.sh-ban-error != "" : Rectangle {
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Theme.danger-border;
+                            background: Theme.danger-soft;
+                            HorizontalLayout {
+                                padding: 8px;
+                                Text {
+                                    width: 100%;
+                                    text: root.sh-ban-error;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    color: Theme.danger-text;
+                                    wrap: word-wrap;
                                 }
                             }
                         }

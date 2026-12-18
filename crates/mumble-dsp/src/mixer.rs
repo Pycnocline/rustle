@@ -137,7 +137,17 @@ impl SpatialMixer {
 
     pub fn remove_user(&mut self, session_id: u32) {
         self.tracks.remove(&session_id);
+        self.prefs.remove(&session_id);
         self.server_priorities.remove(&session_id);
+    }
+
+    pub fn clear_all(&mut self) {
+        self.tracks.clear();
+        self.prefs.clear();
+        self.server_priorities.clear();
+        self.tail_ticks_remaining = 0;
+        self.self_tx_active = false;
+        self.master_limiter.reset();
     }
 
     pub fn push_voice_packet(&mut self, session_id: u32, seq: u64, payload: Bytes, is_last: bool) {
@@ -152,8 +162,20 @@ impl SpatialMixer {
         is_last: bool,
         target: u8,
     ) {
+        self.push_voice_packet_ex(session_id, seq, payload, is_last, target, 1.0);
+    }
+
+    pub fn push_voice_packet_ex(
+        &mut self,
+        session_id: u32,
+        seq: u64,
+        payload: Bytes,
+        is_last: bool,
+        target: u8,
+        listener_gain: f32,
+    ) {
         if let Some(track) = self.tracks.get_mut(&session_id) {
-            track.push_packet_with_target(seq, payload, is_last, target);
+            track.push_packet_with_target_and_gain(seq, payload, is_last, target, listener_gain);
             return;
         }
 
@@ -169,7 +191,7 @@ impl SpatialMixer {
         });
         if let Ok(mut track) = RxUserTrack::new(session_id, prefs, self.config.auto_level) {
             track.server_priority = self.server_priorities.get(&session_id).copied().unwrap_or(false);
-            track.push_packet_with_target(seq, payload, is_last, target);
+            track.push_packet_with_target_and_gain(seq, payload, is_last, target, listener_gain);
             self.tracks.insert(session_id, track);
         }
     }

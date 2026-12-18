@@ -296,9 +296,9 @@ impl Default for AudioSettings {
             opus_bitrate_bps: 40_000,
             rx_auto_level_enabled: true,
             target_lufs: -20.0,
-            auto_level_floor_lufs: -23.0,
-            auto_level_ceiling_lufs: -17.0,
-            auto_level_max_boost_db: 14.0,
+            auto_level_floor_lufs: -24.0,
+            auto_level_ceiling_lufs: -16.0,
+            auto_level_max_boost_db: 12.0,
             auto_level_speed: 1,
             tx_ducking_db: 0.0,
             mic_gain_db: 0.0,
@@ -468,6 +468,10 @@ pub struct UiSettings {
     #[serde(default)]
     pub always_on_top: bool,
     #[serde(default)]
+    pub compact_mode: bool,
+    #[serde(default)]
+    pub hide_empty_channels: bool,
+    #[serde(default)]
     pub theme: UiTheme,
     #[serde(default)]
     pub language: UiLanguage,
@@ -483,13 +487,15 @@ impl Default for UiSettings {
             recording_dir: None,
             show_user_count: true,
             always_on_top: false,
+            compact_mode: false,
+            hide_empty_channels: false,
             theme: UiTheme::Light,
             language: UiLanguage::Zh,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub servers: Vec<SavedServer>,
@@ -515,6 +521,25 @@ pub struct AppConfig {
     pub per_user_prefs: HashMap<String, SavedUserPrefs>,
     #[serde(default)]
     pub local_comments: HashMap<String, String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            servers: Vec::new(),
+            last_host: String::new(),
+            last_port: default_port(),
+            last_username: default_username(),
+            known_certs: HashMap::new(),
+            audio: AudioSettings::default(),
+            shortcuts: ShortcutsConfig::default(),
+            whisper: WhisperConfig::default(),
+            network: NetworkSettings::default(),
+            ui: UiSettings::default(),
+            per_user_prefs: HashMap::new(),
+            local_comments: HashMap::new(),
+        }
+    }
 }
 
 impl AppConfig {
@@ -565,10 +590,23 @@ impl AppConfig {
 
     pub fn load_from_dir(dir: &Path) -> Self {
         let path = dir.join("config.toml");
-        if let Ok(content) = fs::read_to_string(&path)
-            && let Ok(parsed) = toml::from_str::<Self>(&content) {
-                return parsed;
+        match fs::read_to_string(&path) {
+            Ok(content) => match toml::from_str::<Self>(&content) {
+                Ok(parsed) => return parsed,
+                Err(err) => {
+                    tracing::warn!(
+                        "Failed to parse {}: {err}; backing up to config.toml.bak",
+                        path.display()
+                    );
+                    let backup = dir.join("config.toml.bak");
+                    let _ = fs::copy(&path, backup);
+                }
+            },
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!("Failed to read {}: {err}", path.display());
             }
+            Err(_) => {}
+        }
         Self {
             last_host: "127.0.0.1".to_owned(),
             last_port: 64738,
@@ -580,8 +618,17 @@ impl AppConfig {
     pub fn save_to_dir(&self, dir: &Path) -> std::io::Result<()> {
         fs::create_dir_all(dir)?;
         let path = dir.join("config.toml");
+        let tmp = dir.join("config.toml.tmp");
         let body = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
-        fs::write(path, body)
+        fs::write(&tmp, &body)?;
+        if let Err(err) = fs::rename(&tmp, &path) {
+            tracing::warn!(
+                "Atomic rename of config.toml failed ({err}); falling back to direct write"
+            );
+            let _ = fs::remove_file(&tmp);
+            fs::write(&path, body)?;
+        }
+        Ok(())
     }
 
     pub fn cert_key(host: &str, port: u16) -> String {
@@ -608,13 +655,13 @@ fn default_target_lufs() -> f32 {
     -20.0
 }
 fn default_auto_level_floor() -> f32 {
-    -23.0
+    -24.0
 }
 fn default_auto_level_ceiling() -> f32 {
-    -17.0
+    -16.0
 }
 fn default_auto_level_max_boost() -> f32 {
-    14.0
+    12.0
 }
 fn default_auto_level_speed() -> u8 {
     1
@@ -635,7 +682,7 @@ fn default_port() -> u16 {
     64738
 }
 fn default_username() -> String {
-    "MumbleUser".to_owned()
+    "mumble-lite".to_owned()
 }
 fn default_width() -> i32 {
     820
@@ -733,19 +780,39 @@ last_username = "LegacyUser"
         assert!(decoded.audio.audio_cues_enabled);
         assert!(decoded.audio.rx_auto_level_enabled);
         assert_eq!(decoded.audio.tx_ns_level, ConfigTxNsLevel::Moderate18dB);
-        assert_eq!(decoded.audio.auto_level_floor_lufs, -23.0);
-        assert_eq!(decoded.audio.auto_level_ceiling_lufs, -17.0);
-        assert_eq!(decoded.audio.auto_level_max_boost_db, 14.0);
+        assert_eq!(decoded.audio.auto_level_floor_lufs, -24.0);
+        assert_eq!(decoded.audio.auto_level_ceiling_lufs, -16.0);
+        assert_eq!(decoded.audio.auto_level_max_boost_db, 12.0);
         assert_eq!(decoded.audio.auto_level_speed, 1);
         assert_eq!(decoded.audio.limiter_ceiling_dbtp, -1.0);
         assert_eq!(decoded.audio.rx_eq_preset, ConfigRxEqPreset::Flat);
         assert_eq!(decoded.ui.theme, UiTheme::Light);
         assert_eq!(decoded.ui.language, UiLanguage::Zh);
+        assert!(!decoded.ui.compact_mode);
+        assert!(!decoded.ui.hide_empty_channels);
         assert!(decoded.network.auto_reconnect);
         assert_eq!(decoded.network.reconnect_delay_secs, 3);
         assert!(!decoded.network.force_tcp);
         assert!(decoded.ui.show_user_count);
         assert_eq!(decoded.shortcuts, ShortcutsConfig::default());
+        assert_eq!(AppConfig::default().last_port, 64738);
+    }
+
+    #[test]
+    fn corrupt_config_toml_creates_backup_and_falls_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "mumble_cfg_corrupt_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), "invalid [[[ toml").unwrap();
+        let loaded = AppConfig::load_from_dir(&dir);
+        assert_eq!(loaded.last_port, 64738);
+        assert!(dir.join("config.toml.bak").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

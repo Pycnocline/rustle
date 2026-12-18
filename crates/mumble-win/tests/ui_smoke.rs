@@ -23,12 +23,13 @@ use mumble_core::{
 };
 use mumble_win::app_ui::{
     ChatSendTarget, DiagBarMeta, MeterCache, UiHostHooks, bind_app_window,
-    build_context_menu_for_channel, build_context_menu_for_user, open_channel_modal,
-    open_connect_modal, open_server_hub_modal, open_settings_modal, open_tofu_modal,
-    open_user_modal, parse_connect_inputs, read_new_acl_rule_from_ui, read_settings_from_ui,
-    stage_pending_chat_image, sync_acl_model, sync_diagnostics, sync_structural,
-    update_chat_target_ui,
+    build_context_menu_for_channel, build_context_menu_for_user, hotkey_idx_from_bind,
+    open_channel_modal, open_connect_modal, open_server_hub_modal, open_settings_modal,
+    open_tofu_modal, open_user_modal, parse_connect_inputs, read_new_acl_rule_from_ui,
+    read_settings_from_ui, stage_pending_chat_image, sync_acl_model, sync_diagnostics,
+    sync_settings_device_models, sync_structural, update_chat_target_ui,
 };
+use mumble_win::ui_modals::SettingsModalChoices;
 use mumble_win::{AppWindow, I18n, Theme, Tooltip};
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, Model, PhysicalSize};
@@ -187,8 +188,8 @@ fn capture_and_save_png(app: &AppWindow, width: u32, height: u32, filename: &str
 
 fn tree_row_center_y(app: &AppWindow, is_channel: bool, target_id: i32) -> f32 {
     let rows = app.get_tree_rows();
-    // Menu bar (48) + hairline (1) + collapsed search row (0) + list top padding (6)
-    let mut y = 55.0f32;
+    // Outer border (1) + Menu bar (48) + hairline (1) + collapsed search row (0) + list top padding (6)
+    let mut y = 56.0f32;
     for i in 0..rows.row_count() {
         let row = rows.row_data(i).expect("tree row in bounds");
         let h = if row.is_channel { 32.0f32 } else { 34.0f32 };
@@ -677,6 +678,7 @@ fn build_rich_snapshot() -> UiSnapshot {
         channels,
         users,
         chat_log,
+        chat_seq: 5,
         diagnostics: AudioDiagnosticsSnapshot {
             input_rms_db: -18.5,
             input_peak_db: -6.2,
@@ -828,6 +830,7 @@ fn build_rich_snapshot() -> UiSnapshot {
                 hash: "deadbeef01020304".to_owned(),
                 reason: "Automated mic flood".to_owned(),
                 start: "2026-12-01T10:15:00Z".to_owned(),
+                raw_start: String::new(),
                 duration: 0,
             },
             BanView {
@@ -837,6 +840,7 @@ fn build_rich_snapshot() -> UiSnapshot {
                 hash: "cafebabe55667788".to_owned(),
                 reason: "1h cooldown".to_owned(),
                 start: "2026-12-14T11:00:00Z".to_owned(),
+                raw_start: String::new(),
                 duration: 3600,
             },
         ],
@@ -963,6 +967,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     let snap = build_rich_snapshot();
     let collapsed = HashSet::new();
     let mut avatar_cache = HashMap::new();
+    let mut last_chat_seq = 0u64;
     let mut meter_cache = MeterCache::default();
     let mut meta = DiagBarMeta::from_snapshot(&snap, true);
     meta.zh = true;
@@ -978,6 +983,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "",
         true,
         true,
+        &mut last_chat_seq,
         &mut avatar_cache,
     );
     sync_diagnostics(&app, &snap.diagnostics, &meta, &mut meter_cache);
@@ -997,6 +1003,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
     >;
     let captured_connect: CapturedConnect = Rc::new(RefCell::new(None));
     let captured_settings: CapturedSettings = Rc::new(RefCell::new(None));
+    let settings_choices: Rc<RefCell<SettingsModalChoices>> =
+        Rc::new(RefCell::new(SettingsModalChoices::default()));
     let captured_tofu: Rc<RefCell<Option<i32>>> = Rc::new(RefCell::new(None));
 
     {
@@ -1019,11 +1027,18 @@ fn slint_ui_interactive_and_visual_screenshots() {
     {
         let app_w = app.as_weak();
         let cap = Rc::clone(&captured_settings);
+        let choices_cl = Rc::clone(&settings_choices);
         let cfg_clone = cfg.clone();
         let snap_clone = snap.clone();
         app.on_save_settings_clicked(move || {
             let Some(app) = app_w.upgrade() else { return };
-            let parsed = read_settings_from_ui(&app, &cfg_clone, &snap_clone.devices, &snap_clone);
+            let parsed = read_settings_from_ui(
+                &app,
+                &cfg_clone,
+                &snap_clone.devices,
+                &snap_clone,
+                &choices_cl.borrow(),
+            );
             *cap.borrow_mut() = Some(parsed);
             app.set_active_modal("".into());
         });
@@ -1109,10 +1124,77 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.set_compact_mode(true);
     app.set_hide_empty_channels(true);
     app.set_tree_search_open(true);
+    sync_structural(
+        &app,
+        &snap,
+        &collapsed,
+        Some((false, 11)),
+        true,
+        "",
+        true,
+        true,
+        &mut last_chat_seq,
+        &mut avatar_cache,
+    );
+    {
+        let rows = app.get_tree_rows();
+        let has_ch = |cid: i32| {
+            (0..rows.row_count()).any(|i| {
+                rows.row_data(i)
+                    .is_some_and(|r| r.is_channel && r.id == cid)
+            })
+        };
+        assert!(has_ch(0) && has_ch(1) && has_ch(2), "non-empty/ancestor channels stay visible");
+        assert!(!has_ch(3), "hide_empty_channels must hide empty channel 3 (AFK)");
+    }
     capture_and_save_png(&app, 600, 620, "01e_compact_light_zh.png");
+
+    // Search must still surface empty channel 3 even while hide_empty_channels is enabled
+    sync_structural(
+        &app,
+        &snap,
+        &collapsed,
+        Some((false, 11)),
+        true,
+        "AFK",
+        true,
+        true,
+        &mut last_chat_seq,
+        &mut avatar_cache,
+    );
+    {
+        let rows = app.get_tree_rows();
+        let found_afk = (0..rows.row_count()).any(|i| {
+            rows.row_data(i)
+                .is_some_and(|r| r.is_channel && r.id == 3 && r.name.contains("AFK"))
+        });
+        assert!(found_afk, "searching 'AFK' must show empty channel 3 even with hide_empty_channels=true");
+    }
+
+    mock_elapsed_time(Duration::from_millis(16));
+    app.window().dispatch_event(WindowEvent::KeyPressed {
+        text: slint::platform::Key::Escape.into(),
+    });
+    assert!(
+        !app.get_tree_search_open(),
+        "Escape key must close tree search bar"
+    );
+
     app.set_compact_mode(false);
     app.set_hide_empty_channels(false);
     app.set_tree_search_open(false);
+    sync_structural(
+        &app,
+        &snap,
+        &collapsed,
+        Some((false, 11)),
+        true,
+        "",
+        true,
+        true,
+        &mut last_chat_seq,
+        &mut avatar_cache,
+    );
     app.set_active_modal("about".into());
     capture_and_save_png(&app, 960, 620, "01f_about_light_zh.png");
     app.set_active_modal("".into());
@@ -1166,6 +1248,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "",
         true,
         false,
+        &mut last_chat_seq,
         &mut avatar_cache,
     );
     sync_diagnostics(&app, &snap_silent.diagnostics, &meta_en, &mut meter_cache);
@@ -1186,6 +1269,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "",
         true,
         true,
+        &mut last_chat_seq,
         &mut avatar_cache,
     );
     sync_diagnostics(&app, &snap.diagnostics, &meta, &mut meter_cache);
@@ -1203,6 +1287,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "Alice",
         true,
         true,
+        &mut last_chat_seq,
         &mut avatar_cache,
     );
     let filtered_rows = app.get_tree_rows();
@@ -1227,6 +1312,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "",
         true,
         true,
+        &mut last_chat_seq,
         &mut avatar_cache,
     );
     assert_eq!(app.get_tree_rows().row_count(), unfiltered_count);
@@ -1293,7 +1379,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
     // 4. Settings modal: screenshots 6b (Audio), 7 (DSP), 7b (Hotkeys & UI), 8 (Profile/Net Dark EN) + save roundtrip
     app.invoke_apply_theme(false);
     app.invoke_apply_language(true);
-    open_settings_modal(&app, &cfg, &snap.devices, &snap, &cert_tmp_dir);
+    *settings_choices.borrow_mut() =
+        open_settings_modal(&app, &cfg, &snap.devices, &snap, &cert_tmp_dir);
     assert_eq!(app.get_active_modal().as_str(), "settings");
     app.set_set_tab(0);
     capture_and_save_png(&app, 960, 620, "06b_settings_audio_light_zh.png");
@@ -1315,6 +1402,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "",
         true,
         false,
+        &mut last_chat_seq,
         &mut avatar_cache,
     );
     sync_diagnostics(&app, &snap.diagnostics, &meta_en_ok, &mut meter_cache);
@@ -1334,6 +1422,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "",
         true,
         true,
+        &mut last_chat_seq,
         &mut avatar_cache,
     );
     sync_diagnostics(&app, &snap.diagnostics, &meta, &mut meter_cache);
@@ -1341,9 +1430,36 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.invoke_close_modal();
     assert_eq!(app.get_active_modal().as_str(), "");
 
-    open_settings_modal(&app, &cfg, &snap.devices, &snap, &cert_tmp_dir);
+    *settings_choices.borrow_mut() =
+        open_settings_modal(&app, &cfg, &snap.devices, &snap, &cert_tmp_dir);
     assert_eq!(app.get_set_tx_ns_idx(), 2);
     assert!(app.get_set_rx_lufs());
+
+    // Preserving unsaved device dropdown selection during background device refresh
+    {
+        let prev_in_idx = app.get_set_in_idx();
+        let alt_in_idx = if prev_in_idx == 0 { 1 } else { 0 };
+        let alt_in_val = app
+            .get_set_in_devices()
+            .row_data(alt_in_idx as usize)
+            .expect("alt input device");
+        app.set_set_in_idx(alt_in_idx);
+        app.set_set_in_val(alt_in_val.clone());
+        sync_settings_device_models(&app, &snap.devices, &cfg, &cert_tmp_dir, true);
+        assert_eq!(
+            app.get_set_in_idx(),
+            alt_in_idx,
+            "preserve_selection=true must keep unsaved input device idx"
+        );
+        assert_eq!(
+            app.get_set_in_val(),
+            alt_in_val,
+            "preserve_selection=true must keep unsaved input device label"
+        );
+        sync_settings_device_models(&app, &snap.devices, &cfg, &cert_tmp_dir, false);
+        assert_eq!(app.get_set_in_idx(), prev_in_idx);
+    }
+
     app.set_set_tx_idx(0); // PushToTalk
     app.set_set_tx_ns_idx(3); // Strong (21 dB)
     app.set_set_rx_lufs(false);
@@ -1358,9 +1474,9 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.set_set_hpf(false);
     app.set_set_force_tcp(true);
     app.set_set_minimize_tray(false);
-    app.set_set_hk_mute_idx(9); // RightCtrl
-    app.set_set_hk_ptm_idx(5); // KeyB
-    app.set_set_hk_rec_idx(4); // F4
+    app.set_set_hk_mute_idx(hotkey_idx_from_bind(Some(PttKeyBind::RightCtrl)) as i32);
+    app.set_set_hk_ptm_idx(hotkey_idx_from_bind(Some(PttKeyBind::KeyB)) as i32);
+    app.set_set_hk_rec_idx(hotkey_idx_from_bind(Some(PttKeyBind::F4)) as i32);
     app.invoke_save_settings_clicked();
     assert_eq!(app.get_active_modal().as_str(), "");
 
@@ -1388,6 +1504,18 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert_eq!(saved.2.channel_id, Some(1));
     assert!(saved.3.force_tcp);
     assert!(!saved.4.minimize_to_tray);
+
+    // Verify LeftAlt shortcut index == 1 and roundtrips cleanly
+    assert_eq!(hotkey_idx_from_bind(Some(PttKeyBind::LeftAlt)), 1);
+    *settings_choices.borrow_mut() =
+        open_settings_modal(&app, &cfg, &snap.devices, &snap, &cert_tmp_dir);
+    app.set_set_hk_mute_idx(1);
+    app.invoke_save_settings_clicked();
+    let saved_alt = captured_settings
+        .borrow()
+        .clone()
+        .expect("LeftAlt settings submit recorded");
+    assert_eq!(saved_alt.1.toggle_mute, Some(PttKeyBind::LeftAlt));
 
     // 5. User modal: screenshot 9 (Light ZH, avatar, 0..200% slider, Comfort Window, Ignore)
     app.invoke_apply_theme(false);
@@ -1453,6 +1581,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "",
         true,
         false,
+        &mut last_chat_seq,
         &mut avatar_cache,
     );
     sync_diagnostics(&app, &snap.diagnostics, &meta_en_ok, &mut meter_cache);
@@ -1490,6 +1619,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
             "",
             true,
             false,
+            &mut last_chat_seq,
             &mut avatar_cache,
         );
         let double_clicks: Rc<RefCell<Vec<(bool, i32)>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1500,6 +1630,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         let snap_cl = snap.clone();
         let collapsed_cl = collapsed.clone();
         let cache_cl = Rc::new(RefCell::new(HashMap::new()));
+        let mut cb_seq = 0u64;
         let app_w = app.as_weak();
         app.on_tree_row_clicked(move |is_channel, id| {
             if let Some(a) = app_w.upgrade() {
@@ -1512,6 +1643,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
                     "",
                     true,
                     false,
+                    &mut cb_seq,
                     &mut cache_cl.borrow_mut(),
                 );
             }
@@ -1529,6 +1661,71 @@ fn slint_ui_interactive_and_visual_screenshots() {
             *double_clicks.borrow(),
             vec![(true, 1)],
             "real WindowEvent double-click on Channel row 1 must fire tree_row_double_clicked(true, 1)"
+        );
+    }
+
+    // Verify chat_seq updates even when chat_log is capped at 200 entries
+    {
+        let mut cap_snap = snap.clone();
+        cap_snap.chat_log = (0..200)
+            .map(|i| ChatEntry {
+                timestamp: "10:00:00".to_owned(),
+                sender: "Alice_优先指挥官".to_owned(),
+                text: format!("msg-{i}"),
+                is_system: false,
+                target_mode: ChatTargetMode::Channel,
+                target_label: "#Lobby".to_owned(),
+                inline_images: Vec::new(),
+            })
+            .collect();
+        cap_snap.chat_seq = 205;
+        sync_structural(
+            &app,
+            &cap_snap,
+            &collapsed,
+            None,
+            true,
+            "",
+            true,
+            true,
+            &mut last_chat_seq,
+            &mut avatar_cache,
+        );
+        assert_eq!(last_chat_seq, 205);
+        assert_eq!(app.get_chat_rows().row_count(), 200);
+
+        cap_snap.chat_log.remove(0);
+        cap_snap.chat_log.push(ChatEntry {
+            timestamp: "10:00:01".to_owned(),
+            sender: "Alice_优先指挥官".to_owned(),
+            text: "msg-200-rotated".to_owned(),
+            is_system: false,
+            target_mode: ChatTargetMode::Channel,
+            target_label: "#Lobby".to_owned(),
+            inline_images: Vec::new(),
+        });
+        cap_snap.chat_seq = 206;
+        sync_structural(
+            &app,
+            &cap_snap,
+            &collapsed,
+            None,
+            true,
+            "",
+            true,
+            true,
+            &mut last_chat_seq,
+            &mut avatar_cache,
+        );
+        assert_eq!(last_chat_seq, 206);
+        assert_eq!(app.get_chat_rows().row_count(), 200);
+        assert_eq!(
+            app.get_chat_rows()
+                .row_data(199)
+                .expect("200th chat row")
+                .body
+                .as_str(),
+            "msg-200-rotated"
         );
     }
 
@@ -1841,9 +2038,9 @@ fn slint_ui_interactive_and_visual_screenshots() {
         live_app.set_set_hpf(false);
         live_app.set_set_force_tcp(true);
         live_app.set_set_show_user_count(false);
-        live_app.set_set_hk_mute_idx(2); // F2
-        live_app.set_set_hk_ptm_idx(5); // KeyB
-        live_app.set_set_hk_rec_idx(4); // F4
+        live_app.set_set_hk_mute_idx(hotkey_idx_from_bind(Some(PttKeyBind::F2)) as i32);
+        live_app.set_set_hk_ptm_idx(hotkey_idx_from_bind(Some(PttKeyBind::KeyB)) as i32);
+        live_app.set_set_hk_rec_idx(hotkey_idx_from_bind(Some(PttKeyBind::F4)) as i32);
         live_app.invoke_save_settings_clicked();
         assert_eq!(live_app.get_active_modal().as_str(), "");
 
@@ -1921,6 +2118,30 @@ fn slint_ui_interactive_and_visual_screenshots() {
         core.borrow().notify_whisper_changed();
         rt.refresh_from_core(&live_app);
         assert!(!live_app.get_whisper_active());
+
+        // 9i. Clicking a mumble:// URL wipes prior bookmark credentials and fills target fields
+        live_app.invoke_open_connect();
+        live_app.set_conn_name("Old Bookmark".into());
+        live_app.set_server_pass("old-secret".into());
+        live_app.set_server_tokens("old-tok-1, old-tok-2".into());
+        live_app.invoke_chat_link_clicked("mumble://urluser@other.example:64740/Lobby".into());
+        assert_eq!(live_app.get_active_modal().as_str(), "connect");
+        assert_eq!(live_app.get_server_host().as_str(), "other.example");
+        assert_eq!(live_app.get_server_port().as_str(), "64740");
+        assert_eq!(live_app.get_server_user().as_str(), "urluser");
+        assert_eq!(live_app.get_server_channel().as_str(), "Lobby");
+        assert_eq!(live_app.get_server_pass().as_str(), "");
+        assert_eq!(live_app.get_server_tokens().as_str(), "");
+        assert_eq!(live_app.get_conn_name().as_str(), "");
+        live_app.invoke_close_modal();
+        assert_eq!(live_app.get_active_modal().as_str(), "");
+
+        // 9j. Frameless window maximize toggle flips state and back
+        assert!(!live_app.get_window_maximized());
+        live_app.invoke_window_toggle_maximize();
+        assert!(live_app.get_window_maximized());
+        live_app.invoke_window_toggle_maximize();
+        assert!(!live_app.get_window_maximized());
 
         mock_elapsed_time(Duration::from_millis(50));
         assert!(slint::platform::duration_until_next_timer_update().is_none());

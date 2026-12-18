@@ -168,7 +168,7 @@ pub fn start_wasapi_streams(
     // Compact SPSC ring buffers allocated once up front (~256 KB total).
     let (cap_tx, capture_rx) = rtrb::RingBuffer::<f32>::new(16_384);
     let (ren_tx, render_rx) = rtrb::RingBuffer::<f32>::new(16_384);
-    let (playback_tx, play_rx) = rtrb::RingBuffer::<f32>::new(32_768);
+    let (playback_tx, play_rx) = rtrb::RingBuffer::<f32>::new(65_536);
 
     let mut threads = Vec::with_capacity(3);
 
@@ -222,37 +222,32 @@ pub fn start_wasapi_streams(
 }
 
 fn open_client_for_device(device_id: Option<&str>, direction: Direction) -> Result<AudioClient, String> {
-    match device_id.filter(|id| !id.is_empty()) {
-        Some(id) => {
-            let enumerator =
-                DeviceEnumerator::new().map_err(|e| format!("DeviceEnumerator error: {e}"))?;
-            let dev = enumerator
-                .get_device(id)
-                .map_err(|e| format!("Device lookup failed: {e}"))?;
-            dev.get_iaudioclient()
-                .map_err(|e| format!("get_iaudioclient failed: {e}"))
+    if let Some(id) = device_id.filter(|id| !id.is_empty()) {
+        if let Ok(enumerator) = DeviceEnumerator::new()
+            && let Ok(dev) = enumerator.get_device(id)
+            && let Ok(client) = dev.get_iaudioclient()
+        {
+            return Ok(client);
         }
-        None => {
-            // Automatic Stream Routing on default Windows device!
-            AudioClient::new_default_device_client(direction)
-                .map_err(|e| format!("new_default_device_client failed: {e}"))
-        }
+        tracing::warn!("WASAPI device '{id}' unavailable; falling back to default {direction:?} device");
     }
+    // Automatic Stream Routing on default Windows device!
+    AudioClient::new_default_device_client(direction)
+        .map_err(|e| format!("new_default_device_client failed: {e}"))
 }
 
 fn open_loopback_client(device_id: Option<&str>) -> Result<AudioClient, String> {
-    let enumerator =
-        DeviceEnumerator::new().map_err(|e| format!("DeviceEnumerator error: {e}"))?;
-    let dev = match device_id.filter(|id| !id.is_empty()) {
-        Some(id) => enumerator
-            .get_device(id)
-            .map_err(|e| format!("Loopback device lookup failed: {e}"))?,
-        None => enumerator
-            .get_default_device(Direction::Render)
-            .map_err(|e| format!("Default render device lookup failed: {e}"))?,
-    };
-    dev.get_iaudioclient()
-        .map_err(|e| format!("loopback get_iaudioclient failed: {e}"))
+    if let Some(id) = device_id.filter(|id| !id.is_empty()) {
+        if let Ok(enumerator) = DeviceEnumerator::new()
+            && let Ok(dev) = enumerator.get_device(id)
+            && let Ok(client) = dev.get_iaudioclient()
+        {
+            return Ok(client);
+        }
+        tracing::warn!("WASAPI loopback device '{id}' unavailable; falling back to default render device");
+    }
+    AudioClient::new_default_device_client(Direction::Render)
+        .map_err(|e| format!("loopback new_default_device_client failed: {e}"))
 }
 
 fn capture_thread_main(
@@ -407,30 +402,53 @@ fn run_loopback_session(
 ) -> Result<(), String> {
     // Open render endpoint in capture direction -> wasapi automatically sets AUDCLNT_STREAMFLAGS_LOOPBACK.
     let mut client = open_loopback_client(device_id)?;
-    let mix_fmt = client
+    let mut mix_fmt = client
         .get_mixformat()
         .map_err(|e| format!("loopback get_mixformat failed: {e}"))?;
-    let info = FormatInfo::from_wave_format(&mix_fmt)?;
+    let mut info = FormatInfo::from_wave_format(&mix_fmt)?;
     let (def_period, _min_period) = client
         .get_device_period()
         .map_err(|e| format!("loopback get_device_period failed: {e}"))?;
     let buf_hns = (def_period * 4).max(400_000);
 
-    client
-        .initialize_client(
-            &mix_fmt,
-            Direction::Capture,
-            StreamMode::EventsShared {
-                autoconvert: false,
-                buffer_duration_hns: buf_hns,
-            },
-            None,
-        )
-        .map_err(|e| format!("initialize_client loopback failed: {e}"))?;
+    let event_handle = match client.initialize_client(
+        &mix_fmt,
+        Direction::Capture,
+        StreamMode::EventsShared {
+            autoconvert: false,
+            buffer_duration_hns: buf_hns,
+        },
+        None,
+    ) {
+        Ok(()) => Some(
+            client
+                .set_get_eventhandle()
+                .map_err(|e| format!("loopback set_get_eventhandle failed: {e}"))?,
+        ),
+        Err(ev_err) => {
+            tracing::warn!(
+                "WASAPI loopback EventsShared failed ({ev_err}); retrying with PollingShared"
+            );
+            client = open_loopback_client(device_id)?;
+            mix_fmt = client
+                .get_mixformat()
+                .map_err(|e| format!("loopback get_mixformat failed: {e}"))?;
+            info = FormatInfo::from_wave_format(&mix_fmt)?;
+            client
+                .initialize_client(
+                    &mix_fmt,
+                    Direction::Capture,
+                    StreamMode::PollingShared {
+                        autoconvert: false,
+                        buffer_duration_hns: buf_hns,
+                    },
+                    None,
+                )
+                .map_err(|e| format!("initialize_client loopback PollingShared failed: {e}"))?;
+            None
+        }
+    };
 
-    let h_event = client
-        .set_get_eventhandle()
-        .map_err(|e| format!("loopback set_get_eventhandle failed: {e}"))?;
     let cap_client = client
         .get_audiocaptureclient()
         .map_err(|e| format!("loopback get_audiocaptureclient failed: {e}"))?;
@@ -450,13 +468,18 @@ fn run_loopback_session(
     let mut last_audio_time = Instant::now();
     while !shutdown.load(Ordering::Acquire) {
         let mut got_packet = false;
-        let timed_out = match h_event.wait_for_event(15) {
-            Ok(()) => false,
-            Err(WasapiError::EventTimeout) => true,
-            Err(err) => {
-                result = Err(format!("loopback wait_for_event failed: {err}"));
-                break;
+        let timed_out = if let Some(h_event) = event_handle.as_ref() {
+            match h_event.wait_for_event(15) {
+                Ok(()) => false,
+                Err(WasapiError::EventTimeout) => true,
+                Err(err) => {
+                    result = Err(format!("loopback wait_for_event failed: {err}"));
+                    break;
+                }
             }
+        } else {
+            thread::sleep(Duration::from_millis(10));
+            true
         };
 
         loop {

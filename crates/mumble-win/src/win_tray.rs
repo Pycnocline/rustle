@@ -424,8 +424,11 @@ unsafe extern "system" fn tray_wnd_proc(
                     st.ptt_held.set(false);
                 }
                 if next.hotkeys.whisper != prev_hk.whisper {
-                    st.whisper_flag.store(false, Ordering::Relaxed);
-                    st.whisper_held.set(false);
+                    let was_on = st.whisper_flag.swap(false, Ordering::Relaxed);
+                    let was_held = st.whisper_held.replace(false);
+                    if was_on || was_held {
+                        (st.on_action)(TrayAction::WhisperChanged(false));
+                    }
                 }
                 if next.hotkeys.push_to_mute != prev_hk.push_to_mute {
                     st.push_to_mute_flag.store(false, Ordering::Relaxed);

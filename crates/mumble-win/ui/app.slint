@@ -82,6 +82,8 @@ component MenuTrigger inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: I18n.zh ? "Mumble Lite · 极简低占用语音" : "Mumble Lite";
+    no-frame: true;
+    resize-border-width: root.window-maximized ? 0px : 6px;
     min-width: 560px;
     min-height: 440px;
     preferred-width: 960px;
@@ -92,8 +94,11 @@ export component AppWindow inherits Window {
 
     // ---- Global Navigation / Status ----
     in-out property <string> active-modal: ""; // "", "connect", "settings", "server", "channel-menu", "user-menu", "tofu"
+    in-out property <bool> window-maximized: false;
+    in-out property <bool> window-focused: true;
     in property <bool> tray-available: true;
     in property <bool> connected: false;
+    in property <bool> connecting: false;
     in property <string> status-text: I18n.zh ? "未连接" : "Disconnected";
     in property <string> status-tooltip: "";
     in property <int> status-tone: 0; // 0=neutral, 1=ok, 2=warn, 3=danger
@@ -115,6 +120,10 @@ export component AppWindow inherits Window {
         chat-scroll.content-y = min(0px, chat-scroll.visible-height - chat-scroll.content-height);
     }
 
+    public function focus-chat-input() {
+        chat-input-edit.focus-input();
+    }
+
     // ---- Stitch layout state ----
     in property <string> app-version: "";
     in property <int> tx-mode-idx: 1; // 0=PTT, 1=VAD, 2=Continuous
@@ -126,9 +135,12 @@ export component AppWindow inherits Window {
     in-out property <length> bar-menu-x: 0px;
     in-out property <length> bar-menu-y: 0px;
     callback quick-tx-mode(int);
+    callback compact-mode-toggled(bool);
+    callback hide-empty-toggled(bool);
 
     property <string> mono-font: "Consolas";
-    property <length> tree-w: root.compact-mode ? root.width : clamp(root.width * 0.42, 240px, 420px);
+    property <length> content-w: max(0px, root.width - (root.window-maximized ? 0px : 2px));
+    property <length> tree-w: root.compact-mode ? root.content-w : clamp(root.content-w * 0.42, 240px, 420px);
     property <string> tx-mode-label: root.tx-mode-idx == 0
         ? (I18n.zh ? "按 " + root.ptt-key-name + " 说话" : "Hold " + root.ptt-key-name)
         : (root.tx-mode-idx == 1 ? (I18n.zh ? "自由麦" : "Voice activity") : (I18n.zh ? "连续发送" : "Continuous"));
@@ -193,8 +205,10 @@ export component AppWindow inherits Window {
             root.open-settings-tab(3);
         } else if (id == "compact") {
             root.compact-mode = !root.compact-mode;
+            root.compact-mode-toggled(root.compact-mode);
         } else if (id == "hide-empty") {
             root.hide-empty-channels = !root.hide-empty-channels;
+            root.hide-empty-toggled(root.hide-empty-channels);
         } else if (id == "dark") {
             root.apply-theme(!Theme.dark);
             root.theme-toggled(Theme.dark);
@@ -231,7 +245,7 @@ export component AppWindow inherits Window {
     property <[ContextMenuItemModel]> menu-server: [
         { id: "connect", label: I18n.zh ? "连接服务器…" : "Connect…", icon: "connect", separator-before: false, checked: false, danger: false, disabled: false },
         { id: "server-info", label: I18n.zh ? "服务器信息与管理…" : "Server info & tools…", icon: "server", separator-before: false, checked: false, danger: false, disabled: !root.connected },
-        { id: "disconnect", label: I18n.zh ? "断开连接" : "Disconnect", icon: "close", separator-before: false, checked: false, danger: true, disabled: !root.connected },
+        { id: "disconnect", label: I18n.zh ? "断开连接" : "Disconnect", icon: "close", separator-before: false, checked: false, danger: true, disabled: !(root.connected || root.connecting) },
         { id: "tray", label: I18n.zh ? "最小化到托盘" : "Minimize to tray", icon: "tray", separator-before: true, checked: false, danger: false, disabled: !root.tray-available },
     ];
     property <[ContextMenuItemModel]> menu-self: [
@@ -410,6 +424,7 @@ export component AppWindow inherits Window {
     in-out property <string> cm-edit-pos: "0";
     in-out property <string> cm-edit-max-users: "0";
     in-out property <bool> cm-edit-temp: false;
+    in property <bool> cm-acl-loaded: false;
     in-out property <bool> cm-acl-inherit: true;
     in property <[AclRuleModel]> acl-rules: [];
     in-out property <string> acl-new-target: "@all";
@@ -436,6 +451,7 @@ export component AppWindow inherits Window {
     in-out property <string> sh-ban-mask: "32";
     in-out property <string> sh-ban-reason: "";
     in-out property <string> sh-ban-mins: "0";
+    in property <string> sh-ban-error: "";
     in property <[RegisteredUserModel]> registered-users: [];
     in-out property <int> sh-reg-rename-idx: -1;
     in-out property <string> sh-reg-rename-name: "";
@@ -524,6 +540,12 @@ export component AppWindow inherits Window {
     in property <[KnownCertModel]> known-certs: [];
 
     // ---- Callbacks ----
+    callback window-drag-start();
+    callback window-show-system-menu(length, length);
+    callback window-minimize();
+    callback window-toggle-maximize();
+    callback window-close();
+
     callback close-modal();
     callback open-connect();
     callback disconnect-clicked();
@@ -600,6 +622,8 @@ export component AppWindow inherits Window {
     callback set-whisper-channel(int);
     callback link-channel(int, int, bool);
     callback remove-channel-clicked(int);
+    callback channel-tab-changed(int);
+    callback channel-create-mode-toggled(bool);
     callback submit-channel-edit();
     callback refresh-acl(int);
     callback remove-acl-rule(int);
@@ -640,7 +664,7 @@ export component AppWindow inherits Window {
         height: 100%;
         capture-key-pressed(event) => {
             if (event.modifiers.control && (event.text == "v" || event.text == "V")) {
-                if (root.active-modal == "" && root.try-paste-chat-image()) {
+                if (root.active-modal == "" && !root.compact-mode && root.try-paste-chat-image()) {
                     return accept;
                 }
             }
@@ -669,24 +693,70 @@ export component AppWindow inherits Window {
                     root.close-modal();
                     return accept;
                 }
+                if (root.tree-search-open) {
+                    root.close-tree-search();
+                    return accept;
+                }
             }
             reject
         }
 
-        VerticalLayout {
+        Rectangle {
             x: 0px;
             y: 0px;
             width: 100%;
             height: 100%;
-            padding: 0px;
-            spacing: 0px;
+            border-width: root.window-maximized ? 0px : 1px;
+            border-color: root.window-focused ? Theme.border : Theme.border-subtle;
+            background: Theme.surface;
+
+            VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
+                padding: root.window-maximized ? 0px : 1px;
+                spacing: 0px;
 
             // ============================================================
-            // 1. QUIET SINGLE-ROW MENU BAR (Stitch: identity + flat menus | status)
+            // 1. QUIET SINGLE-ROW MENU BAR (Stitch: identity + flat menus | status | controls)
             // ============================================================
             Rectangle {
                 height: 48px;
                 background: Theme.surface;
+
+                // Full-bar drag/double-click/system-menu surface underneath interactive buttons
+                title-drag-ta := TouchArea {
+                    x: 0px;
+                    y: 0px;
+                    width: 100%;
+                    height: 100%;
+                    property <bool> drag-started: false;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                            self.drag-started = false;
+                        } else if (ev.kind == PointerEventKind.move && self.pressed && !self.drag-started) {
+                            if (((self.mouse-x - self.pressed-x) / 1px).abs() + ((self.mouse-y - self.pressed-y) / 1px).abs() >= 4.0) {
+                                self.drag-started = true;
+                                Tooltip.hide();
+                                root.bar-menu = "";
+                                root.window-drag-start();
+                            }
+                        } else if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                            Tooltip.hide();
+                            root.bar-menu = "";
+                            root.window-show-system-menu(
+                                self.absolute-position.x + self.mouse-x,
+                                self.absolute-position.y + self.mouse-y
+                            );
+                        }
+                    }
+                    double-clicked => {
+                        Tooltip.hide();
+                        root.bar-menu = "";
+                        root.window-toggle-maximize();
+                    }
+                }
 
                 HorizontalLayout {
                     padding-left: 16px;
@@ -754,11 +824,11 @@ export component AppWindow inherits Window {
                         min-width: 8px;
                     }
 
-                    // Connection status: colored dot + host in mono (click → connect / server hub)
+                    // Connection status: colored dot + host in mono (click -> connect / server hub)
                     Rectangle {
                         horizontal-stretch: 0;
                         min-width: 0px;
-                        max-width: root.width >= 720px ? 280px : 150px;
+                        max-width: root.width >= 720px ? 240px : 105px;
                         height: 28px;
                         border-radius: 4px;
                         clip: true;
@@ -821,21 +891,159 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // Minimize to system tray (zero GPU VRAM)
-                    if root.tray-available : VerticalLayout {
+                    VerticalLayout {
                         alignment: center;
                         horizontal-stretch: 0;
-                        IconBtn {
-                            ghost: true;
-                            icon-name: "tray";
-                            icon-size: 15px;
-                            tooltip: I18n.zh ? "最小化到系统托盘" : "Minimize to Tray";
-                            tooltip-sub: I18n.zh ? "销毁窗口释放显存，音频保持运行" : "Destroys window surface (0 MB VRAM) while audio stays live";
-                            clicked => { root.minimize-to-tray(); }
-                            hover-changed(h) => {
-                                root.hover-hint = h
-                                    ? (I18n.zh ? "最小化到系统托盘（销毁窗口释放显存，音频保持运行）" : "Hide to tray (destroys window surface for 0 MB VRAM while audio runs)")
-                                    : "";
+                        Rectangle {
+                            width: 1px;
+                            height: 16px;
+                            background: Theme.border;
+                        }
+                    }
+                    Rectangle { width: 4px; }
+
+                    // Frameless window controls (plus optional zero-VRAM tray toggle)
+                    HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 4px;
+
+                        if root.tray-available : VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            IconBtn {
+                                ghost: true;
+                                btn-height: 28px;
+                                icon-name: "tray";
+                                icon-size: 14px;
+                                tooltip: I18n.zh ? "最小化到系统托盘" : "Minimize to Tray";
+                                tooltip-sub: I18n.zh ? "销毁窗口释放显存，音频保持运行" : "Destroys window surface (0 MB VRAM) while audio stays live";
+                                clicked => { root.minimize-to-tray(); }
+                                hover-changed(h) => {
+                                    root.hover-hint = h
+                                        ? (I18n.zh ? "最小化到系统托盘（销毁窗口释放显存，音频保持运行）" : "Hide to tray (destroys window surface for 0 MB VRAM while audio runs)")
+                                        : "";
+                                }
+                            }
+                        }
+
+                        // Minimize window
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            Rectangle {
+                                width: 28px;
+                                height: 28px;
+                                border-radius: 4px;
+                                background: min-btn-ta.has-hover ? Theme.surface-hover : transparent;
+
+                                VectorIcon {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    name: "minus";
+                                    icon-size: 14px;
+                                    icon-color: min-btn-ta.has-hover ? Theme.text : Theme.text-muted;
+                                }
+
+                                min-btn-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    changed has-hover => {
+                                        if (self.has-hover) {
+                                            Tooltip.show(I18n.zh ? "最小化" : "Minimize", "", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                        } else {
+                                            Tooltip.hide();
+                                        }
+                                    }
+                                    clicked => {
+                                        Tooltip.hide();
+                                        root.window-minimize();
+                                    }
+                                }
+                            }
+                        }
+
+                        // Maximize / Restore window
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            Rectangle {
+                                width: 28px;
+                                height: 28px;
+                                border-radius: 4px;
+                                background: max-btn-ta.has-hover ? Theme.surface-hover : transparent;
+
+                                VectorIcon {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    name: root.window-maximized ? "restore" : "maximize";
+                                    icon-size: 13px;
+                                    icon-color: max-btn-ta.has-hover ? Theme.text : Theme.text-muted;
+                                }
+
+                                max-btn-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    changed has-hover => {
+                                        if (self.has-hover) {
+                                            Tooltip.show(
+                                                root.window-maximized ? (I18n.zh ? "还原" : "Restore") : (I18n.zh ? "最大化" : "Maximize"),
+                                                "",
+                                                self.absolute-position.x,
+                                                self.absolute-position.y,
+                                                self.width,
+                                                self.height
+                                            );
+                                        } else {
+                                            Tooltip.hide();
+                                        }
+                                    }
+                                    clicked => {
+                                        Tooltip.hide();
+                                        root.window-toggle-maximize();
+                                    }
+                                }
+                            }
+                        }
+
+                        // Close window
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            Rectangle {
+                                width: 28px;
+                                height: 28px;
+                                border-radius: 4px;
+                                background: close-btn-ta.has-hover ? Theme.danger : transparent;
+
+                                VectorIcon {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    name: "close";
+                                    icon-size: 14px;
+                                    icon-color: close-btn-ta.has-hover ? Theme.on-danger : Theme.text-muted;
+                                }
+
+                                close-btn-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    changed has-hover => {
+                                        if (self.has-hover) {
+                                            Tooltip.show(
+                                                I18n.zh ? "关闭" : "Close",
+                                                (root.tray-available && root.set-minimize-tray)
+                                                    ? (I18n.zh ? "最小化到托盘并保持后台语音" : "Minimize to tray and keep voice running")
+                                                    : (I18n.zh ? "退出 Mumble Lite" : "Exit Mumble Lite"),
+                                                self.absolute-position.x,
+                                                self.absolute-position.y,
+                                                self.width,
+                                                self.height
+                                            );
+                                        } else {
+                                            Tooltip.hide();
+                                        }
+                                    }
+                                    clicked => {
+                                        Tooltip.hide();
+                                        root.window-close();
+                                    }
+                                }
                             }
                         }
                     }
@@ -918,8 +1126,6 @@ export component AppWindow inherits Window {
                                 alignment: start;
 
                                 for row in root.tree-rows : tr := Rectangle {
-                                    property <bool> hidden: root.hide-empty-channels && row.is-channel && row.empty-subtree
-                                        && !row.is-current-channel && !row.selected && row.depth > 0;
                                     property <bool> is-root: row.is-channel && row.depth == 0;
                                     property <int> lvl: min(row.depth, 7);
                                     property <color> row-bg: row.selected
@@ -928,8 +1134,7 @@ export component AppWindow inherits Window {
                                             ? Theme.accent-soft
                                             : (row-ta.has-hover ? Theme.surface-hover : Theme.surface));
 
-                                    height: tr.hidden ? 0px : (row.is-channel ? 32px : 34px);
-                                    visible: !tr.hidden;
+                                    height: row.is-channel ? 32px : 34px;
                                     clip: true;
 
                                     // Rounded row surface (1px gap above/below keeps rows visually separate)
@@ -1199,7 +1404,10 @@ export component AppWindow inherits Window {
                                                     tooltip: root.hide-empty-channels
                                                         ? (I18n.zh ? "显示空频道" : "Show empty channels")
                                                         : (I18n.zh ? "隐藏空频道" : "Hide empty channels");
-                                                    clicked => { root.hide-empty-channels = !root.hide-empty-channels; }
+                                                    clicked => {
+                                                        root.hide-empty-channels = !root.hide-empty-channels;
+                                                        root.hide-empty-toggled(root.hide-empty-channels);
+                                                    }
                                                 }
                                                 IconBtn {
                                                     ghost: true;
@@ -1374,9 +1582,9 @@ export component AppWindow inherits Window {
 
                 // ---- RIGHT: CHAT (white surface, no header) ----
                 Rectangle {
-                    width: root.compact-mode ? 0px : max(0px, root.width - root.tree-w - 1px);
+                    width: root.compact-mode ? 0px : max(0px, root.content-w - root.tree-w - 1px);
                     clip: true;
-                    background: Theme.surface-raised;
+                    background: Theme.surface-canvas;
 
                     VerticalLayout {
                         padding: 0px;
@@ -1407,26 +1615,29 @@ export component AppWindow inherits Window {
                                         border-color: Theme.border;
                                         background: Theme.surface-alt;
 
-                                        VerticalLayout {
-                                            padding-left: 12px;
-                                            padding-right: 64px;
-                                            padding-top: 8px;
-                                            padding-bottom: 8px;
-                                            Text {
-                                                text: msg.body;
-                                                font-size: Theme.fs-label-md;
-                                                color: Theme.text-muted;
-                                                wrap: word-wrap;
-                                            }
-                                        }
+                                        HorizontalLayout {
+                                            padding: 12px;
+                                            spacing: 8px;
 
-                                        Text {
-                                            x: parent.width - self.width - 12px;
-                                            y: 9px;
-                                            text: msg.time;
-                                            font-family: root.mono-font;
-                                            font-size: Theme.fs-label-sm;
-                                            color: Theme.text-subtle;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                Text {
+                                                    text: msg.body;
+                                                    font-size: Theme.fs-label-md;
+                                                    color: Theme.text-muted;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+
+                                            Text {
+                                                horizontal-stretch: 0;
+                                                text: msg.time;
+                                                font-family: root.mono-font;
+                                                font-size: Theme.fs-label-sm;
+                                                color: Theme.text-subtle;
+                                                vertical-alignment: top;
+                                            }
                                         }
                                     }
 
@@ -1702,7 +1913,7 @@ export component AppWindow inherits Window {
                                 Rectangle {
                                     horizontal-stretch: 0;
                                     min-width: 0px;
-                                    max-width: 140px;
+                                    max-width: 180px;
                                     height: 32px;
                                     border-radius: 6px;
                                     border-width: 1px;
@@ -1719,8 +1930,10 @@ export component AppWindow inherits Window {
                                         Text {
                                             min-width: 0px;
                                             text: root.chat-target-mode == 2
-                                                ? (I18n.zh ? "私聊" : "DM")
-                                                : (root.chat-target-mode == 1 ? (I18n.zh ? "子树" : "Tree") : (I18n.zh ? "频道" : "Channel"));
+                                                ? (I18n.zh ? "私聊 · " : "DM · ") + root.chat-target-label
+                                                : (root.chat-target-mode == 1
+                                                    ? (I18n.zh ? "子树 · " : "Tree · ") + root.chat-target-label
+                                                    : (I18n.zh ? "频道" : "Channel"));
                                             font-size: Theme.fs-label-md;
                                             font-weight: 600;
                                             vertical-alignment: center;
@@ -1786,7 +1999,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
-                                AppLineEdit {
+                                chat-input-edit := AppLineEdit {
                                     horizontal-stretch: 1;
                                     min-width: 0px;
                                     input-height: 32px;
@@ -1892,7 +2105,7 @@ export component AppWindow inherits Window {
                         icon-size: 16px;
                         icon-name: "whisper";
                         active: root.whisper-active;
-                        tone: 0;
+                        tone: root.whisper-active ? 2 : 0;
                         tooltip: root.dock-whisper-tip != "" ? root.dock-whisper-tip : (I18n.zh ? "耳语发送开关" : "Toggle whisper routing");
                         tooltip-sub: root.whisper-summary;
                         clicked => { root.toggle-whisper(); }
@@ -2051,7 +2264,7 @@ export component AppWindow inherits Window {
 
                         meter-bar := Rectangle {
                             property <length> active-w: clamp(root.level-norm, 0.0, 1.0) * self.width;
-                            property <bool> live: root.tx-active && !root.self-muted;
+                            property <bool> live: root.meter-zone != 3 && !root.self-muted;
 
                             x: 0px;
                             y: (parent.height - self.height) / 2;
@@ -2116,6 +2329,7 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+            }
         }
 
     // ============================================================
@@ -2136,6 +2350,7 @@ export component AppWindow inherits Window {
         url-preview: root.connect-url-preview;
         bookmarks: root.bookmarks;
         connected: root.connected;
+        connecting: root.connecting;
         close-clicked => { root.close-modal(); }
         connect-submitted(h, p, u, pw, tk, ch) => { root.connect-submitted(h, p, u, pw, tk, ch); }
         save-bookmark-clicked(nm, h, p, u, tk, ch, ac) => { root.save-bookmark-clicked(nm, h, p, u, tk, ch, ac); }
@@ -2229,6 +2444,7 @@ export component AppWindow inherits Window {
         cm-edit-pos <=> root.cm-edit-pos;
         cm-edit-max-users <=> root.cm-edit-max-users;
         cm-edit-temp <=> root.cm-edit-temp;
+        cm-acl-loaded: root.cm-acl-loaded;
         cm-acl-inherit <=> root.cm-acl-inherit;
         acl-rules: root.acl-rules;
         acl-new-target <=> root.acl-new-target;
@@ -2243,6 +2459,8 @@ export component AppWindow inherits Window {
         acl-perm-listen <=> root.acl-perm-listen;
         acl-perm-write <=> root.acl-perm-write;
         close-clicked => { root.close-modal(); }
+        channel-tab-changed(t) => { root.channel-tab-changed(t); }
+        channel-create-mode-toggled(v) => { root.channel-create-mode-toggled(v); }
         join-channel-clicked(cid) => { root.join-channel-clicked(cid); }
         toggle-listen-channel(cid, v) => { root.toggle-listen-channel(cid, v); }
         set-listener-volume(cid, idx) => { root.set-listener-volume(cid, idx); }
@@ -2271,6 +2489,7 @@ export component AppWindow inherits Window {
         sh-ban-mask <=> root.sh-ban-mask;
         sh-ban-reason <=> root.sh-ban-reason;
         sh-ban-mins <=> root.sh-ban-mins;
+        sh-ban-error: root.sh-ban-error;
         registered-users: root.registered-users;
         sh-reg-rename-idx <=> root.sh-reg-rename-idx;
         sh-reg-rename-name <=> root.sh-reg-rename-name;

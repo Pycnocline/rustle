@@ -30,6 +30,7 @@ export component ConnectModal inherits Rectangle {
     in property <string> url-preview: "";
     in property <[BookmarkRowModel]> bookmarks: [];
     in property <bool> connected: false;
+    in property <bool> connecting: false;
 
     callback close-clicked();
     callback connect-submitted(string, string, string, string, string, string);
@@ -90,6 +91,14 @@ export component ConnectModal inherits Rectangle {
                         color: Theme.text;
                         vertical-alignment: center;
                         overflow: elide;
+                    }
+                    if root.connecting : Text {
+                        horizontal-stretch: 0;
+                        text: I18n.zh ? "正在连接…" : "Connecting…";
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        color: Theme.warn;
+                        vertical-alignment: center;
                     }
                     VerticalLayout {
                         alignment: center;
@@ -270,7 +279,7 @@ export component ConnectModal inherits Rectangle {
                                 text: root.connect-error;
                                 font-size: 11.5px;
                                 font-weight: 600;
-                                color: Theme.danger;
+                                color: Theme.danger-text;
                                 wrap: word-wrap;
                             }
                         }

@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"
@@ -19,7 +19,7 @@ mumble-core = { path = "crates/mumble-core" }
 mumble-client-protocol = "0.4.1"
 wasapi = "0.28.0"
 windows = "0.62.2"
-slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2"] }
+slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "unstable-winit-030"] }
 slint-build = "1.19.1"
 i-slint-backend-testing = { version = "1.19.1", features = ["renderer-software"] }
 rtrb = "0.4.1"

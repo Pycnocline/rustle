@@ -59,6 +59,7 @@ pub const PTT_KEY_CHOICES: &[(PttKeyBind, &str)] = &[
 
 pub const SHORTCUT_KEY_CHOICES: &[(Option<PttKeyBind>, &str)] = &[
     (None, "Disabled"),
+    (Some(PttKeyBind::LeftAlt), "Left Alt"),
     (Some(PttKeyBind::F1), "F1"),
     (Some(PttKeyBind::F2), "F2"),
     (Some(PttKeyBind::F3), "F3"),
@@ -71,6 +72,13 @@ pub const SHORTCUT_KEY_CHOICES: &[(Option<PttKeyBind>, &str)] = &[
     (Some(PttKeyBind::MouseX1), "Mouse 4"),
     (Some(PttKeyBind::MouseX2), "Mouse 5"),
 ];
+
+#[derive(Debug, Clone, Default)]
+pub struct SettingsModalChoices {
+    pub ptt_choices: Vec<PttKeyBind>,
+    pub shortcut_choices: Vec<Option<PttKeyBind>>,
+    pub whisper_channel_ids: Vec<Option<u32>>,
+}
 
 pub const VAD_CHOICES: &[(f32, &str)] = &[
     (0.25, "Sensitive"),
@@ -265,6 +273,7 @@ pub fn parse_ban_inputs(
         hash: String::new(),
         reason: reason_raw.trim().to_owned(),
         start: String::new(),
+        raw_start: String::new(),
         duration: mins.saturating_mul(60),
     })
 }
@@ -349,6 +358,7 @@ pub fn fill_connect_fields_from_bookmark(app: &AppWindow, srv: &SavedServer) {
     app.set_server_user(srv.username.clone().into());
     app.set_server_pass(srv.password.clone().unwrap_or_default().into());
     app.set_server_tokens(srv.tokens.join(", ").into());
+    app.set_server_channel("".into());
     app.set_conn_auto_connect(srv.auto_connect);
 }
 
@@ -381,6 +391,22 @@ fn nearest_f32_choice(val: f32, choices: &[(f32, &str)], fallback: usize) -> (i3
     (idx as i32, SharedString::from(choices[idx].1))
 }
 
+pub fn ptt_key_label(bind: PttKeyBind) -> String {
+    if let Some((_, lbl)) = PTT_KEY_CHOICES.iter().find(|(b, _)| *b == bind) {
+        return (*lbl).to_owned();
+    }
+    if let Some((_, lbl)) = SHORTCUT_KEY_CHOICES
+        .iter()
+        .find(|(b, _)| *b == Some(bind))
+    {
+        return (*lbl).to_owned();
+    }
+    match bind {
+        PttKeyBind::CustomVk(vk) => format!("Custom (0x{vk:02X})"),
+        other => format!("{other:?}"),
+    }
+}
+
 pub fn hotkey_idx_from_bind(bind: Option<PttKeyBind>) -> usize {
     SHORTCUT_KEY_CHOICES
         .iter()
@@ -398,18 +424,28 @@ pub fn sync_settings_device_models(
     devices: &AudioDeviceList,
     cfg: &AppConfig,
     cfg_dir: &std::path::Path,
+    preserve_selection: bool,
 ) {
     let mut in_names = vec![SharedString::from("System Default")];
     for d in &devices.inputs {
         in_names.push(SharedString::from(d.name.as_str()));
     }
-    let in_idx = cfg
+    let cfg_in_idx = cfg
         .audio
         .input_device_id
         .as_ref()
         .and_then(|sel| devices.inputs.iter().position(|d| &d.id == sel || &d.name == sel))
         .map(|i| i + 1)
         .unwrap_or(0);
+    let in_idx = if preserve_selection {
+        let cur_val = app.get_set_in_val();
+        in_names
+            .iter()
+            .position(|n| n == &cur_val)
+            .unwrap_or(cfg_in_idx)
+    } else {
+        cfg_in_idx
+    };
     let in_val = in_names.get(in_idx).cloned().unwrap_or_default();
     app.set_set_in_devices(ModelRc::new(VecModel::from(in_names)));
     app.set_set_in_idx(in_idx as i32);
@@ -419,13 +455,22 @@ pub fn sync_settings_device_models(
     for d in &devices.outputs {
         out_names.push(SharedString::from(d.name.as_str()));
     }
-    let out_idx = cfg
+    let cfg_out_idx = cfg
         .audio
         .output_device_id
         .as_ref()
         .and_then(|sel| devices.outputs.iter().position(|d| &d.id == sel || &d.name == sel))
         .map(|i| i + 1)
         .unwrap_or(0);
+    let out_idx = if preserve_selection {
+        let cur_val = app.get_set_out_val();
+        out_names
+            .iter()
+            .position(|n| n == &cur_val)
+            .unwrap_or(cfg_out_idx)
+    } else {
+        cfg_out_idx
+    };
     let out_val = out_names.get(out_idx).cloned().unwrap_or_default();
     app.set_set_out_devices(ModelRc::new(VecModel::from(out_names)));
     app.set_set_out_idx(out_idx as i32);
@@ -466,23 +511,44 @@ pub fn open_settings_modal(
     devices: &AudioDeviceList,
     snap: &UiSnapshot,
     cfg_dir: &std::path::Path,
-) {
+) -> SettingsModalChoices {
     app.set_set_tab(0);
     app.set_cert_status("".into());
 
-    let ptt_names: Vec<SharedString> = PTT_KEY_CHOICES
+    let mut ptt_choices: Vec<PttKeyBind> = PTT_KEY_CHOICES.iter().map(|(b, _)| *b).collect();
+    let mut ptt_names: Vec<SharedString> = PTT_KEY_CHOICES
         .iter()
         .map(|(_, l)| SharedString::from(*l))
         .collect();
-    app.set_set_ptt_options(ModelRc::new(VecModel::from(ptt_names)));
+    if !ptt_choices.contains(&cfg.audio.ptt_key) {
+        ptt_choices.push(cfg.audio.ptt_key);
+        ptt_names.push(SharedString::from(ptt_key_label(cfg.audio.ptt_key)));
+    }
+    app.set_set_ptt_options(ModelRc::new(VecModel::from(ptt_names.clone())));
 
-    let sc_names: Vec<SharedString> = SHORTCUT_KEY_CHOICES
+    let mut shortcut_choices: Vec<Option<PttKeyBind>> =
+        SHORTCUT_KEY_CHOICES.iter().map(|(b, _)| *b).collect();
+    let mut sc_names: Vec<SharedString> = SHORTCUT_KEY_CHOICES
         .iter()
         .map(|(_, l)| SharedString::from(*l))
         .collect();
-    app.set_shortcut_key_names(ModelRc::new(VecModel::from(sc_names)));
+    for slot in [
+        cfg.shortcuts.toggle_mute,
+        cfg.shortcuts.toggle_deaf,
+        cfg.shortcuts.whisper,
+        cfg.shortcuts.push_to_mute,
+        cfg.shortcuts.toggle_record,
+    ] {
+        if let Some(bind) = slot
+            && !shortcut_choices.contains(&Some(bind))
+        {
+            shortcut_choices.push(Some(bind));
+            sc_names.push(SharedString::from(ptt_key_label(bind)));
+        }
+    }
+    app.set_shortcut_key_names(ModelRc::new(VecModel::from(sc_names.clone())));
 
-    sync_settings_device_models(app, devices, cfg, cfg_dir);
+    sync_settings_device_models(app, devices, cfg, cfg_dir, false);
 
     let tx_idx = match cfg.audio.transmit_mode {
         ConfigTransmitMode::PushToTalk => 0,
@@ -492,12 +558,12 @@ pub fn open_settings_modal(
     app.set_set_tx_idx(tx_idx);
     app.set_set_tx_val(TX_MODE_LABELS[tx_idx as usize].into());
 
-    let ptt_idx = PTT_KEY_CHOICES
+    let ptt_idx = ptt_choices
         .iter()
-        .position(|(b, _)| *b == cfg.audio.ptt_key)
+        .position(|b| *b == cfg.audio.ptt_key)
         .unwrap_or(0);
     app.set_set_ptt_idx(ptt_idx as i32);
-    app.set_set_ptt_val(PTT_KEY_CHOICES[ptt_idx].1.into());
+    app.set_set_ptt_val(ptt_names[ptt_idx].clone());
 
     let (vad_idx, vad_val) = nearest_f32_choice(cfg.audio.vad_threshold, VAD_CHOICES, 1);
     app.set_set_vad_idx(vad_idx);
@@ -575,25 +641,32 @@ pub fn open_settings_modal(
     app.set_set_cues(cfg.audio.audio_cues_enabled);
 
     // Shortcuts & Whisper
-    let hk_mute = hotkey_idx_from_bind(cfg.shortcuts.toggle_mute);
-    app.set_set_hk_mute_idx(hk_mute as i32);
-    app.set_set_hk_mute_val(SHORTCUT_KEY_CHOICES[hk_mute].1.into());
+    let pick_sc = |bind: Option<PttKeyBind>| -> (i32, SharedString) {
+        let i = shortcut_choices
+            .iter()
+            .position(|b| *b == bind)
+            .unwrap_or(0);
+        (i as i32, sc_names.get(i).cloned().unwrap_or_default())
+    };
+    let (hk_mute_idx, hk_mute_val) = pick_sc(cfg.shortcuts.toggle_mute);
+    app.set_set_hk_mute_idx(hk_mute_idx);
+    app.set_set_hk_mute_val(hk_mute_val);
 
-    let hk_deaf = hotkey_idx_from_bind(cfg.shortcuts.toggle_deaf);
-    app.set_set_hk_deaf_idx(hk_deaf as i32);
-    app.set_set_hk_deaf_val(SHORTCUT_KEY_CHOICES[hk_deaf].1.into());
+    let (hk_deaf_idx, hk_deaf_val) = pick_sc(cfg.shortcuts.toggle_deaf);
+    app.set_set_hk_deaf_idx(hk_deaf_idx);
+    app.set_set_hk_deaf_val(hk_deaf_val);
 
-    let hk_wh = hotkey_idx_from_bind(cfg.shortcuts.whisper);
-    app.set_set_hk_whisper_idx(hk_wh as i32);
-    app.set_set_hk_whisper_val(SHORTCUT_KEY_CHOICES[hk_wh].1.into());
+    let (hk_wh_idx, hk_wh_val) = pick_sc(cfg.shortcuts.whisper);
+    app.set_set_hk_whisper_idx(hk_wh_idx);
+    app.set_set_hk_whisper_val(hk_wh_val);
 
-    let hk_ptm = hotkey_idx_from_bind(cfg.shortcuts.push_to_mute);
-    app.set_set_hk_ptm_idx(hk_ptm as i32);
-    app.set_set_hk_ptm_val(SHORTCUT_KEY_CHOICES[hk_ptm].1.into());
+    let (hk_ptm_idx, hk_ptm_val) = pick_sc(cfg.shortcuts.push_to_mute);
+    app.set_set_hk_ptm_idx(hk_ptm_idx);
+    app.set_set_hk_ptm_val(hk_ptm_val);
 
-    let hk_rec = hotkey_idx_from_bind(cfg.shortcuts.toggle_record);
-    app.set_set_hk_rec_idx(hk_rec as i32);
-    app.set_set_hk_rec_val(SHORTCUT_KEY_CHOICES[hk_rec].1.into());
+    let (hk_rec_idx, hk_rec_val) = pick_sc(cfg.shortcuts.toggle_record);
+    app.set_set_hk_rec_idx(hk_rec_idx);
+    app.set_set_hk_rec_val(hk_rec_val);
 
     let wh_mode_idx = match cfg.whisper.mode {
         WhisperTargetMode::ChannelTree => 0,
@@ -607,6 +680,7 @@ pub fn open_settings_modal(
     });
 
     let chans = ordered_channels(snap);
+    let whisper_channel_ids: Vec<Option<u32>> = chans.iter().map(|c| Some(c.id)).collect();
     let ch_names: Vec<SharedString> = chans
         .iter()
         .map(|c| SharedString::from(format!("{} (#{})", c.name, c.id)))
@@ -639,6 +713,12 @@ pub fn open_settings_modal(
     app.set_set_reconnect_secs(cfg.network.reconnect_delay_secs.to_string().into());
 
     app.set_active_modal("settings".into());
+
+    SettingsModalChoices {
+        ptt_choices,
+        shortcut_choices,
+        whisper_channel_ids,
+    }
 }
 
 pub fn read_settings_from_ui(
@@ -646,6 +726,7 @@ pub fn read_settings_from_ui(
     cfg: &AppConfig,
     devices: &AudioDeviceList,
     snap: &UiSnapshot,
+    choices: &SettingsModalChoices,
 ) -> (AudioSettings, ShortcutsConfig, WhisperConfig, NetworkSettings, UiSettings) {
     let mut audio = cfg.audio.clone();
 
@@ -669,10 +750,17 @@ pub fn read_settings_from_ui(
         _ => ConfigTransmitMode::Vad,
     };
 
-    let ptt_i = app
-        .get_set_ptt_idx()
-        .clamp(0, (PTT_KEY_CHOICES.len() - 1) as i32) as usize;
-    audio.ptt_key = PTT_KEY_CHOICES[ptt_i].0;
+    let ptt_raw_i = app.get_set_ptt_idx().max(0) as usize;
+    audio.ptt_key = choices
+        .ptt_choices
+        .get(ptt_raw_i)
+        .copied()
+        .unwrap_or_else(|| {
+            let i = app
+                .get_set_ptt_idx()
+                .clamp(0, (PTT_KEY_CHOICES.len() - 1) as i32) as usize;
+            PTT_KEY_CHOICES[i].0
+        });
 
     let vad_i = app
         .get_set_vad_idx()
@@ -750,18 +838,32 @@ pub fn read_settings_from_ui(
     };
     audio.audio_cues_enabled = app.get_set_cues();
 
+    let read_sc = |idx: i32| -> Option<PttKeyBind> {
+        choices
+            .shortcut_choices
+            .get(idx.max(0) as usize)
+            .copied()
+            .unwrap_or_else(|| bind_from_hotkey_idx(idx))
+    };
     let shortcuts = ShortcutsConfig {
-        toggle_mute: bind_from_hotkey_idx(app.get_set_hk_mute_idx()),
-        toggle_deaf: bind_from_hotkey_idx(app.get_set_hk_deaf_idx()),
-        whisper: bind_from_hotkey_idx(app.get_set_hk_whisper_idx()),
-        push_to_mute: bind_from_hotkey_idx(app.get_set_hk_ptm_idx()),
-        toggle_record: bind_from_hotkey_idx(app.get_set_hk_rec_idx()),
+        toggle_mute: read_sc(app.get_set_hk_mute_idx()),
+        toggle_deaf: read_sc(app.get_set_hk_deaf_idx()),
+        whisper: read_sc(app.get_set_hk_whisper_idx()),
+        push_to_mute: read_sc(app.get_set_hk_ptm_idx()),
+        toggle_record: read_sc(app.get_set_hk_rec_idx()),
     };
 
-    let chans = ordered_channels(snap);
-    let wh_ch_id = chans
-        .get(app.get_set_wh_ch_idx().max(0) as usize)
-        .map(|c| c.id)
+    let wh_ch_idx = app.get_set_wh_ch_idx().max(0) as usize;
+    let wh_ch_id = choices
+        .whisper_channel_ids
+        .get(wh_ch_idx)
+        .copied()
+        .flatten()
+        .or_else(|| {
+            ordered_channels(snap)
+                .get(wh_ch_idx)
+                .map(|c| c.id)
+        })
         .or(cfg.whisper.channel_id);
     let target_sessions: Vec<u32> = app
         .get_set_wh_sessions()
@@ -1185,6 +1287,7 @@ pub fn format_acl_rule_model(index: usize, r: &AclRuleView) -> AclRuleModel {
 
 pub fn sync_acl_model(app: &AppWindow, acl: Option<&AclView>) {
     if let Some(acl) = acl {
+        app.set_cm_acl_loaded(true);
         app.set_cm_acl_inherit(acl.inherit_acls);
         let rules: Vec<AclRuleModel> = acl
             .acls
@@ -1194,6 +1297,7 @@ pub fn sync_acl_model(app: &AppWindow, acl: Option<&AclView>) {
             .collect();
         sync_model_rc(&app.get_acl_rules(), rules, |m| app.set_acl_rules(m));
     } else {
+        app.set_cm_acl_loaded(false);
         app.set_cm_acl_inherit(true);
         sync_model_rc(&app.get_acl_rules(), Vec::new(), |m| app.set_acl_rules(m));
     }
@@ -1318,15 +1422,6 @@ pub fn sync_server_hub_models(app: &AppWindow, snap: &UiSnapshot) {
         "Not connected to a server.".to_owned()
     };
     app.set_server_info_text(info_text.into());
-
-    let own_comment = snap
-        .own_session
-        .and_then(|sid| snap.users.get(&sid))
-        .and_then(|u| u.comment.clone())
-        .unwrap_or_default();
-    if app.get_sh_own_comment().is_empty() && !own_comment.is_empty() {
-        app.set_sh_own_comment(own_comment.into());
-    }
 
     let tokens: Vec<SharedString> = snap
         .access_tokens

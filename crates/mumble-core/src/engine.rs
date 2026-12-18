@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use mumble_client_protocol::{
     ConnectConfig, ConnectError, DisconnectReason, Event, Handle, OutgoingAudio, ServerCert,
-    ServerState, TextTarget, Transport, VoiceEvent, VoicePacket, VoiceTransport, connect,
+    ServerState, TextTarget, Transport, UdpPing, VoiceEvent, VoicePacket, VoiceTransport, connect,
     set_client_release,
 };
 use mumble_dsp::{
@@ -40,7 +40,7 @@ use crate::model::{
 pub type UiNotifyCallback = Arc<dyn Fn() + Send + Sync>;
 
 enum MixerMessage {
-    Packet(VoicePacket),
+    Packet(VoicePacket, f32),
     RemoveUser(u32),
     ClearAllTracks,
     SetServerPriority(u32, bool),
@@ -49,7 +49,7 @@ enum MixerMessage {
     UpdateConfig(MixerConfig),
     SwapPlayback(Option<rtrb::Producer<f32>>),
     PlayCue(mumble_dsp::CueKind),
-    StartRecording(PathBuf),
+    StartRecording(Box<mumble_dsp::WavRecorder>),
     StopRecording,
     LoopbackPacket {
         seq: u64,
@@ -81,6 +81,28 @@ struct PendingTofuState {
 fn notify_structural(version: &AtomicU64, ui_notify: &UiNotifyCallback) {
     version.fetch_add(1, Ordering::Release);
     (ui_notify)();
+}
+
+#[inline]
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+fn effective_tx_config(audio: &AudioSettings, max_bandwidth_bps: Option<u32>) -> TxConfig {
+    let mut cfg = audio.to_tx_config();
+    if let Some(bw) = max_bandwidth_bps
+        && bw > 0
+    {
+        let cap = (bw as i32).saturating_sub(22_000).max(12_000);
+        cfg.bitrate_bps = cfg.bitrate_bps.min(cap);
+    }
+    cfg
 }
 
 /// UI-independent headless Mumble client core:
@@ -129,6 +151,7 @@ impl CoreEngine {
                 target_label: "System".to_owned(),
                 inline_images: Vec::new(),
             }],
+            chat_seq: 1,
             ..Default::default()
         };
 
@@ -139,6 +162,10 @@ impl CoreEngine {
         let ptt_active = Arc::new(AtomicBool::new(false));
         let whisper_active = Arc::new(AtomicBool::new(false));
         let push_to_mute = Arc::new(AtomicBool::new(false));
+        let server_tx_blocked = Arc::new(AtomicBool::new(false));
+        let server_rx_deaf = Arc::new(AtomicBool::new(false));
+        let recording_flag = Arc::new(AtomicBool::new(false));
+        let server_max_bw = Arc::new(AtomicU32::new(0));
         let audio_active = Arc::new(AtomicBool::new(false));
         let tx_loss_hint = Arc::new(AtomicI32::new(5));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -149,6 +176,7 @@ impl CoreEngine {
         let (tx_cfg_tx, tx_cfg_rx) = unbounded::<(TxConfig, bool)>();
         let (tx_swap_tx, tx_swap_rx) =
             unbounded::<Option<(rtrb::Consumer<f32>, rtrb::Consumer<f32>)>>();
+        let (rec_tx_prod, rec_tx_cons) = rtrb::RingBuffer::<f32>::new(8_192);
 
         let mut threads = Vec::with_capacity(3);
         let mut tx_thread: Option<thread::Thread> = None;
@@ -159,6 +187,8 @@ impl CoreEngine {
             let ptt = Arc::clone(&ptt_active);
             let whisper = Arc::clone(&whisper_active);
             let ptm = Arc::clone(&push_to_mute);
+            let srv_block = Arc::clone(&server_tx_blocked);
+            let rec_flag = Arc::clone(&recording_flag);
             let loss_hint = Arc::clone(&tx_loss_hint);
             let snap = Arc::clone(&snapshot);
             let snap_ver = Arc::clone(&snapshot_version);
@@ -172,10 +202,13 @@ impl CoreEngine {
                         tx_swap_rx,
                         tx_cfg_rx,
                         tx_opus_tx,
+                        rec_tx_prod,
+                        rec_flag,
                         diag,
                         ptt,
                         whisper,
                         ptm,
+                        srv_block,
                         loss_hint,
                         snap,
                         snap_ver,
@@ -203,6 +236,7 @@ impl CoreEngine {
                 .spawn(move || {
                     rx_mixer_thread_main(
                         mixer_rx,
+                        rec_tx_cons,
                         diag,
                         snap,
                         snap_ver,
@@ -225,6 +259,10 @@ impl CoreEngine {
             let diag = Arc::clone(&diagnostics);
             let audio_act = Arc::clone(&audio_active);
             let whisper_net = Arc::clone(&whisper_active);
+            let srv_block = Arc::clone(&server_tx_blocked);
+            let srv_deaf = Arc::clone(&server_rx_deaf);
+            let rec_flag = Arc::clone(&recording_flag);
+            let max_bw = Arc::clone(&server_max_bw);
             let loss_hint = Arc::clone(&tx_loss_hint);
             let notify = Arc::clone(&ui_notify);
             let shut = Arc::clone(&shutdown);
@@ -246,6 +284,10 @@ impl CoreEngine {
                         diag,
                         audio_act,
                         whisper_net,
+                        srv_block,
+                        srv_deaf,
+                        rec_flag,
+                        max_bw,
                         loss_hint,
                         notify,
                         cmd_rx,
@@ -364,8 +406,24 @@ impl CoreEngine {
         }
     }
 
+    pub fn update_audio_config(&self, audio: AudioSettings) {
+        if let Ok(mut cfg) = self.config.lock() {
+            cfg.audio = audio.clone();
+        }
+        if let Ok(mut s) = self.snapshot.write() {
+            s.audio_settings = audio.clone();
+        }
+        self.snapshot_version.fetch_add(1, Ordering::Release);
+        self.send(CoreCommand::UpdateAudioSettings(audio));
+    }
+
     pub fn notify_ui(&self) {
         (self.ui_notify)();
+    }
+
+    pub fn push_system_notice(&self, msg: &str) {
+        push_system_log(&self.snapshot, msg);
+        notify_structural(&self.snapshot_version, &self.ui_notify);
     }
 
     pub fn shutdown(&mut self) {
@@ -396,10 +454,13 @@ fn tx_dsp_thread_main(
     swap_rx: Receiver<Option<(rtrb::Consumer<f32>, rtrb::Consumer<f32>)>>,
     cfg_rx: Receiver<(TxConfig, bool)>,
     opus_tx: tokio_mpsc::Sender<TxEncodedPacket>,
+    mut rec_tx_prod: rtrb::Producer<f32>,
+    recording_flag: Arc<AtomicBool>,
     diagnostics: Arc<AtomicAudioDiagnostics>,
     ptt_active: Arc<AtomicBool>,
     whisper_active: Arc<AtomicBool>,
     push_to_mute: Arc<AtomicBool>,
+    server_tx_blocked: Arc<AtomicBool>,
     tx_loss_hint: Arc<AtomicI32>,
     snapshot: Arc<RwLock<UiSnapshot>>,
     snapshot_version: Arc<AtomicU64>,
@@ -428,6 +489,7 @@ fn tx_dsp_thread_main(
     let mut frame_ren = [0.0f32; FRAME_SAMPLES_10MS];
     let mut prev_self_speaking = false;
     let mut prev_self_whispering = false;
+    let mut prev_silent_alert = false;
 
     while !shutdown.load(Ordering::Acquire) {
         while let Ok(next_streams) = swap_rx.try_recv() {
@@ -450,6 +512,7 @@ fn tx_dsp_thread_main(
 
         let Some((capture_rx, render_rx)) = streams.as_mut() else {
             diagnostics.clear_tx_processed();
+            prev_silent_alert = false;
             if prev_self_speaking || prev_self_whispering {
                 prev_self_speaking = false;
                 prev_self_whispering = false;
@@ -482,7 +545,9 @@ fn tx_dsp_thread_main(
         let whisper_down = whisper_active.load(Ordering::Relaxed);
         let ptt_down = ptt_active.load(Ordering::Relaxed) || whisper_down;
         let ptt_idle = tx_cfg.transmit_mode == TransmitMode::PushToTalk && !ptt_down;
-        let effective_muted = self_muted || push_to_mute.load(Ordering::Relaxed);
+        let effective_muted = self_muted
+            || push_to_mute.load(Ordering::Relaxed)
+            || server_tx_blocked.load(Ordering::Relaxed);
 
         // Drain loopback render reference (only resample/feed AEC3 when TX pipeline actually runs it)
         let ren_avail = render_rx.slots().min(2048);
@@ -518,22 +583,47 @@ fn tx_dsp_thread_main(
         let mut processed_any = false;
         while cap_resampler.pop_exact(&mut frame_cap) {
             processed_any = true;
+            let whisper_now = whisper_active.load(Ordering::Relaxed);
+            let ptt = ptt_active.load(Ordering::Relaxed) || whisper_now;
+            let muted_now = self_muted
+                || push_to_mute.load(Ordering::Relaxed)
+                || server_tx_blocked.load(Ordering::Relaxed);
+            let ptt_is_idle = tx_cfg.transmit_mode == TransmitMode::PushToTalk && !ptt;
             if tx_cfg.enable_aec3
-                && !effective_muted
-                && !ptt_idle
+                && !muted_now
+                && !ptt_is_idle
                 && ren_resampler.pop_exact(&mut frame_ren)
             {
                 pipeline.feed_render_10ms(&frame_ren);
             }
-            let ptt = ptt_active.load(Ordering::Relaxed) || whisper_active.load(Ordering::Relaxed);
-            let muted_now = self_muted || push_to_mute.load(Ordering::Relaxed);
-            if let Some(pkt) =
-                pipeline.process_capture_10ms(&frame_cap, ptt, muted_now, Some(&diagnostics))
-            {
+            let target_now = if whisper_now { 1u8 } else { 0u8 };
+            if let Some(pkt) = pipeline.process_capture_10ms_with_target(
+                &frame_cap,
+                ptt,
+                muted_now,
+                target_now,
+                Some(&diagnostics),
+            ) {
                 let _ = opus_tx.try_send(pkt);
                 while let Some(extra) = pipeline.take_pending_packet() {
                     let _ = opus_tx.try_send(extra);
                 }
+            }
+            if recording_flag.load(Ordering::Relaxed)
+                && !muted_now
+                && !ptt_is_idle
+                && diagnostics.snapshot().tx_active
+                && rec_tx_prod.slots() >= FRAME_SAMPLES_10MS
+                && let Ok(mut chunk) = rec_tx_prod.write_chunk(FRAME_SAMPLES_10MS)
+            {
+                let proc_samples = pipeline.last_processed_10ms();
+                let (s1, s2) = chunk.as_mut_slices();
+                let n1 = s1.len();
+                s1.copy_from_slice(&proc_samples[..n1]);
+                if !s2.is_empty() {
+                    s2.copy_from_slice(&proc_samples[n1..]);
+                }
+                chunk.commit_all();
             }
         }
         if tx_cfg.enable_aec3 && !effective_muted && !ptt_idle {
@@ -544,12 +634,20 @@ fn tx_dsp_thread_main(
             }
         }
 
+        let diag_snap = diagnostics.snapshot();
+        if diag_snap.capture_silent_alert != prev_silent_alert {
+            prev_silent_alert = diag_snap.capture_silent_alert;
+            notify_structural(&snapshot_version, &ui_notify);
+        }
+
         let whisper_now = whisper_active.load(Ordering::Relaxed);
         let ptt_now = ptt_active.load(Ordering::Relaxed) || whisper_now;
-        let muted_now = self_muted || push_to_mute.load(Ordering::Relaxed);
+        let muted_now = self_muted
+            || push_to_mute.load(Ordering::Relaxed)
+            || server_tx_blocked.load(Ordering::Relaxed);
         let speaking_now = !muted_now
             && !(tx_cfg.transmit_mode == TransmitMode::PushToTalk && !ptt_now)
-            && diagnostics.is_tx_active();
+            && diag_snap.tx_active;
         let whispering_now = speaking_now && whisper_now;
         if speaking_now != prev_self_speaking || whispering_now != prev_self_whispering {
             prev_self_speaking = speaking_now;
@@ -581,28 +679,23 @@ fn apply_mixer_message(
     mixer: &mut SpatialMixer,
     playback_tx: &mut Option<rtrb::Producer<f32>>,
     out_resampler: &mut StreamingResampler,
-    telemetry_scratch: &mut Vec<RxTrackTelemetry>,
     cue_player: &mut mumble_dsp::CuePlayer,
     recorder: &mut Option<mumble_dsp::WavRecorder>,
 ) -> bool {
     match msg {
-        MixerMessage::Packet(pkt) => {
-            mixer.push_voice_packet_with_target(
+        MixerMessage::Packet(pkt, listener_gain) => {
+            mixer.push_voice_packet_ex(
                 pkt.session,
                 pkt.seq,
                 pkt.payload,
                 pkt.is_last,
                 u8::from(pkt.whisper.is_some()),
+                listener_gain,
             );
         }
         MixerMessage::RemoveUser(sid) => mixer.remove_user(sid),
         MixerMessage::ClearAllTracks => {
-            telemetry_scratch.clear();
-            mixer.collect_telemetry(telemetry_scratch);
-            let sids: Vec<u32> = telemetry_scratch.iter().map(|t| t.session_id).collect();
-            for sid in sids {
-                mixer.remove_user(sid);
-            }
+            mixer.clear_all();
         }
         MixerMessage::SetServerPriority(sid, p) => mixer.set_server_priority(sid, p),
         MixerMessage::SetUserPrefs(sid, prefs) => mixer.set_user_prefs(sid, prefs),
@@ -613,14 +706,11 @@ fn apply_mixer_message(
                 cue_player.trigger(kind, 1.0);
             }
         }
-        MixerMessage::StartRecording(path) => {
+        MixerMessage::StartRecording(rec) => {
             if let Some(prev) = recorder.take() {
                 let _ = prev.stop();
             }
-            match mumble_dsp::WavRecorder::start(path) {
-                Ok(rec) => *recorder = Some(rec),
-                Err(e) => tracing::warn!("WavRecorder start failed: {e}"),
-            }
+            *recorder = Some(*rec);
         }
         MixerMessage::StopRecording => {
             if let Some(rec) = recorder.take() {
@@ -651,6 +741,7 @@ fn apply_mixer_message(
 #[allow(clippy::too_many_arguments)]
 fn rx_mixer_thread_main(
     msg_rx: Receiver<MixerMessage>,
+    mut rec_tx_cons: rtrb::Consumer<f32>,
     diagnostics: Arc<AtomicAudioDiagnostics>,
     snapshot: Arc<RwLock<UiSnapshot>>,
     snapshot_version: Arc<AtomicU64>,
@@ -661,19 +752,29 @@ fn rx_mixer_thread_main(
     let mut mixer = SpatialMixer::new(initial_cfg);
     let mut playback_tx: Option<rtrb::Producer<f32>> = None;
     let mut play_rate = diagnostics.playback_sample_rate();
-    let mut out_resampler = StreamingResampler::new(INTERNAL_SAMPLE_RATE, play_rate, 2, 2048);
+    let mut out_resampler = StreamingResampler::new(INTERNAL_SAMPLE_RATE, play_rate, 2, 16_384);
     let mut cue_player = mumble_dsp::CuePlayer::new();
     let mut recorder: Option<mumble_dsp::WavRecorder> = None;
 
     let mut stereo_48k = [0.0f32; FRAME_SAMPLES_20MS];
-    let mut out_scratch = [0.0f32; 4096];
+    let mut rec_stereo = [0.0f32; FRAME_SAMPLES_20MS];
+    let mut tx_rec_mono = [0.0f32; FRAME_SAMPLES_10MS];
+    let mut out_scratch = [0.0f32; 16_384];
     let mut telemetry_scratch: Vec<RxTrackTelemetry> = Vec::with_capacity(32);
     let mut tick_count: u64 = 0;
     let mut was_idle = true;
     let mut next_tick = Instant::now();
 
     while !shutdown.load(Ordering::Acquire) {
-        if playback_tx.is_none() || (!mixer.has_pending_work() && !cue_player.is_active()) {
+        let playback_need_work = playback_tx.is_some()
+            && (mixer.has_pending_work() || cue_player.is_active());
+        if !playback_need_work && recorder.is_none() {
+            let stale = rec_tx_cons.slots();
+            if stale > 0
+                && let Ok(chunk) = rec_tx_cons.read_chunk(stale)
+            {
+                chunk.commit_all();
+            }
             was_idle = true;
             match msg_rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(msg) => {
@@ -682,7 +783,6 @@ fn rx_mixer_thread_main(
                         &mut mixer,
                         &mut playback_tx,
                         &mut out_resampler,
-                        &mut telemetry_scratch,
                         &mut cue_player,
                         &mut recorder,
                     ) {
@@ -700,7 +800,6 @@ fn rx_mixer_thread_main(
                 &mut mixer,
                 &mut playback_tx,
                 &mut out_resampler,
-                &mut telemetry_scratch,
                 &mut cue_player,
                 &mut recorder,
             ) {
@@ -711,39 +810,38 @@ fn rx_mixer_thread_main(
         let cur_play_rate = diagnostics.playback_sample_rate();
         if cur_play_rate != play_rate && cur_play_rate >= 8_000 {
             play_rate = cur_play_rate;
-            out_resampler = StreamingResampler::new(INTERNAL_SAMPLE_RATE, play_rate, 2, 2048);
+            out_resampler = StreamingResampler::new(INTERNAL_SAMPLE_RATE, play_rate, 2, 16_384);
         }
 
-        {
-            let Some(play_tx) = playback_tx.as_mut() else {
-                was_idle = true;
-                continue;
-            };
-            if !mixer.has_pending_work() && !cue_player.is_active() {
-                was_idle = true;
-                continue;
-            }
-            if was_idle {
-                was_idle = false;
-                tick_count = 0;
-                next_tick = Instant::now();
-                // Pre-fill 20 ms silence lead-in directly so WASAPI starts smoothly without draining jitter cushion
-                if !play_tx.is_abandoned() {
-                    let lead_in_samples = ((play_rate as usize * 20) / 1000) * 2;
-                    let current_queued = play_tx.buffer().capacity().saturating_sub(play_tx.slots());
-                    let missing = lead_in_samples.saturating_sub(current_queued);
-                    let to_fill = (missing.min(play_tx.slots()).min(out_scratch.len()) / 2) * 2;
-                    if to_fill > 0 {
-                        out_scratch[..to_fill].fill(0.0);
-                        if let Ok(mut chunk) = play_tx.write_chunk(to_fill) {
-                            let (s1, s2) = chunk.as_mut_slices();
-                            let n1 = s1.len();
-                            s1.copy_from_slice(&out_scratch[..n1]);
-                            if !s2.is_empty() {
-                                s2.copy_from_slice(&out_scratch[n1..to_fill]);
-                            }
-                            chunk.commit_all();
+        let playback_need_work = playback_tx.is_some()
+            && (mixer.has_pending_work() || cue_player.is_active());
+        if !playback_need_work && recorder.is_none() {
+            was_idle = true;
+            continue;
+        }
+
+        if was_idle {
+            was_idle = false;
+            tick_count = 0;
+            next_tick = Instant::now();
+            // Pre-fill 20 ms silence lead-in directly so WASAPI starts smoothly without draining jitter cushion
+            if let Some(play_tx) = playback_tx.as_mut()
+                && !play_tx.is_abandoned()
+            {
+                let lead_in_samples = ((play_rate as usize * 20) / 1000) * 2;
+                let current_queued = play_tx.buffer().capacity().saturating_sub(play_tx.slots());
+                let missing = lead_in_samples.saturating_sub(current_queued);
+                let to_fill = (missing.min(play_tx.slots()).min(out_scratch.len()) / 2) * 2;
+                if to_fill > 0 {
+                    out_scratch[..to_fill].fill(0.0);
+                    if let Ok(mut chunk) = play_tx.write_chunk(to_fill) {
+                        let (s1, s2) = chunk.as_mut_slices();
+                        let n1 = s1.len();
+                        s1.copy_from_slice(&out_scratch[..n1]);
+                        if !s2.is_empty() {
+                            s2.copy_from_slice(&out_scratch[n1..to_fill]);
                         }
+                        chunk.commit_all();
                     }
                 }
             }
@@ -758,7 +856,6 @@ fn rx_mixer_thread_main(
                         &mut mixer,
                         &mut playback_tx,
                         &mut out_resampler,
-                        &mut telemetry_scratch,
                         &mut cue_player,
                         &mut recorder,
                     ) {
@@ -773,48 +870,89 @@ fn rx_mixer_thread_main(
         let cur_play_rate = diagnostics.playback_sample_rate();
         if cur_play_rate != play_rate && cur_play_rate >= 8_000 {
             play_rate = cur_play_rate;
-            out_resampler = StreamingResampler::new(INTERNAL_SAMPLE_RATE, play_rate, 2, 2048);
+            out_resampler = StreamingResampler::new(INTERNAL_SAMPLE_RATE, play_rate, 2, 16_384);
         }
 
-        let Some(play_tx) = playback_tx.as_mut() else {
-            was_idle = true;
-            continue;
-        };
-        if !mixer.has_pending_work() && !cue_player.is_active() {
+        if playback_tx.is_none() && recorder.is_none() {
             was_idle = true;
             continue;
         }
+        if playback_tx.is_some()
+            && !mixer.has_pending_work()
+            && !cue_player.is_active()
+            && recorder.is_none()
+        {
+            was_idle = true;
+            continue;
+        }
 
-        let abandoned = play_tx.is_abandoned();
-        let current_queued = play_tx.buffer().capacity().saturating_sub(play_tx.slots());
         let low_water = ((play_rate as usize * 18) / 1000) * 2;
         let high_water = ((play_rate as usize * 48) / 1000) * 2;
         let overflow_water = ((play_rate as usize * 80) / 1000) * 2;
+        let (abandoned, current_queued) = match playback_tx.as_ref() {
+            Some(play_tx) => (
+                play_tx.is_abandoned(),
+                play_tx.buffer().capacity().saturating_sub(play_tx.slots()),
+            ),
+            None => (true, 0),
+        };
 
-        if abandoned || current_queued <= overflow_water {
+        if abandoned || current_queued <= overflow_water || recorder.is_some() {
             mixer.set_self_tx_active(diagnostics.is_tx_active());
             mixer.mix_10ms(&mut stereo_48k);
-            cue_player.mix_into_stereo_10ms(&mut stereo_48k);
-            if let Some(rec) = recorder.as_mut() {
-                let _ = rec.write_stereo_f32(&stereo_48k);
-            }
-            diagnostics.observe_output_stereo(&stereo_48k);
 
-            out_resampler.push_interleaved(&stereo_48k);
-            let popped = out_resampler.pop_available(&mut out_scratch);
-            if popped > 0 && !abandoned {
-                let writable = popped.min(play_tx.slots());
-                let aligned = (writable / 2) * 2;
-                if aligned > 0
-                    && let Ok(mut chunk) = play_tx.write_chunk(aligned)
+            if let Some(rec) = recorder.as_mut() {
+                rec_stereo.copy_from_slice(&stereo_48k);
+                let avail_tx = rec_tx_cons.slots();
+                let pop_tx = avail_tx.min(FRAME_SAMPLES_10MS);
+                if pop_tx > 0
+                    && let Ok(chunk) = rec_tx_cons.read_chunk(pop_tx)
                 {
-                    let (s1, s2) = chunk.as_mut_slices();
+                    let (s1, s2) = chunk.as_slices();
                     let n1 = s1.len();
-                    s1.copy_from_slice(&out_scratch[..n1]);
+                    tx_rec_mono[..n1].copy_from_slice(s1);
                     if !s2.is_empty() {
-                        s2.copy_from_slice(&out_scratch[n1..aligned]);
+                        tx_rec_mono[n1..pop_tx].copy_from_slice(s2);
                     }
                     chunk.commit_all();
+                    for (i, &m) in tx_rec_mono[..pop_tx].iter().enumerate() {
+                        rec_stereo[i * 2] = (rec_stereo[i * 2] + m).clamp(-1.0, 1.0);
+                        rec_stereo[i * 2 + 1] = (rec_stereo[i * 2 + 1] + m).clamp(-1.0, 1.0);
+                    }
+                }
+                let _ = rec.write_stereo_f32(&rec_stereo);
+            } else {
+                let stale = rec_tx_cons.slots();
+                if stale > 0
+                    && let Ok(chunk) = rec_tx_cons.read_chunk(stale)
+                {
+                    chunk.commit_all();
+                }
+            }
+
+            // Mix local UI sound cues ONLY after recording so cues stay out of saved WAV files.
+            cue_player.mix_into_stereo_10ms(&mut stereo_48k);
+            diagnostics.observe_output_stereo(&stereo_48k);
+
+            if let Some(play_tx) = playback_tx.as_mut()
+                && !abandoned
+            {
+                out_resampler.push_interleaved(&stereo_48k);
+                let popped = out_resampler.pop_available(&mut out_scratch);
+                if popped > 0 {
+                    let writable = popped.min(play_tx.slots());
+                    let aligned = (writable / 2) * 2;
+                    if aligned > 0
+                        && let Ok(mut chunk) = play_tx.write_chunk(aligned)
+                    {
+                        let (s1, s2) = chunk.as_mut_slices();
+                        let n1 = s1.len();
+                        s1.copy_from_slice(&out_scratch[..n1]);
+                        if !s2.is_empty() {
+                            s2.copy_from_slice(&out_scratch[n1..aligned]);
+                        }
+                        chunk.commit_all();
+                    }
                 }
             }
 
@@ -860,9 +998,9 @@ fn rx_mixer_thread_main(
             }
         }
 
-        let step = if !abandoned && current_queued < low_water {
+        let step = if !abandoned && playback_tx.is_some() && current_queued < low_water {
             Duration::from_micros(9_000)
-        } else if !abandoned && current_queued > high_water {
+        } else if !abandoned && playback_tx.is_some() && current_queued > high_water {
             Duration::from_micros(11_000)
         } else {
             Duration::from_millis(10)
@@ -1058,6 +1196,7 @@ fn handle_send_rich_message(
                             if s.chat_log.len() > 200 {
                                 s.chat_log.remove(0);
                             }
+                            s.chat_seq = s.chat_seq.saturating_add(1);
                         }
                         notify_structural(snapshot_version, ui_notify);
                     }
@@ -1084,6 +1223,7 @@ fn handle_send_rich_message(
                 if s.chat_log.len() > 200 {
                     s.chat_log.remove(0);
                 }
+                s.chat_seq = s.chat_seq.saturating_add(1);
             }
             notify_structural(snapshot_version, ui_notify);
         }
@@ -1102,6 +1242,91 @@ fn send_own_recording_state(sess: &ActiveSession, recording: bool) {
     }
 }
 
+enum ConnectOutcome {
+    Connected {
+        req: PendingConnect,
+        handle: Handle,
+        proto_events: tokio_mpsc::UnboundedReceiver<Event>,
+        voice_events: Option<tokio_mpsc::UnboundedReceiver<VoiceEvent>>,
+        voice: Option<VoiceTransport>,
+        seen_cert: Option<Box<ServerCert>>,
+        used_force_tcp: bool,
+    },
+    CertificateRejected {
+        req: PendingConnect,
+        cert: Box<ServerCert>,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reset_session_state(
+    active: &mut Option<ActiveSession>,
+    proto_events: &mut Option<tokio_mpsc::UnboundedReceiver<Event>>,
+    voice_events: &mut Option<tokio_mpsc::UnboundedReceiver<VoiceEvent>>,
+    pending_tofu: &mut Option<PendingTofuState>,
+    requested_avatar_hashes: &mut HashSet<String>,
+    listener_volumes: &mut HashMap<u32, f32>,
+    recording_active: &mut bool,
+    recording_flag: &AtomicBool,
+    server_tx_blocked: &AtomicBool,
+    server_rx_deaf: &AtomicBool,
+    server_max_bw: &AtomicU32,
+    tx_loss_hint: &AtomicI32,
+    mixer_tx: &Sender<MixerMessage>,
+    snapshot: &Arc<RwLock<UiSnapshot>>,
+    tx_wake: &Option<thread::Thread>,
+    send_remote_rec_stop: bool,
+) {
+    if *recording_active {
+        *recording_active = false;
+        recording_flag.store(false, Ordering::Release);
+        let _ = mixer_tx.send(MixerMessage::StopRecording);
+        if send_remote_rec_stop && let Some(sess) = active.as_ref() {
+            send_own_recording_state(sess, false);
+        }
+    } else {
+        recording_flag.store(false, Ordering::Release);
+    }
+    if let Some(sess) = active.take() {
+        sess.handle.disconnect();
+    }
+    *proto_events = None;
+    *voice_events = None;
+    *pending_tofu = None;
+    requested_avatar_hashes.clear();
+    listener_volumes.clear();
+    server_tx_blocked.store(false, Ordering::Release);
+    server_rx_deaf.store(false, Ordering::Release);
+    server_max_bw.store(0, Ordering::Release);
+    tx_loss_hint.store(5, Ordering::Relaxed);
+    if let Some(t) = tx_wake {
+        t.unpark();
+    }
+    let _ = mixer_tx.send(MixerMessage::ClearAllTracks);
+    if let Ok(mut s) = snapshot.write() {
+        s.own_session = None;
+        s.own_channel_id = None;
+        s.root_permissions = None;
+        s.transport = TransportKind::None;
+        s.udp_rtt_ms = None;
+        s.packet_loss_pct = 0.0;
+        s.channels.clear();
+        s.users.clear();
+        s.server_info = None;
+        s.user_stats = None;
+        s.active_acl = None;
+        s.ban_list.clear();
+        s.registered_users.clear();
+        s.access_tokens.clear();
+        s.context_actions.clear();
+        s.pending_tofu = None;
+        s.recording_active = false;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn network_control_loop(
     config_dir: PathBuf,
@@ -1111,6 +1336,10 @@ async fn network_control_loop(
     diagnostics: Arc<AtomicAudioDiagnostics>,
     audio_active: Arc<AtomicBool>,
     whisper_active: Arc<AtomicBool>,
+    server_tx_blocked: Arc<AtomicBool>,
+    server_rx_deaf: Arc<AtomicBool>,
+    recording_flag: Arc<AtomicBool>,
+    server_max_bw: Arc<AtomicU32>,
     tx_loss_hint: Arc<AtomicI32>,
     ui_notify: UiNotifyCallback,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<CoreCommand>,
@@ -1124,6 +1353,7 @@ async fn network_control_loop(
     let mut active: Option<ActiveSession> = None;
     let mut proto_events: Option<tokio_mpsc::UnboundedReceiver<Event>> = None;
     let mut voice_events: Option<tokio_mpsc::UnboundedReceiver<VoiceEvent>> = None;
+    let mut in_flight_connect: Option<tokio::task::JoinHandle<ConnectOutcome>> = None;
     let mut pending_tofu: Option<PendingTofuState> = None;
     let mut next_prompt_id: u64 = 1;
     let mut self_muted = false;
@@ -1139,6 +1369,8 @@ async fn network_control_loop(
     let mut cue_audio_deadline: Option<tokio::time::Instant> = None;
     let mut avatar_cache: HashMap<String, Arc<DecodedAvatar>> = HashMap::new();
     let mut requested_avatar_hashes: HashSet<String> = HashSet::new();
+    let mut listener_volumes: HashMap<u32, f32> = HashMap::new();
+    let mut applied_audio = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
 
     let mut stats_interval = tokio::time::interval(Duration::from_millis(1000));
     stats_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1150,6 +1382,44 @@ async fn network_control_loop(
     }
     notify_structural(&snapshot_version, &ui_notify);
 
+    let begin_connect = |req: PendingConnect,
+                         in_flight: &mut Option<tokio::task::JoinHandle<ConnectOutcome>>,
+                         stream_ctrl: &mut Option<AudioStreamController>,
+                         applied_audio: &AudioSettings| {
+        if let Some(prev) = in_flight.take() {
+            prev.abort();
+        }
+        if let Ok(mut s) = snapshot.write() {
+            s.status = ConnectionStatus::Connecting {
+                host: req.host.clone(),
+                port: req.port,
+            };
+            s.pending_tofu = None;
+        }
+        push_system_log(&snapshot, &format!("Connecting to {}:{}...", req.host, req.port));
+        sync_audio_streams(
+            true,
+            false,
+            stream_ctrl,
+            applied_audio,
+            &diagnostics,
+            &audio_active,
+            &tx_swap_tx,
+            &tx_wake,
+            &mixer_tx,
+            &snapshot_version,
+            &ui_notify,
+        );
+        notify_structural(&snapshot_version, &ui_notify);
+        let cfg_snap = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        *in_flight = Some(spawn_connect_task(
+            req,
+            config_dir.clone(),
+            cfg_snap.known_certs,
+            cfg_snap.network.force_tcp,
+        ));
+    };
+
     loop {
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -1160,6 +1430,13 @@ async fn network_control_loop(
                 let Some(cmd) = maybe_cmd else { break };
                 match cmd {
                     CoreCommand::Shutdown => {
+                        if let Some(jh) = in_flight_connect.take() {
+                            jh.abort();
+                        }
+                        if recording_active {
+                            recording_flag.store(false, Ordering::Release);
+                            let _ = mixer_tx.send(MixerMessage::StopRecording);
+                        }
                         if let Some(sess) = active.take() {
                             sess.handle.disconnect();
                         }
@@ -1168,23 +1445,38 @@ async fn network_control_loop(
                     CoreCommand::Connect { host, port, username, password, tokens, initial_channel } => {
                         user_requested_disconnect = false;
                         reconnect_deadline = None;
-                        requested_avatar_hashes.clear();
                         if avatar_cache.len() > 128 {
                             avatar_cache.clear();
                         }
-                        if let Some(sess) = active.take() {
-                            sess.handle.disconnect();
-                        }
-                        proto_events = None;
-                        voice_events = None;
-                        let _ = mixer_tx.send(MixerMessage::ClearAllTracks);
+                        reset_session_state(
+                            &mut active,
+                            &mut proto_events,
+                            &mut voice_events,
+                            &mut pending_tofu,
+                            &mut requested_avatar_hashes,
+                            &mut listener_volumes,
+                            &mut recording_active,
+                            &recording_flag,
+                            &server_tx_blocked,
+                            &server_rx_deaf,
+                            &server_max_bw,
+                            &tx_loss_hint,
+                            &mixer_tx,
+                            &snapshot,
+                            &tx_wake,
+                            true,
+                        );
 
                         let audio_cfg = {
                             let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
                             cfg.last_host = host.clone();
                             cfg.last_port = port;
                             cfg.last_username = username.clone();
-                            if !cfg.servers.iter().any(|s| s.host == host && s.port == port) {
+                            if !cfg
+                                .servers
+                                .iter()
+                                .any(|s| s.host.eq_ignore_ascii_case(&host) && s.port == port)
+                            {
                                 cfg.servers.insert(0, SavedServer {
                                     name: format!("{host}:{port}"),
                                     host: host.clone(),
@@ -1199,20 +1491,7 @@ async fn network_control_loop(
                             let _ = cfg.save_to_dir(&config_dir);
                             cfg.audio.clone()
                         };
-
-                        sync_audio_streams(
-                            true,
-                            false,
-                            &mut stream_ctrl,
-                            &audio_cfg,
-                            &diagnostics,
-                            &audio_active,
-                            &tx_swap_tx,
-                            &tx_wake,
-                            &mixer_tx,
-                            &snapshot_version,
-                            &ui_notify,
-                        );
+                        applied_audio = audio_cfg.clone();
 
                         let req = PendingConnect {
                             host,
@@ -1224,82 +1503,37 @@ async fn network_control_loop(
                             once_trusted_sha256: None,
                         };
                         last_connect_req = Some(req.clone());
-                        let ok = attempt_connect(
-                            req,
-                            &config_dir,
-                            &config,
-                            &snapshot,
-                            &snapshot_version,
-                            &ui_notify,
-                            &mixer_tx,
-                            &mut active,
-                            &mut proto_events,
-                            &mut voice_events,
-                            &mut pending_tofu,
-                            &mut next_prompt_id,
-                            &mut avatar_cache,
-                            &mut requested_avatar_hashes,
-                            self_muted,
-                            self_deaf,
-                        ).await;
-
-                        sync_audio_streams(
-                            active.is_some()
-                                || audio_preview
-                                || loopback_test
-                                || cue_audio_deadline.is_some(),
-                            false,
-                            &mut stream_ctrl,
-                            &audio_cfg,
-                            &diagnostics,
-                            &audio_active,
-                            &tx_swap_tx,
-                            &tx_wake,
-                            &mixer_tx,
-                            &snapshot_version,
-                            &ui_notify,
-                        );
-                        if ok && audio_cfg.audio_cues_enabled && audio_cfg.cue_connect_disconnect {
-                            let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::Connected));
-                        }
+                        begin_connect(req, &mut in_flight_connect, &mut stream_ctrl, &applied_audio);
                     }
                     CoreCommand::Disconnect => {
                         user_requested_disconnect = true;
                         reconnect_deadline = None;
-                        requested_avatar_hashes.clear();
-                        if recording_active {
-                            recording_active = false;
-                            let _ = mixer_tx.send(MixerMessage::StopRecording);
-                            if let Some(sess) = &active {
-                                send_own_recording_state(sess, false);
-                            }
+                        if let Some(jh) = in_flight_connect.take() {
+                            jh.abort();
                         }
-                        if let Some(sess) = active.take() {
-                            sess.handle.disconnect();
-                        }
-                        tx_loss_hint.store(5, std::sync::atomic::Ordering::Relaxed);
-                        proto_events = None;
-                        voice_events = None;
-                        let _ = mixer_tx.send(MixerMessage::ClearAllTracks);
+                        reset_session_state(
+                            &mut active,
+                            &mut proto_events,
+                            &mut voice_events,
+                            &mut pending_tofu,
+                            &mut requested_avatar_hashes,
+                            &mut listener_volumes,
+                            &mut recording_active,
+                            &recording_flag,
+                            &server_tx_blocked,
+                            &server_rx_deaf,
+                            &server_max_bw,
+                            &tx_loss_hint,
+                            &mixer_tx,
+                            &snapshot,
+                            &tx_wake,
+                            true,
+                        );
                         if let Ok(mut s) = snapshot.write() {
                             s.status = ConnectionStatus::Disconnected;
-                            s.own_session = None;
-                            s.own_channel_id = None;
-                            s.root_permissions = None;
-                            s.transport = TransportKind::None;
-                            s.udp_rtt_ms = None;
-                            s.channels.clear();
-                            s.users.clear();
-                            s.server_info = None;
-                            s.user_stats = None;
-                            s.active_acl = None;
-                            s.ban_list.clear();
-                            s.registered_users.clear();
-                            s.access_tokens.clear();
-                            s.context_actions.clear();
-                            s.recording_active = false;
                         }
                         let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
+                        let _ = tx_cfg_tx.send((audio_cfg.to_tx_config(), self_muted));
                         if stream_ctrl.is_some()
                             && audio_cfg.audio_cues_enabled
                             && audio_cfg.cue_connect_disconnect
@@ -1399,18 +1633,34 @@ async fn network_control_loop(
                     CoreCommand::SetOwnAvatar(opt_bytes) => {
                         match opt_bytes {
                             Some(bytes) => {
+                                let max_img = snapshot
+                                    .read()
+                                    .ok()
+                                    .and_then(|s| s.server_info.as_ref().and_then(|si| si.max_image_message_length))
+                                    .unwrap_or(0);
                                 let decoded = decode_avatar_rgba(&bytes, 64).map(Arc::new);
                                 if decoded.is_some() {
                                     let _ = save_own_avatar(&config_dir, &bytes);
                                     let bytes_len = bytes.len();
                                     if let Some(sess) = &active {
-                                        let _ = sess.handle.set_texture(bytes);
+                                        if max_img > 0 && bytes_len > max_img as usize {
+                                            push_system_log(
+                                                &snapshot,
+                                                &format!(
+                                                    "Saved avatar locally, but size ({bytes_len} B) exceeds server limit ({max_img} B)."
+                                                ),
+                                            );
+                                        } else {
+                                            let _ = sess.handle.set_texture(bytes);
+                                            push_system_log(&snapshot, "Avatar updated.");
+                                        }
+                                    } else {
+                                        push_system_log(&snapshot, "Avatar updated.");
                                     }
                                     if let Ok(mut s) = snapshot.write() {
                                         s.own_avatar = decoded;
                                         s.own_avatar_bytes_len = bytes_len;
                                     }
-                                    push_system_log(&snapshot, "Avatar updated.");
                                 } else {
                                     push_system_log(&snapshot, "Failed to decode avatar image.");
                                 }
@@ -1441,7 +1691,18 @@ async fn network_control_loop(
                         }
                         if let Some(sess) = &active {
                             let state = sess.handle.state();
-                            sync_server_state(&state, &config, &snapshot, &mixer_tx, &avatar_cache);
+                            sync_server_state(
+                                &state,
+                                &config,
+                                &snapshot,
+                                &mixer_tx,
+                                &avatar_cache,
+                                &listener_volumes,
+                                self_deaf,
+                                &server_tx_blocked,
+                                &server_rx_deaf,
+                                &tx_wake,
+                            );
                             notify_structural(&snapshot_version, &ui_notify);
                         }
                     }
@@ -1514,24 +1775,38 @@ async fn network_control_loop(
                             let res = if listen {
                                 sess.handle.listen(&[channel_id])
                             } else {
+                                listener_volumes.remove(&channel_id);
                                 sess.handle.unlisten(&[channel_id])
                             };
                             if let Err(err) = res {
                                 push_system_log(&snapshot, &format!("Channel listen error: {err}"));
                             } else {
                                 let state = sess.handle.state();
-                                sync_server_state(&state, &config, &snapshot, &mixer_tx, &avatar_cache);
+                                sync_server_state(
+                                    &state,
+                                    &config,
+                                    &snapshot,
+                                    &mixer_tx,
+                                    &avatar_cache,
+                                    &listener_volumes,
+                                    self_deaf,
+                                    &server_tx_blocked,
+                                    &server_rx_deaf,
+                                    &tx_wake,
+                                );
                             }
                             notify_structural(&snapshot_version, &ui_notify);
                         }
                     }
                     CoreCommand::SetListenerVolume { channel_id, volume } => {
+                        let clamped = volume.clamp(0.0, 2.5);
+                        listener_volumes.insert(channel_id, clamped);
                         if let Some(sess) = &active {
-                            let _ = sess.handle.set_listener_volume(channel_id, volume);
+                            let _ = sess.handle.set_listener_volume(channel_id, clamped);
                             if let Ok(mut s) = snapshot.write()
                                 && let Some(ch) = s.channels.get_mut(&channel_id)
                             {
-                                ch.listener_volume = volume;
+                                ch.listener_volume = clamped;
                             }
                             notify_structural(&snapshot_version, &ui_notify);
                         }
@@ -1613,13 +1888,20 @@ async fn network_control_loop(
                             let mut out = Vec::with_capacity(bans.len());
                             for b in bans {
                                 if let Ok(ip) = b.address.trim().parse::<std::net::IpAddr>() {
+                                    let wire_start = if !b.raw_start.is_empty() {
+                                        Some(b.raw_start)
+                                    } else if chrono::DateTime::parse_from_rfc3339(b.start.trim()).is_ok() {
+                                        Some(b.start.trim().to_owned())
+                                    } else {
+                                        None
+                                    };
                                     out.push(mumble_client_protocol::Ban {
                                         address: ip,
                                         mask: b.mask,
                                         name: (!b.name.is_empty()).then_some(b.name),
                                         hash: (!b.hash.is_empty()).then_some(b.hash),
                                         reason: (!b.reason.is_empty()).then_some(b.reason),
-                                        start: (!b.start.is_empty()).then_some(b.start),
+                                        start: wire_start,
                                         duration: b.duration,
                                     });
                                 } else {
@@ -1643,6 +1925,9 @@ async fn network_control_loop(
                         if let Some(sess) = &active {
                             let _ = sess.handle.set_access_tokens(tokens.clone());
                         }
+                        if let Some(req) = last_connect_req.as_mut() {
+                            req.tokens = tokens.clone();
+                        }
                         if let Ok(mut s) = snapshot.write() {
                             s.access_tokens = tokens;
                         }
@@ -1662,6 +1947,7 @@ async fn network_control_loop(
                     CoreCommand::ClearChatLog => {
                         if let Ok(mut s) = snapshot.write() {
                             s.chat_log.clear();
+                            s.chat_seq = s.chat_seq.saturating_add(1);
                         }
                         notify_structural(&snapshot_version, &ui_notify);
                     }
@@ -1670,6 +1956,7 @@ async fn network_control_loop(
                             cfg.shortcuts = sc;
                             let _ = cfg.save_to_dir(&config_dir);
                         }
+                        notify_structural(&snapshot_version, &ui_notify);
                     }
                     CoreCommand::UpdateWhisperConfig(w) => {
                         if let Ok(mut cfg) = config.lock() {
@@ -1680,15 +1967,51 @@ async fn network_control_loop(
                             let state = sess.handle.state();
                             send_whisper_target(&sess.handle, &w, &state);
                         }
+                        notify_structural(&snapshot_version, &ui_notify);
                     }
                     CoreCommand::UpdateNetworkConfig(net) => {
                         if !net.auto_reconnect {
                             reconnect_deadline = None;
                         }
-                        if let Ok(mut cfg) = config.lock() {
-                            cfg.network = net;
+                        let force_tcp_changed = {
+                            let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+                            let changed = cfg.network.force_tcp != net.force_tcp;
+                            cfg.network = net.clone();
                             let _ = cfg.save_to_dir(&config_dir);
+                            changed
+                        };
+                        if force_tcp_changed && let Some(sess) = active.as_mut() {
+                            sess.voice = None;
+                            voice_events = None;
+                            let (host, port) = last_connect_req
+                                .as_ref()
+                                .map(|r| (r.host.clone(), r.port))
+                                .unwrap_or_else(|| ("127.0.0.1".to_owned(), 64738));
+                            let addr = if net.force_tcp {
+                                push_system_log(&snapshot, "TCP voice tunnel forced by network settings.");
+                                SocketAddr::from(([127, 0, 0, 1], 1))
+                            } else {
+                                resolve_socket_addr(&host, port)
+                                    .await
+                                    .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 1)))
+                            };
+                            match VoiceTransport::start(sess.handle.clone(), addr).await {
+                                Ok((vt, vev)) => {
+                                    if let Ok(mut s) = snapshot.write() {
+                                        s.transport = map_transport(vt.transport());
+                                    }
+                                    sess.voice = Some(vt);
+                                    voice_events = Some(vev);
+                                }
+                                Err(e) => {
+                                    tracing::warn!("VoiceTransport restart failed: {e}");
+                                    if let Ok(mut s) = snapshot.write() {
+                                        s.transport = TransportKind::None;
+                                    }
+                                }
+                            }
                         }
+                        notify_structural(&snapshot_version, &ui_notify);
                     }
                     CoreCommand::SetLoopbackTest(enabled) => {
                         loopback_test = enabled;
@@ -1732,11 +2055,12 @@ async fn network_control_loop(
                                 let rec_dir = cfg_now.effective_recording_dir(&config_dir);
                                 let stamp = now_local_filename_stamp();
                                 let path = rec_dir.join(format!("mumble-lite-{stamp}.wav"));
-                                match std::fs::create_dir_all(&rec_dir) {
-                                    Ok(()) => {
+                                match std::fs::create_dir_all(&rec_dir).and_then(|()| mumble_dsp::WavRecorder::start(path.clone())) {
+                                    Ok(rec) => {
                                         recording_active = true;
+                                        recording_flag.store(true, Ordering::Release);
                                         let path_str = path.display().to_string();
-                                        let _ = mixer_tx.send(MixerMessage::StartRecording(path));
+                                        let _ = mixer_tx.send(MixerMessage::StartRecording(Box::new(rec)));
                                         if let Some(sess) = &active {
                                             send_own_recording_state(sess, true);
                                         }
@@ -1753,7 +2077,7 @@ async fn network_control_loop(
                                         notify_structural(&snapshot_version, &ui_notify);
                                     }
                                     Err(e) => {
-                                        push_system_log(&snapshot, &format!("Recording dir error: {e}"));
+                                        push_system_log(&snapshot, &format!("Recording start error: {e}"));
                                         notify_structural(&snapshot_version, &ui_notify);
                                     }
                                 }
@@ -1763,6 +2087,7 @@ async fn network_control_loop(
                     CoreCommand::StopRecording => {
                         if recording_active {
                             recording_active = false;
+                            recording_flag.store(false, Ordering::Release);
                             let _ = mixer_tx.send(MixerMessage::StopRecording);
                             if let Some(sess) = &active {
                                 send_own_recording_state(sess, false);
@@ -1779,6 +2104,10 @@ async fn network_control_loop(
                         }
                     }
                     CoreCommand::PlayCue(kind) => {
+                        let is_ptt_cue = matches!(kind, mumble_dsp::CueKind::PttOn | mumble_dsp::CueKind::PttOff);
+                        if is_ptt_cue && active.is_none() && !audio_preview && !loopback_test {
+                            continue;
+                        }
                         let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
                         if audio_cfg.audio_cues_enabled {
                             if stream_ctrl.is_none() {
@@ -1843,11 +2172,16 @@ async fn network_control_loop(
                             };
                             let _ = mixer_tx.send(MixerMessage::PlayCue(cue));
                         }
-                        let _ = tx_cfg_tx.send((audio_cfg.to_tx_config(), self_muted));
+                        let bw = server_max_bw.load(Ordering::Relaxed);
+                        let _ = tx_cfg_tx.send((
+                            effective_tx_config(&audio_cfg, (bw > 0).then_some(bw)),
+                            self_muted,
+                        ));
                         if let Some(t) = &tx_wake {
                             t.unpark();
                         }
-                        let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(&audio_cfg, self_deaf)));
+                        let eff_deaf = self_deaf || server_rx_deaf.load(Ordering::Relaxed);
+                        let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(&audio_cfg, eff_deaf)));
                         if let Ok(mut s) = snapshot.write() {
                             s.self_mute = self_muted;
                             s.self_deaf = self_deaf;
@@ -1868,7 +2202,9 @@ async fn network_control_loop(
                         }
                         if let Some(sess) = &active {
                             let _ = sess.handle.set_self_deaf(self_deaf);
-                            let _ = sess.handle.set_self_mute(self_muted);
+                            if !deaf {
+                                let _ = sess.handle.set_self_mute(self_muted);
+                            }
                         }
                         let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
                         if audio_cfg.audio_cues_enabled && audio_cfg.cue_mute_deaf {
@@ -1879,11 +2215,16 @@ async fn network_control_loop(
                             };
                             let _ = mixer_tx.send(MixerMessage::PlayCue(cue));
                         }
-                        let _ = tx_cfg_tx.send((audio_cfg.to_tx_config(), self_muted));
+                        let bw = server_max_bw.load(Ordering::Relaxed);
+                        let _ = tx_cfg_tx.send((
+                            effective_tx_config(&audio_cfg, (bw > 0).then_some(bw)),
+                            self_muted,
+                        ));
                         if let Some(t) = &tx_wake {
                             t.unpark();
                         }
-                        let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(&audio_cfg, self_deaf)));
+                        let eff_deaf = self_deaf || server_rx_deaf.load(Ordering::Relaxed);
+                        let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(&audio_cfg, eff_deaf)));
                         if let Ok(mut s) = snapshot.write() {
                             s.self_mute = self_muted;
                             s.self_deaf = self_deaf;
@@ -1899,13 +2240,15 @@ async fn network_control_loop(
                     }
                     CoreCommand::SetMasterVolume(volume) => {
                         let clamped = volume.clamp(0.0, 2.0);
+                        applied_audio.master_volume = clamped;
                         let audio_cfg = {
                             let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
                             cfg.audio.master_volume = clamped;
                             let _ = cfg.save_to_dir(&config_dir);
                             cfg.audio.clone()
                         };
-                        let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(&audio_cfg, self_deaf)));
+                        let eff_deaf = self_deaf || server_rx_deaf.load(Ordering::Relaxed);
+                        let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(&audio_cfg, eff_deaf)));
                         if let Ok(mut s) = snapshot.write() {
                             s.audio_settings.master_volume = clamped;
                         }
@@ -1945,24 +2288,30 @@ async fn network_control_loop(
                         let _ = mixer_tx.send(MixerMessage::ResetUserLufs(session));
                     }
                     CoreCommand::UpdateAudioSettings(new_audio) => {
-                        let old_audio = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
-                        let need_stream_restart = old_audio.input_device_id != new_audio.input_device_id
-                            || old_audio.output_device_id != new_audio.output_device_id
-                            || old_audio.enable_aec3 != new_audio.enable_aec3
-                            || old_audio.loopback_aec_enabled != new_audio.loopback_aec_enabled;
+                        let need_stream_restart = applied_audio.input_device_id != new_audio.input_device_id
+                            || applied_audio.output_device_id != new_audio.output_device_id
+                            || applied_audio.enable_aec3 != new_audio.enable_aec3
+                            || applied_audio.loopback_aec_enabled != new_audio.loopback_aec_enabled;
+                        applied_audio = new_audio.clone();
 
                         {
                             let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
                             cfg.audio = new_audio.clone();
                             let _ = cfg.save_to_dir(&config_dir);
                         }
-                        let _ = tx_cfg_tx.send((new_audio.to_tx_config(), self_muted));
+                        let bw = server_max_bw.load(Ordering::Relaxed);
+                        let _ = tx_cfg_tx.send((
+                            effective_tx_config(&new_audio, (bw > 0).then_some(bw)),
+                            self_muted,
+                        ));
                         if let Some(t) = &tx_wake {
                             t.unpark();
                         }
-                        let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(&new_audio, self_deaf)));
+                        let eff_deaf = self_deaf || server_rx_deaf.load(Ordering::Relaxed);
+                        let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(&new_audio, eff_deaf)));
 
                         let want_audio = active.is_some()
+                            || in_flight_connect.is_some()
                             || audio_preview
                             || loopback_test
                             || cue_audio_deadline.is_some();
@@ -1992,6 +2341,7 @@ async fn network_control_loop(
                         let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
                         sync_audio_streams(
                             active.is_some()
+                                || in_flight_connect.is_some()
                                 || audio_preview
                                 || loopback_test
                                 || cue_audio_deadline.is_some(),
@@ -2016,133 +2366,281 @@ async fn network_control_loop(
                     }
                     CoreCommand::RespondTofu { prompt_id, decision } => {
                         if let Some(pending) = pending_tofu.take()
-                            && pending.prompt_id == prompt_id {
-                                if let Ok(mut s) = snapshot.write() {
-                                    s.pending_tofu = None;
+                            && pending.prompt_id == prompt_id
+                        {
+                            if let Ok(mut s) = snapshot.write() {
+                                s.pending_tofu = None;
+                            }
+                            match decision {
+                                TofuDecision::Reject => {
+                                    if let Ok(mut s) = snapshot.write() {
+                                        s.status = ConnectionStatus::Disconnected;
+                                    }
+                                    push_system_log(&snapshot, "Certificate rejected by user.");
+                                    notify_structural(&snapshot_version, &ui_notify);
                                 }
-                                let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
-                                match decision {
-                                    TofuDecision::Reject => {
-                                        if let Ok(mut s) = snapshot.write() {
-                                            s.status = ConnectionStatus::Disconnected;
-                                        }
-                                        push_system_log(&snapshot, "Certificate rejected by user.");
-                                        notify_structural(&snapshot_version, &ui_notify);
+                                TofuDecision::TrustAndPin => {
+                                    {
+                                        let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+                                        let key = AppConfig::cert_key(&pending.connect.host, pending.connect.port);
+                                        cfg.known_certs.insert(key, pinned_from_cert(&pending.cert));
+                                        let _ = cfg.save_to_dir(&config_dir);
                                     }
-                                    TofuDecision::TrustAndPin => {
-                                        {
-                                            let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
-                                            let key = AppConfig::cert_key(&pending.connect.host, pending.connect.port);
-                                            cfg.known_certs.insert(key, pinned_from_cert(&pending.cert));
-                                            let _ = cfg.save_to_dir(&config_dir);
-                                        }
-                                        sync_audio_streams(
-                                            true,
-                                            false,
-                                            &mut stream_ctrl,
-                                            &audio_cfg,
-                                            &diagnostics,
-                                            &audio_active,
-                                            &tx_swap_tx,
-                                            &tx_wake,
-                                            &mixer_tx,
-                                            &snapshot_version,
-                                            &ui_notify,
-                                        );
-                                        let ok = attempt_connect(
-                                            pending.connect,
-                                            &config_dir,
-                                            &config,
-                                            &snapshot,
-                                            &snapshot_version,
-                                            &ui_notify,
-                                            &mixer_tx,
-                                            &mut active,
-                                            &mut proto_events,
-                                            &mut voice_events,
-                                            &mut pending_tofu,
-                                            &mut next_prompt_id,
-                                            &mut avatar_cache,
-                                            &mut requested_avatar_hashes,
-                                            self_muted,
-                                            self_deaf,
-                                        ).await;
-                                        sync_audio_streams(
-                                            active.is_some()
-                                                || audio_preview
-                                                || loopback_test
-                                                || cue_audio_deadline.is_some(),
-                                            false,
-                                            &mut stream_ctrl,
-                                            &audio_cfg,
-                                            &diagnostics,
-                                            &audio_active,
-                                            &tx_swap_tx,
-                                            &tx_wake,
-                                            &mixer_tx,
-                                            &snapshot_version,
-                                            &ui_notify,
-                                        );
-                                        if ok && audio_cfg.audio_cues_enabled && audio_cfg.cue_connect_disconnect {
-                                            let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::Connected));
-                                        }
-                                    }
-                                    TofuDecision::TrustOnce => {
-                                        let mut req = pending.connect;
-                                        req.once_trusted_sha256 = Some(pending.cert.sha256_hex.clone());
-                                        sync_audio_streams(
-                                            true,
-                                            false,
-                                            &mut stream_ctrl,
-                                            &audio_cfg,
-                                            &diagnostics,
-                                            &audio_active,
-                                            &tx_swap_tx,
-                                            &tx_wake,
-                                            &mixer_tx,
-                                            &snapshot_version,
-                                            &ui_notify,
-                                        );
-                                        let ok = attempt_connect(
-                                            req,
-                                            &config_dir,
-                                            &config,
-                                            &snapshot,
-                                            &snapshot_version,
-                                            &ui_notify,
-                                            &mixer_tx,
-                                            &mut active,
-                                            &mut proto_events,
-                                            &mut voice_events,
-                                            &mut pending_tofu,
-                                            &mut next_prompt_id,
-                                            &mut avatar_cache,
-                                            &mut requested_avatar_hashes,
-                                            self_muted,
-                                            self_deaf,
-                                        ).await;
-                                        sync_audio_streams(
-                                            active.is_some()
-                                                || audio_preview
-                                                || loopback_test
-                                                || cue_audio_deadline.is_some(),
-                                            false,
-                                            &mut stream_ctrl,
-                                            &audio_cfg,
-                                            &diagnostics,
-                                            &audio_active,
-                                            &tx_swap_tx,
-                                            &tx_wake,
-                                            &mixer_tx,
-                                            &snapshot_version,
-                                            &ui_notify,
-                                        );
-                                        if ok && audio_cfg.audio_cues_enabled && audio_cfg.cue_connect_disconnect {
-                                            let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::Connected));
-                                        }
-                                    }
+                                    begin_connect(
+                                        pending.connect,
+                                        &mut in_flight_connect,
+                                        &mut stream_ctrl,
+                                        &applied_audio,
+                                    );
+                                }
+                                TofuDecision::TrustOnce => {
+                                    let mut req = pending.connect;
+                                    req.once_trusted_sha256 = Some(pending.cert.sha256_hex.clone());
+                                    begin_connect(
+                                        req,
+                                        &mut in_flight_connect,
+                                        &mut stream_ctrl,
+                                        &applied_audio,
+                                    );
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            conn_res = poll_connect_task(&mut in_flight_connect) => {
+                in_flight_connect = None;
+                let cfg_now = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                match conn_res {
+                    Ok(ConnectOutcome::Connected {
+                        req,
+                        handle,
+                        proto_events: next_proto,
+                        voice_events: next_voice,
+                        voice,
+                        seen_cert,
+                        used_force_tcp,
+                    }) => {
+                        if used_force_tcp {
+                            push_system_log(&snapshot, "TCP voice tunnel forced by network settings.");
+                        }
+                        let state = handle.state();
+                        sync_avatars_and_request_missing(&handle, &state, &mut avatar_cache, &mut requested_avatar_hashes);
+                        sync_server_state(
+                            &state,
+                            &config,
+                            &snapshot,
+                            &mixer_tx,
+                            &avatar_cache,
+                            &listener_volumes,
+                            self_deaf,
+                            &server_tx_blocked,
+                            &server_rx_deaf,
+                            &tx_wake,
+                        );
+
+                        let max_img = state.server.image_message_length.unwrap_or(0);
+                        if let Some(own_png) = load_own_avatar(&config_dir) {
+                            if max_img > 0 && own_png.len() > max_img as usize {
+                                push_system_log(
+                                    &snapshot,
+                                    &format!(
+                                        "Skipped auto avatar upload ({} B exceeds server {} B limit).",
+                                        own_png.len(),
+                                        max_img
+                                    ),
+                                );
+                            } else {
+                                let _ = handle.set_texture(own_png);
+                            }
+                        }
+
+                        if !req.initial_channel.is_empty() {
+                            let mut cur_cid = 0u32;
+                            let mut found_all = true;
+                            for seg in &req.initial_channel {
+                                if let Some(child) = state
+                                    .channels
+                                    .values()
+                                    .find(|c| c.parent == Some(cur_cid) && c.id != cur_cid && c.name == *seg)
+                                {
+                                    cur_cid = child.id;
+                                } else {
+                                    found_all = false;
+                                    break;
+                                }
+                            }
+                            if found_all && cur_cid != 0 {
+                                let _ = handle.join_channel(cur_cid);
+                            }
+                        }
+
+                        let server_name = state
+                            .channels
+                            .get(&0)
+                            .map(|c| c.name.clone())
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| format!("{}:{}", req.host, req.port));
+
+                        if let Some(welcome) = &state.server.welcome_text {
+                            let clean = strip_html_basic(welcome);
+                            if !clean.is_empty() {
+                                push_system_log(&snapshot, &clean);
+                            }
+                        }
+
+                        if self_deaf {
+                            let _ = handle.set_self_deaf(true);
+                        } else if self_muted {
+                            let _ = handle.set_self_mute(true);
+                        }
+                        send_whisper_target(&handle, &cfg_now.whisper, &state);
+
+                        let max_bw = state.server.max_bandwidth;
+                        server_max_bw.store(max_bw.unwrap_or(0), Ordering::Release);
+                        let _ = tx_cfg_tx.send((
+                            effective_tx_config(&cfg_now.audio, max_bw),
+                            self_muted,
+                        ));
+                        if let Some(t) = &tx_wake {
+                            t.unpark();
+                        }
+
+                        let info_view = ServerInfoView {
+                            version: state.server.version.map(|v| v.to_string()),
+                            release: state.server.release.clone(),
+                            os: state.server.os.clone(),
+                            host: req.host.clone(),
+                            port: req.port,
+                            max_bandwidth_bps: max_bw,
+                            max_users: state.server.max_users,
+                            allow_html: state.server.allow_html.unwrap_or(true),
+                            max_message_length: state.server.message_length,
+                            max_image_message_length: state.server.image_message_length,
+                            recording_allowed: state.server.recording_allowed.unwrap_or(true),
+                            welcome_text: state.server.welcome_text.as_deref().map(strip_html_basic),
+                            cert_sha256: seen_cert.as_ref().map(|c| c.sha256_hex.clone()),
+                            cert_sha1: seen_cert.as_ref().map(|c| c.sha1_hex.clone()),
+                            cert_issuer: seen_cert.and_then(|c| c.issuer),
+                        };
+                        let tokens = handle.access_tokens();
+
+                        if let Ok(mut s) = snapshot.write() {
+                            s.status = ConnectionStatus::Connected {
+                                host: req.host.clone(),
+                                port: req.port,
+                                server_name,
+                            };
+                            s.transport = voice
+                                .as_ref()
+                                .map(|v| map_transport(v.transport()))
+                                .unwrap_or(TransportKind::None);
+                            s.server_info = Some(info_view);
+                            s.root_permissions = state.permissions.get(&0).copied();
+                            s.access_tokens = tokens;
+                            s.user_stats = None;
+                            s.active_acl = None;
+                            s.ban_list.clear();
+                            s.registered_users.clear();
+                            s.context_actions.clear();
+                        }
+
+                        proto_events = Some(next_proto);
+                        voice_events = next_voice;
+                        active = Some(ActiveSession { handle, voice });
+                        sync_audio_streams(
+                            true,
+                            false,
+                            &mut stream_ctrl,
+                            &cfg_now.audio,
+                            &diagnostics,
+                            &audio_active,
+                            &tx_swap_tx,
+                            &tx_wake,
+                            &mixer_tx,
+                            &snapshot_version,
+                            &ui_notify,
+                        );
+                        if cfg_now.audio.audio_cues_enabled && cfg_now.audio.cue_connect_disconnect {
+                            let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::Connected));
+                        }
+                        notify_structural(&snapshot_version, &ui_notify);
+                    }
+                    Ok(ConnectOutcome::CertificateRejected { req, cert }) => {
+                        let pid = next_prompt_id;
+                        next_prompt_id += 1;
+                        let prompt = match check_tofu(&cfg_now, pid, &req.host, req.port, &cert) {
+                            TofuCheckResult::NeedsPrompt(p) => *p,
+                            TofuCheckResult::Trusted => TofuPrompt {
+                                id: pid,
+                                host: req.host.clone(),
+                                port: req.port,
+                                sha256_hex: cert.sha256_hex.clone(),
+                                sha1_hex: cert.sha1_hex.clone(),
+                                issuer: cert.issuer.clone().unwrap_or_default(),
+                                valid_from: cert.valid_from.clone().unwrap_or_default(),
+                                valid_until: cert.valid_until.clone().unwrap_or_default(),
+                                reason: crate::cert::TofuReason::FirstConnect,
+                            },
+                        };
+                        pending_tofu = Some(PendingTofuState {
+                            prompt_id: pid,
+                            cert: *cert,
+                            connect: req,
+                        });
+                        if let Ok(mut s) = snapshot.write() {
+                            s.status = ConnectionStatus::Disconnected;
+                            s.pending_tofu = Some(prompt);
+                        }
+                        sync_audio_streams(
+                            audio_preview || loopback_test || cue_audio_deadline.is_some(),
+                            false,
+                            &mut stream_ctrl,
+                            &cfg_now.audio,
+                            &diagnostics,
+                            &audio_active,
+                            &tx_swap_tx,
+                            &tx_wake,
+                            &mixer_tx,
+                            &snapshot_version,
+                            &ui_notify,
+                        );
+                        push_system_log(&snapshot, "Certificate verification required.");
+                        notify_structural(&snapshot_version, &ui_notify);
+                    }
+                    Ok(ConnectOutcome::Failed { error }) => {
+                        if let Ok(mut s) = snapshot.write() {
+                            s.status = ConnectionStatus::Error(error.clone());
+                        }
+                        push_system_log(&snapshot, &format!("Connect failed: {error}"));
+                        sync_audio_streams(
+                            audio_preview || loopback_test || cue_audio_deadline.is_some(),
+                            false,
+                            &mut stream_ctrl,
+                            &cfg_now.audio,
+                            &diagnostics,
+                            &audio_active,
+                            &tx_swap_tx,
+                            &tx_wake,
+                            &mixer_tx,
+                            &snapshot_version,
+                            &ui_notify,
+                        );
+                        notify_structural(&snapshot_version, &ui_notify);
+                        if cfg_now.network.auto_reconnect && !user_requested_disconnect {
+                            let delay = cfg_now.network.reconnect_delay_secs.max(1);
+                            reconnect_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(delay));
+                        }
+                    }
+                    Err(join_err) if join_err.is_cancelled() => {}
+                    Err(join_err) => {
+                        let msg = format!("Connect task error: {join_err}");
+                        if let Ok(mut s) = snapshot.write() {
+                            s.status = ConnectionStatus::Error(msg.clone());
+                        }
+                        push_system_log(&snapshot, &msg);
+                        notify_structural(&snapshot_version, &ui_notify);
                     }
                 }
             }
@@ -2156,17 +2654,27 @@ async fn network_control_loop(
                             &mut active,
                             &mut proto_events,
                             &mut voice_events,
+                            &mut pending_tofu,
                             &config,
                             &snapshot,
                             &snapshot_version,
                             &mixer_tx,
+                            &tx_cfg_tx,
+                            &tx_wake,
                             &ui_notify,
                             &mut avatar_cache,
                             &mut requested_avatar_hashes,
+                            &mut listener_volumes,
+                            &mut recording_active,
+                            &recording_flag,
+                            self_muted,
+                            self_deaf,
+                            &server_tx_blocked,
+                            &server_rx_deaf,
+                            &server_max_bw,
+                            &tx_loss_hint,
                         );
                         if was_active && active.is_none() {
-                            tx_loss_hint.store(5, Ordering::Relaxed);
-                            requested_avatar_hashes.clear();
                             let cfg_now = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
                             if stream_ctrl.is_some()
                                 && cfg_now.audio.audio_cues_enabled
@@ -2175,13 +2683,6 @@ async fn network_control_loop(
                                 let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::Disconnected));
                                 cue_audio_deadline =
                                     Some(tokio::time::Instant::now() + Duration::from_millis(260));
-                            }
-                            if recording_active {
-                                recording_active = false;
-                                let _ = mixer_tx.send(MixerMessage::StopRecording);
-                                if let Ok(mut s) = snapshot.write() {
-                                    s.recording_active = false;
-                                }
                             }
                             sync_audio_streams(
                                 audio_preview || loopback_test || cue_audio_deadline.is_some(),
@@ -2218,7 +2719,17 @@ async fn network_control_loop(
             maybe_vev = recv_opt(&mut voice_events) => {
                 match maybe_vev {
                     Some(VoiceEvent::Packet(pkt)) => {
-                        let _ = mixer_tx.send(MixerMessage::Packet(pkt));
+                        let listener_gain = if pkt.via_listener {
+                            snapshot
+                                .read()
+                                .ok()
+                                .and_then(|s| s.users.get(&pkt.session).map(|u| u.channel_id))
+                                .and_then(|cid| listener_volumes.get(&cid).copied())
+                                .unwrap_or(1.0)
+                        } else {
+                            1.0
+                        };
+                        let _ = mixer_tx.send(MixerMessage::Packet(pkt, listener_gain));
                     }
                     Some(VoiceEvent::TransportChanged(tr)) => {
                         if let Ok(mut s) = snapshot.write() {
@@ -2243,10 +2754,9 @@ async fn network_control_loop(
                             is_last: pkt.is_last,
                         });
                     } else if let Some(sess) = &active && let Some(vt) = &sess.voice {
-                        let target = if whisper_active.load(Ordering::Relaxed) { 1 } else { 0 };
                         vt.send_audio(
                             OutgoingAudio::new(pkt.payload, pkt.frames_10ms, pkt.is_last)
-                                .to_target(target),
+                                .to_target(pkt.target),
                         );
                     }
                 };
@@ -2258,100 +2768,54 @@ async fn network_control_loop(
 
             _ = tick_if_active(&mut stats_interval, active.is_some()) => {
                 if let Some(sess) = &active
-                    && let Some(vt) = &sess.voice {
-                        let st = vt.stats();
-                        let tr = map_transport(st.transport);
-                        let rtt = st.rtt.map(|d| d.as_millis() as u32);
-                        let loss = st.loss * 100.0;
-                        let loss_hint = if loss.is_finite() {
-                            (loss.round() as i32).clamp(5, 30)
-                        } else {
-                            5
-                        };
-                        tx_loss_hint.store(loss_hint, Ordering::Relaxed);
-                        let whisper_now = whisper_active.load(Ordering::Relaxed);
-                        let mut changed = false;
-                        if let Ok(mut s) = snapshot.write()
-                            && (s.transport != tr
-                                || s.udp_rtt_ms != rtt
-                                || (s.packet_loss_pct - loss).abs() > 0.2
-                                || s.whisper_active != whisper_now)
-                        {
-                            s.transport = tr;
-                            s.udp_rtt_ms = rtt;
-                            s.packet_loss_pct = loss;
-                            s.whisper_active = whisper_now;
-                            changed = true;
-                        }
-                        if changed {
-                            notify_structural(&snapshot_version, &ui_notify);
-                        }
+                    && let Some(vt) = &sess.voice
+                {
+                    let st = vt.stats();
+                    let udp_ping = st.rtt.map(|d| UdpPing {
+                        avg_ms: d.as_secs_f32() * 1000.0,
+                        packets: st.audio_received.min(u64::from(u32::MAX)) as u32,
+                    });
+                    sess.handle.report_voice_link(udp_ping, st.crypt);
+
+                    let tr = map_transport(st.transport);
+                    let rtt = st.rtt.map(|d| d.as_millis() as u32);
+                    let loss = st.loss * 100.0;
+                    let loss_hint = if loss.is_finite() {
+                        (loss.round() as i32).clamp(5, 30)
+                    } else {
+                        5
+                    };
+                    tx_loss_hint.store(loss_hint, Ordering::Relaxed);
+                    let whisper_now = whisper_active.load(Ordering::Relaxed);
+                    let mut changed = false;
+                    if let Ok(mut s) = snapshot.write()
+                        && (s.transport != tr
+                            || s.udp_rtt_ms != rtt
+                            || (s.packet_loss_pct - loss).abs() > 0.2
+                            || s.whisper_active != whisper_now)
+                    {
+                        s.transport = tr;
+                        s.udp_rtt_ms = rtt;
+                        s.packet_loss_pct = loss;
+                        s.whisper_active = whisper_now;
+                        changed = true;
                     }
+                    if changed {
+                        notify_structural(&snapshot_version, &ui_notify);
+                    }
+                }
             }
 
             _ = sleep_until_some_instant(reconnect_deadline) => {
                 reconnect_deadline = None;
                 let cfg_now = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if active.is_none()
+                    && in_flight_connect.is_none()
                     && !user_requested_disconnect
                     && cfg_now.network.auto_reconnect
                     && let Some(req) = last_connect_req.clone()
                 {
-                    sync_audio_streams(
-                        true,
-                        false,
-                        &mut stream_ctrl,
-                        &cfg_now.audio,
-                        &diagnostics,
-                        &audio_active,
-                        &tx_swap_tx,
-                        &tx_wake,
-                        &mixer_tx,
-                        &snapshot_version,
-                        &ui_notify,
-                    );
-                    let ok = attempt_connect(
-                        req,
-                        &config_dir,
-                        &config,
-                        &snapshot,
-                        &snapshot_version,
-                        &ui_notify,
-                        &mixer_tx,
-                        &mut active,
-                        &mut proto_events,
-                        &mut voice_events,
-                        &mut pending_tofu,
-                        &mut next_prompt_id,
-                        &mut avatar_cache,
-                        &mut requested_avatar_hashes,
-                        self_muted,
-                        self_deaf,
-                    ).await;
-                    sync_audio_streams(
-                        active.is_some()
-                            || audio_preview
-                            || loopback_test
-                            || cue_audio_deadline.is_some(),
-                        false,
-                        &mut stream_ctrl,
-                        &cfg_now.audio,
-                        &diagnostics,
-                        &audio_active,
-                        &tx_swap_tx,
-                        &tx_wake,
-                        &mixer_tx,
-                        &snapshot_version,
-                        &ui_notify,
-                    );
-                    if ok {
-                        if cfg_now.audio.audio_cues_enabled && cfg_now.audio.cue_connect_disconnect {
-                            let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::Connected));
-                        }
-                    } else if pending_tofu.is_none() && cfg_now.network.auto_reconnect && !user_requested_disconnect {
-                        let delay = cfg_now.network.reconnect_delay_secs.max(1);
-                        reconnect_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(delay));
-                    }
+                    begin_connect(req, &mut in_flight_connect, &mut stream_ctrl, &applied_audio);
                 }
             }
 
@@ -2359,7 +2823,7 @@ async fn network_control_loop(
                 cue_audio_deadline = None;
                 let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
                 sync_audio_streams(
-                    active.is_some() || audio_preview || loopback_test,
+                    active.is_some() || in_flight_connect.is_some() || audio_preview || loopback_test,
                     false,
                     &mut stream_ctrl,
                     &audio_cfg,
@@ -2375,6 +2839,9 @@ async fn network_control_loop(
         }
     }
 
+    if let Some(jh) = in_flight_connect.take() {
+        jh.abort();
+    }
     if let Some(mut ctrl) = stream_ctrl.take() {
         let _ = tx_swap_tx.send(None);
         if let Some(t) = &tx_wake {
@@ -2384,6 +2851,15 @@ async fn network_control_loop(
         ctrl.shutdown_and_join();
     }
     audio_active.store(false, Ordering::Release);
+}
+
+async fn poll_connect_task(
+    task: &mut Option<tokio::task::JoinHandle<ConnectOutcome>>,
+) -> Result<ConnectOutcome, tokio::task::JoinError> {
+    match task {
+        Some(jh) => jh.await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn recv_opt<T>(rx: &mut Option<tokio_mpsc::UnboundedReceiver<T>>) -> Option<T> {
@@ -2408,233 +2884,89 @@ async fn sleep_until_some_instant(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn attempt_connect(
+fn spawn_connect_task(
     req: PendingConnect,
-    config_dir: &Path,
-    config: &Arc<Mutex<AppConfig>>,
-    snapshot: &Arc<RwLock<UiSnapshot>>,
-    snapshot_version: &Arc<AtomicU64>,
-    ui_notify: &UiNotifyCallback,
-    mixer_tx: &Sender<MixerMessage>,
-    active: &mut Option<ActiveSession>,
-    proto_events: &mut Option<tokio_mpsc::UnboundedReceiver<Event>>,
-    voice_events: &mut Option<tokio_mpsc::UnboundedReceiver<VoiceEvent>>,
-    pending_tofu: &mut Option<PendingTofuState>,
-    next_prompt_id: &mut u64,
-    avatar_cache: &mut HashMap<String, Arc<DecodedAvatar>>,
-    requested_avatar_hashes: &mut HashSet<String>,
-    self_muted: bool,
-    self_deaf: bool,
-) -> bool {
-    if let Ok(mut s) = snapshot.write() {
-        s.status = ConnectionStatus::Connecting {
+    config_dir: PathBuf,
+    known_certs: HashMap<String, crate::config::PinnedCert>,
+    force_tcp: bool,
+) -> tokio::task::JoinHandle<ConnectOutcome> {
+    tokio::spawn(async move {
+        let identity = load_or_generate_identity(&config_dir);
+        let host_c = req.host.clone();
+        let port_c = req.port;
+        let once_hash = req.once_trusted_sha256.clone();
+        let seen_cert_slot: Arc<Mutex<Option<ServerCert>>> = Arc::new(Mutex::new(None));
+        let seen_cert_c = Arc::clone(&seen_cert_slot);
+
+        let verify_cfg = AppConfig {
+            known_certs,
+            ..Default::default()
+        };
+
+        let verify_cert = Arc::new(move |cert: &ServerCert| -> bool {
+            if let Ok(mut slot) = seen_cert_c.lock() {
+                *slot = Some(cert.clone());
+            }
+            if once_hash.as_deref() == Some(cert.sha256_hex.as_str()) {
+                return true;
+            }
+            matches!(
+                check_tofu(&verify_cfg, 0, &host_c, port_c, cert),
+                TofuCheckResult::Trusted
+            )
+        });
+
+        let connect_cfg = ConnectConfig {
             host: req.host.clone(),
             port: req.port,
+            username: req.username.clone(),
+            password: req.password.clone(),
+            tokens: req.tokens.clone(),
+            identity,
+            verify_cert,
+            login_timeout: Duration::from_secs(15),
         };
-        s.pending_tofu = None;
-    }
-    push_system_log(snapshot, &format!("Connecting to {}:{}...", req.host, req.port));
-    notify_structural(snapshot_version, ui_notify);
 
-    let identity = load_or_generate_identity(config_dir);
-    let cfg_clone = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let host_c = req.host.clone();
-    let port_c = req.port;
-    let once_hash = req.once_trusted_sha256.clone();
-    let seen_cert_slot: Arc<Mutex<Option<ServerCert>>> = Arc::new(Mutex::new(None));
-    let seen_cert_c = Arc::clone(&seen_cert_slot);
-    let cfg_for_verify = cfg_clone.clone();
-
-    let verify_cert = Arc::new(move |cert: &ServerCert| -> bool {
-        if let Ok(mut slot) = seen_cert_c.lock() {
-            *slot = Some(cert.clone());
-        }
-        if once_hash.as_deref() == Some(cert.sha256_hex.as_str()) {
-            return true;
-        }
-        matches!(
-            check_tofu(&cfg_for_verify, 0, &host_c, port_c, cert),
-            TofuCheckResult::Trusted
-        )
-    });
-
-    let connect_cfg = ConnectConfig {
-        host: req.host.clone(),
-        port: req.port,
-        username: req.username.clone(),
-        password: req.password.clone(),
-        tokens: req.tokens.clone(),
-        identity,
-        verify_cert,
-        login_timeout: Duration::from_secs(15),
-    };
-
-    match connect(connect_cfg).await {
-        Ok(conn) => {
-            let handle = conn.handle;
-            let state = handle.state();
-            let seen_cert = seen_cert_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            sync_avatars_and_request_missing(&handle, &state, avatar_cache, requested_avatar_hashes);
-            sync_server_state(&state, config, snapshot, mixer_tx, avatar_cache);
-
-            if let Some(own_png) = load_own_avatar(config_dir) {
-                let _ = handle.set_texture(own_png);
-            }
-
-            if !req.initial_channel.is_empty() {
-                let mut cur_cid = 0u32;
-                let mut found_all = true;
-                for seg in &req.initial_channel {
-                    if let Some(child) = state
-                        .channels
-                        .values()
-                        .find(|c| c.parent == Some(cur_cid) && c.id != cur_cid && c.name == *seg)
-                    {
-                        cur_cid = child.id;
-                    } else {
-                        found_all = false;
-                        break;
-                    }
-                }
-                if found_all && cur_cid != 0 {
-                    let _ = handle.join_channel(cur_cid);
-                }
-            }
-
-            let server_name = state
-                .channels
-                .get(&0)
-                .map(|c| c.name.clone())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| format!("{}:{}", req.host, req.port));
-
-            if let Some(welcome) = &state.server.welcome_text {
-                let clean = strip_html_basic(welcome);
-                if !clean.is_empty() {
-                    push_system_log(snapshot, &clean);
-                }
-            }
-
-            if self_deaf {
-                let _ = handle.set_self_deaf(true);
-            }
-            if self_muted {
-                let _ = handle.set_self_mute(true);
-            }
-            send_whisper_target(&handle, &cfg_clone.whisper, &state);
-
-            let voice_addr_res = if cfg_clone.network.force_tcp {
-                push_system_log(snapshot, "TCP voice tunnel forced by network settings.");
-                Ok(SocketAddr::from(([127, 0, 0, 1], 1)))
-            } else {
-                resolve_socket_addr(&req.host, req.port).await
-            };
-
-            let voice = match voice_addr_res {
-                Ok(addr) => match VoiceTransport::start(handle.clone(), addr).await {
-                    Ok((vt, vev)) => {
-                        *voice_events = Some(vev);
-                        Some(vt)
-                    }
+        match connect(connect_cfg).await {
+            Ok(conn) => {
+                let handle = conn.handle;
+                let seen_cert = seen_cert_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .map(Box::new);
+                let voice_addr = if force_tcp {
+                    SocketAddr::from(([127, 0, 0, 1], 1))
+                } else {
+                    resolve_socket_addr(&req.host, req.port)
+                        .await
+                        .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 1)))
+                };
+                let (voice, voice_events) = match VoiceTransport::start(handle.clone(), voice_addr).await {
+                    Ok((vt, vev)) => (Some(vt), Some(vev)),
                     Err(e) => {
                         tracing::warn!("VoiceTransport start failed: {e}");
-                        None
+                        (None, None)
                     }
-                },
-                Err(e) => {
-                    tracing::warn!("UDP lookup failed: {e}");
-                    None
-                }
-            };
-
-            let info_view = ServerInfoView {
-                version: state.server.version.map(|v| v.to_string()),
-                release: state.server.release.clone(),
-                os: state.server.os.clone(),
-                host: req.host.clone(),
-                port: req.port,
-                max_bandwidth_bps: state.server.max_bandwidth,
-                max_users: state.server.max_users,
-                allow_html: state.server.allow_html.unwrap_or(true),
-                max_message_length: state.server.message_length,
-                max_image_message_length: state.server.image_message_length,
-                recording_allowed: state.server.recording_allowed.unwrap_or(true),
-                welcome_text: state.server.welcome_text.as_deref().map(strip_html_basic),
-                cert_sha256: seen_cert.as_ref().map(|c| c.sha256_hex.clone()),
-                cert_sha1: seen_cert.as_ref().map(|c| c.sha1_hex.clone()),
-                cert_issuer: seen_cert.and_then(|c| c.issuer),
-            };
-            let tokens = handle.access_tokens();
-
-            if let Ok(mut s) = snapshot.write() {
-                s.status = ConnectionStatus::Connected {
-                    host: req.host.clone(),
-                    port: req.port,
-                    server_name,
                 };
-                s.transport = voice
-                    .as_ref()
-                    .map(|v| map_transport(v.transport()))
-                    .unwrap_or(TransportKind::None);
-                s.server_info = Some(info_view);
-                s.root_permissions = state.permissions.get(&0).copied();
-                s.access_tokens = tokens;
-                s.user_stats = None;
-                s.active_acl = None;
-                s.ban_list.clear();
-                s.registered_users.clear();
-                s.context_actions.clear();
+                ConnectOutcome::Connected {
+                    req,
+                    handle,
+                    proto_events: conn.events,
+                    voice_events,
+                    voice,
+                    seen_cert,
+                    used_force_tcp: force_tcp,
+                }
             }
-
-            *proto_events = Some(conn.events);
-            *active = Some(ActiveSession { handle, voice });
-            notify_structural(snapshot_version, ui_notify);
-            true
-        }
-        Err(ConnectError::CertificateRejected(cert)) => {
-            let pid = *next_prompt_id;
-            *next_prompt_id += 1;
-
-            let cfg_snap = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let prompt = match check_tofu(&cfg_snap, pid, &req.host, req.port, &cert) {
-                TofuCheckResult::NeedsPrompt(p) => *p,
-                TofuCheckResult::Trusted => TofuPrompt {
-                    id: pid,
-                    host: req.host.clone(),
-                    port: req.port,
-                    sha256_hex: cert.sha256_hex.clone(),
-                    sha1_hex: cert.sha1_hex.clone(),
-                    issuer: cert.issuer.clone().unwrap_or_default(),
-                    valid_from: cert.valid_from.clone().unwrap_or_default(),
-                    valid_until: cert.valid_until.clone().unwrap_or_default(),
-                    reason: crate::cert::TofuReason::FirstConnect,
-                },
-            };
-
-            *pending_tofu = Some(PendingTofuState {
-                prompt_id: pid,
-                cert: *cert,
-                connect: req,
-            });
-            if let Ok(mut s) = snapshot.write() {
-                s.status = ConnectionStatus::Disconnected;
-                s.pending_tofu = Some(prompt);
+            Err(ConnectError::CertificateRejected(cert)) => {
+                ConnectOutcome::CertificateRejected { req, cert }
             }
-            push_system_log(snapshot, "Certificate verification required.");
-            notify_structural(snapshot_version, ui_notify);
-            false
+            Err(err) => ConnectOutcome::Failed {
+                error: err.to_string(),
+            },
         }
-        Err(err) => {
-            let msg = err.to_string();
-            if let Ok(mut s) = snapshot.write() {
-                s.status = ConnectionStatus::Error(msg.clone());
-            }
-            push_system_log(snapshot, &format!("Connect failed: {msg}"));
-            notify_structural(snapshot_version, ui_notify);
-            false
-        }
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2643,22 +2975,67 @@ fn handle_protocol_event(
     active: &mut Option<ActiveSession>,
     proto_events: &mut Option<tokio_mpsc::UnboundedReceiver<Event>>,
     voice_events: &mut Option<tokio_mpsc::UnboundedReceiver<VoiceEvent>>,
+    pending_tofu: &mut Option<PendingTofuState>,
     config: &Arc<Mutex<AppConfig>>,
     snapshot: &Arc<RwLock<UiSnapshot>>,
     snapshot_version: &Arc<AtomicU64>,
     mixer_tx: &Sender<MixerMessage>,
+    tx_cfg_tx: &Sender<(TxConfig, bool)>,
+    tx_wake: &Option<thread::Thread>,
     ui_notify: &UiNotifyCallback,
     avatar_cache: &mut HashMap<String, Arc<DecodedAvatar>>,
     requested_avatar_hashes: &mut HashSet<String>,
+    listener_volumes: &mut HashMap<u32, f32>,
+    recording_active: &mut bool,
+    recording_flag: &AtomicBool,
+    self_muted: bool,
+    self_deaf: bool,
+    server_tx_blocked: &AtomicBool,
+    server_rx_deaf: &AtomicBool,
+    server_max_bw: &AtomicU32,
+    tx_loss_hint: &AtomicI32,
 ) -> Option<DisconnectReason> {
     let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
 
     match ev {
-        Event::ChannelUpdated(_) | Event::ChannelRemoved(_) | Event::PermissionsUpdated { .. } => {
+        Event::ChannelUpdated(_) | Event::ChannelRemoved(_) => {
             if let Some(sess) = active {
                 let state = sess.handle.state();
                 sync_avatars_and_request_missing(&sess.handle, &state, avatar_cache, requested_avatar_hashes);
-                sync_server_state(&state, config, snapshot, mixer_tx, avatar_cache);
+                sync_server_state(
+                    &state,
+                    config,
+                    snapshot,
+                    mixer_tx,
+                    avatar_cache,
+                    listener_volumes,
+                    self_deaf,
+                    server_tx_blocked,
+                    server_rx_deaf,
+                    tx_wake,
+                );
+                notify_structural(snapshot_version, ui_notify);
+            }
+        }
+        Event::PermissionsUpdated { flush, .. } => {
+            if let Some(sess) = active {
+                if flush {
+                    let _ = sess.handle.query_permissions(0);
+                }
+                let state = sess.handle.state();
+                sync_avatars_and_request_missing(&sess.handle, &state, avatar_cache, requested_avatar_hashes);
+                sync_server_state(
+                    &state,
+                    config,
+                    snapshot,
+                    mixer_tx,
+                    avatar_cache,
+                    listener_volumes,
+                    self_deaf,
+                    server_tx_blocked,
+                    server_rx_deaf,
+                    tx_wake,
+                );
                 notify_structural(snapshot_version, ui_notify);
             }
         }
@@ -2667,7 +3044,18 @@ fn handle_protocol_event(
                 let prev_own_ch = snapshot.read().ok().and_then(|s| s.own_channel_id);
                 let state = sess.handle.state();
                 sync_avatars_and_request_missing(&sess.handle, &state, avatar_cache, requested_avatar_hashes);
-                sync_server_state(&state, config, snapshot, mixer_tx, avatar_cache);
+                sync_server_state(
+                    &state,
+                    config,
+                    snapshot,
+                    mixer_tx,
+                    avatar_cache,
+                    listener_volumes,
+                    self_deaf,
+                    server_tx_blocked,
+                    server_rx_deaf,
+                    tx_wake,
+                );
                 let new_own_ch = state.own_user().map(|u| u.channel_id);
                 if new_own_ch != prev_own_ch {
                     let whisper_cfg = config
@@ -2716,7 +3104,18 @@ fn handle_protocol_event(
             let _ = mixer_tx.send(MixerMessage::RemoveUser(user.session));
             if let Some(sess) = active {
                 let state = sess.handle.state();
-                sync_server_state(&state, config, snapshot, mixer_tx, avatar_cache);
+                sync_server_state(
+                    &state,
+                    config,
+                    snapshot,
+                    mixer_tx,
+                    avatar_cache,
+                    listener_volumes,
+                    self_deaf,
+                    server_tx_blocked,
+                    server_rx_deaf,
+                    tx_wake,
+                );
             }
             if audio_cfg.audio_cues_enabled && audio_cfg.cue_user_join_leave {
                 let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::UserLeave));
@@ -2805,6 +3204,7 @@ fn handle_protocol_event(
                     if s.chat_log.len() > 200 {
                         s.chat_log.remove(0);
                     }
+                    s.chat_seq = s.chat_seq.saturating_add(1);
                 }
                 notify_structural(snapshot_version, ui_notify);
             }
@@ -2858,6 +3258,7 @@ fn handle_protocol_event(
                     name: b.name.clone().unwrap_or_default(),
                     hash: b.hash.clone().unwrap_or_default(),
                     reason: b.reason.clone().unwrap_or_default(),
+                    raw_start: b.start.clone().unwrap_or_default(),
                     start: b
                         .start
                         .as_deref()
@@ -2906,6 +3307,16 @@ fn handle_protocol_event(
             notify_structural(snapshot_version, ui_notify);
         }
         Event::ServerConfigUpdated(info) => {
+            if let Some(bw) = info.max_bandwidth {
+                server_max_bw.store(bw, Ordering::Release);
+                let _ = tx_cfg_tx.send((
+                    effective_tx_config(&audio_cfg, (bw > 0).then_some(bw)),
+                    self_muted,
+                ));
+                if let Some(t) = tx_wake {
+                    t.unpark();
+                }
+            }
             if let Ok(mut s) = snapshot.write()
                 && let Some(si) = s.server_info.as_mut()
             {
@@ -2952,27 +3363,26 @@ fn handle_protocol_event(
                 }
                 DisconnectReason::Error(e) => format!("Connection error: {e}"),
             };
-            *active = None;
-            *proto_events = None;
-            *voice_events = None;
-            requested_avatar_hashes.clear();
-            let _ = mixer_tx.send(MixerMessage::ClearAllTracks);
+            reset_session_state(
+                active,
+                proto_events,
+                voice_events,
+                pending_tofu,
+                requested_avatar_hashes,
+                listener_volumes,
+                recording_active,
+                recording_flag,
+                server_tx_blocked,
+                server_rx_deaf,
+                server_max_bw,
+                tx_loss_hint,
+                mixer_tx,
+                snapshot,
+                tx_wake,
+                false,
+            );
             if let Ok(mut s) = snapshot.write() {
                 s.status = ConnectionStatus::Disconnected;
-                s.own_session = None;
-                s.own_channel_id = None;
-                s.root_permissions = None;
-                s.transport = TransportKind::None;
-                s.udp_rtt_ms = None;
-                s.channels.clear();
-                s.users.clear();
-                s.server_info = None;
-                s.user_stats = None;
-                s.active_acl = None;
-                s.ban_list.clear();
-                s.registered_users.clear();
-                s.access_tokens.clear();
-                s.context_actions.clear();
             }
             push_system_log(snapshot, &msg);
             notify_structural(snapshot_version, ui_notify);
@@ -2999,21 +3409,23 @@ fn sync_avatars_and_request_missing(
         if let Some(bytes) = &u.texture
             && !bytes.is_empty()
         {
-            let key = hash_hex.clone().unwrap_or_else(|| format!("sess:{sid}"));
+            let key = hash_hex
+                .clone()
+                .unwrap_or_else(|| format!("inline:{:016x}", fnv1a64(bytes)));
             if !avatar_cache.contains_key(&key)
                 && let Some(decoded) = decode_avatar_rgba(bytes, 48)
             {
                 if avatar_cache.len() >= 128 {
                     avatar_cache.clear();
+                    requested_avatar_hashes.clear();
                 }
                 avatar_cache.insert(key, Arc::new(decoded));
             }
-        } else if let Some(ref key) = hash_hex {
-            if !avatar_cache.contains_key(key) && requested_avatar_hashes.insert(key.clone()) {
-                missing_sids.push(sid);
-            }
-        } else {
-            avatar_cache.remove(&format!("sess:{sid}"));
+        } else if let Some(ref key) = hash_hex
+            && !avatar_cache.contains_key(key)
+            && requested_avatar_hashes.insert(key.clone())
+        {
+            missing_sids.push(sid);
         }
     }
     if !missing_sids.is_empty() {
@@ -3021,15 +3433,35 @@ fn sync_avatars_and_request_missing(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_server_state(
     state: &ServerState,
     config: &Arc<Mutex<AppConfig>>,
     snapshot: &Arc<RwLock<UiSnapshot>>,
     mixer_tx: &Sender<MixerMessage>,
     avatar_cache: &HashMap<String, Arc<DecodedAvatar>>,
+    listener_volumes: &HashMap<u32, f32>,
+    self_deaf: bool,
+    server_tx_blocked: &AtomicBool,
+    server_rx_deaf: &AtomicBool,
+    tx_wake: &Option<thread::Thread>,
 ) {
     let cfg_guard = config.lock().unwrap_or_else(|e| e.into_inner());
     let own_user = state.own_user();
+
+    let new_tx_blocked = own_user.is_some_and(|ou| ou.mute || ou.suppress);
+    let new_rx_deaf = own_user.is_some_and(|ou| ou.deaf);
+    if server_tx_blocked.swap(new_tx_blocked, Ordering::AcqRel) != new_tx_blocked
+        && let Some(t) = tx_wake
+    {
+        t.unpark();
+    }
+    if server_rx_deaf.swap(new_rx_deaf, Ordering::AcqRel) != new_rx_deaf {
+        let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(
+            &cfg_guard.audio,
+            self_deaf || new_rx_deaf,
+        )));
+    }
 
     let mut channels = BTreeMap::new();
     for (&cid, ch) in &state.channels {
@@ -3037,6 +3469,7 @@ fn sync_server_state(
         let is_listening = own_user.is_some_and(|ou| ou.listening.contains(&cid));
         let listener_volume = own_user
             .and_then(|ou| ou.listening_volume.get(&cid).copied())
+            .or_else(|| listener_volumes.get(&cid).copied())
             .unwrap_or(1.0);
         channels.insert(
             cid,
@@ -3086,19 +3519,35 @@ fn sync_server_state(
         let avatar = texture_hash
             .as_deref()
             .and_then(|h| avatar_cache.get(h).cloned())
-            .or_else(|| avatar_cache.get(&format!("sess:{sid}")).cloned());
+            .or_else(|| {
+                u.texture
+                    .as_deref()
+                    .filter(|b| !b.is_empty())
+                    .and_then(|b| avatar_cache.get(&format!("inline:{:016x}", fnv1a64(b))).cloned())
+            });
 
         let _ = mixer_tx.send(MixerMessage::SetServerPriority(sid, u.priority_speaker));
         let _ = mixer_tx.send(MixerMessage::SetUserPrefs(sid, prefs));
 
+        let is_self = state.session == Some(sid);
         let prev = old_users.get(&sid);
+        let is_speaking = if is_self && new_tx_blocked {
+            false
+        } else {
+            prev.is_some_and(|p| p.is_speaking)
+        };
+        let is_whispering = if is_self && new_tx_blocked {
+            false
+        } else {
+            prev.is_some_and(|p| p.is_whispering)
+        };
         users.insert(
             sid,
             UserView {
                 session: sid,
                 name: u.name.clone(),
                 channel_id: u.channel_id,
-                is_self: state.session == Some(sid),
+                is_self,
                 self_mute: u.self_mute,
                 self_deaf: u.self_deaf,
                 server_mute: u.mute,
@@ -3114,8 +3563,8 @@ fn sync_server_state(
                 texture_hash,
                 avatar,
                 ignore_messages,
-                is_speaking: prev.is_some_and(|p| p.is_speaking),
-                is_whispering: prev.is_some_and(|p| p.is_whispering),
+                is_speaking,
+                is_whispering,
                 rms_db: prev.map_or(-96.0, |p| p.rms_db),
                 lufs_gain_db: prev.map_or(0.0, |p| p.lufs_gain_db),
                 lufs_frozen: prev.is_none_or(|p| p.lufs_frozen),
@@ -3210,7 +3659,13 @@ fn to_proto_acl(view: &crate::model::AclView) -> mumble_client_protocol::proto::
         groups: view
             .groups
             .iter()
-            .filter(|g| !g.inherited)
+            .filter(|g| {
+                !g.inherited
+                    || !g.add.is_empty()
+                    || !g.remove.is_empty()
+                    || !g.inherit
+                    || !g.inheritable
+            })
             .map(|g| proto::acl::ChanGroup {
                 name: g.name.clone(),
                 inherited: Some(false),
@@ -3340,6 +3795,30 @@ async fn ping_servers_task(
     }
 }
 
+async fn recv_ping_from(
+    sock: &tokio::net::UdpSocket,
+    expected_addr: SocketAddr,
+    buf: &mut [u8],
+    timeout_dur: Duration,
+) -> Result<usize, Result<(), String>> {
+    let deadline = tokio::time::Instant::now() + timeout_dur;
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err(Ok(()));
+        }
+        match tokio::time::timeout(rem, sock.recv_from(buf)).await {
+            Ok(Ok((n, src))) => {
+                if src == expected_addr {
+                    return Ok(n);
+                }
+            }
+            Ok(Err(e)) => return Err(Err(format!("Recv error: {e}"))),
+            Err(_) => return Err(Ok(())),
+        }
+    }
+}
+
 async fn ping_single_server(
     idx: usize,
     host: String,
@@ -3358,40 +3837,37 @@ async fn ping_single_server(
         let sock = tokio::net::UdpSocket::bind(bind_addr)
             .await
             .map_err(|e| format!("UDP bind error: {e}"))?;
-        let echo = ((idx as u64).wrapping_add(1)) ^ 0x4D55_4D42_4C45_0000;
+        let modern_echo = ((idx as u64).wrapping_add(1) << 1) ^ 0x4D55_4D42_4C45_0000;
+        let legacy_echo = modern_echo ^ 1;
         let mut buf = [0u8; 64];
 
-        let pkt = query::encode_query(echo);
+        let pkt = query::encode_query(modern_echo);
         let started = std::time::Instant::now();
         sock.send_to(&pkt, addr)
             .await
             .map_err(|e| format!("Send error: {e}"))?;
 
-        let modern_recv =
-            tokio::time::timeout(Duration::from_millis(600), sock.recv_from(&mut buf)).await;
-        let (n, started_rtt) = match modern_recv {
-            Ok(Ok((n, _))) => (n, started),
-            Ok(Err(e)) => return Err(format!("Recv error: {e}")),
-            Err(_) => {
-                let legacy_pkt = query::encode_legacy_query(echo);
-                let legacy_started = std::time::Instant::now();
-                sock.send_to(&legacy_pkt, addr)
-                    .await
-                    .map_err(|e| format!("Send error: {e}"))?;
-                let (n, _) = tokio::time::timeout(
-                    Duration::from_millis(800),
-                    sock.recv_from(&mut buf),
-                )
-                .await
-                .map_err(|_| "Timeout".to_owned())?
-                .map_err(|e| format!("Recv error: {e}"))?;
-                (n, legacy_started)
-            }
-        };
+        let (n, started_rtt, expected_echo) =
+            match recv_ping_from(&sock, addr, &mut buf, Duration::from_millis(600)).await {
+                Ok(n) => (n, started, modern_echo),
+                Err(Err(e)) => return Err(e),
+                Err(Ok(())) => {
+                    let legacy_pkt = query::encode_legacy_query(legacy_echo);
+                    let legacy_started = std::time::Instant::now();
+                    sock.send_to(&legacy_pkt, addr)
+                        .await
+                        .map_err(|e| format!("Send error: {e}"))?;
+                    match recv_ping_from(&sock, addr, &mut buf, Duration::from_millis(800)).await {
+                        Ok(n) => (n, legacy_started, legacy_echo),
+                        Err(Err(e)) => return Err(e),
+                        Err(Ok(())) => return Err("Timeout".to_owned()),
+                    }
+                }
+            };
 
         let rtt_ms = started_rtt.elapsed().as_millis() as u32;
         let ans = query::decode_answer(&buf[..n])
-            .filter(|a| a.echo == echo)
+            .filter(|a| a.echo == expected_echo)
             .ok_or_else(|| "Invalid query reply".to_owned())?;
         Ok(crate::model::ServerPingView {
             key: key.clone(),
@@ -3504,9 +3980,12 @@ async fn resolve_socket_addr(host: &str, port: u16) -> std::io::Result<SocketAdd
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Ok(SocketAddr::new(ip, port));
     }
-    let mut addrs = tokio::net::lookup_host((host, port)).await?;
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
     addrs
-        .next()
+        .iter()
+        .find(|a| a.is_ipv4())
+        .copied()
+        .or_else(|| addrs.into_iter().next())
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no address"))
 }
 
@@ -3524,6 +4003,7 @@ fn push_system_log(snapshot: &Arc<RwLock<UiSnapshot>>, text: &str) {
         if s.chat_log.len() > 200 {
             s.chat_log.remove(0);
         }
+        s.chat_seq = s.chat_seq.saturating_add(1);
     }
 }
 

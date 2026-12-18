@@ -81,7 +81,9 @@ impl AdaptiveJitterBuffer {
 
         // If a brand new talkspurt starts far ahead of old state or after idle, resync cleanly.
         if let Some(expected) = self.next_seq {
-            if seq + (self.max_packets as u64 * 4) < expected || seq > expected + 100 {
+            if seq.saturating_add(self.max_packets as u64 * 4) < expected
+                || seq > expected.saturating_add(100)
+            {
                 self.packets.clear();
                 self.next_seq = Some(seq);
                 self.primed = false;
@@ -131,7 +133,10 @@ impl AdaptiveJitterBuffer {
         };
 
         if !self.primed {
-            let buffered_10ms: u64 = self.packets.values().map(|p| u64::from(p.frames_10ms)).sum();
+            let buffered_10ms: u64 = self
+                .packets
+                .values()
+                .fold(0u64, |acc, p| acc.saturating_add(u64::from(p.frames_10ms)));
             let has_last = self.packets.values().any(|p| p.is_last);
             if buffered_10ms < self.target_delay_frames_10ms && !has_last {
                 self.unprimed_ticks += 1;
@@ -155,12 +160,12 @@ impl AdaptiveJitterBuffer {
         if let Some(pkt) = self.packets.remove(&expected) {
             self.consecutive_plc = 0;
             if pkt.is_last {
-                self.next_seq = None;
+                self.next_seq = self.packets.keys().next().copied();
                 self.primed = false;
                 self.unprimed_ticks = 0;
                 self.clean_in_order_packets = 0;
             } else {
-                self.next_seq = Some(expected + u64::from(pkt.frames_10ms));
+                self.next_seq = Some(expected.saturating_add(u64::from(pkt.frames_10ms)));
                 self.clean_in_order_packets = self.clean_in_order_packets.saturating_add(1);
                 if self.target_delay_frames_10ms > 4 && self.clean_in_order_packets >= 50 {
                     self.target_delay_frames_10ms -= 1;
@@ -184,9 +189,9 @@ impl AdaptiveJitterBuffer {
         }
 
         let step = u64::from(self.last_packet_frames);
-        if let Some(next_pkt) = self.packets.get(&(expected + step)) {
+        if let Some(next_pkt) = self.packets.get(&expected.saturating_add(step)) {
             let next_payload = next_pkt.payload.clone();
-            self.next_seq = Some(expected + step);
+            self.next_seq = Some(expected.saturating_add(step));
             return JitterPop::UseFec {
                 next_payload,
                 missing_frames_10ms: self.last_packet_frames,
@@ -195,8 +200,10 @@ impl AdaptiveJitterBuffer {
 
         // Otherwise check if ANY packet is slightly ahead
         if let Some((&ahead_seq, _)) = self.packets.iter().next() {
-            let gap = (ahead_seq - expected).min(u64::from(self.last_packet_frames)) as u8;
-            self.next_seq = Some(expected + u64::from(gap));
+            let gap = ahead_seq
+                .saturating_sub(expected)
+                .min(u64::from(self.last_packet_frames)) as u8;
+            self.next_seq = Some(expected.saturating_add(u64::from(gap)));
             return JitterPop::Plc {
                 frames_10ms: gap,
                 consecutive: self.consecutive_plc,
@@ -204,7 +211,7 @@ impl AdaptiveJitterBuffer {
         }
 
         // Buffer ran dry mid-stream -> short PLC until packet arrives or timeout resets
-        self.next_seq = Some(expected + step);
+        self.next_seq = Some(expected.saturating_add(step));
         JitterPop::Plc {
             frames_10ms: self.last_packet_frames,
             consecutive: self.consecutive_plc,
@@ -336,5 +343,38 @@ mod tests {
             "expected jitter cushion decay, got {}",
             jb.target_delay_frames_10ms
         );
+    }
+
+    #[test]
+    fn jitter_buffer_handles_u64_max_and_back_to_back_talkspurts() {
+        let mut jb = AdaptiveJitterBuffer::new();
+        // Near u64::MAX should never overflow
+        jb.push(u64::MAX - 2, Bytes::from_static(b"hi"), 2, true);
+        match jb.pop_next() {
+            JitterPop::Packet { payload, is_last, .. } => {
+                assert_eq!(payload.as_ref(), b"hi");
+                assert!(is_last);
+            }
+            other => panic!("expected hi, got {other:?}"),
+        }
+
+        // Back-to-back talkspurt buffered before first terminator pops
+        let mut jb2 = AdaptiveJitterBuffer::new();
+        jb2.push(10, Bytes::from_static(b"t1"), 2, true);
+        jb2.push(20, Bytes::from_static(b"t2"), 2, true);
+        match jb2.pop_next() {
+            JitterPop::Packet { payload, is_last, .. } => {
+                assert_eq!(payload.as_ref(), b"t1");
+                assert!(is_last);
+            }
+            other => panic!("expected t1, got {other:?}"),
+        }
+        match jb2.pop_next() {
+            JitterPop::Packet { payload, is_last, .. } => {
+                assert_eq!(payload.as_ref(), b"t2");
+                assert!(is_last);
+            }
+            other => panic!("expected buffered back-to-back talkspurt t2, got {other:?}"),
+        }
     }
 }

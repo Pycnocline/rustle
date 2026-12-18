@@ -54,7 +54,7 @@ export component TofuModal inherits Rectangle {
                         VectorIcon {
                             name: "shield";
                             icon-size: 16px;
-                            icon-color: root.mismatch ? Theme.danger : Theme.accent;
+                            icon-color: root.mismatch ? Theme.danger-text : Theme.accent;
                         }
                     }
 
@@ -66,7 +66,7 @@ export component TofuModal inherits Rectangle {
                             : (I18n.zh ? "信任服务器 TLS 证书 (TOFU)" : "Verify Server Certificate (TOFU)");
                         font-size: 14px;
                         font-weight: 700;
-                        color: root.mismatch ? Theme.danger : Theme.text;
+                        color: root.mismatch ? Theme.danger-text : Theme.text;
                         vertical-alignment: center;
                         overflow: elide;
                     }

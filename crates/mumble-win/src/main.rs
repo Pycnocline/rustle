@@ -256,8 +256,15 @@ impl AppController {
             }
             TrayAction::PttChanged(down) => {
                 let c = self.core.borrow();
+                let snap = c.snapshot();
                 let audio = c.config_copy().audio;
-                if audio.audio_cues_enabled && audio.cue_ptt_beep {
+                if audio.audio_cues_enabled
+                    && audio.cue_ptt_beep
+                    && c.is_audio_active()
+                    && !snap.self_mute
+                    && !snap.self_deaf
+                    && matches!(snap.status, ConnectionStatus::Connected { .. })
+                {
                     c.send(CoreCommand::PlayCue(if down {
                         CueKind::PttOn
                     } else {
@@ -285,6 +292,17 @@ fn main() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .try_init();
+
+    #[cfg(windows)]
+    {
+        use slint::winit_030::winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+        let _ = slint::BackendSelector::new()
+            .backend_name("winit".into())
+            .with_winit_window_attributes_hook(|attrs| {
+                attrs.with_corner_preference(CornerPreference::Round)
+            })
+            .select();
+    }
 
     // Instantiate the initial Slint window before CoreEngine::start so Slint's
     // event-loop wakeup handle is ready for background engine notifications.

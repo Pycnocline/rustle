@@ -92,6 +92,7 @@ pub struct TxEncodedPacket {
     pub payload: Bytes,
     pub frames_10ms: u8,
     pub is_last: bool,
+    pub target: u8,
 }
 
 /// Lightweight 2nd-order Butterworth 80 Hz high-pass biquad @ 48 kHz (zero allocations).
@@ -328,6 +329,7 @@ pub struct TxPipeline {
     encode_buf: [u8; 1500],
     pending_packet: Option<TxEncodedPacket>,
     was_transmitting: bool,
+    active_target: u8,
     pending_terminator: bool,
     last_tx_sample: f32,
     smoothed_ns_reduction_db: f32,
@@ -370,6 +372,7 @@ impl TxPipeline {
             encode_buf: [0u8; 1500],
             pending_packet: None,
             was_transmitting: false,
+            active_target: 0,
             pending_terminator: false,
             last_tx_sample: 0.0,
             smoothed_ns_reduction_db: 0.0,
@@ -383,6 +386,10 @@ impl TxPipeline {
 
     pub fn has_direct_frontend(&self) -> bool {
         self.direct_fe.is_some()
+    }
+
+    pub fn last_processed_10ms(&self) -> &[f32; FRAME_SAMPLES_10MS] {
+        &self.processed_10ms
     }
 
     /// Retrieves any secondary 20 ms packet queued during a 30 ms VAD pre-roll burst.
@@ -471,14 +478,31 @@ impl TxPipeline {
         pkt
     }
 
-    /// Processes one 10 ms 48 kHz mono microphone frame and optionally yields an encoded 20 ms Opus packet.
-    /// When 30 ms VAD pre-roll flushes 2 packets simultaneously, call [`take_pending_packet`](Self::take_pending_packet)
-    /// afterward to collect the second packet.
+    /// Processes one 10 ms 48 kHz mono microphone frame with default channel target `0`.
     pub fn process_capture_10ms(
         &mut self,
         capture_48k_mono: &[f32; FRAME_SAMPLES_10MS],
         ptt_active: bool,
         self_muted: bool,
+        diagnostics: Option<&AtomicAudioDiagnostics>,
+    ) -> Option<TxEncodedPacket> {
+        self.process_capture_10ms_with_target(
+            capture_48k_mono,
+            ptt_active,
+            self_muted,
+            0,
+            diagnostics,
+        )
+    }
+
+    /// Processes one 10 ms 48 kHz mono microphone frame and optionally yields an encoded 20 ms Opus packet
+    /// stamped with `target` (preserving the prior target on fade-out terminators).
+    pub fn process_capture_10ms_with_target(
+        &mut self,
+        capture_48k_mono: &[f32; FRAME_SAMPLES_10MS],
+        ptt_active: bool,
+        self_muted: bool,
+        target: u8,
         diagnostics: Option<&AtomicAudioDiagnostics>,
     ) -> Option<TxEncodedPacket> {
         self.frame_counter = self.frame_counter.wrapping_add(1);
@@ -487,6 +511,8 @@ impl TxPipeline {
         if self_muted || ptt_idle {
             self.pending_packet = None;
             self.smoothed_ns_reduction_db = 0.0;
+            self.processed_10ms.fill(0.0);
+            self.vad.reset();
             if let Some(diag) = diagnostics {
                 diag.set_tx_state(0.0, false, ptt_active, false);
                 diag.clear_tx_processed();
@@ -494,8 +520,11 @@ impl TxPipeline {
             if self.was_transmitting {
                 self.was_transmitting = false;
                 self.simple_hpf.reset();
-                return self.flush_fade_out_terminator();
+                let term = self.flush_fade_out_terminator();
+                self.active_target = target;
+                return term;
             }
+            self.active_target = target;
             self.accum_samples = 0;
             self.last_tx_sample = 0.0;
             return None;
@@ -582,14 +611,32 @@ impl TxPipeline {
             diag.set_tx_state(vad_prob, vad_open, ptt_active, should_tx);
         }
 
-        // Transition: Active -> Idle => send clickless fade-out silent terminator frame
+        // Transition: Target changed mid-stream (e.g. whisper released while VAD/PTT stays live)
+        if self.was_transmitting && target != self.active_target {
+            self.was_transmitting = false;
+            self.pending_packet = None;
+            let term = self.flush_fade_out_terminator();
+            self.active_target = target;
+            if should_tx {
+                self.was_transmitting = true;
+                self.frame_20ms_buf[..FRAME_SAMPLES_10MS].copy_from_slice(&self.processed_10ms);
+                Self::apply_onset_ramp(&mut self.frame_20ms_buf[..Self::RAMP_SAMPLES_5MS]);
+                self.accum_samples = FRAME_SAMPLES_10MS;
+            }
+            return term;
+        }
+
+        // Transition: Active -> Idle => send clickless fade-out silent terminator frame on active_target
         if self.was_transmitting && !should_tx {
             self.was_transmitting = false;
             self.pending_packet = None;
-            return self.flush_fade_out_terminator();
+            let term = self.flush_fade_out_terminator();
+            self.active_target = target;
+            return term;
         }
 
         if !should_tx {
+            self.active_target = target;
             self.accum_samples = 0;
             self.last_tx_sample = 0.0;
             return None;
@@ -598,6 +645,7 @@ impl TxPipeline {
         let just_started = !self.was_transmitting;
         if just_started {
             self.was_transmitting = true;
+            self.active_target = target;
             // On VAD onset, preserve up to 30 ms pre-roll cleanly on 20 ms packet boundaries
             if self.config.transmit_mode == TransmitMode::Vad && vad_just_opened {
                 let (pre, count) = self.vad.take_preroll();
@@ -670,6 +718,7 @@ impl TxPipeline {
                 payload: Bytes::copy_from_slice(&self.encode_buf[..len]),
                 frames_10ms,
                 is_last,
+                target: self.active_target,
             }),
             _ => None,
         }
@@ -957,5 +1006,61 @@ mod tests {
             max_steady_peak > 0.14 && max_steady_peak < 0.35,
             "expected clean ~0.20 peak after HPF + 12 dB gain (no DC clipping), got {max_steady_peak}"
         );
+    }
+
+    #[test]
+    fn tx_pipeline_whisper_release_sends_terminator_to_whisper_target_not_channel() {
+        let cfg = TxConfig {
+            transmit_mode: TransmitMode::Continuous,
+            ..TxConfig::default()
+        };
+        let mut tx = TxPipeline::new(cfg).unwrap();
+        let tone = [0.2f32; FRAME_SAMPLES_10MS];
+
+        assert!(tx.process_capture_10ms_with_target(&tone, false, false, 1, None).is_none());
+        let p1 = tx
+            .process_capture_10ms_with_target(&tone, false, false, 1, None)
+            .expect("initial whisper packet");
+        assert_eq!(p1.target, 1);
+        assert!(!p1.is_last);
+
+        // Releasing whisper while Continuous stays active must terminate target=1, never leak to target=0
+        let term = tx
+            .process_capture_10ms_with_target(&tone, false, false, 0, None)
+            .expect("releasing whisper should emit fade-out terminator");
+        assert_eq!(term.target, 1);
+        assert!(term.is_last);
+
+        // Subsequent packets belong to public channel target=0
+        let pub_pkt = tx
+            .process_capture_10ms_with_target(&tone, false, false, 0, None)
+            .expect("subsequent frame finishes 20ms public packet");
+        assert_eq!(pub_pkt.target, 0);
+        assert!(!pub_pkt.is_last);
+    }
+
+    #[test]
+    fn tx_pipeline_resets_vad_hangover_on_self_mute() {
+        let cfg = TxConfig {
+            transmit_mode: TransmitMode::Vad,
+            vad_threshold: 0.35,
+            vad_hangover_ms: 400,
+            ..TxConfig::default()
+        };
+        let mut tx = TxPipeline::new(cfg).unwrap();
+        let diag = AtomicAudioDiagnostics::new();
+        let speech_like: [f32; FRAME_SAMPLES_10MS] = std::array::from_fn(|i| {
+            let t = i as f32 / 48_000.0;
+            (std::f32::consts::TAU * 220.0 * t).sin() * 0.2
+                + (std::f32::consts::TAU * 680.0 * t).sin() * 0.1
+        });
+        for _ in 0..8 {
+            let _ = tx.process_capture_10ms(&speech_like, false, false, Some(&diag));
+        }
+        // Mute with pure silence after unmuting must NOT transmit hangover
+        let silence = [0.0f32; FRAME_SAMPLES_10MS];
+        let _ = tx.process_capture_10ms(&silence, false, true, Some(&diag));
+        assert!(tx.process_capture_10ms(&silence, false, false, Some(&diag)).is_none());
+        assert!(!diag.snapshot().tx_active);
     }
 }

@@ -204,6 +204,7 @@ pub struct BanView {
     pub hash: String,
     pub reason: String,
     pub start: String,
+    pub raw_start: String,
     pub duration: u32,
 }
 
@@ -240,6 +241,7 @@ pub struct UiSnapshot {
     pub channels: BTreeMap<u32, ChannelView>,
     pub users: BTreeMap<u32, UserView>,
     pub chat_log: Vec<ChatEntry>,
+    pub chat_seq: u64,
     pub diagnostics: AudioDiagnosticsSnapshot,
     pub pending_tofu: Option<TofuPrompt>,
     pub audio_settings: AudioSettings,
@@ -275,6 +277,7 @@ impl Default for UiSnapshot {
             channels: BTreeMap::new(),
             users: BTreeMap::new(),
             chat_log: Vec::new(),
+            chat_seq: 0,
             diagnostics: AudioDiagnosticsSnapshot::default(),
             pending_tofu: None,
             audio_settings: AudioSettings::default(),
@@ -613,26 +616,81 @@ fn decode_html_entities(input: &str) -> String {
     out
 }
 
+fn find_tag_end(rest: &str) -> Option<usize> {
+    let first = rest.as_bytes().first().copied()?;
+    if !(first.is_ascii_alphabetic() || first == b'/' || first == b'!') {
+        return None;
+    }
+    let mut quote: Option<u8> = None;
+    for (idx, b) in rest.bytes().enumerate() {
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'<' => return None,
+                b'>' => return Some(idx),
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+fn tag_name_matches(t: &str, name: &str) -> bool {
+    t == name
+        || t.strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace) || rest.starts_with('/'))
+}
+
 /// Converts Mumble HTML messages into readable plain text, preserving clickable HTTP(S)/mumble URLs,
 /// external media links, and HTML entities, while optionally omitting redundant `[Image]` tags when
 /// inline data-URI images are rendered separately in the UI.
 pub fn strip_chat_html_for_display(input: &str, suppress_data_img_placeholder: bool) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut in_tag = false;
-    let mut tag_buf = String::new();
+    let mut text_buf = String::new();
     let mut active_href: Option<(usize, String)> = None;
+    let mut skip_block: Option<&'static str> = None;
 
-    for ch in input.chars() {
-        match ch {
-            '<' => {
-                in_tag = true;
-                tag_buf.clear();
+    let flush_text = |text_buf: &mut String, out: &mut String| {
+        if !text_buf.is_empty() {
+            out.push_str(&decode_html_entities(text_buf));
+            text_buf.clear();
+        }
+    };
+
+    let mut i = 0usize;
+    while i < input.len() {
+        if let Some(rel_lt) = input[i..].find('<') {
+            if skip_block.is_none() && rel_lt > 0 {
+                text_buf.push_str(&input[i..i + rel_lt]);
             }
-            '>' if in_tag => {
-                in_tag = false;
-                let t = tag_buf.trim().to_ascii_lowercase();
-                if t == "img" || t.starts_with("img ") {
-                    let src = extract_attr(&tag_buf, "src").map(|s| decode_html_entities(&s));
+            let lt_idx = i + rel_lt;
+            let after_lt = &input[lt_idx + 1..];
+            if let Some(end_rel) = find_tag_end(after_lt) {
+                let tag_raw = &after_lt[..end_rel];
+                let t = tag_raw.trim().to_ascii_lowercase();
+                i = lt_idx + 1 + end_rel + 1;
+
+                if let Some(end_tag) = skip_block {
+                    if tag_name_matches(&t, end_tag) {
+                        skip_block = None;
+                    }
+                    continue;
+                }
+
+                if tag_name_matches(&t, "style") && !t.ends_with('/') {
+                    flush_text(&mut text_buf, &mut out);
+                    skip_block = Some("/style");
+                } else if tag_name_matches(&t, "script") && !t.ends_with('/') {
+                    flush_text(&mut text_buf, &mut out);
+                    skip_block = Some("/script");
+                } else if tag_name_matches(&t, "img") {
+                    flush_text(&mut text_buf, &mut out);
+                    let src = extract_attr(tag_raw, "src").map(|s| decode_html_entities(&s));
                     match src {
                         Some(url) if is_http_url(&url) => {
                             if !out.is_empty() && !out.ends_with(char::is_whitespace) {
@@ -648,14 +706,12 @@ pub fn strip_chat_html_for_display(input: &str, suppress_data_img_placeholder: b
                             }
                         }
                     }
-                } else if t == "video"
-                    || t.starts_with("video ")
-                    || t == "audio"
-                    || t.starts_with("audio ")
-                    || t == "source"
-                    || t.starts_with("source ")
+                } else if tag_name_matches(&t, "video")
+                    || tag_name_matches(&t, "audio")
+                    || tag_name_matches(&t, "source")
                 {
-                    if let Some(src) = extract_attr(&tag_buf, "src").map(|s| decode_html_entities(&s))
+                    flush_text(&mut text_buf, &mut out);
+                    if let Some(src) = extract_attr(tag_raw, "src").map(|s| decode_html_entities(&s))
                         && is_http_url(&src)
                     {
                         if !out.is_empty() && !out.ends_with(char::is_whitespace) {
@@ -665,12 +721,14 @@ pub fn strip_chat_html_for_display(input: &str, suppress_data_img_placeholder: b
                         out.push_str(&src);
                         out.push(')');
                     }
-                } else if t == "a" || t.starts_with("a ") {
-                    active_href = extract_attr(&tag_buf, "href")
+                } else if tag_name_matches(&t, "a") {
+                    flush_text(&mut text_buf, &mut out);
+                    active_href = extract_attr(tag_raw, "href")
                         .map(|u| decode_html_entities(&u))
                         .filter(|u| is_http_or_mumble_url(u))
                         .map(|url| (out.len(), url));
-                } else if t == "/a" {
+                } else if tag_name_matches(&t, "/a") {
+                    flush_text(&mut text_buf, &mut out);
                     if let Some((start_idx, url)) = active_href.take() {
                         let text_slice = &out[start_idx..];
                         if !text_slice.contains(&url) {
@@ -679,24 +737,32 @@ pub fn strip_chat_html_for_display(input: &str, suppress_data_img_placeholder: b
                             out.push(')');
                         }
                     }
-                } else if (t == "br"
-                    || t == "br/"
-                    || t == "br /"
-                    || t == "/p"
-                    || t == "/div"
-                    || t == "/li")
-                    && !out.ends_with('\n')
-                    && !out.is_empty()
+                } else if tag_name_matches(&t, "br")
+                    || tag_name_matches(&t, "/p")
+                    || tag_name_matches(&t, "/div")
+                    || tag_name_matches(&t, "/li")
                 {
-                    out.push('\n');
+                    flush_text(&mut text_buf, &mut out);
+                    if !out.ends_with('\n') && !out.is_empty() {
+                        out.push('\n');
+                    }
                 }
+            } else {
+                if skip_block.is_none() {
+                    text_buf.push('<');
+                }
+                i = lt_idx + 1;
             }
-            _ if in_tag => tag_buf.push(ch),
-            _ => out.push(ch),
+        } else {
+            if skip_block.is_none() {
+                text_buf.push_str(&input[i..]);
+            }
+            break;
         }
     }
 
-    decode_html_entities(&out).trim().to_owned()
+    flush_text(&mut text_buf, &mut out);
+    out.trim().to_owned()
 }
 
 /// Converts simple Mumble HTML messages into readable plain text for the minimalist chat log.
@@ -805,6 +871,22 @@ mod tests {
         assert_eq!(
             strip_chat_html_for_display("<p>Caption</p><img src=\"data:image/png;base64,AAA\"/>", true),
             "Caption"
+        );
+        assert_eq!(
+            strip_html_basic("I <3 Rust and a < b"),
+            "I <3 Rust and a < b"
+        );
+        assert_eq!(
+            strip_html_basic("<style type=\"text/css\">body { color: red; }</style><p>Hello</p>"),
+            "Hello"
+        );
+        assert_eq!(
+            strip_html_basic("<a href=\"https://example.com/?a=1&amp;b=2\">https://example.com/?a=1&amp;b=2</a>"),
+            "https://example.com/?a=1&b=2"
+        );
+        assert_eq!(
+            strip_html_basic("<a href=\"https://example.com/?a=1&amp;amp;b=2\">click</a>"),
+            "click (https://example.com/?a=1&amp;b=2)"
         );
     }
 }

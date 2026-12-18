@@ -512,4 +512,30 @@ export component VectorIcon inherits Rectangle {
         fill: root.icon-color;
         commands: "M5 11 L19 11 L19 13 L5 13 Z";
     }
+
+    if root.name == "maximize" : Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: transparent;
+        stroke: root.icon-color;
+        stroke-width: 1.8px;
+        commands: "M5 5 L19 5 L19 19 L5 19 Z";
+    }
+
+    if root.name == "restore" : Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: transparent;
+        stroke: root.icon-color;
+        stroke-width: 1.7px;
+        commands: "M8 8 L19 8 L19 19 L8 19 Z M5 15 L5 5 L15 5";
+    }
 }

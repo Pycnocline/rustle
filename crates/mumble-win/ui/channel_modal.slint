@@ -41,6 +41,7 @@ export component ChannelModal inherits Rectangle {
     in-out property <bool> cm-edit-temp: false;
 
     // ACL tab
+    in property <bool> cm-acl-loaded: false;
     in-out property <bool> cm-acl-inherit: true;
     in property <[AclRuleModel]> acl-rules: [];
     in-out property <string> acl-new-target: "@all";
@@ -56,6 +57,8 @@ export component ChannelModal inherits Rectangle {
     in-out property <bool> acl-perm-write: false;
 
     callback close-clicked();
+    callback channel-tab-changed(int);
+    callback channel-create-mode-toggled(bool);
     callback join-channel-clicked(int);
     callback toggle-listen-channel(int, bool);
     callback set-listener-volume(int, int);
@@ -143,7 +146,7 @@ export component ChannelModal inherits Rectangle {
                         TabChip {
                             text: I18n.zh ? "信息与收听" : "Info & Listen";
                             selected: root.cm-tab == 0;
-                            clicked => { root.cm-tab = 0; }
+                            clicked => { root.cm-tab = 0; root.channel-tab-changed(0); }
                         }
                     }
                     VerticalLayout {
@@ -152,7 +155,7 @@ export component ChannelModal inherits Rectangle {
                         TabChip {
                             text: I18n.zh ? "编辑 / 新建" : "Edit / Create";
                             selected: root.cm-tab == 1;
-                            clicked => { root.cm-tab = 1; }
+                            clicked => { root.cm-tab = 1; root.channel-tab-changed(1); }
                         }
                     }
                     VerticalLayout {
@@ -161,7 +164,7 @@ export component ChannelModal inherits Rectangle {
                         TabChip {
                             text: I18n.zh ? "权限控制 (ACL)" : "ACL Editor";
                             selected: root.cm-tab == 2;
-                            clicked => { root.cm-tab = 2; }
+                            clicked => { root.cm-tab = 2; root.channel-tab-changed(2); }
                         }
                     }
                 }
@@ -304,14 +307,8 @@ export component ChannelModal inherits Rectangle {
                         AppCheckBox {
                             text: I18n.zh ? "新建子频道（不勾选则为编辑当前频道）" : "Create new subchannel (unchecked = edit current)";
                             checked <=> root.cm-create-mode;
-                            toggled => {
-                                if (self.checked) {
-                                    root.cm-edit-name = "";
-                                    root.cm-edit-desc = "";
-                                    root.cm-edit-pos = "0";
-                                    root.cm-edit-max-users = "0";
-                                    root.cm-edit-temp = false;
-                                }
+                            toggled(checked) => {
+                                root.channel-create-mode-toggled(checked);
                             }
                         }
 
@@ -401,6 +398,14 @@ export component ChannelModal inherits Rectangle {
                                 text: I18n.zh ? "刷新 ACL" : "Refresh ACL";
                                 clicked => { root.refresh-acl(root.cm-id); }
                             }
+                        }
+
+                        if !root.cm-acl-loaded : Text {
+                            width: 100%;
+                            text: I18n.zh ? "正在从服务器加载 ACL，或当前频道尚无 ACL 数据…" : "Loading ACL from server…";
+                            font-size: 11.5px;
+                            color: Theme.text-muted;
+                            wrap: word-wrap;
                         }
 
                         for rule in root.acl-rules : Rectangle {
@@ -496,16 +501,19 @@ export component ChannelModal inherits Rectangle {
                             alignment: end;
                             AppButton {
                                 danger: true;
+                                disabled: !root.cm-acl-loaded;
                                 text: I18n.zh ? "+ 拒绝 (Deny)" : "+ Deny";
                                 clicked => { root.add-acl-rule(false); }
                             }
                             AppButton {
+                                disabled: !root.cm-acl-loaded;
                                 text: I18n.zh ? "+ 允许 (Allow)" : "+ Allow";
                                 clicked => { root.add-acl-rule(true); }
                             }
                             AppButton {
                                 text: I18n.zh ? "提交 ACL 到服务器" : "Save ACL to Server";
                                 primary: true;
+                                disabled: !root.cm-acl-loaded;
                                 clicked => { root.save-acl-clicked(); }
                             }
                         }

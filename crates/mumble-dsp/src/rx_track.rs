@@ -218,6 +218,7 @@ pub struct RxUserTrack {
 
     lufs: GatedLufsNormalizer,
     limiter: LookaheadSoftLimiter,
+    listener_gain: f32,
 
     // Mixer smoothing state (updated by SpatialMixer)
     pub(crate) current_pan: f32,
@@ -254,6 +255,7 @@ impl RxUserTrack {
             tail_drain_frames: 0,
             lufs,
             limiter: LookaheadSoftLimiter::new(INTERNAL_SAMPLE_RATE, 1),
+            listener_gain: 1.0,
             current_pan: 0.0,
             duck_gain: 1.0,
             is_speaking: false,
@@ -286,9 +288,21 @@ impl RxUserTrack {
     }
 
     pub fn push_packet_with_target(&mut self, seq: u64, payload: Bytes, is_last: bool, target: u8) {
+        self.push_packet_with_target_and_gain(seq, payload, is_last, target, 1.0);
+    }
+
+    pub fn push_packet_with_target_and_gain(
+        &mut self,
+        seq: u64,
+        payload: Bytes,
+        is_last: bool,
+        target: u8,
+        listener_gain: f32,
+    ) {
         let frames_10ms = opus_packet_10ms_frames(&payload);
         self.jitter.push(seq, payload, frames_10ms, is_last);
         self.last_target = target;
+        self.listener_gain = listener_gain.clamp(0.0, 2.5);
         self.idle_frames = 0;
         self.total_idle_ticks = 0;
         self.ns_suspended = false;
@@ -348,6 +362,7 @@ impl RxUserTrack {
             if self.idle_frames >= Self::NS_IDLE_SUSPEND_FRAMES {
                 self.ns_suspended = true;
             }
+            self.lufs.mark_idle();
             self.is_speaking = false;
             self.last_rms_db = -96.0;
 
@@ -393,6 +408,7 @@ impl RxUserTrack {
 
         if self.prefs.local_mute {
             out_frame.fill(0.0);
+            self.lufs.mark_idle();
             self.tail_drain_frames = 0;
             self.limiter.reset();
             self.is_speaking = false;
@@ -408,8 +424,8 @@ impl RxUserTrack {
         // Gated LUFS normalization (freezes gain during noise/silence/PLC)
         self.lufs.process_10ms_in_place(out_frame, frame_is_real);
 
-        // Apply manual user volume
-        let vol = self.prefs.volume.clamp(0.0, 2.5);
+        // Apply manual user volume * per-channel listener volume
+        let vol = (self.prefs.volume.clamp(0.0, 2.5) * self.listener_gain).clamp(0.0, 4.0);
         if (vol - 1.0).abs() > 1e-4 {
             for s in out_frame.iter_mut() {
                 *s *= vol;

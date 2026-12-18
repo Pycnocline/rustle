@@ -58,9 +58,9 @@ impl Default for AutoLevelConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            floor_lufs: -23.0,
-            ceiling_lufs: -17.0,
-            max_boost_db: 14.0,
+            floor_lufs: -24.0,
+            ceiling_lufs: -16.0,
+            max_boost_db: 12.0,
             max_cut_db: 24.0,
             speed: 1,
         }
@@ -193,8 +193,18 @@ impl GatedLufsNormalizer {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
+            self.target_gain_db = 0.0;
+            self.current_gain_db = 0.0;
+            self.prev_linear_gain = 1.0;
             self.frozen = true;
+            self.in_comfort_window = true;
         }
+    }
+
+    pub fn mark_idle(&mut self) {
+        self.frozen = true;
+        self.last_speech_prob = 0.0;
+        self.speech_hangover = 0;
     }
 
     pub fn set_config(&mut self, cfg: AutoLevelConfig) {
