@@ -28,6 +28,7 @@ struct AppController {
     core: Rc<RefCell<CoreEngine>>,
     live: RefCell<Option<Rc<LiveWindow>>>,
     quitting: Cell<bool>,
+    hide_gen: Cell<u64>,
     tray_available: bool,
     #[cfg(windows)]
     tray: RefCell<Option<WinTray>>,
@@ -98,6 +99,7 @@ impl AppController {
         if self.quitting.get() {
             return;
         }
+        self.hide_gen.set(self.hide_gen.get().wrapping_add(1));
         let existing = self.live.borrow().clone();
         if let Some(live) = existing {
             live.app.window().set_minimized(false);
@@ -119,12 +121,16 @@ impl AppController {
     }
 
     fn schedule_hide_to_tray(self: &Rc<Self>) {
+        let hide_token = self.hide_gen.get().wrapping_add(1);
+        self.hide_gen.set(hide_token);
         if let Some(live) = self.live.borrow().clone() {
             let _ = live.app.hide();
         }
-        let _ = slint::invoke_from_event_loop(|| {
+        let _ = slint::invoke_from_event_loop(move || {
             with_controller(|ctrl| {
-                ctrl.destroy_live_window();
+                if ctrl.hide_gen.get() == hide_token {
+                    ctrl.destroy_live_window();
+                }
             });
         });
     }
@@ -417,6 +423,7 @@ fn main() {
         core: Rc::clone(&core),
         live: RefCell::new(None),
         quitting: Cell::new(false),
+        hide_gen: Cell::new(0),
         tray_available,
         #[cfg(windows)]
         tray: RefCell::new(tray),

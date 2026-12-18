@@ -1143,12 +1143,14 @@ fn slint_ui_interactive_and_visual_screenshots() {
         .expect("self row 10");
     assert!(self_row.speaking);
     assert_eq!(self_row.talking_mode, 2);
+    assert!(self_row.has_avatar_wash, "self row must have avatar wash");
     let alice_row = tree_vec
         .iter()
         .find(|r| !r.is_channel && r.id == 11)
         .expect("alice row 11");
     assert!(alice_row.speaking);
     assert_eq!(alice_row.talking_mode, 1);
+    assert!(alice_row.has_avatar_wash, "alice row must have avatar wash");
     let ch1_row = tree_vec
         .iter()
         .find(|r| r.is_channel && r.id == 1)
@@ -1496,6 +1498,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
     capture_and_save_png(&app, 1000, 680, "07_settings_dsp_light_zh.png");
     app.set_set_tab(2);
     capture_and_save_png(&app, 1000, 680, "07b_settings_hotkeys_ui_light_zh.png");
+    app.set_set_tab(3);
+    capture_and_save_png(&app, 1000, 680, "08_settings_avatar_light.png");
 
     app.invoke_apply_theme(true);
     app.invoke_apply_language(false);
@@ -1635,7 +1639,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.invoke_apply_theme(false);
     app.invoke_apply_language(true);
     let alice = snap.users.get(&11).expect("Alice in mock snapshot");
-    open_user_modal(&app, &snap, alice, &mut avatar_cache);
+    open_user_modal(&app, &snap, alice, app.get_set_theme_dark(), &mut avatar_cache);
     assert_eq!(app.get_active_modal().as_str(), "user-menu");
     assert!(app.get_um_has_avatar());
     assert!(app.get_um_in_comfort_window());
@@ -2045,7 +2049,33 @@ fn slint_ui_interactive_and_visual_screenshots() {
         live_app.invoke_clear_pending_chat_image();
         live_app.set_chat_draft("".into());
 
-        // 9c. Seed snapshot into CoreEngine -> test image viewer, pending attach/send, theme/lang, collapse/expand, DM, clear chat, context menu
+        // 9c. Verify self-row own_avatar fallback when users[own].avatar is absent (320x80 banner)
+        let mut fallback_snap = build_rich_snapshot();
+        if let Some(self_user) = fallback_snap.users.get_mut(&10) {
+            self_user.avatar = None;
+            self_user.texture_hash = None;
+        }
+        fallback_snap.own_avatar = Some(
+            mumble_core::avatar::DecodedAvatar {
+                width: 320,
+                height: 80,
+                rgba: vec![96; 320 * 80 * 4],
+            }
+            .into(),
+        );
+        core.borrow().seed_snapshot_for_test(fallback_snap);
+        rt.refresh_from_core(&live_app);
+        let fb_tree = live_app.get_tree_rows();
+        let fb_self = (0..fb_tree.row_count())
+            .filter_map(|i| fb_tree.row_data(i))
+            .find(|r| !r.is_channel && r.id == 10)
+            .expect("self row in fallback snapshot");
+        assert!(
+            fb_self.has_avatar_wash,
+            "self row must fall back to snap.own_avatar wash when users[own].avatar is None"
+        );
+
+        // Seed full snapshot into CoreEngine -> test image viewer, pending attach/send, theme/lang, collapse/expand, DM, clear chat, context menu
         core.borrow().seed_snapshot_for_test(build_rich_snapshot());
         rt.refresh_from_core(&live_app);
         assert!(live_app.get_connected());
@@ -2055,12 +2085,48 @@ fn slint_ui_interactive_and_visual_screenshots() {
 
         live_app.invoke_theme_toggled(true);
         live_app.invoke_language_toggled(true);
+        live_app.set_chat_draft("keep-draft".into());
+        live_app.invoke_focus_chat_input();
         live_app.invoke_chat_image_clicked(5);
         assert_eq!(live_app.get_active_modal().as_str(), "image-viewer");
         assert_eq!(live_app.get_iv_total(), 2);
         assert_eq!(live_app.get_iv_idx(), 0);
         assert!(live_app.get_iv_natural_w() > 0.0);
         capture_and_save_png(&live_app, 1000, 680, "13_image_viewer_dark_zh.png");
+        let seq0 = live_app.get_iv_zoom_cmd_seq();
+        live_app.window().dispatch_event(WindowEvent::KeyPressed {
+            text: "+".into(),
+        });
+        assert_eq!(live_app.get_iv_zoom_cmd(), 1);
+        assert_eq!(
+            live_app.get_iv_zoom_cmd_seq(),
+            seq0 + 1,
+            "+ key must dispatch zoom-in inside ImageViewerModal"
+        );
+        live_app.window().dispatch_event(WindowEvent::KeyPressed {
+            text: "-".into(),
+        });
+        assert_eq!(live_app.get_iv_zoom_cmd(), -1);
+        assert_eq!(
+            live_app.get_iv_zoom_cmd_seq(),
+            seq0 + 2,
+            "- key must dispatch zoom-out inside ImageViewerModal"
+        );
+        live_app.window().dispatch_event(WindowEvent::KeyPressed {
+            text: "0".into(),
+        });
+        assert_eq!(live_app.get_iv_zoom_cmd(), 0);
+        assert_eq!(
+            live_app.get_iv_zoom_cmd_seq(),
+            seq0 + 3,
+            "0 key must reset zoom inside ImageViewerModal"
+        );
+        assert_eq!(
+            live_app.get_chat_draft().as_str(),
+            "keep-draft",
+            "ImageViewerModal zoom shortcuts must not leak into previously focused chat input"
+        );
+        live_app.set_chat_draft("".into());
         live_app.invoke_viewer_next_image();
         assert_eq!(live_app.get_iv_idx(), 1);
         live_app.invoke_viewer_prev_image();
@@ -2417,7 +2483,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
             let u_snap = core.borrow().snapshot();
             let alice = u_snap.users.get(&11).expect("Alice in snapshot");
             let mut u_cache = HashMap::new();
-            sync_user_modal_live(&live_app, &u_snap, alice, &mut u_cache);
+            sync_user_modal_live(&live_app, &u_snap, alice, live_app.get_set_theme_dark(), &mut u_cache);
         }
         assert!(
             (live_app.get_um_volume_pct() - 170.0).abs() < 0.01,

@@ -100,11 +100,20 @@ export component AppWindow inherits Window {
 
     // ---- Global Navigation / Status ----
     in-out property <string> active-modal: ""; // "", "connect", "settings", "server", "channel-menu", "user-menu", "tofu", "detail", "image-viewer", "about"
+    public function clear-input-focus() {
+        root-keys.focus();
+    }
+    changed active-modal => {
+        if (self.active-modal != "") {
+            root.clear-input-focus();
+        }
+    }
     public function dismiss-overlays() {
         root.ctx-menu-open = false;
         root.bar-menu = "";
         Tooltip.hide();
         ComboPopup.close();
+        root.clear-input-focus();
     }
     in-out property <bool> window-maximized: false;
     in-out property <bool> window-focused: true;
@@ -158,7 +167,7 @@ export component AppWindow inherits Window {
     callback hide-empty-toggled(bool);
 
     property <string> mono-font: "Consolas";
-    property <length> content-w: max(0px, root.width - (root.window-maximized ? 0px : 2px));
+    property <length> content-w: max(0px, root.width - (root.window-maximized ? 0px : 6px));
     // Exact 5:7 split matching Stitch lg:col-span-5 / lg:col-span-7
     property <length> tree-w: root.compact-mode ? root.content-w : clamp(root.content-w * 5 / 12, 260px, 460px);
     property <string> tx-mode-label: root.tx-mode-idx == 0
@@ -188,6 +197,7 @@ export component AppWindow inherits Window {
             root.tree-filter = "";
             root.tree-filter-changed("");
         }
+        root.clear-input-focus();
     }
 
     function open-settings-tab(tab: int) {
@@ -206,6 +216,8 @@ export component AppWindow inherits Window {
             root.minimize-to-tray();
         } else if (id == "avatar") {
             root.pick-own-avatar();
+        } else if (id == "clear-avatar") {
+            root.clear-own-avatar();
         } else if (id == "comment") {
             root.open-server-hub();
             root.sh-tab = 0;
@@ -275,6 +287,7 @@ export component AppWindow inherits Window {
     ];
     property <[ContextMenuItemModel]> menu-self: [
         { id: "avatar", label: I18n.zh ? "设置头像…" : "Set avatar…", icon: "user", separator-before: false, checked: false, danger: false, disabled: false },
+        { id: "clear-avatar", label: I18n.zh ? "清除个人头像" : "Clear avatar", icon: "clear", separator-before: false, checked: false, danger: true, disabled: !root.has-own-avatar },
         { id: "comment", label: I18n.zh ? "修改个人签名…" : "Edit comment…", icon: "note", separator-before: false, checked: false, danger: false, disabled: !root.connected },
         { id: "register", label: I18n.zh ? "注册身份证书" : "Register on server", icon: "shield", separator-before: false, checked: false, danger: false, disabled: !root.connected },
         { id: "mute", label: I18n.zh ? "静音麦克风" : "Mute microphone", icon: "mic-off", separator-before: true, checked: root.self-muted, danger: false, disabled: false },
@@ -322,6 +335,7 @@ export component AppWindow inherits Window {
     // ---- Own Avatar / Profile ----
     in property <image> own-avatar;
     in property <bool> has-own-avatar: false;
+    in property <image> own-avatar-wash;
     in property <int> own-avatar-kb: 0;
     in property <string> self-initial: "M";
 
@@ -423,6 +437,8 @@ export component AppWindow inherits Window {
     in property <string> um-initial: "?";
     in property <image> um-avatar;
     in property <bool> um-has-avatar: false;
+    in property <image> um-avatar-wash;
+    in property <bool> um-has-avatar-wash: false;
     in property <string> um-badges: "";
     in property <string> um-telemetry: "";
     in property <string> um-comment: "";
@@ -590,6 +606,7 @@ export component AppWindow inherits Window {
     in property <string> cert-sha1: "";
     in property <string> cert-sha256: "";
     in property <string> cert-status: "";
+    in-out property <string> set-avatar-error: "";
     in property <[KnownCertModel]> known-certs: [];
 
     // ---- Callbacks ----
@@ -807,7 +824,10 @@ export component AppWindow inherits Window {
                 y: 0px;
                 width: 100%;
                 height: 100%;
-                padding: root.window-maximized ? 0px : 1px;
+                padding-left: root.window-maximized ? 0px : 1px;
+                padding-top: root.window-maximized ? 0px : 1px;
+                padding-bottom: root.window-maximized ? 0px : 1px;
+                padding-right: root.window-maximized ? 0px : 5px;
                 spacing: 0px;
 
             // ============================================================
@@ -1238,14 +1258,14 @@ export component AppWindow inherits Window {
                                         background: tr.row-bg;
                                         clip: true;
 
-                                        // Pre-rendered 160x36 faded avatar wash for user rows (0 gradient compute per frame)
+                                        // Pre-rendered 320x72 faded avatar wash for user rows (0 gradient compute per frame)
                                         if !row.is-channel && row.has-avatar-wash : Image {
                                             x: parent.width - self.width;
                                             y: 0px;
                                             width: min(160px, parent.width * 0.55);
                                             height: parent.height;
                                             source: row.avatar-wash;
-                                            image-fit: cover;
+                                            image-fit: fill;
                                         }
                                     }
 
@@ -2637,6 +2657,8 @@ export component AppWindow inherits Window {
         um-initial: root.um-initial;
         um-avatar: root.um-avatar;
         um-has-avatar: root.um-has-avatar;
+        um-avatar-wash: root.um-avatar-wash;
+        um-has-avatar-wash: root.um-has-avatar-wash;
         um-badges: root.um-badges;
         um-telemetry: root.um-telemetry;
         um-comment: root.um-comment;
@@ -2857,8 +2879,10 @@ export component AppWindow inherits Window {
         set-recording-dir <=> root.set-recording-dir;
         set-own-avatar: root.own-avatar;
         set-has-own-avatar: root.has-own-avatar;
+        set-own-avatar-wash: root.own-avatar-wash;
         set-own-avatar-kb: root.own-avatar-kb;
         set-own-initial: root.self-initial;
+        set-avatar-error: root.set-avatar-error;
         set-force-tcp <=> root.set-force-tcp;
         set-auto-reconnect <=> root.set-auto-reconnect;
         set-auto-connect-startup <=> root.set-auto-connect-startup;

@@ -28,6 +28,8 @@ export component UserModal inherits Rectangle {
     in property <string> um-initial: "?";
     in property <image> um-avatar;
     in property <bool> um-has-avatar: false;
+    in property <image> um-avatar-wash;
+    in property <bool> um-has-avatar-wash: false;
     in property <string> um-badges: "";
     in property <string> um-telemetry: "";
     in property <string> um-comment: "";
@@ -92,11 +94,21 @@ export component UserModal inherits Rectangle {
         VerticalLayout {
             spacing: 0px;
 
-            // Header with circular AvatarThumb
+            // Header with faded Stitch nameplate wash + circular AvatarThumb
             Rectangle {
                 height: 54px;
                 clip: true;
                 background: Theme.surface-alt;
+
+                if root.um-has-avatar-wash : Image {
+                    x: parent.width - self.width;
+                    y: 0px;
+                    width: min(240px, parent.width * 0.55);
+                    height: parent.height;
+                    source: root.um-avatar-wash;
+                    image-fit: fill;
+                }
+
                 HorizontalLayout {
                     padding-left: 14px;
                     padding-right: 10px;

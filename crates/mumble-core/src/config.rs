@@ -634,7 +634,7 @@ impl AppConfig {
     }
 
     pub fn cert_key(host: &str, port: u16) -> String {
-        format!("{host}:{port}")
+        format!("{}:{port}", host.trim().to_ascii_lowercase())
     }
 }
 

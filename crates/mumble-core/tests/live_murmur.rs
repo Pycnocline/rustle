@@ -510,13 +510,23 @@ fn live_murmur_end_to_end_suite() {
     });
 
     // 7. Avatar & Rich Comment delivery + Live Volume + Un-deaf mute restore
-    let avatar_png = make_test_png(96, 96, [220, 60, 80, 255]);
+    let avatar_png = make_test_png(160, 48, [220, 60, 80, 255]);
     let cmt_png = make_test_png(40, 20, [21, 128, 61, 255]);
     let cmt_b64 = mumble_core::avatar::encode_base64_ascii(&cmt_png);
     alice.send(CoreCommand::SetOwnComment(format!(
         r#"<p>Live test comment <a href="https://example.com/profile">Alice Profile</a></p><img src="data:image/png;base64,{cmt_b64}"/>"#
     )));
     alice.send(CoreCommand::SetOwnAvatar(Some(avatar_png)));
+
+    wait_snap(
+        &alice,
+        Duration::from_secs(5),
+        "Alice sees optimistic wide own avatar on self user row",
+        |s| {
+            let av = s.users.get(&alice_sid)?.avatar.as_ref()?;
+            (av.width == 160 && av.height == 48).then_some(())
+        },
+    );
 
     wait_snap(
         &bob,
@@ -551,7 +561,11 @@ fn live_murmur_end_to_end_suite() {
             let has_img = u.comment_images.len() == 1
                 && u.comment_images[0].orig_width == 40
                 && u.comment_images[0].orig_height == 20;
-            (u.avatar.is_some() && has_text && has_link && has_img).then_some(())
+            let has_wide_avatar = u
+                .avatar
+                .as_ref()
+                .is_some_and(|a| a.width == 160 && a.height == 48);
+            (has_wide_avatar && has_text && has_link && has_img).then_some(())
         },
     );
 

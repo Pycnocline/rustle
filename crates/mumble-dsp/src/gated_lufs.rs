@@ -209,6 +209,13 @@ impl GatedLufsNormalizer {
 
     pub fn set_config(&mut self, cfg: AutoLevelConfig) {
         self.config = cfg.sanitized();
+        if !self.config.enabled {
+            self.target_gain_db = 0.0;
+            self.current_gain_db = 0.0;
+            self.prev_linear_gain = 1.0;
+            self.frozen = true;
+            self.in_comfort_window = true;
+        }
     }
 
     pub fn set_target_lufs(&mut self, target_lufs: f32) {
@@ -416,5 +423,17 @@ mod tests {
         }
         .sanitized();
         assert!((inv.ceiling_lufs - -16.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn set_config_disabled_resets_gain_and_frozen_state() {
+        let mut norm = GatedLufsNormalizer::new(-16.0);
+        norm.set_config(AutoLevelConfig {
+            enabled: false,
+            ..AutoLevelConfig::default()
+        });
+        assert_eq!(norm.current_gain_db(), 0.0);
+        assert!(norm.is_frozen());
+        assert!(norm.in_comfort_window());
     }
 }

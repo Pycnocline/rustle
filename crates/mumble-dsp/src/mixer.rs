@@ -223,7 +223,11 @@ impl SpatialMixer {
         // 1. Render each user's 10 ms track
         for (&sid, track) in self.tracks.iter_mut() {
             let mut mono = [0.0f32; FRAME_SAMPLES_10MS];
-            let active = track.render_10ms(&mut mono);
+            let active = if self.config.self_deaf && sid != LOOPBACK_SESSION_ID {
+                track.discard_10ms_deaf()
+            } else {
+                track.render_10ms(&mut mono)
+            };
             if active {
                 self.active_sessions_scratch.push(sid);
             } else if track.total_idle_ticks >= Self::IDLE_EVICT_TICKS
@@ -580,6 +584,27 @@ mod tests {
         let u12_normal = tele.iter().find(|t| t.session_id == 12).expect("track 12");
         assert!(u12_normal.is_speaking);
         assert!(!u12_normal.is_whispering);
+    }
+
+    #[test]
+    fn self_deaf_bypasses_remote_user_dsp_while_clearing_speaking() {
+        let mut mixer = SpatialMixer::new(MixerConfig {
+            self_deaf: true,
+            ..MixerConfig::default()
+        });
+        let p = make_opus_packet(440.0);
+        let mut stereo = [0.0f32; FRAME_SAMPLES_20MS];
+        for k in 0..4u64 {
+            mixer.push_voice_packet(42, k * 2, p.clone(), false);
+            mixer.mix_10ms(&mut stereo);
+            mixer.mix_10ms(&mut stereo);
+        }
+        assert!(stereo.iter().all(|&s| s == 0.0));
+        let mut tele = Vec::new();
+        mixer.collect_telemetry(&mut tele);
+        if let Some(u42) = tele.iter().find(|t| t.session_id == 42) {
+            assert!(!u42.is_speaking);
+        }
     }
 }
 

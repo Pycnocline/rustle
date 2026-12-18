@@ -230,9 +230,13 @@ pub struct UiRuntime {
     pub diag_timer: Rc<Timer>,
 }
 
-fn build_avatar_wash_slint(av: &DecodedAvatar, dark: bool) -> slint::Image {
-    const DST_W: u32 = 160;
-    const DST_H: u32 = 36;
+pub(crate) fn build_avatar_wash_slint(
+    av: &DecodedAvatar,
+    dark: bool,
+    is_self: bool,
+) -> slint::Image {
+    const DST_W: u32 = 320;
+    const DST_H: u32 = 72;
     if av.width == 0 || av.height == 0 || av.rgba.len() < (av.width * av.height * 4) as usize {
         return slint::Image::default();
     }
@@ -241,9 +245,14 @@ fn build_avatar_wash_slint(av: &DecodedAvatar, dark: bool) -> slint::Image {
     let scale = (DST_W as f32 / src_w).max(DST_H as f32 / src_h);
     let crop_w = DST_W as f32 / scale;
     let crop_h = DST_H as f32 / scale;
-    let ox = (src_w - crop_w) * 0.5;
-    let oy = (src_h - crop_h) * 0.5;
-    let opacity_mul = if dark { 0.44_f32 } else { 0.52_f32 };
+    let ox = (src_w - crop_w).max(0.0);
+    let oy = ((src_h - crop_h) * 0.5).max(0.0);
+    let row_opacity = match (dark, is_self) {
+        (false, true) => 0.60_f32,
+        (false, false) => 0.55_f32,
+        (true, true) => 0.65_f32,
+        (true, false) => 0.60_f32,
+    };
     let max_x = (av.width - 1) as f32;
     let max_y = (av.height - 1) as f32;
     let w_usize = av.width as usize;
@@ -271,23 +280,60 @@ fn build_avatar_wash_slint(av: &DecodedAvatar, dark: bool) -> slint::Image {
             let w01 = (1.0 - wx) * wy;
             let w11 = wx * wy;
 
-            let bilerp = |c: usize| -> f32 {
-                av.rgba[i00 + c] as f32 * w00
-                    + av.rgba[i10 + c] as f32 * w10
-                    + av.rgba[i01 + c] as f32 * w01
-                    + av.rgba[i11 + c] as f32 * w11
+            let a00 = av.rgba[i00 + 3] as f32 / 255.0;
+            let a10 = av.rgba[i10 + 3] as f32 / 255.0;
+            let a01 = av.rgba[i01 + 3] as f32 / 255.0;
+            let a11 = av.rgba[i11 + 3] as f32 / 255.0;
+
+            let src_a = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+            let sample_ch = |c: usize| -> f32 {
+                let p00 = (av.rgba[i00 + c] as f32 / 255.0) * a00;
+                let p10 = (av.rgba[i10 + c] as f32 / 255.0) * a10;
+                let p01 = (av.rgba[i01 + c] as f32 / 255.0) * a01;
+                let p11 = (av.rgba[i11 + c] as f32 / 255.0) * a11;
+                p00 * w00 + p10 * w10 + p01 * w01 + p11 * w11
+            };
+            let (mut r, mut g, mut b) = if src_a > 1e-4 {
+                (
+                    (sample_ch(0) / src_a).clamp(0.0, 1.0),
+                    (sample_ch(1) / src_a).clamp(0.0, 1.0),
+                    (sample_ch(2) / src_a).clamp(0.0, 1.0),
+                )
+            } else {
+                (0.0, 0.0, 0.0)
             };
 
+            if dark {
+                r = (r * 0.42).clamp(0.0, 1.0);
+                g = (g * 0.42).clamp(0.0, 1.0);
+                b = (b * 0.42).clamp(0.0, 1.0);
+
+                r = ((r - 0.5) * 1.28 + 0.5).clamp(0.0, 1.0);
+                g = ((g - 0.5) * 1.28 + 0.5).clamp(0.0, 1.0);
+                b = ((b - 0.5) * 1.28 + 0.5).clamp(0.0, 1.0);
+
+                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                r = (lum + (r - lum) * 0.85).clamp(0.0, 1.0);
+                g = (lum + (g - lum) * 0.85).clamp(0.0, 1.0);
+                b = (lum + (b - lum) * 0.85).clamp(0.0, 1.0);
+            }
+
             let t = x as f32 / (DST_W - 1) as f32;
-            let s = t * t * (3.0 - 2.0 * t);
-            let mask = s * 0.90;
-            let a = (bilerp(3) * mask * opacity_mul)
+            let mask = if t < 0.45 {
+                0.35 * (t / 0.45)
+            } else if t < 0.90 {
+                0.35 + (0.90 - 0.35) * ((t - 0.45) / (0.90 - 0.45))
+            } else {
+                0.90
+            };
+
+            let a = (src_a * mask * row_opacity * 255.0)
                 .round()
                 .clamp(0.0, 255.0) as u8;
             dst[(y * DST_W + x) as usize] = Rgba8Pixel::new(
-                bilerp(0).round().clamp(0.0, 255.0) as u8,
-                bilerp(1).round().clamp(0.0, 255.0) as u8,
-                bilerp(2).round().clamp(0.0, 255.0) as u8,
+                (r * 255.0).round().clamp(0.0, 255.0) as u8,
+                (g * 255.0).round().clamp(0.0, 255.0) as u8,
+                (b * 255.0).round().clamp(0.0, 255.0) as u8,
                 a,
             );
         }
@@ -297,19 +343,32 @@ fn build_avatar_wash_slint(av: &DecodedAvatar, dark: bool) -> slint::Image {
 
 fn resolve_user_avatar_and_wash(
     user: &UserView,
+    own_avatar: Option<&std::sync::Arc<DecodedAvatar>>,
+    own_avatar_bytes_len: usize,
     dark: bool,
     cache: &mut HashMap<String, slint::Image>,
     active_keys: &mut HashSet<String>,
 ) -> (slint::Image, bool, slint::Image, bool) {
-    let Some(av) = &user.avatar else {
+    let (av, fallback_own): (&DecodedAvatar, bool) = if let Some(av) = user.avatar.as_ref() {
+        (av, false)
+    } else if user.is_self {
+        if let Some(own) = own_avatar {
+            (own, true)
+        } else {
+            return (slint::Image::default(), false, slint::Image::default(), false);
+        }
+    } else {
         return (slint::Image::default(), false, slint::Image::default(), false);
     };
-    let tex_id = user
-        .texture_hash
-        .as_deref()
-        .filter(|h| !h.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("sess:{}:{}x{}", user.session, av.width, av.height));
+    let tex_id = if !fallback_own {
+        user.texture_hash
+            .as_deref()
+            .filter(|h| !h.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("sess:{}:{}x{}", user.session, av.width, av.height))
+    } else {
+        format!("own:{own_avatar_bytes_len}:{}x{}", av.width, av.height)
+    };
     let av_key = format!("av:{tex_id}");
     active_keys.insert(av_key.clone());
     let av_img = cache
@@ -317,11 +376,18 @@ fn resolve_user_avatar_and_wash(
         .or_insert_with(|| decoded_avatar_to_slint(av))
         .clone();
 
-    let wash_key = format!("wash:{}:{}:{}", if dark { "d" } else { "l" }, tex_id, av.width);
+    let wash_key = format!(
+        "wash:{}:{}:{}:{}x{}",
+        if dark { "d" } else { "l" },
+        if user.is_self { "s" } else { "p" },
+        tex_id,
+        av.width,
+        av.height
+    );
     active_keys.insert(wash_key.clone());
     let wash_img = cache
         .entry(wash_key)
-        .or_insert_with(|| build_avatar_wash_slint(av, dark))
+        .or_insert_with(|| build_avatar_wash_slint(av, dark, user.is_self))
         .clone();
     (av_img, true, wash_img, true)
 }
@@ -474,6 +540,8 @@ pub fn build_filtered_tree_rows(
         keep_when_hiding: &HashSet<u32>,
         non_empty: &HashSet<u32>,
         users_by_ch: &HashMap<u32, Vec<&UserView>>,
+        own_avatar: Option<&Arc<DecodedAvatar>>,
+        own_avatar_bytes_len: usize,
         show_user_count: bool,
         zh: bool,
         dark: bool,
@@ -600,8 +668,14 @@ pub fn build_filtered_tree_rows(
             {
                 continue;
             }
-            let (av_img, has_av, wash_img, has_wash) =
-                resolve_user_avatar_and_wash(u, dark, avatar_cache, active_keys);
+            let (av_img, has_av, wash_img, has_wash) = resolve_user_avatar_and_wash(
+                u,
+                own_avatar,
+                own_avatar_bytes_len,
+                dark,
+                avatar_cache,
+                active_keys,
+            );
             let active_talk =
                 u.is_speaking && !u.self_mute && !u.server_mute && !u.prefs.local_mute;
             let talking_mode = if !active_talk {
@@ -746,6 +820,8 @@ pub fn build_filtered_tree_rows(
                 keep_when_hiding,
                 non_empty,
                 users_by_ch,
+                own_avatar,
+                own_avatar_bytes_len,
                 show_user_count,
                 zh,
                 dark,
@@ -757,6 +833,8 @@ pub fn build_filtered_tree_rows(
         }
     }
 
+    let own_avatar = snap.own_avatar.as_ref();
+    let own_avatar_bytes_len = snap.own_avatar_bytes_len;
     let hide_active = hide_empty_channels && !filtering;
     let mut out = Vec::new();
     let mut seen_ch = HashSet::new();
@@ -776,6 +854,8 @@ pub fn build_filtered_tree_rows(
             &keep_when_hiding,
             &non_empty,
             &users_by_ch,
+            own_avatar,
+            own_avatar_bytes_len,
             show_user_count,
             zh,
             dark,
@@ -808,6 +888,8 @@ pub fn build_filtered_tree_rows(
             &keep_when_hiding,
             &non_empty,
             &users_by_ch,
+            own_avatar,
+            own_avatar_bytes_len,
             show_user_count,
             zh,
             dark,
@@ -996,6 +1078,73 @@ pub fn build_chat_rows(
     rows
 }
 
+fn links_model_eq(
+    a: &ModelRc<crate::RichLinkModel>,
+    b: &ModelRc<crate::RichLinkModel>,
+) -> bool {
+    let len = a.row_count();
+    if len != b.row_count() {
+        return false;
+    }
+    for i in 0..len {
+        if a.row_data(i) != b.row_data(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn chat_row_eq(a: &ChatRowModel, b: &ChatRowModel) -> bool {
+    a.chat_index == b.chat_index
+        && a.sender == b.sender
+        && a.sender_session == b.sender_session
+        && a.time == b.time
+        && a.body == b.body
+        && a.target == b.target
+        && a.target_badge == b.target_badge
+        && a.has_target_badge == b.has_target_badge
+        && a.is_system == b.is_system
+        && a.is_self == b.is_self
+        && a.has_links == b.has_links
+        && a.has_inline_image == b.has_inline_image
+        && a.inline_image == b.inline_image
+        && a.inline_image_w == b.inline_image_w
+        && a.inline_image_h == b.inline_image_h
+        && a.inline_image_info == b.inline_image_info
+        && a.extra_image_count == b.extra_image_count
+        && links_model_eq(&a.links, &b.links)
+}
+
+fn sync_chat_model_rc(
+    current: &ModelRc<ChatRowModel>,
+    next: Vec<ChatRowModel>,
+    setter: impl FnOnce(ModelRc<ChatRowModel>),
+) {
+    if let Some(vm) = current.as_any().downcast_ref::<VecModel<ChatRowModel>>() {
+        let old_len = vm.row_count();
+        let common = old_len.min(next.len());
+        for (i, item) in next.iter().take(common).enumerate() {
+            if !vm
+                .row_data(i)
+                .is_some_and(|existing| chat_row_eq(&existing, item))
+            {
+                vm.set_row_data(i, item.clone());
+            }
+        }
+        if next.len() > old_len {
+            for item in &next[old_len..] {
+                vm.push(item.clone());
+            }
+        } else {
+            while vm.row_count() > next.len() {
+                vm.remove(vm.row_count() - 1);
+            }
+        }
+    } else {
+        setter(ModelRc::new(VecModel::from(next)));
+    }
+}
+
 pub fn update_chat_target_ui(app: &AppWindow, snap: &UiSnapshot, target: ChatSendTarget, zh: bool) {
     match target {
         ChatSendTarget::CurrentChannel => {
@@ -1092,12 +1241,26 @@ pub fn sync_structural(
             .entry(key)
             .or_insert_with(|| decoded_avatar_to_slint(av))
             .clone();
+        let wash_key = format!(
+            "ownwash:{}:{}:{}x{}",
+            if dark { "d" } else { "l" },
+            snap.own_avatar_bytes_len,
+            av.width,
+            av.height
+        );
+        active_tree_keys.insert(wash_key.clone());
+        let wash_img = avatar_cache
+            .entry(wash_key)
+            .or_insert_with(|| build_avatar_wash_slint(av, dark, true))
+            .clone();
         app.set_own_avatar(img);
         app.set_has_own_avatar(true);
+        app.set_own_avatar_wash(wash_img);
         app.set_own_avatar_kb((snap.own_avatar_bytes_len.saturating_add(1023) / 1024) as i32);
     } else {
         app.set_own_avatar(slint::Image::default());
         app.set_has_own_avatar(false);
+        app.set_own_avatar_wash(slint::Image::default());
         app.set_own_avatar_kb(0);
     }
 
@@ -1120,7 +1283,7 @@ pub fn sync_structural(
     avatar_cache.retain(|k, _| {
         active_tree_keys.contains(k)
             || k.starts_with("chatimg:")
-            || (keep_rich_imgs && k.starts_with("richimg:"))
+            || (keep_rich_imgs && (k.starts_with("richimg:") || k.starts_with("umwash:")))
     });
 
     let prev_chat_len = app.get_chat_rows().row_count();
@@ -1133,7 +1296,7 @@ pub fn sync_structural(
         let chat_rows = build_chat_rows(snap, zh, avatar_cache);
         let new_chat_len = chat_rows.len();
         let newest_is_self = chat_rows.last().is_some_and(|r| r.is_self && !r.is_system);
-        sync_model_rc(&app.get_chat_rows(), chat_rows, |m| app.set_chat_rows(m));
+        sync_chat_model_rc(&app.get_chat_rows(), chat_rows, |m| app.set_chat_rows(m));
         if (snap.chat_seq != *last_chat_seq || new_chat_len > prev_chat_len)
             && (was_near_bottom || newest_is_self)
         {
@@ -1870,7 +2033,7 @@ impl UiRuntime {
             let sid = app.get_um_session() as u32;
             if let Some(u) = snap.users.get(&sid) {
                 let mut st = self.state.borrow_mut();
-                sync_user_modal_live(app, snap, u, &mut st.avatar_cache);
+                sync_user_modal_live(app, snap, u, dark, &mut st.avatar_cache);
             } else {
                 sync_user_stats_text(app, snap);
             }
@@ -2360,14 +2523,16 @@ pub fn bind_app_window(
             let Some(app) = app_w.upgrade() else { return };
             let c = core.borrow();
             let snap = c.snapshot();
-            let zh = is_zh(c.config_copy().ui.language);
+            let ui_cfg = c.config_copy().ui;
+            let zh = is_zh(ui_cfg.language);
+            let dark = matches!(ui_cfg.theme, UiTheme::Dark);
             if is_channel {
                 c.send(CoreCommand::JoinChannel(id));
             } else if let Some(u) = snap.users.get(&id) {
                 if u.is_self {
                     let move_ids = {
                         let mut st = rt.state.borrow_mut();
-                        open_user_modal(&app, &snap, u, &mut st.avatar_cache)
+                        open_user_modal(&app, &snap, u, dark, &mut st.avatar_cache)
                     };
                     rt.state.borrow_mut().move_channel_ids = move_ids;
                     app.set_um_tab(1);
@@ -2553,9 +2718,10 @@ pub fn bind_app_window(
                     }
                     "props" => {
                         if let Some(u) = snap.users.get(&sid) {
+                            let dark = matches!(cfg.ui.theme, UiTheme::Dark);
                             let move_ids = {
                                 let mut st = rt.state.borrow_mut();
-                                open_user_modal(&app, &snap, u, &mut st.avatar_cache)
+                                open_user_modal(&app, &snap, u, dark, &mut st.avatar_cache)
                             };
                             rt.state.borrow_mut().move_channel_ids = move_ids;
                             request_missing_user_comment(&c, &snap, sid);
@@ -2567,9 +2733,10 @@ pub fn bind_app_window(
                     }
                     "stats" => {
                         if let Some(u) = snap.users.get(&sid) {
+                            let dark = matches!(cfg.ui.theme, UiTheme::Dark);
                             let move_ids = {
                                 let mut st = rt.state.borrow_mut();
-                                open_user_modal(&app, &snap, u, &mut st.avatar_cache)
+                                open_user_modal(&app, &snap, u, dark, &mut st.avatar_cache)
                             };
                             rt.state.borrow_mut().move_channel_ids = move_ids;
                             app.set_um_tab(1);
@@ -2582,9 +2749,10 @@ pub fn bind_app_window(
                     }
                     "admin" => {
                         if let Some(u) = snap.users.get(&sid) {
+                            let dark = matches!(cfg.ui.theme, UiTheme::Dark);
                             let move_ids = {
                                 let mut st = rt.state.borrow_mut();
-                                open_user_modal(&app, &snap, u, &mut st.avatar_cache)
+                                open_user_modal(&app, &snap, u, dark, &mut st.avatar_cache)
                             };
                             rt.state.borrow_mut().move_channel_ids = move_ids;
                             app.set_um_tab(2);
@@ -3594,6 +3762,7 @@ pub fn bind_app_window(
                     Ok(png) => {
                         core.borrow().send(CoreCommand::SetOwnAvatar(Some(png)));
                         if let Some(app) = app_w.upgrade() {
+                            app.set_set_avatar_error("".into());
                             rt.refresh_from_core(&app);
                         }
                     }
@@ -3601,7 +3770,7 @@ pub fn bind_app_window(
                         core.borrow()
                             .push_system_notice(&format!("Avatar upload failed: {e}"));
                         if let Some(app) = app_w.upgrade() {
-                            app.set_cert_status(e.into());
+                            app.set_set_avatar_error(e.into());
                         }
                     }
                 }
@@ -3616,6 +3785,7 @@ pub fn bind_app_window(
         app.on_clear_own_avatar(move || {
             core.borrow().send(CoreCommand::SetOwnAvatar(None));
             if let Some(app) = app_w.upgrade() {
+                app.set_set_avatar_error("".into());
                 rt.refresh_from_core(&app);
             }
         });

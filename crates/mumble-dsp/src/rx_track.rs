@@ -312,11 +312,48 @@ impl RxUserTrack {
         self.last_packet_at = Instant::now();
     }
 
+    pub fn discard_10ms_deaf(&mut self) -> bool {
+        let mut had_real = false;
+        loop {
+            match self.jitter.pop_next() {
+                JitterPop::Packet { payload, .. } => {
+                    if !payload.is_empty() {
+                        had_real = true;
+                    }
+                }
+                JitterPop::UseFec { .. } | JitterPop::Plc { .. } => {}
+                JitterPop::Silence => break,
+            }
+        }
+        self.decoded_fifo.clear();
+        self.fifo_real_samples = 0;
+        self.fifo_plc_consecutive = 0;
+        self.tail_drain_frames = 0;
+        self.lufs.mark_idle();
+        self.is_speaking = false;
+        self.last_rms_db = -96.0;
+        if had_real {
+            self.idle_frames = 0;
+            self.total_idle_ticks = 0;
+        } else {
+            self.idle_frames = self.idle_frames.saturating_add(1);
+            self.total_idle_ticks = self.total_idle_ticks.saturating_add(1);
+            if self.idle_frames >= Self::NS_IDLE_SUSPEND_FRAMES {
+                self.ns_suspended = true;
+            }
+        }
+        false
+    }
+
     /// Produces one 10 ms 48 kHz mono frame for this user. Returns `true` if audio is active.
     pub fn render_10ms(&mut self, out_frame: &mut [f32; FRAME_SAMPLES_10MS]) -> bool {
         while self.decoded_fifo.len() < FRAME_SAMPLES_10MS {
             match self.jitter.pop_next() {
                 JitterPop::Packet { payload, frames_10ms, .. } => {
+                    if payload.is_empty() {
+                        self.fifo_plc_consecutive = 0;
+                        continue;
+                    }
                     let expected_samples = usize::from(frames_10ms) * FRAME_SAMPLES_10MS;
                     let req = expected_samples.min(self.decode_scratch.len());
                     if let Ok(n) = self.decoder.decode(&payload, req, &mut self.decode_scratch) {
@@ -324,6 +361,11 @@ impl RxUserTrack {
                         self.fifo_real_samples =
                             (self.fifo_real_samples + n).min(self.decoded_fifo.len());
                         self.fifo_plc_consecutive = 0;
+                    } else if let Ok(n) = self.decoder.decode_plc(req, &mut self.decode_scratch) {
+                        self.decoded_fifo.extend(&self.decode_scratch[..n]);
+                        self.fifo_plc_consecutive = self.fifo_plc_consecutive.saturating_add(1);
+                    } else {
+                        break;
                     }
                 }
                 JitterPop::UseFec {
@@ -332,14 +374,23 @@ impl RxUserTrack {
                 } => {
                     let req = (usize::from(missing_frames_10ms) * FRAME_SAMPLES_10MS)
                         .min(self.decode_scratch.len());
-                    if let Ok(n) =
-                        self.decoder
-                            .decode_fec(&next_payload, req, &mut self.decode_scratch)
+                    let is_mono_silk_or_hybrid = next_payload.first().is_some_and(|&toc| {
+                        (toc & 0x04) == 0 && (toc >> 3) < 16 && (toc & 0x03) == 0
+                    });
+                    if is_mono_silk_or_hybrid
+                        && let Ok(n) =
+                            self.decoder
+                                .decode_fec(&next_payload, req, &mut self.decode_scratch)
                     {
                         self.decoded_fifo.extend(&self.decode_scratch[..n]);
                         self.fifo_real_samples =
                             (self.fifo_real_samples + n).min(self.decoded_fifo.len());
                         self.fifo_plc_consecutive = 0;
+                    } else if let Ok(n) = self.decoder.decode_plc(req, &mut self.decode_scratch) {
+                        self.decoded_fifo.extend(&self.decode_scratch[..n]);
+                        self.fifo_plc_consecutive = self.fifo_plc_consecutive.saturating_add(1);
+                    } else {
+                        break;
                     }
                 }
                 JitterPop::Plc {
@@ -657,5 +708,31 @@ mod tests {
             rms_heavy < rms_light * 0.85,
             "expected Heavy NS to attenuate more than Light NS: light={rms_light}, heavy={rms_heavy}"
         );
+    }
+
+    #[test]
+    fn rx_track_ignores_empty_terminator_and_discards_when_deaf() {
+        let mut enc = VoiceEncoder::new(32_000).unwrap();
+        let mut track =
+            RxUserTrack::new(11, UserRxPrefs::default(), AutoLevelConfig::default()).unwrap();
+        let pcm: Vec<f32> = (0..960).map(|i| (i as f32 * 0.05).sin() * 0.25).collect();
+        let mut pkt_buf = [0u8; 512];
+        let n = enc.encode(&pcm, &mut pkt_buf).unwrap();
+        let pkt = Bytes::copy_from_slice(&pkt_buf[..n]);
+
+        track.push_packet(0, pkt.clone(), false);
+        track.push_packet(2, Bytes::new(), true);
+        let mut out = [0.0f32; FRAME_SAMPLES_10MS];
+        assert!(track.render_10ms(&mut out));
+        assert!(track.render_10ms(&mut out));
+        // Empty terminator must not decode PLC; speaking clears immediately while 2-frame limiter tail drains
+        let _ = track.render_10ms(&mut out);
+        assert!(!track.telemetry().is_speaking);
+        assert!(track.decoded_fifo.is_empty());
+
+        track.push_packet(4, pkt, false);
+        assert!(!track.discard_10ms_deaf());
+        assert!(!track.telemetry().is_speaking);
+        assert!(!track.render_10ms(&mut out));
     }
 }

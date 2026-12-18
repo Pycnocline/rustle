@@ -41,18 +41,30 @@ impl WavRecorder {
         let Some(writer) = self.writer.as_mut() else {
             return Ok(());
         };
-        for &s in interleaved {
-            if self.data_bytes >= MAX_WAV_DATA_BYTES {
-                break;
+        if self.data_bytes >= MAX_WAV_DATA_BYTES {
+            return Err(io::Error::other("WAV 2 GiB recording limit reached"));
+        }
+        let mut buf = [0u8; 1920];
+        for chunk in interleaved.chunks(960) {
+            let max_samples = ((MAX_WAV_DATA_BYTES - self.data_bytes) / 2) as usize;
+            let count = chunk.len().min(max_samples);
+            if count == 0 {
+                return Err(io::Error::other("WAV 2 GiB recording limit reached"));
             }
-            let clamped = if s.is_finite() {
-                s.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
-            let pcm = (clamped * 32767.0).round() as i16;
-            writer.write_all(&pcm.to_le_bytes())?;
-            self.data_bytes = self.data_bytes.saturating_add(2);
+            for (i, &s) in chunk[..count].iter().enumerate() {
+                let clamped = if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                let pcm = (clamped * 32767.0).round() as i16;
+                buf[i * 2..i * 2 + 2].copy_from_slice(&pcm.to_le_bytes());
+            }
+            writer.write_all(&buf[..count * 2])?;
+            self.data_bytes = self.data_bytes.saturating_add((count * 2) as u32);
+            if count < chunk.len() {
+                return Err(io::Error::other("WAV 2 GiB recording limit reached"));
+            }
         }
         Ok(())
     }

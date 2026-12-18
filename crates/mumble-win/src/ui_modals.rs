@@ -173,6 +173,9 @@ pub fn name_initial(name: &str) -> SharedString {
 }
 
 pub fn rich_links_to_model(links: &[RichLink]) -> ModelRc<RichLinkModel> {
+    if links.is_empty() {
+        return ModelRc::default();
+    }
     let models: Vec<RichLinkModel> = links
         .iter()
         .map(|l| RichLinkModel {
@@ -187,6 +190,9 @@ pub fn rich_images_to_model(
     images: &[Arc<ChatImage>],
     avatar_cache: &mut HashMap<String, slint::Image>,
 ) -> ModelRc<RichImageModel> {
+    if images.is_empty() {
+        return ModelRc::default();
+    }
     let models: Vec<RichImageModel> = images
         .iter()
         .map(|img| {
@@ -552,6 +558,7 @@ pub fn open_settings_modal(
 ) -> SettingsModalChoices {
     app.set_set_tab(0);
     app.set_cert_status("".into());
+    app.set_set_avatar_error("".into());
     app.set_settings_vol_dragging(false);
 
     if let Some(summary) = inspect_client_identity(cfg_dir) {
@@ -1113,18 +1120,56 @@ pub fn sync_user_modal_live(
     app: &AppWindow,
     snap: &UiSnapshot,
     user: &UserView,
+    dark: bool,
     avatar_cache: &mut HashMap<String, slint::Image>,
 ) {
     app.set_um_telemetry(format_user_telemetry(user).into());
     app.set_um_in_comfort_window(user.in_comfort_window);
     app.set_um_badges(format_user_badges_summary(user).into());
     app.set_um_registered(user.user_id.is_some());
-    if let Some(av) = &user.avatar {
-        app.set_um_avatar(decoded_avatar_to_slint(av));
+    let av_opt = user
+        .avatar
+        .as_ref()
+        .or_else(|| user.is_self.then_some(snap.own_avatar.as_ref()).flatten());
+    if let Some(av) = av_opt {
+        let tex_id = user
+            .texture_hash
+            .as_deref()
+            .filter(|h| !h.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                if user.is_self && user.avatar.is_none() {
+                    format!("own:{}:{}x{}", snap.own_avatar_bytes_len, av.width, av.height)
+                } else {
+                    format!("sess:{}:{}x{}", user.session, av.width, av.height)
+                }
+            });
+        let av_key = format!("av:{tex_id}");
+        let av_img = avatar_cache
+            .entry(av_key)
+            .or_insert_with(|| decoded_avatar_to_slint(av))
+            .clone();
+        let wash_key = format!(
+            "umwash:{}:{}:{}:{}x{}",
+            if dark { "d" } else { "l" },
+            if user.is_self { "s" } else { "p" },
+            tex_id,
+            av.width,
+            av.height
+        );
+        let wash_img = avatar_cache
+            .entry(wash_key)
+            .or_insert_with(|| crate::app_ui::build_avatar_wash_slint(av, dark, user.is_self))
+            .clone();
+        app.set_um_avatar(av_img);
         app.set_um_has_avatar(true);
+        app.set_um_avatar_wash(wash_img);
+        app.set_um_has_avatar_wash(true);
     } else {
         app.set_um_avatar(slint::Image::default());
         app.set_um_has_avatar(false);
+        app.set_um_avatar_wash(slint::Image::default());
+        app.set_um_has_avatar_wash(false);
     }
     app.set_um_comment(user.comment.clone().unwrap_or_default().into());
     app.set_um_comment_links(rich_links_to_model(&user.comment_links));
@@ -1137,6 +1182,7 @@ pub fn open_user_modal(
     app: &AppWindow,
     snap: &UiSnapshot,
     user: &UserView,
+    dark: bool,
     avatar_cache: &mut HashMap<String, slint::Image>,
 ) -> Vec<u32> {
     app.set_um_tab(0);
@@ -1170,7 +1216,7 @@ pub fn open_user_modal(
     app.set_um_server_suppress(user.suppressed);
     app.set_um_server_priority(user.server_priority);
     app.set_um_kick_reason("".into());
-    sync_user_modal_live(app, snap, user, avatar_cache);
+    sync_user_modal_live(app, snap, user, dark, avatar_cache);
 
     let chans = ordered_channels(snap);
     let move_ids: Vec<u32> = chans.iter().map(|c| c.id).collect();

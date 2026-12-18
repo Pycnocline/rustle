@@ -1,11 +1,14 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use flate2::read::ZlibDecoder;
+use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
-use image::{ExtendedColorType, GenericImageView, ImageEncoder};
+use image::{DynamicImage, ExtendedColorType, GenericImageView, ImageEncoder, RgbaImage};
 
-/// Decoded RGBA8 square avatar bitmap safe to upload to Slint (`Image::from_rgba8`).
+/// Decoded RGBA8 avatar/nameplate bitmap safe to upload to Slint (`Image::from_rgba8`), preserving aspect ratio.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedAvatar {
     pub width: u32,
@@ -13,33 +16,60 @@ pub struct DecodedAvatar {
     pub rgba: Vec<u8>,
 }
 
-/// Decodes arbitrary PNG/JPEG bytes, center-crops to square, and scales to `target_dim × target_dim` RGBA8.
+fn decode_qcompress_mumble_texture(bytes: &[u8]) -> Option<DynamicImage> {
+    const LEGACY_W: u32 = 600;
+    const LEGACY_H: u32 = 60;
+    const LEGACY_BYTES: usize = (LEGACY_W * LEGACY_H * 4) as usize;
+    if bytes.len() <= 6 {
+        return None;
+    }
+    let expected = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if expected != LEGACY_BYTES as u32 {
+        return None;
+    }
+    let mut decoder = ZlibDecoder::new(&bytes[4..]).take((LEGACY_BYTES + 1) as u64);
+    let mut raw = Vec::with_capacity(LEGACY_BYTES);
+    if decoder.read_to_end(&mut raw).is_err() || raw.len() != LEGACY_BYTES {
+        return None;
+    }
+    // Legacy Qt QImage::Format_ARGB32 on little-endian stores bytes as B, G, R, A.
+    for px in raw.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    RgbaImage::from_raw(LEGACY_W, LEGACY_H, raw).map(DynamicImage::ImageRgba8)
+}
+
+/// Decodes arbitrary PNG/JPEG/GIF/WebP/BMP or legacy Qt `qCompress` 600×60 BGRA avatar bytes
+/// while preserving aspect ratio within `target_dim × target_dim`.
 pub fn decode_avatar_rgba(bytes: &[u8], target_dim: u32) -> Option<DecodedAvatar> {
     const MAX_RAW_BYTES: usize = 4 * 1024 * 1024;
     if bytes.is_empty() || bytes.len() > MAX_RAW_BYTES || target_dim == 0 {
         return None;
     }
 
-    let img = image::load_from_memory(bytes).ok()?;
+    let img = image::load_from_memory(bytes)
+        .ok()
+        .or_else(|| decode_qcompress_mumble_texture(bytes))?;
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 || w > 4096 || h > 4096 {
         return None;
     }
 
-    let side = w.min(h);
-    let x = (w - side) / 2;
-    let y = (h - side) / 2;
-    let cropped = img.crop_imm(x, y, side, side);
-    let resized = cropped.resize_exact(target_dim, target_dim, FilterType::Triangle);
-    let rgba = resized.to_rgba8();
+    let bounded = if w > target_dim || h > target_dim {
+        img.resize(target_dim, target_dim, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = bounded.to_rgba8();
+    let (rw, rh) = rgba.dimensions();
     Some(DecodedAvatar {
-        width: target_dim,
-        height: target_dim,
+        width: rw,
+        height: rh,
         rgba: rgba.into_raw(),
     })
 }
 
-/// Reads an image file from `path`, crops/resizes to a compact square PNG within `max_bytes`.
+/// Reads an image file from `path` and scales/encodes it (preserving aspect ratio) as compact PNG or JPEG within `max_bytes`.
 pub fn prepare_upload_avatar_png(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
     const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
     let meta = fs::metadata(path).map_err(|e| format!("Failed to inspect file: {e}"))?;
@@ -56,32 +86,71 @@ pub fn prepare_upload_avatar_png(path: &Path, max_bytes: usize) -> Result<Vec<u8
         return Err("Invalid image dimensions.".to_owned());
     }
 
-    let side = w.min(h);
-    let cropped = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
-    let budget = max_bytes.max(16 * 1024);
+    let budget = if max_bytes == 0 { 128 * 1024 } else { max_bytes };
+    let has_alpha = img.color().has_alpha() && img.to_rgba8().pixels().any(|p| p[3] < 255);
 
-    let mut smallest_err = String::from("Failed to encode avatar PNG");
-    for dim in [128u32, 96, 64, 48] {
-        let resized = cropped.resize_exact(dim, dim, FilterType::Triangle);
-        let rgba = resized.to_rgba8();
-        let mut buf = Vec::with_capacity(16 * 1024);
-        match PngEncoder::new(&mut buf).write_image(
-            rgba.as_raw(),
-            dim,
-            dim,
-            ExtendedColorType::Rgba8,
-        ) {
-            Ok(()) => {
-                if buf.len() <= budget {
-                    return Ok(buf);
+    let mut smallest_err = String::from("Failed to encode avatar image");
+    for dim in [320u32, 256, 192, 160, 128, 96, 64, 48] {
+        let resized = if w > dim || h > dim {
+            img.resize(dim, dim, FilterType::Triangle)
+        } else {
+            img.clone()
+        };
+        if has_alpha {
+            let rgba = resized.to_rgba8();
+            let (rw, rh) = rgba.dimensions();
+            let mut buf = Vec::with_capacity(16 * 1024);
+            match PngEncoder::new(&mut buf).write_image(
+                rgba.as_raw(),
+                rw,
+                rh,
+                ExtendedColorType::Rgba8,
+            ) {
+                Ok(()) => {
+                    if buf.len() <= budget {
+                        return Ok(buf);
+                    }
+                    smallest_err = format!(
+                        "Encoded PNG ({} bytes at {rw}x{rh}) exceeds {budget} byte limit",
+                        buf.len()
+                    );
                 }
-                smallest_err = format!(
-                    "Encoded PNG ({} bytes at {dim}x{dim}) exceeds {budget} byte limit",
-                    buf.len()
-                );
+                Err(e) => {
+                    smallest_err = format!("PNG encode failed: {e}");
+                }
             }
-            Err(e) => {
-                smallest_err = format!("PNG encode failed: {e}");
+        } else {
+            let rgb = resized.to_rgb8();
+            let (rw, rh) = rgb.dimensions();
+            let mut buf = Vec::with_capacity(16 * 1024);
+            if PngEncoder::new(&mut buf)
+                .write_image(rgb.as_raw(), rw, rh, ExtendedColorType::Rgb8)
+                .is_ok()
+                && buf.len() <= budget
+            {
+                return Ok(buf);
+            }
+            for &quality in &[88u8, 76, 64] {
+                let mut jbuf = Vec::with_capacity(16 * 1024);
+                match JpegEncoder::new_with_quality(&mut jbuf, quality).write_image(
+                    rgb.as_raw(),
+                    rw,
+                    rh,
+                    ExtendedColorType::Rgb8,
+                ) {
+                    Ok(()) => {
+                        if jbuf.len() <= budget {
+                            return Ok(jbuf);
+                        }
+                        smallest_err = format!(
+                            "Encoded JPEG ({} bytes at {rw}x{rh}) exceeds {budget} byte limit",
+                            jbuf.len()
+                        );
+                    }
+                    Err(e) => {
+                        smallest_err = format!("JPEG encode failed: {e}");
+                    }
+                }
             }
         }
     }
@@ -350,13 +419,7 @@ fn unescape_basic_html_entities(input: &str) -> String {
     if !input.contains('&') {
         return input.to_owned();
     }
-    input
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
+    crate::model::decode_html_entities(input)
 }
 
 fn strip_html_tags_inline(input: &str) -> String {
@@ -413,30 +476,7 @@ fn extract_tag_attr(tag_orig: &str, tag_lower: &str, attr_name: &str) -> Option<
 }
 
 fn is_bare_url_stop(c: char) -> bool {
-    c.is_whitespace()
-        || matches!(
-            c,
-            '<' | '>'
-                | '"'
-                | '\''
-                | '。'
-                | '，'
-                | '！'
-                | '？'
-                | '：'
-                | '；'
-                | '（'
-                | '）'
-                | '【'
-                | '】'
-                | '《'
-                | '》'
-                | '「'
-                | '」'
-                | '『'
-                | '』'
-                | '、'
-        )
+    !c.is_ascii() || c.is_ascii_whitespace() || c.is_ascii_control() || matches!(c, '<' | '>' | '"' | '\'')
 }
 
 /// Extracts clickable HTTP/HTTPS/Mumble links and external `<img src="https://...">` URLs from Mumble HTML or plain text.
@@ -506,7 +546,12 @@ pub fn extract_rich_links(input: &str) -> Vec<crate::model::RichLink> {
     let mut idx = 0usize;
     let bytes = lower.as_bytes();
     while links.len() < MAX_LINKS && idx < bytes.len() {
-        if bytes[idx] == b'<' {
+        if bytes[idx] == b'<'
+            && bytes
+                .get(idx + 1)
+                .is_some_and(|&b| b.is_ascii_alphabetic() || b == b'/' || b == b'!')
+            && lower[idx + 1..].contains('>')
+        {
             in_tag = true;
             idx += 1;
             continue;
@@ -760,41 +805,44 @@ pub fn format_outgoing_text_html(plain: &str, allow_html: bool) -> String {
             out.push_str("<br/>");
         }
         let line = line.trim_end_matches('\r');
+        let line_lower = line.to_ascii_lowercase();
         let mut cursor = 0usize;
         while cursor < line.len() {
-            if let Some(ch) = line[cursor..].chars().next()
-                && ch.is_whitespace()
-            {
-                out.push(ch);
-                cursor += ch.len_utf8();
+            let rest_lower = &line_lower[cursor..];
+            let scheme_rel = ["https://", "http://", "mumble://"]
+                .iter()
+                .filter_map(|s| rest_lower.find(s))
+                .min();
+            let Some(rel) = scheme_rel else {
+                out.push_str(&escape_html_text(&line[cursor..]));
+                break;
+            };
+            let url_start = cursor + rel;
+            let prev_is_alnum = url_start > cursor
+                && line[..url_start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            if prev_is_alnum {
+                let end_span = url_start + 1;
+                out.push_str(&escape_html_text(&line[cursor..end_span]));
+                cursor = end_span;
                 continue;
             }
-            let next_ws = line[cursor..]
-                .find(char::is_whitespace)
-                .map_or(line.len(), |rel| cursor + rel);
-            let token = &line[cursor..next_ws];
-
-            let leading_trim = token
+            out.push_str(&escape_html_text(&line[cursor..url_start]));
+            let raw_end = line[url_start..]
                 .char_indices()
-                .find(|&(_, c)| !matches!(c, '(' | '[' | '<'))
-                .map_or(token.len(), |(idx, _)| idx);
-            let core_and_trail = &token[leading_trim..];
-            let trailing_trim = core_and_trail
+                .find(|&(_, c)| is_bare_url_stop(c))
+                .map_or(line.len(), |(r, _)| url_start + r);
+            let slice = &line[url_start..raw_end];
+            let trimmed_len = slice
                 .char_indices()
                 .rev()
                 .find(|&(_, c)| !matches!(c, '.' | ',' | ';' | ')' | ']' | '>'))
-                .map_or(0, |(idx, c)| idx + c.len_utf8());
-            let lead = &token[..leading_trim];
-            let core = &core_and_trail[..trailing_trim];
-            let trail = &core_and_trail[trailing_trim..];
-
-            let core_lower = core.to_ascii_lowercase();
-            let is_url = (core_lower.starts_with("http://") && core.len() > 7)
-                || (core_lower.starts_with("https://") && core.len() > 8)
-                || (core_lower.starts_with("mumble://") && core.len() > 9);
-
-            if is_url {
-                out.push_str(&escape_html_text(lead));
+                .map_or(0, |(r, c)| r + c.len_utf8());
+            let core = &slice[..trimmed_len];
+            let trail = &slice[trimmed_len..];
+            if is_supported_link_url(core) {
                 let esc_url = escape_html_text(core);
                 out.push_str("<a href=\"");
                 out.push_str(&esc_url);
@@ -803,9 +851,9 @@ pub fn format_outgoing_text_html(plain: &str, allow_html: bool) -> String {
                 out.push_str("</a>");
                 out.push_str(&escape_html_text(trail));
             } else {
-                out.push_str(&escape_html_text(token));
+                out.push_str(&escape_html_text(slice));
             }
-            cursor = next_ws;
+            cursor = raw_end;
         }
     }
     out
@@ -824,9 +872,9 @@ pub fn encode_chat_image_html(
     }
     const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
     let effective_limit = if max_html_bytes == 0 {
-        10 * 1024 * 1024
+        1_900_000
     } else {
-        max_html_bytes
+        max_html_bytes.min(7 * 1024 * 1024)
     };
     if raw_bytes.is_empty() {
         return Err("Image payload is empty.".to_owned());
@@ -997,6 +1045,10 @@ mod tests {
 
     #[test]
     fn avatar_prepare_upload_and_decode_roundtrip() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1005,24 +1057,39 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let src_path = dir.join("raw.png");
 
-        // Build non-square 200x120 RGBA image to test center-crop + encode + decode
-        let mut rgba = vec![0u8; 200 * 120 * 4];
+        // Build non-square 320x80 RGBA banner image to test aspect preservation + strict byte limit
+        let mut rgba = vec![0u8; 320 * 80 * 4];
         for px in rgba.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[30, 140, 220, 255]);
         }
         let mut raw_png = Vec::new();
         PngEncoder::new(&mut raw_png)
-            .write_image(&rgba, 200, 120, ExtendedColorType::Rgba8)
+            .write_image(&rgba, 320, 80, ExtendedColorType::Rgba8)
             .unwrap();
         fs::write(&src_path, raw_png).unwrap();
 
-        let prepared = prepare_upload_avatar_png(&src_path, 128 * 1024).unwrap();
-        assert!(prepared.len() <= 128 * 1024);
+        let prepared = prepare_upload_avatar_png(&src_path, 4096).unwrap();
+        assert!(prepared.len() <= 4096);
 
-        let decoded = decode_avatar_rgba(&prepared, 32).unwrap();
-        assert_eq!(decoded.width, 32);
-        assert_eq!(decoded.height, 32);
-        assert_eq!(decoded.rgba.len(), 32 * 32 * 4);
+        let decoded = decode_avatar_rgba(&prepared, 160).unwrap();
+        assert_eq!(decoded.width, 160);
+        assert_eq!(decoded.height, 40);
+        assert_eq!(decoded.rgba.len(), 160 * 40 * 4);
+
+        // Legacy Mumble qCompress 600x60 BGRA banner decodes & swizzles to RGBA cleanly
+        let mut bgra = vec![0u8; 600 * 60 * 4];
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[20, 120, 240, 255]);
+        }
+        let mut qcomp = (bgra.len() as u32).to_be_bytes().to_vec();
+        {
+            let mut enc = ZlibEncoder::new(&mut qcomp, Compression::fast());
+            enc.write_all(&bgra).unwrap();
+            enc.finish().unwrap();
+        }
+        let legacy = decode_avatar_rgba(&qcomp, 300).expect("legacy qCompress banner decodes");
+        assert_eq!((legacy.width, legacy.height), (300, 30));
+        assert_eq!(&legacy.rgba[..4], &[240, 120, 20, 255]);
 
         // Corrupted or empty bytes return None cleanly
         assert!(decode_avatar_rgba(&[], 32).is_none());
@@ -1071,8 +1138,8 @@ mod tests {
         );
 
         let decoded = extract_inline_data_uri_image(&html).expect("valid inline PNG data URI");
-        assert_eq!(decoded.width, 240);
-        assert_eq!(decoded.height, 240);
+        assert_eq!(decoded.width, 32);
+        assert_eq!(decoded.height, 32);
 
         assert!(extract_inline_data_uri_image("<img src=\"https://example.com/a.png\"/>").is_none());
         assert!(extract_inline_data_uri_image("<img src=\"data:image/png;base64,!!!not-b64!!!\"/>").is_none());
@@ -1244,5 +1311,18 @@ mod tests {
         assert_eq!(links[1].url, "https://cdn.example.com/pic.png");
         assert_eq!(links[2].url, "https://example.org/path_(1).png");
         assert_eq!(links[3].url, "mumble://voice.example.org/Room");
+
+        // '<3' emoticon must NOT swallow subsequent bare URLs
+        let heart = extract_rich_links("I <3 https://mumble.info and &amp;lt;foo");
+        assert_eq!(heart.len(), 1);
+        assert_eq!(heart[0].url, "https://mumble.info");
+
+        // Single-pass unescaping must keep '&amp;lt;' literal '&lt;' rather than '<'
+        let no_double = extract_rich_links("<a href=\"https://x.test/?a=1\">A&amp;lt;B</a>");
+        assert_eq!(no_double[0].label, "A&lt;B");
+
+        // Outgoing text with CJK directly adjacent to URL autolinks cleanly
+        let out_cjk = format_outgoing_text_html("看https://example.com/demo?a=1吧", true);
+        assert!(out_cjk.contains("<a href=\"https://example.com/demo?a=1\">https://example.com/demo?a=1</a>"));
     }
 }

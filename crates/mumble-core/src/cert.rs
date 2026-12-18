@@ -86,6 +86,23 @@ pub fn pinned_from_cert(cert: &ServerCert) -> PinnedCert {
     }
 }
 
+fn is_valid_der_sequence(bytes: &[u8]) -> bool {
+    if bytes.len() < 16 || bytes[0] != 0x30 {
+        return false;
+    }
+    let len_byte = bytes[1];
+    let (hdr_len, body_len) = if len_byte < 0x80 {
+        (2usize, usize::from(len_byte))
+    } else if len_byte == 0x81 && bytes.len() >= 3 {
+        (3usize, usize::from(bytes[2]))
+    } else if len_byte == 0x82 && bytes.len() >= 4 {
+        (4usize, usize::from(u16::from_be_bytes([bytes[2], bytes[3]])))
+    } else {
+        return false;
+    };
+    hdr_len.checked_add(body_len) == Some(bytes.len())
+}
+
 /// Loads persisted client identity DER certificate/key, or generates a fresh self-signed
 /// client certificate on first run so users can register on Mumble servers.
 pub fn load_or_generate_identity(dir: &Path) -> Option<ClientIdentity> {
@@ -93,12 +110,14 @@ pub fn load_or_generate_identity(dir: &Path) -> Option<ClientIdentity> {
     let key_path = dir.join("client_key.der");
 
     if let (Ok(cert_bytes), Ok(key_bytes)) = (fs::read(&cert_path), fs::read(&key_path))
-        && !cert_bytes.is_empty() && !key_bytes.is_empty() {
-            return Some(ClientIdentity {
-                chain: vec![CertificateDer::from(cert_bytes)],
-                key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes)),
-            });
-        }
+        && is_valid_der_sequence(&cert_bytes)
+        && is_valid_der_sequence(&key_bytes)
+    {
+        return Some(ClientIdentity {
+            chain: vec![CertificateDer::from(cert_bytes)],
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes)),
+        });
+    }
 
     let generated = rcgen::generate_simple_self_signed(vec!["mumble-lite".to_owned()]).ok()?;
     let cert_der = generated.cert.der().to_vec();
@@ -130,6 +149,14 @@ mod tests {
         let id1 = load_or_generate_identity(&dir).expect("should generate identity");
         let id2 = load_or_generate_identity(&dir).expect("should reload identity");
         assert_eq!(id1.chain[0].as_ref(), id2.chain[0].as_ref());
+
+        // Corrupt certificate DER and delete key -> inspect & load regenerate a valid identity
+        fs::write(dir.join("client_cert.der"), [0x30u8, 0x82, 0x05, 0x00, 0x01]).unwrap();
+        let _ = fs::remove_file(dir.join("client_key.der"));
+        let summary = inspect_client_identity(&dir).expect("regenerates valid identity");
+        assert!(summary.bytes > 32);
+        let id3 = load_or_generate_identity(&dir).expect("reloads regenerated identity");
+        assert_ne!(id1.chain[0].as_ref(), id3.chain[0].as_ref());
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -235,7 +262,14 @@ fn colon_from_compact_hex(hex_str: &str) -> String {
 /// Inspects the local client TLS certificate (`client_cert.der`), generating it on demand if absent.
 pub fn inspect_client_identity(config_dir: &std::path::Path) -> Option<ClientCertSummary> {
     let cert_path = config_dir.join("client_cert.der");
-    if !cert_path.exists() {
+    let key_path = config_dir.join("client_key.der");
+    let valid_pair = std::fs::read(&cert_path)
+        .ok()
+        .is_some_and(|b| is_valid_der_sequence(&b))
+        && std::fs::read(&key_path)
+            .ok()
+            .is_some_and(|b| is_valid_der_sequence(&b));
+    if !valid_pair {
         let _ = load_or_generate_identity(config_dir)?;
     }
     let der = std::fs::read(&cert_path).ok()?;

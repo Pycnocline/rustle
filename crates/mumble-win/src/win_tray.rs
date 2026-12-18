@@ -356,7 +356,7 @@ fn tray_thread_main(
     let _ = ready_tx.send(Ok(hwnd.0 as isize));
 
     let mut msg = MSG::default();
-    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -640,6 +640,28 @@ fn dispatch_hotkey_edge(bind_down: bool, held_cell: &Cell<bool>, flag: Option<&A
 }
 
 #[inline]
+fn is_modifier_bind(bind: PttKeyBind) -> bool {
+    matches!(
+        bind,
+        PttKeyBind::RightCtrl
+            | PttKeyBind::LeftAlt
+            | PttKeyBind::RightAlt
+            | PttKeyBind::CustomVk(0x10..=0x12 | 0x5B..=0x5C | 0xA0..=0xA5)
+    )
+}
+
+#[inline]
+fn any_modifier_key_held() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    unsafe {
+        GetAsyncKeyState(0x11) < 0
+            || GetAsyncKeyState(0x12) < 0
+            || GetAsyncKeyState(0x5B) < 0
+            || GetAsyncKeyState(0x5C) < 0
+    }
+}
+
+#[inline]
 fn handle_raw_input(hraw: HRAWINPUT, st: &TrayWndData) {
     let mut stack_buf = AlignedRawInputBuf([0u8; 64]);
     let mut size = stack_buf.0.len() as u32;
@@ -668,14 +690,19 @@ fn handle_raw_input(hraw: HRAWINPUT, st: &TrayWndData) {
         let down = (kb.Flags & RI_KEY_BREAK) == 0;
         let is_e0 = (kb.Flags & RI_KEY_E0) != 0;
         let vkey = kb.VKey;
+        let allow_non_mod_down = !down || !any_modifier_key_held();
 
-        if cfg.ptt_enabled && matches_keyboard(cfg.ptt_bind, vkey, is_e0) {
+        if cfg.ptt_enabled
+            && matches_keyboard(cfg.ptt_bind, vkey, is_e0)
+            && (is_modifier_bind(cfg.ptt_bind) || allow_non_mod_down)
+        {
             dispatch_hotkey_edge(down, &st.ptt_held, Some(&st.ptt_flag), |d| {
                 (st.on_action)(TrayAction::PttChanged(d));
             });
         }
         if let Some(w) = cfg.whisper
             && matches_keyboard(w, vkey, is_e0)
+            && (is_modifier_bind(w) || allow_non_mod_down)
         {
             dispatch_hotkey_edge(down, &st.whisper_held, Some(&st.whisper_flag), |d| {
                 (st.on_action)(TrayAction::WhisperChanged(d));
@@ -683,6 +710,7 @@ fn handle_raw_input(hraw: HRAWINPUT, st: &TrayWndData) {
         }
         if let Some(m) = cfg.toggle_mute
             && matches_keyboard(m, vkey, is_e0)
+            && (is_modifier_bind(m) || allow_non_mod_down)
         {
             dispatch_hotkey_edge(down, &st.mute_held, None, |d| {
                 if d {
@@ -692,6 +720,7 @@ fn handle_raw_input(hraw: HRAWINPUT, st: &TrayWndData) {
         }
         if let Some(df) = cfg.toggle_deaf
             && matches_keyboard(df, vkey, is_e0)
+            && (is_modifier_bind(df) || allow_non_mod_down)
         {
             dispatch_hotkey_edge(down, &st.deaf_held, None, |d| {
                 if d {
@@ -701,11 +730,13 @@ fn handle_raw_input(hraw: HRAWINPUT, st: &TrayWndData) {
         }
         if let Some(ptm) = cfg.push_to_mute
             && matches_keyboard(ptm, vkey, is_e0)
+            && (is_modifier_bind(ptm) || allow_non_mod_down)
         {
             dispatch_hotkey_edge(down, &st.ptm_held, Some(&st.push_to_mute_flag), |_| {});
         }
         if let Some(rec) = cfg.toggle_record
             && matches_keyboard(rec, vkey, is_e0)
+            && (is_modifier_bind(rec) || allow_non_mod_down)
         {
             dispatch_hotkey_edge(down, &st.rec_held, None, |d| {
                 if d {

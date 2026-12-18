@@ -91,10 +91,14 @@ impl AdaptiveJitterBuffer {
                 self.consecutive_plc = 0;
                 self.clean_in_order_packets = 0;
             } else if seq < expected {
-                // Too late; adjust jitter cushion upward
-                self.target_delay_frames_10ms = (self.target_delay_frames_10ms + 1).min(10);
-                self.clean_in_order_packets = 0;
-                return;
+                if !self.primed && expected - seq <= 20 {
+                    self.next_seq = Some(seq);
+                } else {
+                    // Too late; adjust jitter cushion upward
+                    self.target_delay_frames_10ms = (self.target_delay_frames_10ms + 1).min(10);
+                    self.clean_in_order_packets = 0;
+                    return;
+                }
             }
         } else {
             self.next_seq = Some(seq);
@@ -140,7 +144,7 @@ impl AdaptiveJitterBuffer {
             let has_last = self.packets.values().any(|p| p.is_last);
             if buffered_10ms < self.target_delay_frames_10ms && !has_last {
                 self.unprimed_ticks += 1;
-                if self.unprimed_ticks < 5 {
+                if self.unprimed_ticks < self.target_delay_frames_10ms.max(5) as u32 {
                     return JitterPop::Silence;
                 }
             }
@@ -324,16 +328,17 @@ mod tests {
     #[test]
     fn jitter_cushion_decays_after_smooth_reception() {
         let mut jb = AdaptiveJitterBuffer::new();
-        // Force target delay up via late packets
+        // Prime initial 40 ms buffer so playback begins, then inject late packets
         jb.push(10, Bytes::from_static(b"a"), 2, false);
-        let _ = jb.pop_next();
+        jb.push(12, Bytes::from_static(b"b"), 2, false);
+        assert!(matches!(jb.pop_next(), JitterPop::Packet { .. }));
         jb.push(8, Bytes::from_static(b"late1"), 2, false);
         jb.push(8, Bytes::from_static(b"late2"), 2, false);
         assert_eq!(jb.target_delay_frames_10ms, 6);
 
         // Stream 52 clean in-order packets (cushion kept shallow < 4 packets, yet must decay!)
         for i in 0..52u64 {
-            let seq = 12 + i * 2;
+            let seq = 14 + i * 2;
             jb.push(seq, Bytes::from_static(b"ok"), 2, false);
             jb.push(seq + 2, Bytes::from_static(b"ok"), 2, false);
             assert!(matches!(jb.pop_next(), JitterPop::Packet { .. }));
@@ -375,6 +380,37 @@ mod tests {
                 assert!(is_last);
             }
             other => panic!("expected buffered back-to-back talkspurt t2, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn jitter_buffer_reorders_pre_prime_packets_and_scales_prime_timeout() {
+        let mut jb = AdaptiveJitterBuffer::new();
+        // Prime talkspurt and inject 3 late packets to bump target delay to 7 (70ms)
+        jb.push(100, Bytes::from_static(b"p0"), 2, false);
+        jb.push(102, Bytes::from_static(b"p1"), 2, false);
+        assert!(matches!(jb.pop_next(), JitterPop::Packet { .. }));
+        jb.push(98, Bytes::from_static(b"late"), 2, false);
+        jb.push(98, Bytes::from_static(b"late"), 2, false);
+        jb.push(98, Bytes::from_static(b"late"), 2, false);
+        assert_eq!(jb.target_delay_frames_10ms, 7);
+        jb.push(104, Bytes::from_static(b"end"), 2, true);
+        assert!(matches!(jb.pop_next(), JitterPop::Packet { .. }));
+        assert!(matches!(jb.pop_next(), JitterPop::Packet { is_last: true, .. }));
+
+        // New talkspurt (unprimed): seq=202 arrives before seq=200 and waits full 7-tick cushion
+        jb.push(202, Bytes::from_static(b"b"), 2, false);
+        jb.push(200, Bytes::from_static(b"a"), 2, false);
+        for _ in 0..6 {
+            assert!(matches!(jb.pop_next(), JitterPop::Silence));
+        }
+        match jb.pop_next() {
+            JitterPop::Packet { payload, .. } => assert_eq!(payload.as_ref(), b"a"),
+            other => panic!("expected reordered seq=200 first, got {other:?}"),
+        }
+        match jb.pop_next() {
+            JitterPop::Packet { payload, .. } => assert_eq!(payload.as_ref(), b"b"),
+            other => panic!("expected seq=202 second, got {other:?}"),
         }
     }
 }

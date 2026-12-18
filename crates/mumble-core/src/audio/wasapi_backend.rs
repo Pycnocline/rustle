@@ -678,8 +678,17 @@ fn run_playback_session(
                 was_underrun = false;
             }
             if read_samples < needed_stereo {
-                // Partial frame underrun while audio was actively playing
-                diagnostics.inc_playback_xrun();
+                // Only count a glitch if playback cut out mid-signal rather than a faded talkspurt/cue tail
+                let tail_peak = if read_samples >= 2 {
+                    stereo_in[read_samples - 2]
+                        .abs()
+                        .max(stereo_in[read_samples - 1].abs())
+                } else {
+                    last_stereo[0].abs().max(last_stereo[1].abs())
+                };
+                if tail_peak > 0.002 {
+                    diagnostics.inc_playback_xrun();
+                }
                 let rem_frames = avail - read_frames;
                 if read_frames > 0 && rem_frames > 0 {
                     let tail_l = stereo_in[read_samples - 2];
@@ -767,6 +776,38 @@ fn pop_rtrb_slice(cons: &mut rtrb::Consumer<f32>, dst: &mut [f32]) -> usize {
 }
 
 #[inline]
+fn decode_sample_f32(raw: &[u8], off: usize, info: FormatInfo) -> f32 {
+    match (info.sample_type, info.bits_per_sample) {
+        (SampleType::Float, 32) => {
+            let s = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+            if s.is_finite() { s } else { 0.0 }
+        }
+        (SampleType::Float, 64) => {
+            let s = f64::from_le_bytes(raw[off..off + 8].try_into().unwrap()) as f32;
+            if s.is_finite() { s } else { 0.0 }
+        }
+        (SampleType::Int, 16) => {
+            let v = i16::from_le_bytes(raw[off..off + 2].try_into().unwrap());
+            v as f32 / 32768.0
+        }
+        (SampleType::Int, 24) => {
+            let b0 = raw[off] as i32;
+            let b1 = (raw[off + 1] as i32) << 8;
+            let b2 = ((raw[off + 2] as i8) as i32) << 16;
+            (b0 | b1 | b2) as f32 / 8_388_608.0
+        }
+        (SampleType::Int, 32) => {
+            let v = i32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+            if info.valid_bits == 24 {
+                (v >> 8) as f32 / 8_388_608.0
+            } else {
+                (v as f64 / 2_147_483_648.0) as f32
+            }
+        }
+        _ => 0.0,
+    }
+}
+
 fn decode_pcm_to_mono_f32(raw: &[u8], info: FormatInfo, silent: bool, out: &mut [f32]) {
     if silent {
         out.fill(0.0);
@@ -774,7 +815,6 @@ fn decode_pcm_to_mono_f32(raw: &[u8], info: FormatInfo, silent: bool, out: &mut 
     }
     let ch = info.channels;
     let bps = (info.bits_per_sample as usize / 8).max(1);
-    let inv_ch = 1.0 / ch as f32;
 
     for (frame_idx, dst) in out.iter_mut().enumerate() {
         let base = frame_idx * info.block_align;
@@ -784,38 +824,27 @@ fn decode_pcm_to_mono_f32(raw: &[u8], info: FormatInfo, silent: bool, out: &mut 
             if off + bps > raw.len() {
                 break;
             }
-            let sample = match (info.sample_type, info.bits_per_sample) {
-                (SampleType::Float, 32) => {
-                    let s = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
-                    if s.is_finite() { s } else { 0.0 }
-                }
-                (SampleType::Float, 64) => {
-                    let s = f64::from_le_bytes(raw[off..off + 8].try_into().unwrap()) as f32;
-                    if s.is_finite() { s } else { 0.0 }
-                }
-                (SampleType::Int, 16) => {
-                    let v = i16::from_le_bytes(raw[off..off + 2].try_into().unwrap());
-                    v as f32 / 32768.0
-                }
-                (SampleType::Int, 24) => {
-                    let b0 = raw[off] as i32;
-                    let b1 = (raw[off + 1] as i32) << 8;
-                    let b2 = ((raw[off + 2] as i8) as i32) << 16;
-                    (b0 | b1 | b2) as f32 / 8_388_608.0
-                }
-                (SampleType::Int, 32) => {
-                    let v = i32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
-                    if info.valid_bits == 24 {
-                        (v >> 8) as f32 / 8_388_608.0
+            let sample = decode_sample_f32(raw, off, info);
+            let weight = match ch {
+                1 => 1.0,
+                2 => 0.5,
+                4 => {
+                    if c < 2 {
+                        0.5
                     } else {
-                        (v as f64 / 2_147_483_648.0) as f32
+                        0.35
                     }
                 }
-                _ => 0.0,
+                _ => match c {
+                    0 | 1 => 0.5,
+                    2 => 0.707,
+                    3 => 0.0,
+                    _ => 0.35,
+                },
             };
-            sum += sample;
+            sum += sample * weight;
         }
-        *dst = sum * inv_ch;
+        *dst = sum.clamp(-1.0, 1.0);
     }
 }
 

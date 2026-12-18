@@ -105,8 +105,10 @@ export component SettingsModal inherits Rectangle {
     // Tab 3: Avatar, Network & Certs
     in property <image> set-own-avatar;
     in property <bool> set-has-own-avatar: false;
+    in property <image> set-own-avatar-wash;
     in property <string> set-own-initial: "M";
     in property <int> set-own-avatar-kb: 0;
+    in property <string> set-avatar-error: "";
     in-out property <bool> set-force-tcp: false;
     in-out property <bool> set-auto-reconnect: true;
     in-out property <bool> set-auto-connect-startup: false;
@@ -680,60 +682,119 @@ export component SettingsModal inherits Rectangle {
                             border-width: 1px;
                             border-color: Theme.border;
                             background: Theme.surface-alt;
-                            HorizontalLayout {
+                            VerticalLayout {
                                 padding: 10px;
-                                spacing: 12px;
+                                spacing: 10px;
 
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
-                                    AvatarThumb {
-                                        thumb-size: 48px;
-                                        avatar: root.set-own-avatar;
-                                        has-avatar: root.set-has-own-avatar;
-                                        initial: root.set-own-initial;
-                                        is-self: true;
+                                HorizontalLayout {
+                                    spacing: 12px;
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 0;
+                                        AvatarThumb {
+                                            thumb-size: 48px;
+                                            avatar: root.set-own-avatar;
+                                            has-avatar: root.set-has-own-avatar;
+                                            initial: root.set-own-initial;
+                                            is-self: true;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        alignment: center;
+                                        spacing: 3px;
+                                        Text {
+                                            text: root.set-has-own-avatar
+                                                ? ((I18n.zh ? "已设置头像 (" : "Avatar loaded (") + root.set-own-avatar-kb + " KB)")
+                                                : (I18n.zh ? "未设置头像，将显示首字母圆形徽标" : "No avatar set (showing initial badge)");
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            color: Theme.text;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: I18n.zh ? "自动缩放并压缩为 <= 128 KB 同步至服务器（右侧淡出显示于频道列表）" : "Auto-resized (<= 128 KB) and rendered as a right-faded channel nameplate";
+                                            font-size: 10.5px;
+                                            color: Theme.text-muted;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 0;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            AppButton {
+                                                text: I18n.zh ? "选择图片..." : "Choose Image...";
+                                                primary: true;
+                                                clicked => { root.pick-own-avatar(); }
+                                            }
+                                            if root.set-has-own-avatar : AppButton {
+                                                danger: true;
+                                                text: I18n.zh ? "清除" : "Clear";
+                                                clicked => { root.clear-own-avatar(); }
+                                            }
+                                        }
                                     }
                                 }
 
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    min-width: 0px;
-                                    alignment: center;
-                                    spacing: 3px;
-                                    Text {
-                                        text: root.set-has-own-avatar
-                                            ? ((I18n.zh ? "已设置头像 (" : "Avatar loaded (") + root.set-own-avatar-kb + " KB)")
-                                            : (I18n.zh ? "未设置头像，将显示首字母圆形徽标" : "No avatar set (showing initial badge)");
-                                        font-size: 12px;
-                                        font-weight: 600;
-                                        color: Theme.text;
-                                        overflow: elide;
-                                    }
-                                    Text {
-                                        text: I18n.zh ? "自动缩放并压缩为 <= 128 KB PNG 同步至服务器" : "Auto-resized to PNG (<= 128 KB) and synced on connect";
-                                        font-size: 10.5px;
-                                        color: Theme.text-muted;
-                                        overflow: elide;
-                                    }
-                                }
+                                // Live 36px Stitch nameplate preview strip
+                                Rectangle {
+                                    height: 36px;
+                                    border-radius: Theme.radius-sm;
+                                    border-width: 1px;
+                                    border-color: Theme.border-subtle;
+                                    background: Theme.surface;
+                                    clip: true;
 
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
+                                    if root.set-has-own-avatar : Image {
+                                        x: parent.width - self.width;
+                                        y: 0px;
+                                        width: min(160px, parent.width * 0.55);
+                                        height: parent.height;
+                                        source: root.set-own-avatar-wash;
+                                        image-fit: fill;
+                                    }
+
                                     HorizontalLayout {
-                                        spacing: 6px;
-                                        AppButton {
-                                            text: I18n.zh ? "选择图片..." : "Choose Image...";
-                                            primary: true;
-                                            clicked => { root.pick-own-avatar(); }
+                                        padding-left: 8px;
+                                        padding-right: 10px;
+                                        spacing: 8px;
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 0;
+                                            VectorIcon {
+                                                name: "mic";
+                                                icon-size: 15px;
+                                                icon-color: Theme.ok;
+                                            }
                                         }
-                                        if root.set-has-own-avatar : AppButton {
-                                            danger: true;
-                                            text: I18n.zh ? "清除" : "Clear";
-                                            clicked => { root.clear-own-avatar(); }
+
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: root.set-has-own-avatar
+                                                ? (I18n.zh ? "频道名牌背景预览（320×72 淡出铭牌）" : "Channel nameplate preview (320×72 fade)")
+                                                : (I18n.zh ? "选择头像后将在此预览频道名牌背景效果" : "Choose an avatar to preview channel nameplate wash");
+                                            font-size: Theme.fs-label-lg;
+                                            font-weight: 600;
+                                            color: root.set-has-own-avatar ? Theme.text : Theme.text-muted;
+                                            vertical-alignment: center;
+                                            overflow: elide;
                                         }
                                     }
+                                }
+
+                                if root.set-avatar-error != "" : Text {
+                                    text: root.set-avatar-error;
+                                    font-size: 11px;
+                                    color: Theme.danger;
+                                    wrap: word-wrap;
                                 }
                             }
                         }

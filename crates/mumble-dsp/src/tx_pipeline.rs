@@ -392,6 +392,10 @@ impl TxPipeline {
         &self.processed_10ms
     }
 
+    pub fn is_transmitting(&self) -> bool {
+        self.was_transmitting
+    }
+
     /// Retrieves any secondary 20 ms packet queued during a 30 ms VAD pre-roll burst.
     pub fn take_pending_packet(&mut self) -> Option<TxEncodedPacket> {
         self.pending_packet.take()
@@ -403,14 +407,17 @@ impl TxPipeline {
         let aec_changed = self.config.enable_aec3 != config.enable_aec3;
         let ns_changed = old_ns != new_ns;
         let agc_changed = self.config.enable_agc2 != config.enable_agc2;
+        let delay_changed = self.config.aec_initial_delay_ms != config.aec_initial_delay_ms;
         self.config = config;
 
         if config.enable_aec3 {
             self.direct_fe = None;
-            if (self.aec_chain.is_none() || aec_changed || ns_changed || agc_changed)
-                && let Ok(chain) = build_linear_pipeline(&config)
-            {
-                self.aec_chain = Some(chain);
+            if self.aec_chain.is_none() || aec_changed || ns_changed || agc_changed {
+                if let Ok(chain) = build_linear_pipeline(&config) {
+                    self.aec_chain = Some(chain);
+                }
+            } else if delay_changed && let Some(chain) = self.aec_chain.as_mut() {
+                let _ = chain.set_delay_ms(config.aec_initial_delay_ms);
             }
         } else {
             self.aec_chain = None;
@@ -598,8 +605,12 @@ impl TxPipeline {
         // Stage 4: Zero-calibration Earshot VAD / PTT / Continuous gate
         let (should_tx, vad_prob, vad_open, vad_just_opened) = match self.config.transmit_mode {
             TransmitMode::Vad => {
-                let d = self.vad.process_10ms(&self.processed_10ms);
-                (d.gate_open, d.probability, d.gate_open, d.just_opened)
+                if target > 0 {
+                    (true, 1.0, true, false)
+                } else {
+                    let d = self.vad.process_10ms(&self.processed_10ms);
+                    (d.gate_open, d.probability, d.gate_open, d.just_opened)
+                }
             }
             TransmitMode::PushToTalk => {
                 (ptt_active, if ptt_active { 1.0 } else { 0.0 }, ptt_active, false)
@@ -1062,5 +1073,23 @@ mod tests {
         let _ = tx.process_capture_10ms(&silence, false, true, Some(&diag));
         assert!(tx.process_capture_10ms(&silence, false, false, Some(&diag)).is_none());
         assert!(!diag.snapshot().tx_active);
+    }
+
+    #[test]
+    fn tx_pipeline_whisper_opens_tx_in_vad_mode_even_on_silence() {
+        let cfg = TxConfig {
+            transmit_mode: TransmitMode::Vad,
+            vad_threshold: 0.9,
+            ..TxConfig::default()
+        };
+        let mut tx = TxPipeline::new(cfg).unwrap();
+        let quiet = [0.001f32; FRAME_SAMPLES_10MS];
+        assert!(tx.process_capture_10ms_with_target(&quiet, true, false, 1, None).is_none());
+        assert!(tx.is_transmitting());
+        let pkt = tx
+            .process_capture_10ms_with_target(&quiet, true, false, 1, None)
+            .expect("whisper in VAD mode should transmit immediately");
+        assert_eq!(pkt.target, 1);
+        assert!(!pkt.is_last);
     }
 }

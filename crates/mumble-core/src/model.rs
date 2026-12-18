@@ -347,8 +347,9 @@ pub fn build_tree_rows(snapshot: &UiSnapshot, collapsed: &HashSet<u32>) -> Vec<T
         .collect();
     roots.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.name.cmp(&b.name)));
 
+    let mut visited = HashSet::with_capacity(snapshot.channels.len());
     for root in roots {
-        append_channel_rows(snapshot, collapsed, root.id, 0, &mut rows);
+        append_channel_rows(snapshot, collapsed, root.id, 0, &mut visited, &mut rows);
     }
     rows
 }
@@ -358,8 +359,12 @@ fn append_channel_rows(
     collapsed: &HashSet<u32>,
     channel_id: u32,
     depth: usize,
+    visited: &mut HashSet<u32>,
     out: &mut Vec<TreeRow>,
 ) {
+    if !visited.insert(channel_id) {
+        return;
+    }
     let mut child_channels: Vec<&ChannelView> = snapshot
         .channels
         .values()
@@ -395,7 +400,7 @@ fn append_channel_rows(
         });
     }
     for sub in child_channels {
-        append_channel_rows(snapshot, collapsed, sub.id, depth + 1, out);
+        append_channel_rows(snapshot, collapsed, sub.id, depth + 1, visited, out);
     }
 }
 
@@ -588,7 +593,7 @@ fn extract_attr(tag: &str, attr_name: &str) -> Option<String> {
     } else if let Some(rest) = found_eq.strip_prefix('\'') {
         rest.split('\'').next()?
     } else {
-        found_eq.split_whitespace().next()?
+        found_eq.split(|c: char| c.is_whitespace() || c == '/').next()?
     };
     Some(url.trim().to_owned())
 }
@@ -603,7 +608,7 @@ fn is_http_url(url: &str) -> bool {
     lc.starts_with("http://") || lc.starts_with("https://")
 }
 
-fn decode_html_entities(input: &str) -> String {
+pub(crate) fn decode_html_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(amp) = rest.find('&') {
