@@ -207,6 +207,18 @@ export component SettingsModal inherits Rectangle {
     in-out property <string> set-opus-enhance-val: "Deep PLC (Default)";
     in-out property <bool> set-opus-bwe: true;
     in-out property <bool> set-spatial: true;
+    in property <[string]> set-spatial-mode-options: ["Smart Round Table", "Fixed Channel Seats", "Center Externalize"];
+    in-out property <int> set-spatial-mode-idx: 0;
+    in-out property <string> set-spatial-mode-val: "Smart Round Table";
+    in property <[string]> set-spatial-width-options: ["Compact (±25°)", "Natural (±40°)", "Wide (±55°)"];
+    in-out property <int> set-spatial-width-idx: 1;
+    in-out property <string> set-spatial-width-val: "Natural (±40°)";
+    in property <[string]> set-spatial-strength-options: ["Subtle", "Balanced", "Deep"];
+    in-out property <int> set-spatial-strength-idx: 1;
+    in-out property <string> set-spatial-strength-val: "Balanced";
+    in property <[string]> set-spatial-cooldown-options: ["15 s", "45 s (Std)", "90 s", "Keep in Channel"];
+    in-out property <int> set-spatial-cooldown-idx: 1;
+    in-out property <string> set-spatial-cooldown-val: "45 s (Std)";
     in-out property <bool> set-dugan: true;
     in-out property <bool> set-spectral-unmask: true;
     in property <[string]> set-comfort-ambience-options: ["Off", "Pink (-64 dBFS)", "Micro Room (ER)"];
@@ -832,7 +844,73 @@ export component SettingsModal inherits Rectangle {
                             }
 
                             SettingsCard {
-                                SectionLabel { text: I18n.zh ? "轻量化颅外化、DUGAN 自动混音与广播级空间套件" : "SPATIAL EXTERNALIZATION & BROADCAST MIX SUITE"; }
+                                SectionLabel { text: I18n.zh ? "轻量化颅外化与智能圆桌席位" : "SPATIAL EXTERNALIZATION & SMART SEATING"; }
+
+                                AppCheckBox {
+                                    text: I18n.zh
+                                        ? "轻量化颅外化（700 Hz 头部绕射 + Woodworth ITD + 近场前反射，告别耳膜压迫）"
+                                        : "Lightweight Externalization (700 Hz Diffraction + ITD + Front Reflections)";
+                                    checked <=> root.set-spatial;
+                                }
+
+                                GridLayout {
+                                    spacing-horizontal: 10px;
+                                    spacing-vertical: 8px;
+                                    Row {
+                                        Text { width: 102px; text: I18n.zh ? "分席策略:" : "Seat Strategy:"; font-size: Theme.fs-label-sm; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        AppComboBox {
+                                            combo-id: "set-spatial-mode";
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            preferred-width: 0px;
+                                            model: root.set-spatial-mode-options;
+                                            current-index <=> root.set-spatial-mode-idx;
+                                            current-value <=> root.set-spatial-mode-val;
+                                        }
+                                        Text { width: 102px; text: I18n.zh ? "声场宽度:" : "Stage Width:"; font-size: Theme.fs-label-sm; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        AppComboBox {
+                                            combo-id: "set-spatial-width";
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            preferred-width: 0px;
+                                            model: root.set-spatial-width-options;
+                                            current-index <=> root.set-spatial-width-idx;
+                                            current-value <=> root.set-spatial-width-val;
+                                        }
+                                    }
+                                    Row {
+                                        Text { text: I18n.zh ? "颅外感强度:" : "Depth / Cue:"; font-size: Theme.fs-label-sm; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        AppComboBox {
+                                            combo-id: "set-spatial-strength";
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            preferred-width: 0px;
+                                            model: root.set-spatial-strength-options;
+                                            current-index <=> root.set-spatial-strength-idx;
+                                            current-value <=> root.set-spatial-strength-val;
+                                        }
+                                        Text { text: I18n.zh ? "席位保持:" : "Seat Hold:"; font-size: Theme.fs-label-sm; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        AppComboBox {
+                                            combo-id: "set-spatial-cooldown";
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            preferred-width: 0px;
+                                            model: root.set-spatial-cooldown-options;
+                                            current-index <=> root.set-spatial-cooldown-idx;
+                                            current-value <=> root.set-spatial-cooldown-val;
+                                        }
+                                    }
+                                }
+
+                                TechNote {
+                                    text: I18n.zh
+                                        ? "说明：700 Hz 以下低频保持双耳近似等响以彻底消除耳膜抽空压迫感；单人发言居中 (0°) 并带微妙前方反射；2 人均等发言温和落座 ±18°（不再一左一右拉满），优先发言人固定居中；右键成员可单独固定席位。"
+                                        : "Frequencies <700 Hz stay balanced at both ears to eliminate eardrum pressure; solo speakers stay centered (0°) with subtle front reflections; 2 equal speakers spread gently (±18°); Priority anchors at 0°; pin any user individually in User Properties.";
+                                }
+                            }
+
+                            SettingsCard {
+                                SectionLabel { text: I18n.zh ? "DUGAN 自动混音、频谱避让与氛围底噪" : "DUGAN AUTOMIX, UNMASKING & AMBIENCE"; }
 
                                 GridLayout {
                                     spacing-horizontal: 12px;
@@ -842,18 +920,9 @@ export component SettingsModal inherits Rectangle {
                                             horizontal-stretch: 1;
                                             min-width: 0px;
                                             preferred-width: 0px;
-                                            text: I18n.zh ? "轻量颅外化 (ITD + 头影 + 45s 锁席)" : "Spatial ITD + Head Shadow (45s)";
-                                            checked <=> root.set-spatial;
-                                        }
-                                        AppCheckBox {
-                                            horizontal-stretch: 1;
-                                            min-width: 0px;
-                                            preferred-width: 0px;
                                             text: I18n.zh ? "Dan Dugan 等功率自动混音" : "Dan Dugan Gain-Sharing Automixer";
                                             checked <=> root.set-dugan;
                                         }
-                                    }
-                                    Row {
                                         AppCheckBox {
                                             horizontal-stretch: 1;
                                             min-width: 0px;
@@ -861,6 +930,8 @@ export component SettingsModal inherits Rectangle {
                                             text: I18n.zh ? "2–4 kHz 动态频谱避让 (防抢话打架)" : "2–4 kHz Spectral Unmasking";
                                             checked <=> root.set-spectral-unmask;
                                         }
+                                    }
+                                    Row {
                                         AppCheckBox {
                                             horizontal-stretch: 1;
                                             min-width: 0px;
@@ -868,6 +939,7 @@ export component SettingsModal inherits Rectangle {
                                             text: I18n.zh ? "优先发言人智能压低他人" : "Priority Smart Ducking";
                                             checked <=> root.set-ducking;
                                         }
+                                        Rectangle { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; }
                                     }
                                 }
 
@@ -900,8 +972,8 @@ export component SettingsModal inherits Rectangle {
 
                                 TechNote {
                                     text: I18n.zh
-                                        ? "说明：对侧耳 0.2–0.54 ms ITD 微延迟与 >1.5 kHz 头部遮蔽把人声推至“围桌圆席”；Dugan 使多人总线性增益恒定为 1 压低底噪；频谱避让让主讲辅音更透亮；舒适噪声消除强降噪停顿的“死寂断线感”（无人说话 2.5 s 后自动归零）。"
-                                        : "Contralateral ITD + >1.5 kHz Head Shadow externalize voices around a virtual table with 45s seat hysteresis; Dugan keeps linear gain sum = 1.0; Spectral Unmasking carves 2–4 kHz during close overlaps; Comfort Ambience fades out after 2.5 s idle.";
+                                        ? "说明：Dugan 使多人并发时总线性增益恒定为 1 压低底噪；频谱避让使邻座咬字更清晰；舒适氛围底噪消除强降噪停顿的“断线死寂感”（无人说话 2.5 s 后自动静音零占用）。"
+                                        : "Dugan keeps concurrent linear gain sum = 1.0 to suppress noise build-up; Spectral Unmasking carves 2–4 kHz during close overlaps; Comfort Ambience fades cleanly to zero CPU after 2.5 s idle.";
                                 }
                             }
 

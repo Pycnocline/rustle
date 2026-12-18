@@ -13,6 +13,7 @@ pub mod mixer;
 pub mod recorder;
 pub mod resampler;
 pub mod rx_track;
+mod silero_v6;
 pub mod spatial;
 pub mod time_scale;
 pub mod tx_pipeline;
@@ -48,7 +49,10 @@ pub use mixer::{LOOPBACK_SESSION_ID, MixerConfig, SpatialMixer};
 pub use recorder::WavRecorder;
 pub use resampler::{Decimator3to1, StreamingResampler};
 pub use rx_track::{RxNoiseSuppressionMode, RxTrackTelemetry, RxUserTrack, UserRxNsOverride, UserRxPrefs};
-pub use spatial::{SpatialSeatTable, SpeakerExternalizer};
+pub use spatial::{
+    MAX_SPATIAL_ANGLE_DEG, SpatialConfig, SpatialSeatMode, SpatialSeatTable, SpatialStrength,
+    SpeakerExternalizer, UserSpatialSeatOverride,
+};
 pub use time_scale::{TimeScaleAction, WsolaTimeScaler};
 pub use tx_pipeline::{TransmitMode, TxConfig, TxEncodedPacket, TxNsLevel, TxPipeline};
 pub use vad::{DEFAULT_PREROLL_MS, MAX_PREROLL_FRAMES, SileroVadGate, VadDecision};

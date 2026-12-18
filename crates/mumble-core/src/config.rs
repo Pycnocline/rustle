@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 
 use mumble_dsp::{
     AutoLevelConfig, ComfortAmbienceMode, DEFAULT_PREROLL_MS, DeEsserMode, DeepFilterStrength,
-    MixerConfig, OpusDecoderConfig, OpusDecoderEnhanceMode, RxEqPreset, TransmitMode, TxConfig,
-    TxRedundancyMode, UserRxNsOverride,
+    MixerConfig, OpusDecoderConfig, OpusDecoderEnhanceMode, RxEqPreset, SpatialConfig,
+    SpatialSeatMode, SpatialStrength, TransmitMode, TxConfig, TxRedundancyMode, UserRxNsOverride,
+    UserSpatialSeatOverride,
 };
 use serde::{Deserialize, Serialize};
 
@@ -305,6 +306,99 @@ impl From<ConfigComfortAmbience> for ComfortAmbienceMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ConfigSpatialSeatMode {
+    #[default]
+    SmartRoundTable,
+    ChannelFixed,
+    CenterOnly,
+}
+
+impl From<ConfigSpatialSeatMode> for SpatialSeatMode {
+    fn from(m: ConfigSpatialSeatMode) -> Self {
+        match m {
+            ConfigSpatialSeatMode::SmartRoundTable => SpatialSeatMode::SmartRoundTable,
+            ConfigSpatialSeatMode::ChannelFixed => SpatialSeatMode::ChannelFixed,
+            ConfigSpatialSeatMode::CenterOnly => SpatialSeatMode::CenterOnly,
+        }
+    }
+}
+
+impl From<SpatialSeatMode> for ConfigSpatialSeatMode {
+    fn from(m: SpatialSeatMode) -> Self {
+        match m {
+            SpatialSeatMode::SmartRoundTable => ConfigSpatialSeatMode::SmartRoundTable,
+            SpatialSeatMode::ChannelFixed => ConfigSpatialSeatMode::ChannelFixed,
+            SpatialSeatMode::CenterOnly => ConfigSpatialSeatMode::CenterOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ConfigSpatialStrength {
+    Subtle,
+    #[default]
+    Balanced,
+    Deep,
+}
+
+impl From<ConfigSpatialStrength> for SpatialStrength {
+    fn from(m: ConfigSpatialStrength) -> Self {
+        match m {
+            ConfigSpatialStrength::Subtle => SpatialStrength::Subtle,
+            ConfigSpatialStrength::Balanced => SpatialStrength::Balanced,
+            ConfigSpatialStrength::Deep => SpatialStrength::Deep,
+        }
+    }
+}
+
+impl From<SpatialStrength> for ConfigSpatialStrength {
+    fn from(m: SpatialStrength) -> Self {
+        match m {
+            SpatialStrength::Subtle => ConfigSpatialStrength::Subtle,
+            SpatialStrength::Balanced => ConfigSpatialStrength::Balanced,
+            SpatialStrength::Deep => ConfigSpatialStrength::Deep,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ConfigUserSpatialSeat {
+    #[default]
+    Auto,
+    Center,
+    FrontLeft,
+    FrontRight,
+    OuterLeft,
+    OuterRight,
+}
+
+impl From<ConfigUserSpatialSeat> for UserSpatialSeatOverride {
+    fn from(m: ConfigUserSpatialSeat) -> Self {
+        match m {
+            ConfigUserSpatialSeat::Auto => UserSpatialSeatOverride::Auto,
+            ConfigUserSpatialSeat::Center => UserSpatialSeatOverride::Center,
+            ConfigUserSpatialSeat::FrontLeft => UserSpatialSeatOverride::FrontLeft,
+            ConfigUserSpatialSeat::FrontRight => UserSpatialSeatOverride::FrontRight,
+            ConfigUserSpatialSeat::OuterLeft => UserSpatialSeatOverride::OuterLeft,
+            ConfigUserSpatialSeat::OuterRight => UserSpatialSeatOverride::OuterRight,
+        }
+    }
+}
+
+impl From<UserSpatialSeatOverride> for ConfigUserSpatialSeat {
+    fn from(m: UserSpatialSeatOverride) -> Self {
+        match m {
+            UserSpatialSeatOverride::Auto => ConfigUserSpatialSeat::Auto,
+            UserSpatialSeatOverride::Center => ConfigUserSpatialSeat::Center,
+            UserSpatialSeatOverride::FrontLeft => ConfigUserSpatialSeat::FrontLeft,
+            UserSpatialSeatOverride::FrontRight => ConfigUserSpatialSeat::FrontRight,
+            UserSpatialSeatOverride::OuterLeft => ConfigUserSpatialSeat::OuterLeft,
+            UserSpatialSeatOverride::OuterRight => ConfigUserSpatialSeat::OuterRight,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AudioSettings {
     /// None = Default device with Windows Automatic Stream Routing.
@@ -373,6 +467,14 @@ pub struct AudioSettings {
     pub opus_osce_bwe: bool,
     #[serde(default = "default_true", alias = "spatial_externalize_enabled")]
     pub spatial_pan_enabled: bool,
+    #[serde(default)]
+    pub spatial_seat_mode: ConfigSpatialSeatMode,
+    #[serde(default = "default_spatial_width_deg")]
+    pub spatial_width_deg: f32,
+    #[serde(default)]
+    pub spatial_strength: ConfigSpatialStrength,
+    #[serde(default = "default_spatial_cooldown_secs")]
+    pub spatial_cooldown_secs: u32,
     #[serde(default = "default_true")]
     pub dugan_automixer_enabled: bool,
     #[serde(default = "default_true")]
@@ -432,6 +534,10 @@ impl Default for AudioSettings {
             opus_enhance_mode: ConfigOpusEnhanceMode::DeepPlc,
             opus_osce_bwe: true,
             spatial_pan_enabled: true,
+            spatial_seat_mode: ConfigSpatialSeatMode::SmartRoundTable,
+            spatial_width_deg: 40.0,
+            spatial_strength: ConfigSpatialStrength::Balanced,
+            spatial_cooldown_secs: 45,
             dugan_automixer_enabled: true,
             spectral_unmasking_enabled: true,
             comfort_ambience: ConfigComfortAmbience::Subtle,
@@ -496,7 +602,13 @@ impl AudioSettings {
             rx_denoise_strength: self.rx_denoise_strength.into(),
             neteq_time_scale_enabled: self.neteq_time_scale_enabled,
             deesser_mode: self.deesser_mode.into(),
-            spatial_pan_enabled: self.spatial_pan_enabled,
+            spatial: SpatialConfig {
+                enabled: self.spatial_pan_enabled,
+                seat_mode: self.spatial_seat_mode.into(),
+                width_deg: self.spatial_width_deg,
+                strength: self.spatial_strength.into(),
+                cooldown_secs: self.spatial_cooldown_secs,
+            },
             dugan_automixer_enabled: self.dugan_automixer_enabled,
             spectral_unmasking_enabled: self.spectral_unmasking_enabled,
             comfort_ambience: self.comfort_ambience.into(),
@@ -593,6 +705,8 @@ pub struct SavedUserPrefs {
     #[serde(default = "default_true")]
     pub gated_lufs_enabled: bool,
     #[serde(default)]
+    pub spatial_seat: ConfigUserSpatialSeat,
+    #[serde(default)]
     pub ignore_messages: bool,
 }
 
@@ -604,6 +718,7 @@ impl Default for SavedUserPrefs {
             local_priority: false,
             ns_mode: ConfigUserNsOverride::FollowGlobal,
             gated_lufs_enabled: true,
+            spatial_seat: ConfigUserSpatialSeat::Auto,
             ignore_messages: false,
         }
     }
@@ -836,6 +951,12 @@ fn default_limiter_dbtp() -> f32 {
 fn default_ducking_db() -> f32 {
     7.0
 }
+fn default_spatial_width_deg() -> f32 {
+    40.0
+}
+fn default_spatial_cooldown_secs() -> u32 {
+    45
+}
 fn default_one() -> f32 {
     1.0
 }
@@ -888,6 +1009,10 @@ mod tests {
         cfg.audio.tx_redundancy_mode = ConfigTxRedundancyMode::AlwaysOn;
         cfg.audio.neteq_time_scale_enabled = false;
         cfg.audio.deesser_mode = ConfigDeEsserMode::Strong;
+        cfg.audio.spatial_seat_mode = ConfigSpatialSeatMode::ChannelFixed;
+        cfg.audio.spatial_width_deg = 55.0;
+        cfg.audio.spatial_strength = ConfigSpatialStrength::Deep;
+        cfg.audio.spatial_cooldown_secs = 0;
         cfg.audio.dugan_automixer_enabled = false;
         cfg.audio.spectral_unmasking_enabled = false;
         cfg.audio.comfort_ambience = ConfigComfortAmbience::RoomCozy;
@@ -908,6 +1033,7 @@ mod tests {
             SavedUserPrefs {
                 ignore_messages: true,
                 ns_mode: ConfigUserNsOverride::ForceDeepFilter,
+                spatial_seat: ConfigUserSpatialSeat::OuterLeft,
                 ..Default::default()
             },
         );
@@ -937,6 +1063,10 @@ mod tests {
         assert_eq!(decoded.audio.tx_redundancy_mode, ConfigTxRedundancyMode::AlwaysOn);
         assert!(!decoded.audio.neteq_time_scale_enabled);
         assert_eq!(decoded.audio.deesser_mode, ConfigDeEsserMode::Strong);
+        assert_eq!(decoded.audio.spatial_seat_mode, ConfigSpatialSeatMode::ChannelFixed);
+        assert_eq!(decoded.audio.spatial_width_deg, 55.0);
+        assert_eq!(decoded.audio.spatial_strength, ConfigSpatialStrength::Deep);
+        assert_eq!(decoded.audio.spatial_cooldown_secs, 0);
         assert!(!decoded.audio.dugan_automixer_enabled);
         assert!(!decoded.audio.spectral_unmasking_enabled);
         assert_eq!(decoded.audio.comfort_ambience, ConfigComfortAmbience::RoomCozy);
@@ -955,6 +1085,10 @@ mod tests {
         assert_eq!(
             decoded.per_user_prefs["name:Bob"].ns_mode,
             ConfigUserNsOverride::ForceDeepFilter
+        );
+        assert_eq!(
+            decoded.per_user_prefs["name:Bob"].spatial_seat,
+            ConfigUserSpatialSeat::OuterLeft
         );
         assert!(decoded.network.force_tcp);
         assert_eq!(decoded.whisper.channel_id, Some(4));
@@ -977,6 +1111,10 @@ last_username = "LegacyUser"
         assert_eq!(decoded.audio.tx_redundancy_mode, ConfigTxRedundancyMode::AutoAdaptive);
         assert!(decoded.audio.neteq_time_scale_enabled);
         assert_eq!(decoded.audio.deesser_mode, ConfigDeEsserMode::Gentle);
+        assert_eq!(decoded.audio.spatial_seat_mode, ConfigSpatialSeatMode::SmartRoundTable);
+        assert_eq!(decoded.audio.spatial_width_deg, 40.0);
+        assert_eq!(decoded.audio.spatial_strength, ConfigSpatialStrength::Balanced);
+        assert_eq!(decoded.audio.spatial_cooldown_secs, 45);
         assert!(decoded.audio.dugan_automixer_enabled);
         assert!(decoded.audio.spectral_unmasking_enabled);
         assert_eq!(decoded.audio.comfort_ambience, ConfigComfortAmbience::Subtle);

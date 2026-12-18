@@ -1036,4 +1036,92 @@ mod tests {
         });
         assert_eq!(tx.vad_last_prob(), 0.0);
     }
+
+    #[test]
+    fn tx_pipeline_default_vad_mode_transmits_real_speech_with_df3_and_agc2() {
+        let cfg = TxConfig {
+            transmit_mode: TransmitMode::Vad,
+            denoise_strength: DeepFilterStrength::Balanced18dB,
+            enable_hpf: true,
+            enable_agc2: true,
+            vad_threshold: 0.45,
+            ..TxConfig::default()
+        };
+        let mut tx = TxPipeline::new(cfg).unwrap();
+
+        let sr = 48_000.0f32;
+        let mut speech_48k = vec![0.0f32; 48_000 * 3];
+        let mut seed = 42u32;
+        let mut phase = 0.0f32;
+        let vowels = [
+            (730.0f32, 1090.0f32, 2440.0f32),
+            (270.0, 2290.0, 3010.0),
+            (530.0, 1840.0, 2480.0),
+            (300.0, 870.0, 2240.0),
+        ];
+        for (i, s) in speech_48k.iter_mut().enumerate() {
+            let t = i as f32 / sr;
+            let syl = ((t * 4.0) as usize) % 4;
+            let frac = (t * 4.0).fract();
+            let (f1, f2, f3) = vowels[syl];
+            let f0 = 125.0 + 25.0 * (TAU * 0.9 * t).sin() + 10.0 * (TAU * 2.3 * t).cos();
+            phase += f0 / sr;
+            if phase >= 1.0 {
+                phase -= 1.0;
+            }
+            let env = if frac < 0.08 {
+                frac / 0.08
+            } else if frac < 0.75 {
+                1.0
+            } else if frac < 0.85 {
+                (0.85 - frac) / 0.10
+            } else {
+                0.0
+            };
+            let mut v = 0.0f32;
+            for h in 1..30 {
+                let f = f0 * h as f32;
+                let g1 = (-((f - f1) / 90.0).powi(2)).exp();
+                let g2 = 0.65 * (-((f - f2) / 130.0).powi(2)).exp();
+                let g3 = 0.30 * (-((f - f3) / 180.0).powi(2)).exp();
+                let tilt = 1.0 / (1.0 + (f / 1200.0));
+                v += (g1 + g2 + g3) * tilt * (TAU * h as f32 * phase).sin();
+            }
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let wn = ((seed >> 8) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+            let fric = if frac < 0.12 { wn * 0.04 } else { 0.0 };
+            *s = (v * 0.12 * env + fric).clamp(-0.95, 0.95);
+        }
+
+        let mut packets = Vec::new();
+        let mut max_prob = 0.0f32;
+        for arr in speech_48k.as_chunks::<FRAME_SAMPLES_10MS>().0 {
+            if let Some(pkt) = tx.process_capture_10ms(arr, false, false, None) {
+                packets.push(pkt);
+                while let Some(extra) = tx.take_pending_packet() {
+                    packets.push(extra);
+                }
+            }
+            max_prob = max_prob.max(tx.vad_last_prob());
+        }
+        assert!(
+            max_prob > 0.65,
+            "expected default TxPipeline Silero VAD v6.2 to detect speech > 0.65, got {max_prob}"
+        );
+        assert!(
+            packets.len() >= 10,
+            "expected default VAD pipeline to transmit speech packets, got {}",
+            packets.len()
+        );
+
+        let mut dec = crate::codec::VoiceDecoder::new().unwrap();
+        let mut pcm_out = [0.0f32; FRAME_SAMPLES_20MS];
+        for pkt in packets.iter().take(5) {
+            let n = dec
+                .decode(&pkt.payload, FRAME_SAMPLES_20MS, &mut pcm_out)
+                .expect("decoded VAD speech packet");
+            assert_eq!(n, FRAME_SAMPLES_20MS);
+            assert!(pcm_out.iter().all(|v| v.is_finite()));
+        }
+    }
 }

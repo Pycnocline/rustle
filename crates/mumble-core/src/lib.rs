@@ -17,8 +17,9 @@ pub use cert::{
 };
 pub use config::{
     AppConfig, AudioSettings, ConfigComfortAmbience, ConfigDeEsserMode, ConfigDeepFilterStrength,
-    ConfigNsMode, ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigTransmitMode, ConfigTxNsLevel,
-    ConfigTxRedundancyMode, ConfigUserNsOverride, NetworkSettings, PinnedCert, PttKeyBind,
+    ConfigNsMode, ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigSpatialSeatMode,
+    ConfigSpatialStrength, ConfigTransmitMode, ConfigTxNsLevel, ConfigTxRedundancyMode,
+    ConfigUserNsOverride, ConfigUserSpatialSeat, NetworkSettings, PinnedCert, PttKeyBind,
     SavedServer, SavedUserPrefs, ShortcutsConfig, UiLanguage, UiSettings, UiTheme, WhisperConfig,
     WhisperTargetMode,
 };
@@ -32,8 +33,9 @@ pub use model::{
 };
 pub use mumble_dsp::{
     AtomicAudioDiagnostics, AudioDiagnosticsSnapshot, AutoLevelConfig, ComfortAmbienceMode,
-    CueKind, DEFAULT_PREROLL_MS, DeEsserMode, DeepFilterStrength, MixerConfig, OpusDecoderConfig,
-    OpusDecoderEnhanceMode, RxEqPreset, RxNoiseSuppressionMode, TransmitMode, TxNsLevel,
-    TxRedundancyMode, UserRxNsOverride, UserRxPrefs, opus_backend_label,
+    CueKind, DEFAULT_PREROLL_MS, DeEsserMode, DeepFilterStrength, MAX_SPATIAL_ANGLE_DEG,
+    MixerConfig, OpusDecoderConfig, OpusDecoderEnhanceMode, RxEqPreset, RxNoiseSuppressionMode,
+    SpatialConfig, SpatialSeatMode, SpatialStrength, TransmitMode, TxNsLevel, TxRedundancyMode,
+    UserRxNsOverride, UserRxPrefs, UserSpatialSeatOverride, opus_backend_label,
     opus_supports_neural_decoder,
 };

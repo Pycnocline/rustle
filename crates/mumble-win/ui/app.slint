@@ -455,6 +455,9 @@ export component AppWindow inherits Window {
     in property <[string]> um-ns-modes: ["Follow Global", "Off", "DeepFilterNet3 (AI)"];
     in-out property <int> um-ns-idx: 0;
     in-out property <string> um-ns-val: "Follow Global";
+    in property <[string]> um-spatial-seats: ["Auto (Smart)", "Center (0°)", "Front Left", "Front Right", "Side Left", "Side Right"];
+    in-out property <int> um-spatial-seat-idx: 0;
+    in-out property <string> um-spatial-seat-val: "Auto (Smart)";
     in-out property <string> um-local-comment: "";
     in property <bool> um-is-self: false;
     in property <bool> um-registered: false;
@@ -589,6 +592,18 @@ export component AppWindow inherits Window {
     in-out property <string> set-opus-enhance-val: "Deep PLC (Default)";
     in-out property <bool> set-opus-bwe: true;
     in-out property <bool> set-spatial: true;
+    in property <[string]> set-spatial-mode-options: ["Smart Round Table", "Fixed Channel Seats", "Center Externalize"];
+    in-out property <int> set-spatial-mode-idx: 0;
+    in-out property <string> set-spatial-mode-val: "Smart Round Table";
+    in property <[string]> set-spatial-width-options: ["Compact (±25°)", "Natural (±40°)", "Wide (±55°)"];
+    in-out property <int> set-spatial-width-idx: 1;
+    in-out property <string> set-spatial-width-val: "Natural (±40°)";
+    in property <[string]> set-spatial-strength-options: ["Subtle", "Balanced", "Deep"];
+    in-out property <int> set-spatial-strength-idx: 1;
+    in-out property <string> set-spatial-strength-val: "Balanced";
+    in property <[string]> set-spatial-cooldown-options: ["15 s", "45 s (Std)", "90 s", "Keep in Channel"];
+    in-out property <int> set-spatial-cooldown-idx: 1;
+    in-out property <string> set-spatial-cooldown-val: "45 s (Std)";
     in-out property <bool> set-dugan: true;
     in-out property <bool> set-spectral-unmask: true;
     in property <[string]> set-comfort-ambience-options: ["Off", "Pink (-64 dBFS)", "Micro Room (ER)"];
@@ -702,7 +717,7 @@ export component AppWindow inherits Window {
     callback reject-tofu-cert(int);
 
     // User modal callbacks
-    callback apply-user-prefs(int, bool, float, int, bool, bool, bool);
+    callback apply-user-prefs(int, bool, float, int, bool, bool, bool, int);
     callback set-user-volume-live(int, float);
     callback reset-user-lufs(int);
     callback save-local-comment(int, string);
@@ -2711,6 +2726,9 @@ export component AppWindow inherits Window {
         um-ns-modes: root.um-ns-modes;
         um-ns-idx <=> root.um-ns-idx;
         um-ns-val <=> root.um-ns-val;
+        um-spatial-seats: root.um-spatial-seats;
+        um-spatial-seat-idx <=> root.um-spatial-seat-idx;
+        um-spatial-seat-val <=> root.um-spatial-seat-val;
         um-local-comment <=> root.um-local-comment;
         um-is-self: root.um-is-self;
         um-registered: root.um-registered;
@@ -2723,7 +2741,7 @@ export component AppWindow inherits Window {
         um-move-ch-val <=> root.um-move-ch-val;
         um-kick-reason <=> root.um-kick-reason;
         close-clicked => { root.close-modal(); }
-        apply-user-prefs(sid, lm, vol, ns, prio, lufs, ig) => { root.apply-user-prefs(sid, lm, vol, ns, prio, lufs, ig); }
+        apply-user-prefs(sid, lm, vol, ns, prio, lufs, ig, seat) => { root.apply-user-prefs(sid, lm, vol, ns, prio, lufs, ig, seat); }
         set-user-volume-live(sid, vol) => { root.set-user-volume-live(sid, vol); }
         reset-user-lufs(sid) => { root.reset-user-lufs(sid); }
         save-local-comment(sid, c) => { root.save-local-comment(sid, c); }
@@ -2903,6 +2921,18 @@ export component AppWindow inherits Window {
         set-opus-enhance-val <=> root.set-opus-enhance-val;
         set-opus-bwe <=> root.set-opus-bwe;
         set-spatial <=> root.set-spatial;
+        set-spatial-mode-options: root.set-spatial-mode-options;
+        set-spatial-mode-idx <=> root.set-spatial-mode-idx;
+        set-spatial-mode-val <=> root.set-spatial-mode-val;
+        set-spatial-width-options: root.set-spatial-width-options;
+        set-spatial-width-idx <=> root.set-spatial-width-idx;
+        set-spatial-width-val <=> root.set-spatial-width-val;
+        set-spatial-strength-options: root.set-spatial-strength-options;
+        set-spatial-strength-idx <=> root.set-spatial-strength-idx;
+        set-spatial-strength-val <=> root.set-spatial-strength-val;
+        set-spatial-cooldown-options: root.set-spatial-cooldown-options;
+        set-spatial-cooldown-idx <=> root.set-spatial-cooldown-idx;
+        set-spatial-cooldown-val <=> root.set-spatial-cooldown-val;
         set-dugan <=> root.set-dugan;
         set-spectral-unmask <=> root.set-spectral-unmask;
         set-comfort-ambience-options: root.set-comfort-ambience-options;
@@ -3121,8 +3151,8 @@ export component AppWindow inherits Window {
 
                 Text {
                     text: I18n.zh
-                        ? "极简、低占用的 Mumble 语音客户端：软件渲染（0 MB 显存）、空闲 0 Hz 重绘，搭载纯 Rust Opus 1.6.1（Deep PLC / OSCE / BWE / DRED）、TX/RX DeepFilterNet3、Silero VAD 预录、NetEQ WSOLA 与 Dugan 空间混音。"
-                        : "A minimal, low-footprint Mumble client: software rendering (0 MB VRAM), 0 Hz idle redraws, pure-Rust Opus 1.6.1 (Deep PLC / OSCE / BWE / DRED), TX/RX DeepFilterNet3, Silero VAD pre-roll, NetEQ WSOLA & Dugan spatial mix.";
+                        ? "极简、低占用的 Mumble 语音客户端：软件渲染（0 MB 显存）、空闲 0 Hz 重绘，搭载纯 Rust Opus 1.6.1（Deep PLC / OSCE / BWE / DRED）、TX/RX DeepFilterNet3、Silero VAD v6.2 预录、NetEQ WSOLA 与 700 Hz 头部绕射轻量化颅外化。"
+                        : "A minimal, low-footprint Mumble client: software rendering (0 MB VRAM), 0 Hz idle redraws, pure-Rust Opus 1.6.1 (Deep PLC / OSCE / BWE / DRED), TX/RX DeepFilterNet3, Silero VAD v6.2 pre-roll, NetEQ WSOLA & 700 Hz head-diffraction spatial externalization.";
                     font-size: Theme.fs-body-sm;
                     color: Theme.text-muted;
                     wrap: word-wrap;

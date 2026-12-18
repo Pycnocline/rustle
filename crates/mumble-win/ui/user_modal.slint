@@ -47,6 +47,9 @@ export component UserModal inherits Rectangle {
     in property <[string]> um-ns-modes: ["Follow Global", "Off", "DeepFilterNet3 (AI)"];
     in-out property <int> um-ns-idx: 0;
     in-out property <string> um-ns-val: "Follow Global";
+    in property <[string]> um-spatial-seats: ["Auto (Smart)", "Center (0°)", "Front Left", "Front Right", "Side Left", "Side Right"];
+    in-out property <int> um-spatial-seat-idx: 0;
+    in-out property <string> um-spatial-seat-val: "Auto (Smart)";
     in-out property <string> um-local-comment: "";
     in property <bool> um-is-self: false;
     in property <bool> um-registered: false;
@@ -60,7 +63,7 @@ export component UserModal inherits Rectangle {
     in-out property <string> um-kick-reason: "";
 
     callback close-clicked();
-    callback apply-user-prefs(int, bool, float, int, bool, bool, bool);
+    callback apply-user-prefs(int, bool, float, int, bool, bool, bool, int);
     callback set-user-volume-live(int, float);
     callback reset-user-lufs(int);
     callback save-local-comment(int, string);
@@ -289,7 +292,8 @@ export component UserModal inherits Rectangle {
                                                 root.um-ns-idx,
                                                 root.um-priority,
                                                 root.um-gated-lufs,
-                                                root.um-ignore-messages
+                                                root.um-ignore-messages,
+                                                root.um-spatial-seat-idx
                                             );
                                         }
                                     }
@@ -318,7 +322,8 @@ export component UserModal inherits Rectangle {
                                                 root.um-ns-idx,
                                                 root.um-priority,
                                                 root.um-gated-lufs,
-                                                root.um-ignore-messages
+                                                root.um-ignore-messages,
+                                                root.um-spatial-seat-idx
                                             );
                                         }
                                     }
@@ -351,7 +356,8 @@ export component UserModal inherits Rectangle {
                                             root.um-ns-idx,
                                             root.um-priority,
                                             root.um-gated-lufs,
-                                            root.um-ignore-messages
+                                            root.um-ignore-messages,
+                                            root.um-spatial-seat-idx
                                         );
                                     }
                                 }
@@ -365,6 +371,39 @@ export component UserModal inherits Rectangle {
                                 font-size: 11px;
                                 color: Theme.text-muted;
                                 wrap: word-wrap;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    width: 112px;
+                                    text: I18n.zh ? "空间席位:" : "Spatial Seat:";
+                                    font-size: Theme.fs-label-sm;
+                                    font-weight: 600;
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                AppComboBox {
+                                    combo-id: "um-spatial-seat";
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    model: root.um-spatial-seats;
+                                    current-index <=> root.um-spatial-seat-idx;
+                                    current-value <=> root.um-spatial-seat-val;
+                                    selected => {
+                                        root.apply-user-prefs(
+                                            root.um-session,
+                                            root.um-local-muted,
+                                            root.um-volume-pct / 100.0,
+                                            root.um-ns-idx,
+                                            root.um-priority,
+                                            root.um-gated-lufs,
+                                            root.um-ignore-messages,
+                                            root.um-spatial-seat-idx
+                                        );
+                                    }
+                                }
                             }
 
                             GridLayout {
@@ -385,7 +424,8 @@ export component UserModal inherits Rectangle {
                                                 root.um-ns-idx,
                                                 root.um-priority,
                                                 root.um-gated-lufs,
-                                                root.um-ignore-messages
+                                                root.um-ignore-messages,
+                                                root.um-spatial-seat-idx
                                             );
                                         }
                                     }
@@ -403,7 +443,8 @@ export component UserModal inherits Rectangle {
                                                 root.um-ns-idx,
                                                 root.um-priority,
                                                 root.um-gated-lufs,
-                                                root.um-ignore-messages
+                                                root.um-ignore-messages,
+                                                root.um-spatial-seat-idx
                                             );
                                         }
                                     }
@@ -423,7 +464,8 @@ export component UserModal inherits Rectangle {
                                                 root.um-ns-idx,
                                                 root.um-priority,
                                                 root.um-gated-lufs,
-                                                root.um-ignore-messages
+                                                root.um-ignore-messages,
+                                                root.um-spatial-seat-idx
                                             );
                                         }
                                     }
@@ -441,7 +483,8 @@ export component UserModal inherits Rectangle {
                                                 root.um-ns-idx,
                                                 root.um-priority,
                                                 root.um-gated-lufs,
-                                                root.um-ignore-messages
+                                                root.um-ignore-messages,
+                                                root.um-spatial-seat-idx
                                             );
                                         }
                                     }

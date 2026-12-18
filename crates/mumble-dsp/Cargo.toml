@@ -14,5 +14,5 @@ bytes = { workspace = true }
 deep-filter-rt = { workspace = true }
 ndarray = { workspace = true }
 opus1 = { workspace = true }
-silero-vad-pure = { workspace = true }
+matrixmultiply = { workspace = true }
 thiserror = { workspace = true }

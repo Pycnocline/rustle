@@ -8,8 +8,9 @@ use mumble_core::{
     AclView, AppConfig, AudioDiagnosticsSnapshot, BanView, ChannelView, ChatEntry, ChatImage,
     ChatMessageTarget, ChatTargetMode, ConfigTransmitMode, ContextActionScope, CoreCommand,
     CoreEngine, CueKind, DecodedAvatar, PttKeyBind, SavedServer, ShortcutsConfig, TofuDecision,
-    UiLanguage, UiSnapshot, UiTheme, UserRxNsOverride, UserRxPrefs, UserView, WhisperTargetMode,
-    decode_chat_image, decode_chat_image_full_rgba, parse_mumble_url, prepare_upload_avatar_png,
+    UiLanguage, UiSnapshot, UiTheme, UserRxNsOverride, UserRxPrefs, UserSpatialSeatOverride,
+    UserView, WhisperTargetMode, decode_chat_image, decode_chat_image_full_rgba,
+    parse_mumble_url, prepare_upload_avatar_png,
 };
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{
@@ -54,9 +55,11 @@ pub fn sync_model_rc<T: Clone + PartialEq + 'static>(
 pub use crate::ui_modals::{
     BITRATE_CHOICES, COMFORT_CHOICES, DEESSER_CHOICES, LIMITER_CEIL_CHOICES, LUFS_BOOST_CHOICES,
     LUFS_CEIL_CHOICES, LUFS_FLOOR_CHOICES, LUFS_SPEED_CHOICES, MIC_GAIN_CHOICES, PREROLL_CHOICES,
-    PTT_KEY_CHOICES, RX_EQ_CHOICES, RX_NS_CHOICES, SHORTCUT_KEY_CHOICES, TX_DUCK_CHOICES,
-    TX_MODE_LABELS, TX_NS_CHOICES, TX_REDUNDANCY_CHOICES, USER_NS_LABELS, USER_VOL_CHOICES,
-    VAD_CHOICES, apply_audio_preset_to_ui, bind_from_hotkey_idx, chat_image_to_slint,
+    PTT_KEY_CHOICES, RX_EQ_CHOICES, RX_NS_CHOICES, SHORTCUT_KEY_CHOICES, SPATIAL_COOLDOWN_CHOICES,
+    SPATIAL_MODE_CHOICES, SPATIAL_STRENGTH_CHOICES, SPATIAL_WIDTH_CHOICES, TX_DUCK_CHOICES,
+    TX_MODE_LABELS, TX_NS_CHOICES, TX_REDUNDANCY_CHOICES, USER_NS_LABELS,
+    USER_SPATIAL_SEAT_CHOICES, USER_VOL_CHOICES, VAD_CHOICES, apply_audio_preset_to_ui,
+    bind_from_hotkey_idx, chat_image_to_slint,
     child_channel_ids, decoded_avatar_to_slint, fill_connect_fields_from_bookmark,
     format_acl_rule_model, format_ban_duration, format_user_badges_summary, format_user_stats,
     format_user_telemetry, hotkey_idx_from_bind, name_initial, open_channel_modal,
@@ -3960,13 +3963,17 @@ pub fn bind_app_window(
 
     {
         let core = Rc::clone(&core);
-        app.on_apply_user_prefs(move |sid, local_mute, vol, ns_idx, prio, gated_lufs, ignore_msg| {
+        app.on_apply_user_prefs(move |sid, local_mute, vol, ns_idx, prio, gated_lufs, ignore_msg, seat_idx| {
             let session = sid as u32;
             let ns_mode = match ns_idx {
                 1 => UserRxNsOverride::Off,
                 2 => UserRxNsOverride::ForceDeepFilter,
                 _ => UserRxNsOverride::FollowGlobal,
             };
+            let spatial_seat = USER_SPATIAL_SEAT_CHOICES
+                .get(seat_idx.max(0) as usize)
+                .map(|(seat, _)| *seat)
+                .unwrap_or(UserSpatialSeatOverride::Auto);
             core.borrow().send(CoreCommand::UpdateUserPrefs {
                 session,
                 prefs: UserRxPrefs {
@@ -3975,6 +3982,7 @@ pub fn bind_app_window(
                     local_priority: prio,
                     ns_mode,
                     gated_lufs_enabled: gated_lufs,
+                    spatial_seat,
                 },
                 ignore_messages: ignore_msg,
             });

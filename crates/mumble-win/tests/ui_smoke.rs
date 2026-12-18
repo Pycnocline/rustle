@@ -15,12 +15,13 @@ use mumble_core::{
     AclGroupView, AclRuleView, AclView, AppConfig, AudioDeviceInfo, AudioDeviceList,
     AudioDiagnosticsSnapshot, AudioSettings, BanView, ChannelView, ChatEntry, ChatImage,
     ChatTargetMode, ConfigComfortAmbience, ConfigDeEsserMode, ConfigDeepFilterStrength,
-    ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigTransmitMode, ConfigTxRedundancyMode,
-    ConnectionStatus, ContextActionView, CoreEngine, DecodedAvatar, NetworkSettings, PinnedCert,
-    PttKeyBind, RegisteredUserView, RichLink, SavedServer, ServerInfoView, ServerPingView,
-    ShortcutsConfig, TofuPrompt, TofuReason, TransportKind, UiLanguage, UiSettings, UiSnapshot,
-    UiTheme, UserRxNsOverride, UserRxPrefs, UserStatsView, UserView, WhisperConfig,
-    WhisperTargetMode, decode_avatar_rgba, decode_chat_image,
+    ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigSpatialSeatMode, ConfigSpatialStrength,
+    ConfigTransmitMode, ConfigTxRedundancyMode, ConnectionStatus, ContextActionView, CoreEngine,
+    DecodedAvatar, NetworkSettings, PinnedCert, PttKeyBind, RegisteredUserView, RichLink,
+    SavedServer, ServerInfoView, ServerPingView, ShortcutsConfig, TofuPrompt, TofuReason,
+    TransportKind, UiLanguage, UiSettings, UiSnapshot, UiTheme, UserRxNsOverride, UserRxPrefs,
+    UserSpatialSeatOverride, UserStatsView, UserView, WhisperConfig, WhisperTargetMode,
+    decode_avatar_rgba, decode_chat_image,
 };
 use mumble_win::app_ui::{
     ChatSendTarget, DiagBarMeta, MeterCache, UiHostHooks, apply_audio_preset_to_ui,
@@ -517,6 +518,7 @@ fn build_rich_snapshot() -> UiSnapshot {
                 local_priority: true,
                 ns_mode: UserRxNsOverride::FollowGlobal,
                 gated_lufs_enabled: true,
+                spatial_seat: UserSpatialSeatOverride::Auto,
             },
         },
     );
@@ -560,6 +562,7 @@ fn build_rich_snapshot() -> UiSnapshot {
                 local_priority: false,
                 ns_mode: UserRxNsOverride::ForceDeepFilter,
                 gated_lufs_enabled: true,
+                spatial_seat: UserSpatialSeatOverride::Auto,
             },
         },
     );
@@ -1580,6 +1583,11 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert!(app.get_set_neteq_timescale());
     assert_eq!(app.get_set_deesser_idx(), 1);
     assert!(app.get_set_dugan());
+    assert!(app.get_set_spatial());
+    assert_eq!(app.get_set_spatial_mode_idx(), 0);
+    assert_eq!(app.get_set_spatial_width_idx(), 1);
+    assert_eq!(app.get_set_spatial_strength_idx(), 1);
+    assert_eq!(app.get_set_spatial_cooldown_idx(), 1);
     assert!(app.get_set_spectral_unmask());
     assert_eq!(app.get_set_comfort_ambience_idx(), 1);
     assert!(app.get_set_rx_lufs());
@@ -1594,6 +1602,9 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert_eq!(app.get_set_tx_redundancy_idx(), 2);
     assert_eq!(app.get_set_deesser_idx(), 2);
     assert_eq!(app.get_set_comfort_ambience_idx(), 2);
+    assert!(app.get_set_spatial());
+    assert_eq!(app.get_set_spatial_width_idx(), 0);
+    assert_eq!(app.get_set_spatial_strength_idx(), 0);
     assert!(app.get_set_ducking());
     assert_eq!(app.get_set_tx_duck_idx(), 2);
     assert_eq!(app.get_set_lufs_boost_idx(), 2);
@@ -1601,11 +1612,17 @@ fn slint_ui_interactive_and_visual_screenshots() {
 
     // Preset #3 ("Studio Raw") clears ducking, TX duck, AEC & restores LUFS defaults; Preset #0 restores balanced defaults
     app.invoke_apply_audio_preset(3);
+    assert!(!app.get_set_spatial());
     assert!(!app.get_set_ducking());
     assert_eq!(app.get_set_tx_duck_idx(), 0);
     assert!(!app.get_set_aec());
     assert_eq!(app.get_set_lufs_boost_idx(), 0);
     app.invoke_apply_audio_preset(0);
+    assert!(app.get_set_spatial());
+    assert_eq!(app.get_set_spatial_mode_idx(), 0);
+    assert_eq!(app.get_set_spatial_width_idx(), 1);
+    assert_eq!(app.get_set_spatial_strength_idx(), 1);
+    assert_eq!(app.get_set_spatial_cooldown_idx(), 1);
     assert!(app.get_set_ducking());
     assert_eq!(app.get_set_tx_duck_idx(), 0);
     assert_eq!(app.get_set_lufs_boost_idx(), 1);
@@ -1649,6 +1666,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.set_set_rx_ns_idx(4); // Max (Full AI)
     app.set_set_neteq_timescale(false);
     app.set_set_deesser_idx(0); // Off
+    app.set_set_spatial_mode_idx(1); // ChannelFixed
+    app.set_set_spatial_width_idx(2); // Wide (±55°)
+    app.set_set_spatial_strength_idx(2); // Deep
+    app.set_set_spatial_cooldown_idx(3); // Keep in Channel (0)
     app.set_set_dugan(false);
     app.set_set_spectral_unmask(false);
     app.set_set_comfort_ambience_idx(2); // RoomCozy
@@ -1683,6 +1704,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert_eq!(saved.0.rx_denoise_strength, ConfigDeepFilterStrength::Max);
     assert!(!saved.0.neteq_time_scale_enabled);
     assert_eq!(saved.0.deesser_mode, ConfigDeEsserMode::Off);
+    assert_eq!(saved.0.spatial_seat_mode, ConfigSpatialSeatMode::ChannelFixed);
+    assert!((saved.0.spatial_width_deg - 55.0).abs() < 0.01);
+    assert_eq!(saved.0.spatial_strength, ConfigSpatialStrength::Deep);
+    assert_eq!(saved.0.spatial_cooldown_secs, 0);
     assert!(!saved.0.dugan_automixer_enabled);
     assert!(!saved.0.spectral_unmasking_enabled);
     assert_eq!(saved.0.comfort_ambience, ConfigComfortAmbience::RoomCozy);
@@ -1730,15 +1755,27 @@ fn slint_ui_interactive_and_visual_screenshots() {
         mumble_win::ui_modals::format_user_telemetry(&idle_df_user, false)
             .contains("DeepFilter3: idle [ForceDF3]")
     );
+    assert!(
+        mumble_win::ui_modals::format_user_telemetry(&idle_df_user, false)
+            .contains("Seat: L13°")
+    );
+    idle_df_user.prefs.spatial_seat = UserSpatialSeatOverride::FrontRight;
+    assert!(
+        mumble_win::ui_modals::format_user_telemetry(&idle_df_user, false)
+            .contains("[Pin: Front Right]")
+    );
     open_user_modal(&app, &snap, alice, app.get_set_theme_dark(), &mut avatar_cache);
     assert_eq!(app.get_active_modal().as_str(), "user-menu");
     assert!(app.get_um_has_avatar());
     assert!(app.get_um_in_comfort_window());
     assert!((app.get_um_volume_pct() - 125.0).abs() < 0.1);
+    assert_eq!(app.get_um_spatial_seat_idx(), 0);
     assert!(app.get_um_stats_summary().contains("UDP"));
     assert!(app.get_um_telemetry().contains("DeepFilter3: active"));
+    assert!(app.get_um_telemetry().contains("Seat: L13°"));
     app.set_um_tab(0);
     capture_and_save_png(&app, 960, 620, "09_user_modal_light_zh.png");
+    app.set_um_spatial_seat_idx(2); // Front Left
     app.invoke_close_modal();
     assert_eq!(app.get_active_modal().as_str(), "");
 
@@ -2606,6 +2643,13 @@ fn slint_ui_interactive_and_visual_screenshots() {
         assert!(
             (live_app.get_um_volume_pct() - 170.0).abs() < 0.01,
             "user_vol_dragging must prevent live user slider bounce"
+        );
+        live_app.invoke_apply_user_prefs(11, false, 1.25, 0, true, true, false, 2);
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            core.borrow().snapshot().users[&11].prefs.spatial_seat,
+            UserSpatialSeatOverride::FrontLeft,
+            "8-arg apply_user_prefs must persist spatial_seat override"
         );
         live_app.invoke_close_modal();
         assert!(!live_app.get_user_vol_dragging());

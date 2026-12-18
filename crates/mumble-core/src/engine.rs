@@ -89,6 +89,7 @@ enum MixerMessage {
     ClearAllTracks,
     SetServerPriority(u32, bool),
     SetUserPrefs(u32, UserRxPrefs),
+    SyncChannelRoster(Vec<u32>),
     ResetUserLufs(u32),
     UpdateConfig(MixerConfig),
     SwapPlayback(Option<rtrb::Producer<f32>>),
@@ -855,6 +856,7 @@ fn apply_mixer_message(
         }
         MixerMessage::SetServerPriority(sid, p) => mixer.set_server_priority(sid, p),
         MixerMessage::SetUserPrefs(sid, prefs) => mixer.set_user_prefs(sid, prefs),
+        MixerMessage::SyncChannelRoster(sessions) => mixer.set_channel_roster(&sessions),
         MixerMessage::ResetUserLufs(sid) => mixer.reset_user_lufs(sid),
         MixerMessage::UpdateConfig(cfg) => mixer.update_config(cfg),
         MixerMessage::PlayCue(kind) => {
@@ -1567,6 +1569,7 @@ fn reset_session_state(
     last_sent_mixer_prefs: &mut HashMap<u32, (UserRxPrefs, bool)>,
     live_volume_overrides: &mut HashMap<u32, (f32, Instant)>,
     session_channels: &mut HashMap<u32, u32>,
+    last_channel_roster: &mut Vec<u32>,
     rich_cache: &mut HashMap<u64, RichParsedCacheEntry>,
     recording_active: &mut bool,
     recording_flag: &AtomicBool,
@@ -1604,6 +1607,7 @@ fn reset_session_state(
     last_sent_mixer_prefs.clear();
     live_volume_overrides.clear();
     session_channels.clear();
+    last_channel_roster.clear();
     rich_cache.clear();
     server_tx_blocked.store(false, Ordering::Release);
     server_rx_deaf.store(false, Ordering::Release);
@@ -1687,6 +1691,7 @@ async fn network_control_loop(
     let mut last_sent_mixer_prefs: HashMap<u32, (UserRxPrefs, bool)> = HashMap::new();
     let mut live_volume_overrides: HashMap<u32, (f32, Instant)> = HashMap::new();
     let mut session_channels: HashMap<u32, u32> = HashMap::new();
+    let mut last_channel_roster: Vec<u32> = Vec::new();
     let mut rich_cache: HashMap<u64, RichParsedCacheEntry> = HashMap::new();
     let mut last_rtt_notify = Instant::now();
     let mut applied_audio = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
@@ -1804,6 +1809,7 @@ async fn network_control_loop(
                             &mut last_sent_mixer_prefs,
                             &mut live_volume_overrides,
                             &mut session_channels,
+                            &mut last_channel_roster,
                             &mut rich_cache,
                             &mut recording_active,
                             &recording_flag,
@@ -1850,6 +1856,7 @@ async fn network_control_loop(
                             &mut last_sent_mixer_prefs,
                             &mut live_volume_overrides,
                             &mut session_channels,
+                            &mut last_channel_roster,
                             &mut rich_cache,
                             &mut recording_active,
                             &recording_flag,
@@ -2093,6 +2100,7 @@ async fn network_control_loop(
                                 &mut last_sent_mixer_prefs,
                                 &mut live_volume_overrides,
                                 &mut session_channels,
+                                &mut last_channel_roster,
                                 &mut rich_cache,
                                 self_deaf,
                                 &effective_deaf,
@@ -2191,6 +2199,7 @@ async fn network_control_loop(
                                     &mut last_sent_mixer_prefs,
                                     &mut live_volume_overrides,
                                     &mut session_channels,
+                                    &mut last_channel_roster,
                                     &mut rich_cache,
                                     self_deaf,
                                     &effective_deaf,
@@ -2773,6 +2782,7 @@ async fn network_control_loop(
                                         local_priority: cleaned.local_priority,
                                         ns_mode: cleaned.ns_mode.into(),
                                         gated_lufs_enabled: cleaned.gated_lufs_enabled,
+                                        spatial_seat: cleaned.spatial_seat.into(),
                                         ignore_messages,
                                     },
                                 );
@@ -3013,6 +3023,7 @@ async fn network_control_loop(
                             &mut last_sent_mixer_prefs,
                             &mut live_volume_overrides,
                             &mut session_channels,
+                            &mut last_channel_roster,
                             &mut rich_cache,
                             self_deaf,
                             &effective_deaf,
@@ -3316,6 +3327,7 @@ async fn network_control_loop(
                             &mut last_sent_mixer_prefs,
                             &mut live_volume_overrides,
                             &mut session_channels,
+                            &mut last_channel_roster,
                             &mut rich_cache,
                             &mut recording_active,
                             &recording_flag,
@@ -3379,6 +3391,7 @@ async fn network_control_loop(
                                 &mut last_sent_mixer_prefs,
                                 &mut live_volume_overrides,
                                 &mut session_channels,
+                                &mut last_channel_roster,
                                 &mut rich_cache,
                                 &mut recording_active,
                                 &recording_flag,
@@ -3720,6 +3733,7 @@ fn handle_protocol_event(
     last_sent_mixer_prefs: &mut HashMap<u32, (UserRxPrefs, bool)>,
     live_volume_overrides: &mut HashMap<u32, (f32, Instant)>,
     session_channels: &mut HashMap<u32, u32>,
+    last_channel_roster: &mut Vec<u32>,
     rich_cache: &mut HashMap<u64, RichParsedCacheEntry>,
     recording_active: &mut bool,
     recording_flag: &AtomicBool,
@@ -3755,6 +3769,7 @@ fn handle_protocol_event(
                     last_sent_mixer_prefs,
                     live_volume_overrides,
                     session_channels,
+                    last_channel_roster,
                     rich_cache,
                     self_deaf,
                     effective_deaf,
@@ -3794,6 +3809,7 @@ fn handle_protocol_event(
                     last_sent_mixer_prefs,
                     live_volume_overrides,
                     session_channels,
+                    last_channel_roster,
                     rich_cache,
                     self_deaf,
                     effective_deaf,
@@ -3826,6 +3842,7 @@ fn handle_protocol_event(
                     last_sent_mixer_prefs,
                     live_volume_overrides,
                     session_channels,
+                    last_channel_roster,
                     rich_cache,
                     self_deaf,
                     effective_deaf,
@@ -3891,6 +3908,7 @@ fn handle_protocol_event(
                     last_sent_mixer_prefs,
                     live_volume_overrides,
                     session_channels,
+                    last_channel_roster,
                     rich_cache,
                     self_deaf,
                     effective_deaf,
@@ -4168,6 +4186,7 @@ fn handle_protocol_event(
                 last_sent_mixer_prefs,
                 live_volume_overrides,
                 session_channels,
+                last_channel_roster,
                 rich_cache,
                 recording_active,
                 recording_flag,
@@ -4281,6 +4300,7 @@ fn sync_server_state(
     last_sent_mixer_prefs: &mut HashMap<u32, (UserRxPrefs, bool)>,
     live_volume_overrides: &mut HashMap<u32, (f32, Instant)>,
     session_channels: &mut HashMap<u32, u32>,
+    last_channel_roster: &mut Vec<u32>,
     rich_cache: &mut HashMap<u64, RichParsedCacheEntry>,
     self_deaf: bool,
     effective_deaf: &AtomicBool,
@@ -4391,6 +4411,7 @@ fn sync_server_state(
                 local_priority: saved.local_priority,
                 ns_mode: saved.ns_mode.into(),
                 gated_lufs_enabled: saved.gated_lufs_enabled,
+                spatial_seat: saved.spatial_seat.into(),
             })
             .unwrap_or_default();
         if let Some(&(live_vol, _)) = live_volume_overrides.get(&sid) {
@@ -4486,6 +4507,23 @@ fn sync_server_state(
     }
 
     drop(cfg_guard);
+
+    let own_ch = own_user.map(|ou| ou.channel_id);
+    let mut roster: Vec<u32> = if let Some(cid) = own_ch {
+        state
+            .users
+            .iter()
+            .filter(|&(&sid, u)| u.channel_id == cid && state.session != Some(sid))
+            .map(|(&sid, _)| sid)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    roster.sort_unstable();
+    if roster != *last_channel_roster {
+        *last_channel_roster = roster.clone();
+        let _ = mixer_tx.send(MixerMessage::SyncChannelRoster(roster));
+    }
 
     if let Ok(mut s) = snapshot.write() {
         let own_avatar_fallback = s.own_avatar.clone();
@@ -4895,6 +4933,7 @@ fn update_user_pref<F: FnOnce(&mut UserRxPrefs)>(
                     local_priority: prefs.local_priority,
                     ns_mode: prefs.ns_mode.into(),
                     gated_lufs_enabled: prefs.gated_lufs_enabled,
+                    spatial_seat: prefs.spatial_seat.into(),
                     ignore_messages: prev_ignore,
                 },
             );
@@ -5525,6 +5564,7 @@ mod tests {
             local_priority: true,
             ns_mode: mumble_dsp::UserRxNsOverride::ForceDeepFilter,
             gated_lufs_enabled: true,
+            spatial_seat: mumble_dsp::UserSpatialSeatOverride::FrontLeft,
         };
         engine.send(CoreCommand::UpdateUserPrefs {
             session: 20,
@@ -5534,6 +5574,10 @@ mod tests {
         thread::sleep(Duration::from_millis(60));
         let peer = engine.snapshot().users[&20].clone();
         assert_eq!(peer.prefs, new_prefs);
+        assert_eq!(
+            peer.prefs.spatial_seat,
+            mumble_dsp::UserSpatialSeatOverride::FrontLeft
+        );
         assert!(peer.ignore_messages);
         assert!(engine.config_copy().per_user_prefs.contains_key("cert:deadbeef"));
 

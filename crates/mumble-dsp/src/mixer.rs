@@ -12,7 +12,7 @@ use crate::eq::{RxEqPreset, StereoVoiceEq};
 use crate::gated_lufs::AutoLevelConfig;
 use crate::limiter::LookaheadSoftLimiter;
 use crate::rx_track::{RxTrackTelemetry, RxUserTrack, UserRxNsOverride, UserRxPrefs};
-use crate::spatial::SpatialSeatTable;
+use crate::spatial::{MAX_SPATIAL_ANGLE_DEG, SpatialConfig, SpatialSeatTable};
 use crate::{FRAME_SAMPLES_10MS, FRAME_SAMPLES_20MS, INTERNAL_SAMPLE_RATE};
 
 pub const LOOPBACK_SESSION_ID: u32 = u32::MAX;
@@ -27,8 +27,8 @@ pub struct MixerConfig {
     pub neteq_time_scale_enabled: bool,
     /// Per-user 5–8 kHz dynamic vocal De-Esser.
     pub deesser_mode: DeEsserMode,
-    /// Lightweight out-of-head externalization (ITD + Head Shadow + 45s Hysteresis seat table).
-    pub spatial_pan_enabled: bool,
+    /// Lightweight out-of-head externalization (700 Hz head diffraction + Woodworth ITD + front ER + smart seat table).
+    pub spatial: SpatialConfig,
     /// Dan Dugan Gain-Sharing Automixer (unity-sum gain distribution across active talkers).
     pub dugan_automixer_enabled: bool,
     /// Dynamic 2–4 kHz sidechain spectral unmasking for close-panned overlapping talkers.
@@ -55,7 +55,7 @@ impl Default for MixerConfig {
             rx_denoise_strength: DeepFilterStrength::Off,
             neteq_time_scale_enabled: true,
             deesser_mode: DeEsserMode::Gentle,
-            spatial_pan_enabled: true,
+            spatial: SpatialConfig::default(),
             dugan_automixer_enabled: true,
             spectral_unmasking_enabled: true,
             comfort_ambience: ComfortAmbienceMode::Subtle,
@@ -78,7 +78,7 @@ struct RenderedTrack {
 /// Multi-user RX spatial & broadcast mixer:
 /// - Unlimited concurrent speakers running full Opus 1.6.1 OSCE/BWE (zero overload downgrade!)
 /// - Per-user NetEQ WSOLA + Lazy Global/Per-User DeepFilterNet3 + Gated LUFS + 5–8 kHz De-Esser
-/// - 45 s Hysteresis Seat Table + Lightweight Externalization (Constant-Power Pan + ITD + Head Shadow)
+/// - Center-Outward Smart Seat Table + 700 Hz Crossover Externalizer (Woodworth ITD + Front ER)
 /// - Dan Dugan Gain-Sharing Automixer + 2–4 kHz Dynamic Spectral Unmasking
 /// - Unified Pink Comfort Noise + 10–20 ms Micro Room Early Reflections
 pub struct SpatialMixer {
@@ -105,8 +105,8 @@ pub struct SpatialMixer {
 impl SpatialMixer {
     const IDLE_EVICT_TICKS: u32 = 3000; // 30 seconds at 10 ms per tick
     const IDLE_EVICT_DURATION: Duration = Duration::from_secs(30);
-    /// Smooth pan slew (~100 ms time constant per 10 ms tick).
-    const PAN_SLEW_ALPHA: f32 = 0.095;
+    /// Smooth pan slew (~350 ms silky glide per 10 ms tick).
+    const PAN_SLEW_ALPHA: f32 = 0.028;
     /// Fast automix / ducking attack (~15 ms -> alpha ~ 0.49 per 10 ms tick).
     const DUCK_ATTACK_ALPHA: f32 = 0.49;
     /// Smooth automix / ducking release (~220 ms -> alpha ~ 0.045 per 10 ms tick).
@@ -115,13 +115,17 @@ impl SpatialMixer {
     pub fn new(config: MixerConfig) -> Self {
         let mut master_limiter = LookaheadSoftLimiter::new(INTERNAL_SAMPLE_RATE, 2);
         master_limiter.set_ceiling_dbtp(config.limiter_ceiling_dbtp);
+        let spatial_cfg = config.spatial.sanitized();
         Self {
-            config,
+            config: MixerConfig {
+                spatial: spatial_cfg,
+                ..config
+            },
             self_tx_active: false,
             tracks: HashMap::with_capacity(32),
             prefs: HashMap::with_capacity(64),
             server_priorities: HashMap::with_capacity(64),
-            seat_table: SpatialSeatTable::new(),
+            seat_table: SpatialSeatTable::with_config(spatial_cfg),
             comfort: ComfortAmbience::new(config.comfort_ambience),
             eq: StereoVoiceEq::new(config.eq_preset),
             master_limiter,
@@ -134,6 +138,10 @@ impl SpatialMixer {
             tail_ticks_remaining: 0,
             last_activity_at: None,
         }
+    }
+
+    pub fn set_channel_roster(&mut self, sessions: &[u32]) {
+        self.seat_table.set_channel_roster(sessions);
     }
 
     pub fn has_pending_work(&self) -> bool {
@@ -172,6 +180,7 @@ impl SpatialMixer {
     }
 
     pub fn update_config(&mut self, config: MixerConfig) {
+        let next_spatial = config.spatial.sanitized();
         let auto_changed = self.config.auto_level != config.auto_level;
         let dec_changed = self.config.opus_decoder != config.opus_decoder;
         let opt_changed = self.config.rx_denoise_strength != config.rx_denoise_strength
@@ -189,13 +198,17 @@ impl SpatialMixer {
                 }
             }
         }
-        if !config.spatial_pan_enabled {
+        self.seat_table.set_config(next_spatial);
+        if !next_spatial.enabled {
             for track in self.tracks.values_mut() {
                 track.current_pan = 0.0;
                 track.externalizer.reset();
             }
         }
-        self.config = config;
+        self.config = MixerConfig {
+            spatial: next_spatial,
+            ..config
+        };
         self.eq.set_preset(config.eq_preset);
         self.master_limiter.set_ceiling_dbtp(config.limiter_ceiling_dbtp);
         if auto_changed || dec_changed || opt_changed {
@@ -220,6 +233,10 @@ impl SpatialMixer {
 
     pub fn set_user_prefs(&mut self, session_id: u32, prefs: UserRxPrefs) {
         self.prefs.insert(session_id, prefs);
+        self.seat_table.set_override(session_id, prefs.spatial_seat);
+        let eff_prio = self.server_priorities.get(&session_id).copied().unwrap_or(false)
+            || prefs.local_priority;
+        self.seat_table.set_priority(session_id, eff_prio);
         if let Some(track) = self.tracks.get_mut(&session_id) {
             track.apply_prefs(prefs, self.config.auto_level);
         }
@@ -231,6 +248,9 @@ impl SpatialMixer {
 
     pub fn set_server_priority(&mut self, session_id: u32, priority: bool) {
         self.server_priorities.insert(session_id, priority);
+        let eff_prio =
+            priority || self.prefs.get(&session_id).is_some_and(|p| p.local_priority);
+        self.seat_table.set_priority(session_id, eff_prio);
         if let Some(track) = self.tracks.get_mut(&session_id) {
             track.server_priority = priority;
         }
@@ -440,7 +460,7 @@ impl SpatialMixer {
         let mut primary_pan = 0.0f32;
         if let Some(p_idx) = primary_idx {
             let p_sid = self.rendered_scratch[p_idx].sid;
-            primary_pan = if self.config.spatial_pan_enabled {
+            primary_pan = if self.config.spatial.enabled {
                 self.seat_table.pan_for(p_sid)
             } else {
                 0.0
@@ -458,7 +478,7 @@ impl SpatialMixer {
                 if Some(idx) == primary_idx {
                     continue;
                 }
-                let pan_i = if self.config.spatial_pan_enabled {
+                let pan_i = if self.config.spatial.enabled {
                     self.seat_table.pan_for(rt.sid)
                 } else {
                     0.0
@@ -496,7 +516,7 @@ impl SpatialMixer {
             let Some(track) = self.tracks.get_mut(&rt.sid) else {
                 continue;
             };
-            let target_pan = if self.config.spatial_pan_enabled {
+            let target_pan = if self.config.spatial.enabled {
                 self.seat_table.pan_for(rt.sid)
             } else {
                 0.0
@@ -517,11 +537,12 @@ impl SpatialMixer {
 
             track.externalizer.mix_into_stereo(
                 &rt.mono,
-                start_pan,
-                end_pan,
+                start_pan * MAX_SPATIAL_ANGLE_DEG,
+                end_pan * MAX_SPATIAL_ANGLE_DEG,
                 start_gain,
                 end_gain,
-                self.config.spatial_pan_enabled,
+                self.config.spatial.enabled,
+                self.config.spatial.strength,
                 out_stereo,
             );
         }
@@ -594,7 +615,7 @@ mod tests {
         mixer.set_server_priority(1, true);
 
         let mut stereo = [0.0f32; FRAME_SAMPLES_20MS];
-        for k in 0..20u64 {
+        for k in 0..50u64 {
             mixer.push_voice_packet(1, k * 2, p1.clone(), false);
             mixer.push_voice_packet(2, k * 2, p2.clone(), false);
             mixer.mix_10ms(&mut stereo);
@@ -603,11 +624,43 @@ mod tests {
 
         let t1 = &mixer.tracks[&1];
         let t2 = &mixer.tracks[&2];
-        assert!(t1.current_pan < -0.25, "expected left pan (~-0.42), got {}", t1.current_pan);
-        assert!(t2.current_pan > 0.25, "expected right pan (~+0.42), got {}", t2.current_pan);
+        assert!(t1.current_pan.abs() < 0.05, "expected priority speaker centered (~0°), got {}", t1.current_pan);
+        assert!(
+            t2.current_pan > 0.20 && t2.current_pan < 0.45,
+            "expected gentle right peer (~+22° / 60° = +0.367), got {}",
+            t2.current_pan
+        );
         assert!(t1.dugan_gain > 0.70, "priority speaker keeps strong gain, got {}", t1.dugan_gain);
         assert!(t2.dugan_gain < 0.45, "non-priority attenuated cleanly, got {}", t2.dugan_gain);
         assert!(stereo.iter().all(|s| s.abs() <= LIMITER_CEILING_LINEAR + 1e-6));
+    }
+
+    #[test]
+    fn two_equal_speakers_glide_to_symmetric_gentle_18deg_seats() {
+        let mut mixer = SpatialMixer::new(MixerConfig::default());
+        let p1 = make_opus_packet(350.0);
+        let p2 = make_opus_packet(650.0);
+
+        let mut stereo = [0.0f32; FRAME_SAMPLES_20MS];
+        for k in 0..50u64 {
+            mixer.push_voice_packet(10, k * 2, p1.clone(), false);
+            mixer.push_voice_packet(20, k * 2, p2.clone(), false);
+            mixer.mix_10ms(&mut stereo);
+            mixer.mix_10ms(&mut stereo);
+        }
+
+        let t10 = &mixer.tracks[&10];
+        let t20 = &mixer.tracks[&20];
+        assert!(
+            t10.current_pan < -0.25 && t10.current_pan > -0.35,
+            "expected gentle -18° left (-0.30), got {}",
+            t10.current_pan
+        );
+        assert!(
+            t20.current_pan > 0.25 && t20.current_pan < 0.35,
+            "expected gentle +18° right (+0.30), got {}",
+            t20.current_pan
+        );
     }
 
     #[test]

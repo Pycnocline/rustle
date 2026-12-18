@@ -11,7 +11,7 @@ use crate::diagnostics::linear_to_dbfs;
 use crate::gated_lufs::{AutoLevelConfig, GatedLufsNormalizer};
 use crate::jitter::{AdaptiveJitterBuffer, JitterPop};
 use crate::limiter::LookaheadSoftLimiter;
-use crate::spatial::SpeakerExternalizer;
+use crate::spatial::{SpeakerExternalizer, UserSpatialSeatOverride};
 use crate::time_scale::{TimeScaleAction, WsolaTimeScaler};
 use crate::{FRAME_SAMPLES_10MS, INTERNAL_SAMPLE_RATE};
 
@@ -49,6 +49,7 @@ pub struct UserRxPrefs {
     pub local_priority: bool,
     pub ns_mode: UserRxNsOverride,
     pub gated_lufs_enabled: bool,
+    pub spatial_seat: UserSpatialSeatOverride,
 }
 
 impl Default for UserRxPrefs {
@@ -59,6 +60,7 @@ impl Default for UserRxPrefs {
             local_priority: false,
             ns_mode: UserRxNsOverride::FollowGlobal,
             gated_lufs_enabled: true,
+            spatial_seat: UserSpatialSeatOverride::Auto,
         }
     }
 }

@@ -1,6 +1,5 @@
-use silero_vad_pure::{SampleRate as SileroSampleRate, SileroVad};
-
 use crate::resampler::Decimator3to1;
+use crate::silero_v6::SileroVadV6;
 use crate::{FRAME_SAMPLES_10MS, VAD_FRAME_SAMPLES};
 
 /// Maximum pre-roll capacity in 10 ms frames (supports up to 150 ms + margin cleanly).
@@ -19,10 +18,10 @@ pub struct VadDecision {
 }
 
 /// Neural Voice Activity Detector powered by pure-Rust `Silero VAD v6.2`.
-/// Downsamples 48 kHz 10 ms mono frames to 16 kHz / 32 ms (`512`-sample) chunks and
-/// maintains a configurable `100–150 ms` pre-roll ring buffer to prevent initial syllable clipping.
+/// Downsamples 48 kHz 10 ms mono frames to 16 kHz / 32 ms (`512`-sample + `64`-sample context) chunks
+/// and maintains a configurable `100–150 ms` pre-roll ring buffer to prevent initial syllable clipping.
 pub struct SileroVadGate {
-    vad: SileroVad,
+    vad: SileroVadV6,
     decimator: Decimator3to1,
     stage_16k: [f32; VAD_FRAME_SAMPLES * 2],
     stage_len: usize,
@@ -32,6 +31,7 @@ pub struct SileroVadGate {
     hangover_frames: u32,
     hangover_remaining: u32,
     prev_open: bool,
+    quiet_closed_frames: u32,
     preroll_target_frames: usize,
     preroll: [[f32; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES],
     preroll_write: usize,
@@ -42,8 +42,7 @@ pub struct SileroVadGate {
 
 impl SileroVadGate {
     pub fn new(threshold: f32, hangover_ms: u32, preroll_ms: u32) -> Self {
-        let vad = SileroVad::new(SileroSampleRate::Hz16000)
-            .expect("embedded Silero VAD v6.2 weights must load");
+        let vad = SileroVadV6::new();
         Self {
             vad,
             decimator: Decimator3to1::new(),
@@ -55,6 +54,7 @@ impl SileroVadGate {
             hangover_frames: (hangover_ms / 10).clamp(5, 100),
             hangover_remaining: 0,
             prev_open: false,
+            quiet_closed_frames: 0,
             preroll_target_frames: preroll_ms_to_frames(preroll_ms),
             preroll: [[0.0; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES],
             preroll_write: 0,
@@ -96,6 +96,7 @@ impl SileroVadGate {
         self.last_prob = 0.0;
         self.hangover_remaining = 0;
         self.prev_open = false;
+        self.quiet_closed_frames = 0;
         self.preroll_write = 0;
         self.preroll_count = 0;
     }
@@ -122,13 +123,15 @@ impl SileroVadGate {
         }
 
         while self.stage_len >= VAD_FRAME_SAMPLES {
-            if let Ok(prob) = self.vad.process(&self.stage_16k[..VAD_FRAME_SAMPLES]) {
-                self.last_prob = if prob.is_finite() {
-                    prob.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-            }
+            let chunk: &[f32; VAD_FRAME_SAMPLES] = (&self.stage_16k[..VAD_FRAME_SAMPLES])
+                .try_into()
+                .expect("512-sample VAD chunk");
+            let prob = self.vad.process_512(chunk);
+            self.last_prob = if prob.is_finite() {
+                prob.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let rem = self.stage_len - VAD_FRAME_SAMPLES;
             if rem > 0 {
                 self.stage_16k
@@ -147,7 +150,14 @@ impl SileroVadGate {
         #[cfg(not(test))]
         let effective_prob = self.last_prob;
 
-        let is_speech_now = effective_prob >= self.threshold;
+        // Schmitt-trigger hysteresis prevents stuttering on syllables near threshold
+        let onset_thresh = self.threshold;
+        let offset_thresh = (self.threshold - 0.15).max(0.10);
+        let is_speech_now = if self.prev_open {
+            effective_prob >= offset_thresh
+        } else {
+            effective_prob >= onset_thresh
+        };
         if is_speech_now {
             self.hangover_remaining = self.hangover_frames;
         } else if self.hangover_remaining > 0 {
@@ -158,6 +168,16 @@ impl SileroVadGate {
         let just_opened = !self.prev_open && gate_open;
         let is_terminator = self.prev_open && !gate_open;
         self.prev_open = gate_open;
+
+        if !gate_open && self.last_prob < 0.05 {
+            self.quiet_closed_frames = self.quiet_closed_frames.saturating_add(1);
+            if self.quiet_closed_frames >= 300 {
+                self.vad.reset_rnn_only();
+                self.quiet_closed_frames = 0;
+            }
+        } else {
+            self.quiet_closed_frames = 0;
+        }
 
         if !gate_open {
             // Keep rolling 100-150 ms pre-roll while closed so onset preserves consonants cleanly.
@@ -267,5 +287,84 @@ mod tests {
             );
         }
         assert_eq!(vad.take_preroll_into(&mut out), 0);
+    }
+
+    #[test]
+    fn synthetic_multi_vowel_speech_opens_silero_v6_gate_without_override() {
+        use std::f32::consts::TAU;
+        let mut vad = SileroVadGate::new(0.45, 420, 120);
+
+        // Confirm silence stays below 0.10 and never opens
+        let silence = [0.0f32; FRAME_SAMPLES_10MS];
+        let mut max_sil_prob = 0.0f32;
+        for _ in 0..80 {
+            let d = vad.process_10ms(&silence);
+            max_sil_prob = max_sil_prob.max(d.probability);
+            assert!(!d.gate_open);
+        }
+        assert!(max_sil_prob < 0.10, "silence prob too high: {max_sil_prob}");
+
+        // Generate 3s of 48 kHz multi-vowel formant speech -> Decimator3to1 -> SileroVadV6
+        let sr = 48_000.0f32;
+        let mut speech_48k = vec![0.0f32; 48_000 * 3];
+        let mut seed = 42u32;
+        let mut phase = 0.0f32;
+        let vowels = [
+            (730.0f32, 1090.0f32, 2440.0f32),
+            (270.0, 2290.0, 3010.0),
+            (530.0, 1840.0, 2480.0),
+            (300.0, 870.0, 2240.0),
+        ];
+        for (i, s) in speech_48k.iter_mut().enumerate() {
+            let t = i as f32 / sr;
+            let syl = ((t * 4.0) as usize) % 4;
+            let frac = (t * 4.0).fract();
+            let (f1, f2, f3) = vowels[syl];
+            let f0 = 125.0 + 25.0 * (TAU * 0.9 * t).sin() + 10.0 * (TAU * 2.3 * t).cos();
+            phase += f0 / sr;
+            if phase >= 1.0 {
+                phase -= 1.0;
+            }
+            let env = if frac < 0.08 {
+                frac / 0.08
+            } else if frac < 0.75 {
+                1.0
+            } else if frac < 0.85 {
+                (0.85 - frac) / 0.10
+            } else {
+                0.0
+            };
+            let mut v = 0.0f32;
+            for h in 1..30 {
+                let f = f0 * h as f32;
+                let g1 = (-((f - f1) / 90.0).powi(2)).exp();
+                let g2 = 0.65 * (-((f - f2) / 130.0).powi(2)).exp();
+                let g3 = 0.30 * (-((f - f3) / 180.0).powi(2)).exp();
+                let tilt = 1.0 / (1.0 + (f / 1200.0));
+                v += (g1 + g2 + g3) * tilt * (TAU * h as f32 * phase).sin();
+            }
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let wn = ((seed >> 8) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+            let fric = if frac < 0.12 { wn * 0.04 } else { 0.0 };
+            *s = (v * 0.12 * env + fric).clamp(-0.95, 0.95);
+        }
+
+        let mut max_prob = 0.0f32;
+        let mut open_frames = 0usize;
+        for arr in speech_48k.as_chunks::<FRAME_SAMPLES_10MS>().0 {
+            let d = vad.process_10ms(arr);
+            max_prob = max_prob.max(d.probability);
+            if d.gate_open {
+                open_frames += 1;
+            }
+        }
+        assert!(
+            max_prob > 0.85,
+            "expected multi-vowel speech max_prob > 0.85, got {max_prob}"
+        );
+        assert!(
+            open_frames >= 50,
+            "expected VAD gate to stay open across speech, open_frames={open_frames}"
+        );
     }
 }

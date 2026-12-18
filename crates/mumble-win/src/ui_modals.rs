@@ -6,10 +6,11 @@ use mumble_core::cert::inspect_client_identity;
 use mumble_core::{
     AclRuleView, AclView, AppConfig, AudioDeviceList, AudioSettings, BanView, ChannelView,
     ChatImage, ConfigComfortAmbience, ConfigDeEsserMode, ConfigDeepFilterStrength,
-    ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigTransmitMode, ConfigTxRedundancyMode,
-    DecodedAvatar, NetworkSettings, PttKeyBind, RichLink, SavedServer, ShortcutsConfig, TofuPrompt,
-    TofuReason, UiLanguage, UiSettings, UiSnapshot, UiTheme, UserRxNsOverride, UserStatsView,
-    UserView, WhisperConfig, WhisperTargetMode, parse_mumble_url, strip_html_basic,
+    ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigSpatialSeatMode, ConfigSpatialStrength,
+    ConfigTransmitMode, ConfigTxRedundancyMode, DecodedAvatar, NetworkSettings, PttKeyBind,
+    RichLink, SavedServer, ShortcutsConfig, TofuPrompt, TofuReason, UiLanguage, UiSettings,
+    UiSnapshot, UiTheme, UserRxNsOverride, UserSpatialSeatOverride, UserStatsView, UserView,
+    WhisperConfig, WhisperTargetMode, parse_mumble_url, strip_html_basic,
 };
 use slint::{ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
@@ -176,6 +177,40 @@ pub const COMFORT_CHOICES: &[(ConfigComfortAmbience, &str)] = &[
     (ConfigComfortAmbience::Off, "Off"),
     (ConfigComfortAmbience::Subtle, "Pink (-64 dBFS)"),
     (ConfigComfortAmbience::RoomCozy, "Micro Room (ER)"),
+];
+
+pub const SPATIAL_MODE_CHOICES: &[(ConfigSpatialSeatMode, &str)] = &[
+    (ConfigSpatialSeatMode::SmartRoundTable, "Smart Round Table"),
+    (ConfigSpatialSeatMode::ChannelFixed, "Fixed Channel Seats"),
+    (ConfigSpatialSeatMode::CenterOnly, "Center Externalize"),
+];
+
+pub const SPATIAL_WIDTH_CHOICES: &[(f32, &str)] = &[
+    (25.0, "Compact (±25°)"),
+    (40.0, "Natural (±40°)"),
+    (55.0, "Wide (±55°)"),
+];
+
+pub const SPATIAL_STRENGTH_CHOICES: &[(ConfigSpatialStrength, &str)] = &[
+    (ConfigSpatialStrength::Subtle, "Subtle"),
+    (ConfigSpatialStrength::Balanced, "Balanced"),
+    (ConfigSpatialStrength::Deep, "Deep"),
+];
+
+pub const SPATIAL_COOLDOWN_CHOICES: &[(u32, &str)] = &[
+    (15, "15 s"),
+    (45, "45 s (Std)"),
+    (90, "90 s"),
+    (0, "Keep in Channel"),
+];
+
+pub const USER_SPATIAL_SEAT_CHOICES: &[(UserSpatialSeatOverride, &str)] = &[
+    (UserSpatialSeatOverride::Auto, "Auto (Smart)"),
+    (UserSpatialSeatOverride::Center, "Center (0°)"),
+    (UserSpatialSeatOverride::FrontLeft, "Front Left"),
+    (UserSpatialSeatOverride::FrontRight, "Front Right"),
+    (UserSpatialSeatOverride::OuterLeft, "Side Left"),
+    (UserSpatialSeatOverride::OuterRight, "Side Right"),
 ];
 
 pub fn decoded_avatar_to_slint(av: &DecodedAvatar) -> slint::Image {
@@ -766,6 +801,68 @@ pub fn open_settings_modal(
     app.set_set_opus_bwe(cfg.audio.opus_osce_bwe);
 
     app.set_set_spatial(cfg.audio.spatial_pan_enabled);
+    let sm_opts: Vec<SharedString> = SPATIAL_MODE_CHOICES
+        .iter()
+        .map(|(_, s)| SharedString::from(*s))
+        .collect();
+    sync_model_rc(&app.get_set_spatial_mode_options(), sm_opts, |m| {
+        app.set_set_spatial_mode_options(m)
+    });
+    let sm_idx = SPATIAL_MODE_CHOICES
+        .iter()
+        .position(|(m, _)| *m == cfg.audio.spatial_seat_mode)
+        .unwrap_or(0);
+    app.set_set_spatial_mode_idx(sm_idx as i32);
+    app.set_set_spatial_mode_val(SPATIAL_MODE_CHOICES[sm_idx].1.into());
+
+    let sw_opts: Vec<SharedString> = SPATIAL_WIDTH_CHOICES
+        .iter()
+        .map(|(_, s)| SharedString::from(*s))
+        .collect();
+    sync_model_rc(&app.get_set_spatial_width_options(), sw_opts, |m| {
+        app.set_set_spatial_width_options(m)
+    });
+    let sw_idx = SPATIAL_WIDTH_CHOICES
+        .iter()
+        .enumerate()
+        .min_by(|(_, (a, _)), (_, (b, _))| {
+            (a - cfg.audio.spatial_width_deg)
+                .abs()
+                .total_cmp(&(b - cfg.audio.spatial_width_deg).abs())
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(1);
+    app.set_set_spatial_width_idx(sw_idx as i32);
+    app.set_set_spatial_width_val(SPATIAL_WIDTH_CHOICES[sw_idx].1.into());
+
+    let ss_opts: Vec<SharedString> = SPATIAL_STRENGTH_CHOICES
+        .iter()
+        .map(|(_, s)| SharedString::from(*s))
+        .collect();
+    sync_model_rc(&app.get_set_spatial_strength_options(), ss_opts, |m| {
+        app.set_set_spatial_strength_options(m)
+    });
+    let ss_idx = SPATIAL_STRENGTH_CHOICES
+        .iter()
+        .position(|(s, _)| *s == cfg.audio.spatial_strength)
+        .unwrap_or(1);
+    app.set_set_spatial_strength_idx(ss_idx as i32);
+    app.set_set_spatial_strength_val(SPATIAL_STRENGTH_CHOICES[ss_idx].1.into());
+
+    let sc_opts: Vec<SharedString> = SPATIAL_COOLDOWN_CHOICES
+        .iter()
+        .map(|(_, s)| SharedString::from(*s))
+        .collect();
+    sync_model_rc(&app.get_set_spatial_cooldown_options(), sc_opts, |m| {
+        app.set_set_spatial_cooldown_options(m)
+    });
+    let sc_idx = SPATIAL_COOLDOWN_CHOICES
+        .iter()
+        .position(|(secs, _)| *secs == cfg.audio.spatial_cooldown_secs)
+        .unwrap_or(1);
+    app.set_set_spatial_cooldown_idx(sc_idx as i32);
+    app.set_set_spatial_cooldown_val(SPATIAL_COOLDOWN_CHOICES[sc_idx].1.into());
+
     app.set_set_dugan(cfg.audio.dugan_automixer_enabled);
     app.set_set_spectral_unmask(cfg.audio.spectral_unmasking_enabled);
     let ca_idx = COMFORT_CHOICES
@@ -994,6 +1091,22 @@ pub fn read_settings_from_ui(
     audio.opus_osce_bwe = app.get_set_opus_bwe();
 
     audio.spatial_pan_enabled = app.get_set_spatial();
+    let sm_i = app
+        .get_set_spatial_mode_idx()
+        .clamp(0, (SPATIAL_MODE_CHOICES.len() - 1) as i32) as usize;
+    audio.spatial_seat_mode = SPATIAL_MODE_CHOICES[sm_i].0;
+    let sw_i = app
+        .get_set_spatial_width_idx()
+        .clamp(0, (SPATIAL_WIDTH_CHOICES.len() - 1) as i32) as usize;
+    audio.spatial_width_deg = SPATIAL_WIDTH_CHOICES[sw_i].0;
+    let ss_i = app
+        .get_set_spatial_strength_idx()
+        .clamp(0, (SPATIAL_STRENGTH_CHOICES.len() - 1) as i32) as usize;
+    audio.spatial_strength = SPATIAL_STRENGTH_CHOICES[ss_i].0;
+    let sc_i = app
+        .get_set_spatial_cooldown_idx()
+        .clamp(0, (SPATIAL_COOLDOWN_CHOICES.len() - 1) as i32) as usize;
+    audio.spatial_cooldown_secs = SPATIAL_COOLDOWN_CHOICES[sc_i].0;
     audio.dugan_automixer_enabled = app.get_set_dugan();
     audio.spectral_unmasking_enabled = app.get_set_spectral_unmask();
 
@@ -1167,6 +1280,16 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
         app.set_set_tx_duck_idx(i as i32);
         app.set_set_tx_duck_val(TX_DUCK_CHOICES[i].1.into());
     };
+    let set_spatial_opts = |mode_i: usize, width_i: usize, strength_i: usize, cd_i: usize| {
+        app.set_set_spatial_mode_idx(mode_i as i32);
+        app.set_set_spatial_mode_val(SPATIAL_MODE_CHOICES[mode_i].1.into());
+        app.set_set_spatial_width_idx(width_i as i32);
+        app.set_set_spatial_width_val(SPATIAL_WIDTH_CHOICES[width_i].1.into());
+        app.set_set_spatial_strength_idx(strength_i as i32);
+        app.set_set_spatial_strength_val(SPATIAL_STRENGTH_CHOICES[strength_i].1.into());
+        app.set_set_spatial_cooldown_idx(cd_i as i32);
+        app.set_set_spatial_cooldown_val(SPATIAL_COOLDOWN_CHOICES[cd_i].1.into());
+    };
     let set_lufs = |fl: usize, cl: usize, mb: usize, sp: usize| {
         app.set_set_lufs_floor_idx(fl as i32);
         app.set_set_lufs_floor_val(LUFS_FLOOR_CHOICES[fl].1.into());
@@ -1192,6 +1315,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             set_opus_enh(1);
             app.set_set_opus_bwe(true);
             app.set_set_spatial(true);
+            set_spatial_opts(0, 1, 1, 1);
             app.set_set_dugan(true);
             app.set_set_spectral_unmask(true);
             set_comfort(0);
@@ -1217,6 +1341,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             set_opus_enh(3);
             app.set_set_opus_bwe(true);
             app.set_set_spatial(true);
+            set_spatial_opts(0, 0, 0, 1);
             app.set_set_dugan(true);
             app.set_set_spectral_unmask(true);
             set_comfort(2);
@@ -1243,6 +1368,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             set_opus_enh(1);
             app.set_set_opus_bwe(false);
             app.set_set_spatial(false);
+            set_spatial_opts(2, 1, 0, 1);
             app.set_set_dugan(false);
             app.set_set_spectral_unmask(false);
             set_comfort(0);
@@ -1268,6 +1394,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             set_opus_enh(1);
             app.set_set_opus_bwe(true);
             app.set_set_spatial(true);
+            set_spatial_opts(0, 1, 1, 1);
             app.set_set_dugan(true);
             app.set_set_spectral_unmask(true);
             set_comfort(1);
@@ -1319,13 +1446,22 @@ pub fn format_user_telemetry(user: &UserView, global_rx_ns_enabled: bool) -> Str
         format!("DeepFilter3: off [{ns_override}]")
     };
 
-    let pan_pct = (user.spatial_pan * 100.0).round() as i32;
-    let seat_state = if pan_pct.abs() < 3 {
-        "Seat: C".to_owned()
-    } else if pan_pct < 0 {
-        format!("Seat: L{}%", -pan_pct)
+    let deg = (user.spatial_pan * mumble_core::MAX_SPATIAL_ANGLE_DEG).round() as i32;
+    let base_seat = if deg.abs() < 2 {
+        "Seat: C (0°)".to_owned()
+    } else if deg < 0 {
+        format!("Seat: L{}°", -deg)
     } else {
-        format!("Seat: R{}%", pan_pct)
+        format!("Seat: R{}°", deg)
+    };
+    let seat_state = if user.prefs.spatial_seat != UserSpatialSeatOverride::Auto {
+        let pin_label = USER_SPATIAL_SEAT_CHOICES
+            .iter()
+            .find(|(s, _)| *s == user.prefs.spatial_seat)
+            .map_or("Custom", |(_, l)| *l);
+        format!("{base_seat} [Pin: {pin_label}]")
+    } else {
+        base_seat
     };
 
     format!(
@@ -1502,6 +1638,20 @@ pub fn open_user_modal(
     };
     app.set_um_ns_idx(ns_idx as i32);
     app.set_um_ns_val(USER_NS_LABELS[ns_idx].into());
+
+    let seat_labels: Vec<SharedString> = USER_SPATIAL_SEAT_CHOICES
+        .iter()
+        .map(|(_, s)| SharedString::from(*s))
+        .collect();
+    sync_model_rc(&app.get_um_spatial_seats(), seat_labels, |m| {
+        app.set_um_spatial_seats(m)
+    });
+    let seat_idx = USER_SPATIAL_SEAT_CHOICES
+        .iter()
+        .position(|(seat, _)| *seat == user.prefs.spatial_seat)
+        .unwrap_or(0);
+    app.set_um_spatial_seat_idx(seat_idx as i32);
+    app.set_um_spatial_seat_val(USER_SPATIAL_SEAT_CHOICES[seat_idx].1.into());
 
     app.set_um_local_comment(user.local_comment.clone().unwrap_or_default().into());
     app.set_um_server_muted(user.server_mute);
