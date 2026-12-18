@@ -149,7 +149,24 @@ impl DeepFilterEngine {
             self.strength = strength;
             self.df.set_atten_lim(strength.atten_lim_db());
             self.df.set_pf_beta(strength.post_filter_beta());
+            if !strength.is_enabled() {
+                self.last_lsnr_db = 35.0;
+            }
         }
+    }
+
+    pub fn reset(&mut self) {
+        if let Ok(mut fresh) = clone_shared_df_tract() {
+            fresh.set_atten_lim(self.strength.atten_lim_db());
+            fresh.set_pf_beta(self.strength.post_filter_beta());
+            self.df = fresh;
+        }
+        if self.hpf.is_some() {
+            self.hpf = Some(Hpf80Hz::new());
+        }
+        self.in_arr.fill(0.0);
+        self.out_arr.fill(0.0);
+        self.last_lsnr_db = if self.strength.is_enabled() { 0.0 } else { 35.0 };
     }
 
     #[inline]
@@ -164,6 +181,7 @@ impl DeepFilterEngine {
             hpf.process_in_place(frame);
         }
         if !self.strength.is_enabled() {
+            self.last_lsnr_db = 35.0;
             return 35.0;
         }
         if let Some(dst) = self.in_arr.as_slice_mut() {

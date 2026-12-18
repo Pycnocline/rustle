@@ -173,9 +173,9 @@ export component SettingsModal inherits Rectangle {
     in property <[string]> set-tx-modes: ["Push-to-Talk", "Neural VAD", "Continuous"];
     in-out property <int> set-tx-idx: 1;
     in-out property <string> set-tx-val: "Neural VAD";
-    in property <[string]> set-ptt-options: ["Left Ctrl", "Right Ctrl", "Right Alt", "Caps Lock", "F9", "Mouse 4", "Mouse 5", "Space", "V"];
+    in property <[string]> set-ptt-options: ["Right Ctrl", "Right Alt", "Left Alt", "Caps Lock", "V", "B", "F1", "F2", "F3", "F4", "Mouse 4", "Mouse 5"];
     in-out property <int> set-ptt-idx: 0;
-    in-out property <string> set-ptt-val: "Left Ctrl";
+    in-out property <string> set-ptt-val: "Right Ctrl";
     in property <[string]> set-vad-options: ["Sensitive", "Balanced", "Strict"];
     in-out property <int> set-vad-idx: 1;
     in-out property <string> set-vad-val: "Balanced";
@@ -233,7 +233,7 @@ export component SettingsModal inherits Rectangle {
     in-out property <string> set-eq-val: "Flat";
 
     // Tab 3: Hotkeys, Whisper & Appearance
-    in property <[string]> shortcut-key-names: ["Disabled", "Left Alt", "F9", "F10", "F11", "Pause", "Mouse 4", "Mouse 5"];
+    in property <[string]> shortcut-key-names: ["Disabled", "Left Alt", "F1", "F2", "F3", "F4", "B", "V", "Caps Lock", "Right Alt", "Right Ctrl", "Mouse 4", "Mouse 5"];
     in-out property <int> set-hk-mute-idx: 0;
     in-out property <string> set-hk-mute-val: "Disabled";
     in-out property <int> set-hk-deaf-idx: 0;
@@ -268,7 +268,7 @@ export component SettingsModal inherits Rectangle {
     in-out property <bool> set-force-tcp: false;
     in-out property <bool> set-auto-reconnect: true;
     in-out property <bool> set-auto-connect-startup: false;
-    in-out property <string> set-reconnect-secs: "5";
+    in-out property <string> set-reconnect-secs: "3";
     in property <string> cert-path: "";
     in property <string> cert-sha1: "";
     in property <string> cert-sha256: "";
@@ -291,6 +291,12 @@ export component SettingsModal inherits Rectangle {
     callback regenerate-client-cert();
     callback delete-known-cert(string);
     callback clear-known-certs();
+
+    changed set-tab => {
+        set-scroll.content-y = 0px;
+        ComboPopup.close();
+        Tooltip.hide();
+    }
 
     width: 100%;
     height: 100%;
@@ -410,7 +416,7 @@ export component SettingsModal inherits Rectangle {
 
                     VerticalLayout {
                         x: 0px;
-                        width: max(60px, set-scroll.visible-width - 14px);
+                        width: max(60px, set-scroll.visible-width - 4px);
                         padding: 14px;
                         spacing: 12px;
                         alignment: start;
@@ -775,7 +781,7 @@ export component SettingsModal inherits Rectangle {
                                     spacing-horizontal: 10px;
                                     spacing-vertical: 8px;
                                     Row {
-                                        Text { width: 102px; text: I18n.zh ? "全局接收降噪:" : "Global RX NS:"; font-size: Theme.fs-label-sm; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        Text { width: 112px; text: I18n.zh ? "全局接收降噪:" : "Global RX NS:"; font-size: Theme.fs-label-sm; color: Theme.text; vertical-alignment: center; overflow: elide; }
                                         AppComboBox {
                                             combo-id: "set-rx-ns";
                                             horizontal-stretch: 1;
@@ -785,23 +791,9 @@ export component SettingsModal inherits Rectangle {
                                             current-index <=> root.set-rx-ns-idx;
                                             current-value <=> root.set-rx-ns-val;
                                         }
-                                        VerticalLayout {
-                                            colspan: 2;
-                                            horizontal-stretch: 1;
-                                            min-width: 0px;
-                                            preferred-width: 0px;
-                                            alignment: center;
-                                            AppCheckBox {
-                                                horizontal-stretch: 1;
-                                                min-width: 0px;
-                                                preferred-width: 0px;
-                                                text: I18n.zh ? "NetEQ 不变调变速抗抖缓冲" : "NetEQ Pitch-Preserving Time-Scale";
-                                                checked <=> root.set-neteq-timescale;
-                                            }
-                                        }
                                     }
                                     Row {
-                                        Text { text: I18n.zh ? "Opus 解码增强:" : "Opus Enhance:"; font-size: Theme.fs-label-sm; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        Text { width: 112px; text: I18n.zh ? "Opus 解码增强:" : "Opus Enhance:"; font-size: Theme.fs-label-sm; color: Theme.text; vertical-alignment: center; overflow: elide; }
                                         AppComboBox {
                                             combo-id: "set-opus-enhance";
                                             horizontal-stretch: 1;
@@ -811,20 +803,24 @@ export component SettingsModal inherits Rectangle {
                                             current-index <=> root.set-opus-enhance-idx;
                                             current-value <=> root.set-opus-enhance-val;
                                         }
-                                        VerticalLayout {
-                                            colspan: 2;
-                                            horizontal-stretch: 1;
-                                            min-width: 0px;
-                                            preferred-width: 0px;
-                                            alignment: center;
-                                            AppCheckBox {
-                                                horizontal-stretch: 1;
-                                                min-width: 0px;
-                                                preferred-width: 0px;
-                                                text: I18n.zh ? "OSCE BWE 频带扩展 (16→48k)" : "OSCE BWE (16→48 kHz)";
-                                                checked <=> root.set-opus-bwe;
-                                            }
-                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    AppCheckBox {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        preferred-width: 0px;
+                                        text: I18n.zh ? "NetEQ 不变调变速抗抖缓冲" : "NetEQ Pitch-Preserving Time-Scale";
+                                        checked <=> root.set-neteq-timescale;
+                                    }
+                                    AppCheckBox {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        preferred-width: 0px;
+                                        text: I18n.zh ? "OSCE BWE 频带扩展 (16→48k)" : "OSCE BWE (16→48 kHz)";
+                                        checked <=> root.set-opus-bwe;
                                     }
                                 }
 
@@ -1171,7 +1167,7 @@ export component SettingsModal inherits Rectangle {
                                             text: I18n.zh ? "自动缩放并压缩为 <= 128 KB 同步至服务器（右侧淡出显示于频道列表）" : "Auto-resized (<= 128 KB) and rendered as a right-faded channel nameplate";
                                             font-size: 10.5px;
                                             color: Theme.text-muted;
-                                            overflow: elide;
+                                            wrap: word-wrap;
                                         }
                                     }
 

@@ -44,6 +44,17 @@ impl SpatialSeatTable {
         self.seats.remove(&session_id);
     }
 
+    /// Advances cooldown time while no speakers are actively transmitting and expires timed-out seats.
+    pub fn advance_idle_ticks(&mut self, ticks: u64) {
+        if ticks == 0 || self.seats.is_empty() {
+            return;
+        }
+        self.tick = self.tick.saturating_add(ticks);
+        let now = self.tick;
+        self.seats
+            .retain(|_, entry| now.saturating_sub(entry.last_active_tick) <= Self::COOLDOWN_TICKS);
+    }
+
     /// Advances the table by one 10 ms tick, expires timed-out seats, and updates active speakers.
     pub fn update_active_speakers(&mut self, active_sessions: &[u32]) {
         self.tick = self.tick.saturating_add(1);

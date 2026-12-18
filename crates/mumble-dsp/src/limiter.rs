@@ -60,7 +60,12 @@ impl LookaheadSoftLimiter {
     }
 
     pub fn set_ceiling_dbtp(&mut self, dbtp: f32) {
-        self.ceiling = 10.0f32.powf(dbtp.clamp(-12.0, -0.5) / 20.0);
+        let safe_db = if dbtp.is_finite() {
+            dbtp.clamp(-12.0, -0.5)
+        } else {
+            LIMITER_CEILING_DBTP
+        };
+        self.ceiling = 10.0f32.powf(safe_db / 20.0);
     }
 
     pub fn ceiling_linear(&self) -> f32 {

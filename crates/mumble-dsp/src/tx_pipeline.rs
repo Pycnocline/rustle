@@ -242,11 +242,10 @@ pub struct TxPipeline {
     frame_20ms_buf: [f32; FRAME_SAMPLES_20MS],
     preroll_scratch: [[f32; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES],
     accum_samples: usize,
-    encode_buf: [u8; 1500],
+    encode_buf: [u8; 958],
     pending_packets: VecDeque<TxEncodedPacket>,
     was_transmitting: bool,
     active_target: u8,
-    pending_terminator: bool,
     last_tx_sample: f32,
     smoothed_ns_reduction_db: f32,
     last_loss_hint: i32,
@@ -290,11 +289,10 @@ impl TxPipeline {
             frame_20ms_buf: [0.0; FRAME_SAMPLES_20MS],
             preroll_scratch: [[0.0; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES],
             accum_samples: 0,
-            encode_buf: [0u8; 1500],
+            encode_buf: [0u8; 958],
             pending_packets: VecDeque::with_capacity(MAX_PREROLL_FRAMES + 2),
             was_transmitting: false,
             active_target: 0,
-            pending_terminator: false,
             last_tx_sample: 0.0,
             smoothed_ns_reduction_db: 0.0,
             last_loss_hint: 0,
@@ -345,11 +343,16 @@ impl TxPipeline {
     }
 
     pub fn update_config(&mut self, config: TxConfig) {
+        let mode_changed = self.config.transmit_mode != config.transmit_mode;
         let aec_changed = self.config.enable_aec3 != config.enable_aec3;
         let delay_changed = self.config.aec_initial_delay_ms != config.aec_initial_delay_ms;
         let bitrate_changed = self.config.bitrate_bps != config.bitrate_bps;
         let red_changed = self.config.redundancy_mode != config.redundancy_mode;
         self.config = config;
+
+        if mode_changed {
+            self.vad.reset();
+        }
 
         if config.enable_aec3 {
             if self.aec_chain.is_none() || aec_changed {
@@ -431,7 +434,13 @@ impl TxPipeline {
             TxRedundancyMode::AlwaysOn => {
                 self.encoder.set_inband_fec(true);
                 self.encoder.set_packet_loss_perc(loss.clamp(12, 40));
-                let dred = if bps < 20_000 { 4 } else { 8 };
+                let dred = if bps < 20_000 {
+                    4
+                } else if loss >= 15 {
+                    12
+                } else {
+                    8
+                };
                 self.encoder.set_dred_duration(dred);
             }
         }
@@ -515,6 +524,9 @@ impl TxPipeline {
                 self.was_transmitting = false;
                 self.simple_hpf.reset();
                 let term = self.flush_fade_out_terminator();
+                if let Some(df) = self.df_engine.as_mut() {
+                    df.reset();
+                }
                 self.active_target = target;
                 return term;
             }
@@ -593,6 +605,7 @@ impl TxPipeline {
         let (should_tx, vad_prob, vad_open, vad_just_opened) = match self.config.transmit_mode {
             TransmitMode::Vad => {
                 if target > 0 {
+                    self.vad.reset();
                     (true, 1.0, true, false)
                 } else {
                     let d = self.vad.process_10ms(&self.processed_10ms);
@@ -700,9 +713,7 @@ impl TxPipeline {
         if self.accum_samples >= FRAME_SAMPLES_20MS {
             self.accum_samples = 0;
             self.last_tx_sample = self.frame_20ms_buf[FRAME_SAMPLES_20MS - 1];
-            let is_last = self.pending_terminator;
-            self.pending_terminator = false;
-            return self.encode_chunk(2, is_last);
+            return self.encode_chunk(2, false);
         }
 
         None
@@ -898,6 +909,8 @@ mod tests {
             redundancy_mode: TxRedundancyMode::AlwaysOn,
             ..cfg
         });
+        assert_eq!(tx.dred_duration_frames(), 12);
+        tx.set_packet_loss_hint(0);
         assert_eq!(tx.dred_duration_frames(), 8);
     }
 
@@ -987,5 +1000,40 @@ mod tests {
             .expect("subsequent frame finishes 20ms public packet");
         assert_eq!(pub_pkt.target, 0);
         assert!(!pub_pkt.is_last);
+    }
+
+    #[test]
+    fn tx_pipeline_always_on_dred_scales_and_resets_vad_and_df_cleanly() {
+        let cfg = TxConfig {
+            transmit_mode: TransmitMode::Vad,
+            denoise_strength: DeepFilterStrength::Balanced18dB,
+            redundancy_mode: TxRedundancyMode::AlwaysOn,
+            bitrate_bps: 32_000,
+            ..TxConfig::default()
+        };
+        let mut tx = TxPipeline::new(cfg).unwrap();
+        assert_eq!(tx.dred_duration_frames(), 8);
+        tx.set_packet_loss_hint(15);
+        assert_eq!(tx.dred_duration_frames(), 12);
+
+        // Whisper in VAD mode resets VAD so releasing whisper does not trigger pre-roll burst
+        let speech = [0.25f32; FRAME_SAMPLES_10MS];
+        tx.set_vad_prob_override(Some(0.92));
+        let _ = tx.process_capture_10ms_with_target(&speech, false, false, 0, None);
+        let _ = tx.process_capture_10ms_with_target(&speech, false, false, 1, None);
+        tx.set_vad_prob_override(Some(0.0));
+        let _ = tx.process_capture_10ms_with_target(&speech, false, false, 0, None);
+        assert!(tx.take_pending_packet().is_none());
+
+        // Transition to mute resets DeepFilterNet3 without panicking
+        let _ = tx.process_capture_10ms_with_target(&speech, false, true, 0, None);
+        assert!(!tx.is_transmitting());
+
+        // Mode change resets VAD cleanly
+        tx.update_config(TxConfig {
+            transmit_mode: TransmitMode::PushToTalk,
+            ..cfg
+        });
+        assert_eq!(tx.vad_last_prob(), 0.0);
     }
 }

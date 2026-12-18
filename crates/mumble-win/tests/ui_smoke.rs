@@ -1594,12 +1594,28 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert_eq!(app.get_set_tx_redundancy_idx(), 2);
     assert_eq!(app.get_set_deesser_idx(), 2);
     assert_eq!(app.get_set_comfort_ambience_idx(), 2);
+    assert!(app.get_set_ducking());
+    assert_eq!(app.get_set_tx_duck_idx(), 2);
+    assert_eq!(app.get_set_lufs_boost_idx(), 2);
     assert!(!app.get_set_preset_notice().is_empty());
 
-    // Re-open resets preset notice and checks device preservation
+    // Preset #3 ("Studio Raw") clears ducking, TX duck, AEC & restores LUFS defaults; Preset #0 restores balanced defaults
+    app.invoke_apply_audio_preset(3);
+    assert!(!app.get_set_ducking());
+    assert_eq!(app.get_set_tx_duck_idx(), 0);
+    assert!(!app.get_set_aec());
+    assert_eq!(app.get_set_lufs_boost_idx(), 0);
+    app.invoke_apply_audio_preset(0);
+    assert!(app.get_set_ducking());
+    assert_eq!(app.get_set_tx_duck_idx(), 0);
+    assert_eq!(app.get_set_lufs_boost_idx(), 1);
+    assert_eq!(app.get_set_lufs_speed_idx(), 1);
+
+    // Re-open resets preset notice and checks device preservation & minimize-to-tray sync
     *settings_choices.borrow_mut() =
         open_settings_modal(&app, &cfg, &snap.devices, &snap, &cert_tmp_dir);
     assert!(app.get_set_preset_notice().is_empty());
+    assert_eq!(app.get_set_minimize_tray(), cfg.ui.minimize_to_tray);
 
     // Preserving unsaved device dropdown selection during background device refresh
     {
@@ -1707,12 +1723,20 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.invoke_apply_theme(false);
     app.invoke_apply_language(true);
     let alice = snap.users.get(&11).expect("Alice in mock snapshot");
+    let mut idle_df_user = alice.clone();
+    idle_df_user.ns_suspended = true;
+    idle_df_user.prefs.ns_mode = mumble_core::UserRxNsOverride::ForceDeepFilter;
+    assert!(
+        mumble_win::ui_modals::format_user_telemetry(&idle_df_user, false)
+            .contains("DeepFilter3: idle [ForceDF3]")
+    );
     open_user_modal(&app, &snap, alice, app.get_set_theme_dark(), &mut avatar_cache);
     assert_eq!(app.get_active_modal().as_str(), "user-menu");
     assert!(app.get_um_has_avatar());
     assert!(app.get_um_in_comfort_window());
     assert!((app.get_um_volume_pct() - 125.0).abs() < 0.1);
     assert!(app.get_um_stats_summary().contains("UDP"));
+    assert!(app.get_um_telemetry().contains("DeepFilter3: active"));
     app.set_um_tab(0);
     capture_and_save_png(&app, 960, 620, "09_user_modal_light_zh.png");
     app.invoke_close_modal();

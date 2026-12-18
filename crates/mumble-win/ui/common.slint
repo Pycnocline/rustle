@@ -998,6 +998,10 @@ export component ComboPopupOverlay inherits Rectangle {
                 ComboPopup.close();
             }
         }
+        scroll-event(_ev) => {
+            ComboPopup.close();
+            return reject;
+        }
     }
 
     Rectangle {

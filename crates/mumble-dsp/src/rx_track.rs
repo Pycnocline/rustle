@@ -274,21 +274,19 @@ impl RxUserTrack {
         self.decoded_fifo.clear();
         self.fifo_real_samples = 0;
         self.fifo_plc_consecutive = 0;
+        self.dred_cache = None;
         self.tail_drain_frames = 0;
         self.lufs.mark_idle();
         self.is_speaking = false;
         self.smoothed_rms = 0.0;
         self.speech_streak_ticks = 0;
         self.last_rms_db = -96.0;
+        self.idle_frames = Self::NS_IDLE_SUSPEND_FRAMES;
+        self.ns_suspended = true;
         if had_real {
-            self.idle_frames = 0;
             self.total_idle_ticks = 0;
         } else {
-            self.idle_frames = self.idle_frames.saturating_add(1);
             self.total_idle_ticks = self.total_idle_ticks.saturating_add(1);
-            if self.idle_frames >= Self::NS_IDLE_SUSPEND_FRAMES {
-                self.ns_suspended = true;
-            }
         }
         false
     }
@@ -400,8 +398,13 @@ impl RxUserTrack {
         if self.neteq_time_scale_enabled && self.fifo_real_samples >= self.decoded_fifo.len() {
             match self.jitter.recommend_time_scale(self.decoded_fifo.len()) {
                 TimeScaleAction::Accelerate => {
-                    let removed = self.time_scaler.try_accelerate(&mut self.decoded_fifo);
-                    self.fifo_real_samples = self.fifo_real_samples.saturating_sub(removed);
+                    if self.decoded_fifo.len() < 1440 {
+                        self.pop_one_queued_into_fifo();
+                    }
+                    if self.fifo_real_samples >= self.decoded_fifo.len() {
+                        let removed = self.time_scaler.try_accelerate(&mut self.decoded_fifo);
+                        self.fifo_real_samples = self.fifo_real_samples.saturating_sub(removed);
+                    }
                 }
                 TimeScaleAction::PreemptiveExpand => {
                     let inserted = self
@@ -416,6 +419,12 @@ impl RxUserTrack {
             }
         }
 
+        if self.decoded_fifo.len() < FRAME_SAMPLES_10MS && !self.jitter.is_active() {
+            self.decoded_fifo.clear();
+            self.fifo_real_samples = 0;
+            self.fifo_plc_consecutive = 0;
+            self.dred_cache = None;
+        }
         if self.decoded_fifo.len() < FRAME_SAMPLES_10MS {
             out_frame.fill(0.0);
             self.idle_frames = self.idle_frames.saturating_add(1);
@@ -506,7 +515,7 @@ impl RxUserTrack {
 
         // Mandatory 1.5 ms lookahead soft limiter (-1.0 dBTP) per user track
         self.limiter.process_mono_in_place(out_frame);
-        self.tail_drain_frames = 2;
+        self.tail_drain_frames = if self.df_engine.is_some() { 4 } else { 2 };
 
         let sum_sq: f32 = out_frame.iter().map(|&s| s * s).sum();
         let rms = (sum_sq / FRAME_SAMPLES_10MS as f32).sqrt();
@@ -562,6 +571,77 @@ impl RxUserTrack {
             .map_err(|_| ())
     }
 
+    fn pop_one_queued_into_fifo(&mut self) {
+        loop {
+            match self.jitter.pop_next() {
+                JitterPop::Packet {
+                    payload,
+                    frames_10ms,
+                    ..
+                } => {
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    let req = usize::from(frames_10ms).max(1) * FRAME_SAMPLES_10MS;
+                    if let Ok(n) = self.decoder.decode(&payload, req, &mut self.decode_scratch) {
+                        if self.fifo_real_samples == self.decoded_fifo.len() {
+                            self.fifo_real_samples += n;
+                        }
+                        self.decoded_fifo.extend(&self.decode_scratch[..n]);
+                        self.fifo_plc_consecutive = 0;
+                    }
+                    break;
+                }
+                JitterPop::UseFec {
+                    next_payload,
+                    missing_frames_10ms,
+                } => {
+                    let req = usize::from(missing_frames_10ms).max(1) * FRAME_SAMPLES_10MS;
+                    let res = self
+                        .decoder
+                        .decode_fec(&next_payload, req, &mut self.decode_scratch)
+                        .or_else(|_| self.decoder.decode_plc(req, &mut self.decode_scratch));
+                    if let Ok(n) = res {
+                        if self.fifo_real_samples == self.decoded_fifo.len() {
+                            self.fifo_real_samples += n;
+                        }
+                        self.decoded_fifo.extend(&self.decode_scratch[..n]);
+                        self.fifo_plc_consecutive = 0;
+                    }
+                    break;
+                }
+                JitterPop::UseDred {
+                    future_payload,
+                    future_seq,
+                    offset_10ms,
+                    missing_frames_10ms,
+                } => {
+                    let req = usize::from(missing_frames_10ms).max(1) * FRAME_SAMPLES_10MS;
+                    let res = self
+                        .decode_via_dred_or_plc(&future_payload, future_seq, offset_10ms, req)
+                        .or_else(|_| self.decoder.decode_plc(req, &mut self.decode_scratch));
+                    if let Ok(n) = res {
+                        if self.fifo_real_samples == self.decoded_fifo.len() {
+                            self.fifo_real_samples += n;
+                        }
+                        self.decoded_fifo.extend(&self.decode_scratch[..n]);
+                        self.fifo_plc_consecutive = 0;
+                    }
+                    break;
+                }
+                JitterPop::Plc { frames_10ms, .. } => {
+                    let req = usize::from(frames_10ms).max(1) * FRAME_SAMPLES_10MS;
+                    if let Ok(n) = self.decoder.decode_plc(req, &mut self.decode_scratch) {
+                        self.decoded_fifo.extend(&self.decode_scratch[..n]);
+                        self.fifo_plc_consecutive = self.fifo_plc_consecutive.saturating_add(1);
+                    }
+                    break;
+                }
+                JitterPop::Silence => break,
+            }
+        }
+    }
+
     fn run_lazy_ns(&mut self, frame: &mut [f32; FRAME_SAMPLES_10MS]) {
         let strength = self.effective_ns_strength();
         if !strength.is_enabled() {
@@ -607,7 +687,7 @@ impl RxUserTrack {
             lufs_frozen: self.lufs.is_frozen(),
             in_comfort_window: self.lufs.in_comfort_window(),
             ns_mode: self.prefs.ns_mode,
-            ns_active: self.effective_ns_strength().is_enabled() && !self.ns_suspended,
+            ns_active: self.effective_ns_strength().is_enabled(),
             ns_suspended: self.ns_suspended,
             spatial_pan: self.current_pan,
         }
@@ -784,5 +864,55 @@ mod tests {
         assert!(!track.discard_10ms_deaf());
         assert!(!track.telemetry().is_speaking);
         assert!(!track.render_10ms(&mut out));
+    }
+
+    #[test]
+    fn rx_track_accelerates_10_packet_burst_and_leaves_fifo_empty_at_idle() {
+        let mut enc = VoiceEncoder::new(40_000).unwrap();
+        let mut track =
+            RxUserTrack::new(21, UserRxPrefs::default(), AutoLevelConfig::default()).unwrap();
+        let mut pkt_buf = [0u8; 512];
+        let mut phase = 0usize;
+        let mut make_pkt = || -> Bytes {
+            // Periodic 150 Hz harmonic speech-like wave so WSOLA finds clean pitch splices
+            let pcm: Vec<f32> = (0..960)
+                .map(|_| {
+                    let t = phase as f32 / 48_000.0;
+                    phase += 1;
+                    0.22 * (TAU * 150.0 * t).sin()
+                        + 0.10 * (TAU * 300.0 * t).sin()
+                        + 0.05 * (TAU * 450.0 * t).sin()
+                })
+                .collect();
+            let n = enc.encode(&pcm, &mut pkt_buf).unwrap();
+            Bytes::copy_from_slice(&pkt_buf[..n])
+        };
+
+        // 10 packets x 20 ms = 200 ms (20 x 10 ms output frames without WSOLA acceleration).
+        for k in 0..10u64 {
+            track.push_packet(k * 2, make_pkt(), k == 9);
+        }
+
+        let mut out = [0.0f32; FRAME_SAMPLES_10MS];
+        let mut active_frames = 0usize;
+        for _ in 0..25 {
+            if track.render_10ms(&mut out) {
+                active_frames += 1;
+            }
+        }
+        assert!(
+            active_frames < 20,
+            "expected WSOLA Accelerate to drain 200 ms burst in <20 ticks, got {active_frames}"
+        );
+
+        // Drain past idle -> sub-frame residual must be cleared leaving decoded_fifo empty
+        for _ in 0..10 {
+            let _ = track.render_10ms(&mut out);
+        }
+        assert!(
+            track.decoded_fifo.is_empty(),
+            "expected empty decoded_fifo at idle, had {} samples",
+            track.decoded_fifo.len()
+        );
     }
 }

@@ -99,6 +99,7 @@ pub struct SpatialMixer {
     dugan_gains_scratch: Vec<f32>,
     stale_sessions_scratch: Vec<u32>,
     tail_ticks_remaining: u8,
+    last_activity_at: Option<std::time::Instant>,
 }
 
 impl SpatialMixer {
@@ -131,12 +132,13 @@ impl SpatialMixer {
             dugan_gains_scratch: Vec::with_capacity(32),
             stale_sessions_scratch: Vec::with_capacity(16),
             tail_ticks_remaining: 0,
+            last_activity_at: None,
         }
     }
 
     pub fn has_pending_work(&self) -> bool {
-        self.tail_ticks_remaining > 0
-            || self.comfort.is_active()
+        (!self.config.self_deaf
+            && (self.tail_ticks_remaining > 0 || self.comfort.is_active()))
             || self.tracks.values().any(RxUserTrack::has_pending_audio)
     }
 
@@ -144,7 +146,20 @@ impl SpatialMixer {
         !self.tracks.is_empty()
     }
 
+    fn sync_idle_seat_clock(&mut self, now: std::time::Instant) {
+        if let Some(prev) = self.last_activity_at {
+            let ticks = (now.saturating_duration_since(prev).as_millis() / 10) as u64;
+            if ticks > 0 {
+                self.seat_table.advance_idle_ticks(ticks);
+                self.last_activity_at = Some(now);
+            }
+        }
+    }
+
     pub fn sweep_idle_tracks(&mut self) {
+        if !self.has_pending_work() {
+            self.sync_idle_seat_clock(std::time::Instant::now());
+        }
         self.tracks.retain(|_, t| {
             t.has_pending_audio()
                 || (t.total_idle_ticks < Self::IDLE_EVICT_TICKS
@@ -164,6 +179,21 @@ impl SpatialMixer {
             || self.config.deesser_mode != config.deesser_mode;
         if self.config.comfort_ambience != config.comfort_ambience {
             self.comfort.set_mode(config.comfort_ambience);
+        }
+        if config.self_deaf {
+            self.comfort.reset();
+            self.tail_ticks_remaining = 0;
+            for (&sid, track) in self.tracks.iter_mut() {
+                if sid != LOOPBACK_SESSION_ID {
+                    track.discard_10ms_deaf();
+                }
+            }
+        }
+        if !config.spatial_pan_enabled {
+            for track in self.tracks.values_mut() {
+                track.current_pan = 0.0;
+                track.externalizer.reset();
+            }
         }
         self.config = config;
         self.eq.set_preset(config.eq_preset);
@@ -228,6 +258,7 @@ impl SpatialMixer {
         self.tail_ticks_remaining = 0;
         self.self_tx_active = false;
         self.master_limiter.reset();
+        self.last_activity_at = None;
     }
 
     pub fn push_voice_packet(&mut self, session_id: u32, seq: u64, payload: Bytes, is_last: bool) {
@@ -254,6 +285,9 @@ impl SpatialMixer {
         target: u8,
         listener_gain: f32,
     ) {
+        if !self.has_pending_work() {
+            self.sync_idle_seat_clock(std::time::Instant::now());
+        }
         if let Some(track) = self.tracks.get_mut(&session_id) {
             track.push_packet_with_target_and_gain(seq, payload, is_last, target, listener_gain);
             return;
@@ -509,6 +543,9 @@ impl SpatialMixer {
         if !self.config.self_deaf && loopback_rendered.is_none() {
             self.comfort
                 .process_10ms_in_place(out_stereo, has_remote_audible);
+        }
+        if has_remote_audible || (!self.config.self_deaf && self.comfort.is_active()) {
+            self.last_activity_at = Some(std::time::Instant::now());
         }
 
         // 7. Master Volume + Master Voice EQ + Master Lookahead Soft Limiter
@@ -789,5 +826,28 @@ mod tests {
             assert_eq!(mixer.tracks[&sid].decoder_complexity(), 7);
             assert!(mixer.tracks[&sid].decoder_osce_bwe());
         }
+    }
+
+    #[test]
+    fn self_deaf_ignores_active_comfort_in_has_pending_work() {
+        let mut mixer = SpatialMixer::new(MixerConfig {
+            comfort_ambience: ComfortAmbienceMode::Subtle,
+            self_deaf: false,
+            ..MixerConfig::default()
+        });
+        let p = make_opus_packet(440.0);
+        mixer.push_voice_packet(5, 0, p, true);
+        let mut stereo = [0.0f32; FRAME_SAMPLES_20MS];
+        mixer.mix_10ms(&mut stereo);
+        mixer.mix_10ms(&mut stereo);
+        mixer.mix_10ms(&mut stereo);
+        assert!(mixer.has_pending_work());
+
+        mixer.update_config(MixerConfig {
+            comfort_ambience: ComfortAmbienceMode::Subtle,
+            self_deaf: true,
+            ..MixerConfig::default()
+        });
+        assert!(!mixer.has_pending_work());
     }
 }

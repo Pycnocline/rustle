@@ -80,15 +80,36 @@ impl Default for AutoLevelConfig {
 
 impl AutoLevelConfig {
     pub fn sanitized(self) -> Self {
-        let floor = self.floor_lufs.clamp(-34.0, -14.0);
+        let def = Self::default();
+        let floor_raw = if self.floor_lufs.is_finite() {
+            self.floor_lufs
+        } else {
+            def.floor_lufs
+        };
+        let ceil_raw = if self.ceiling_lufs.is_finite() {
+            self.ceiling_lufs
+        } else {
+            def.ceiling_lufs
+        };
+        let boost_raw = if self.max_boost_db.is_finite() {
+            self.max_boost_db
+        } else {
+            def.max_boost_db
+        };
+        let cut_raw = if self.max_cut_db.is_finite() {
+            self.max_cut_db
+        } else {
+            def.max_cut_db
+        };
+        let floor = floor_raw.clamp(-34.0, -14.0);
         let min_ceil = (floor + 2.0).max(-30.0);
-        let ceiling = self.ceiling_lufs.clamp(min_ceil, -10.0);
+        let ceiling = ceil_raw.clamp(min_ceil, -10.0);
         Self {
             enabled: self.enabled,
             floor_lufs: floor,
             ceiling_lufs: ceiling,
-            max_boost_db: self.max_boost_db.clamp(0.0, 24.0),
-            max_cut_db: self.max_cut_db.clamp(0.0, 30.0),
+            max_boost_db: boost_raw.clamp(0.0, 24.0),
+            max_cut_db: cut_raw.clamp(0.0, 30.0),
             speed: self.speed.min(2),
         }
     }
@@ -302,13 +323,15 @@ impl GatedLufsNormalizer {
             0.0
         };
 
-        // 2. Asymmetric noise floor tracker (drops swiftly during pauses, rises slowly when steady)
+        // 2. Asymmetric noise floor tracker (drops swiftly during pauses, rises quickly for steady <= -40 LUFS noise)
         if has_active_packet && momentary_lufs > -75.0 {
             if momentary_lufs < self.noise_floor_lufs {
                 self.noise_floor_lufs += (momentary_lufs - self.noise_floor_lufs) * 0.12;
             } else if momentary_lufs < self.noise_floor_lufs + 5.0 {
-                // Slow upward tracking handles steady fans/hum without inflating into speech
                 self.noise_floor_lufs = (self.noise_floor_lufs + 0.035).min(-35.0);
+            } else if momentary_lufs <= -40.0 {
+                self.noise_floor_lufs =
+                    (self.noise_floor_lufs + 0.30).min(momentary_lufs).min(-35.0);
             }
         }
 
@@ -481,5 +504,36 @@ mod tests {
         assert_eq!(norm.current_gain_db(), 0.0);
         assert!(norm.is_frozen());
         assert!(norm.in_comfort_window());
+    }
+
+    #[test]
+    fn steady_minus_45_lufs_noise_does_not_trap_floor_tracker_or_boost_gain() {
+        let mut norm = GatedLufsNormalizer::new(-20.0);
+        // Steady ~-45 LUFS vocal-band hum (amplitude ~0.008 at 900 Hz) that previously stayed
+        // trapped above noise_floor_lufs (-60) + 5 dB and could keep creeping to +12 dB.
+        let mut hum = [0.0f32; FRAME_SAMPLES_10MS];
+        for (i, s) in hum.iter_mut().enumerate() {
+            *s = (TAU * 900.0 * i as f32 / 48_000.0).sin() * 0.008;
+        }
+        for _ in 0..220 {
+            let mut f = hum;
+            norm.process_10ms_in_place(&mut f, true, None);
+        }
+        assert!(norm.is_frozen(), "steady -45 LUFS noise must converge and freeze gain");
+        let settled_gain = norm.current_gain_db();
+        assert!(
+            settled_gain < 5.0,
+            "steady -45 LUFS noise must freeze before large boost, got {settled_gain}"
+        );
+        for _ in 0..220 {
+            let mut f = hum;
+            norm.process_10ms_in_place(&mut f, true, None);
+        }
+        assert!(norm.is_frozen());
+        assert!(
+            (norm.current_gain_db() - settled_gain).abs() < 1e-4,
+            "gain drifted after floor converged: {settled_gain} -> {}",
+            norm.current_gain_db()
+        );
     }
 }

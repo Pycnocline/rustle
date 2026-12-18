@@ -155,7 +155,11 @@ impl ComfortAmbience {
         };
 
         let start_env = self.envelope;
-        let end_env = start_env + (target_env - start_env) * 0.25;
+        let end_env = if self.bridge_ticks_remaining == 0 {
+            0.0
+        } else {
+            start_env + (target_env - start_env) * 0.25
+        };
         self.envelope = end_env;
 
         const ABSORB_ALPHA: f32 = 0.42; // Warm 4 kHz room wall damping

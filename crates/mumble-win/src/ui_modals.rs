@@ -1163,6 +1163,20 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
         app.set_set_limiter_ceil_idx(i as i32);
         app.set_set_limiter_ceil_val(LIMITER_CEIL_CHOICES[i].1.into());
     };
+    let set_tx_duck = |i: usize| {
+        app.set_set_tx_duck_idx(i as i32);
+        app.set_set_tx_duck_val(TX_DUCK_CHOICES[i].1.into());
+    };
+    let set_lufs = |fl: usize, cl: usize, mb: usize, sp: usize| {
+        app.set_set_lufs_floor_idx(fl as i32);
+        app.set_set_lufs_floor_val(LUFS_FLOOR_CHOICES[fl].1.into());
+        app.set_set_lufs_ceil_idx(cl as i32);
+        app.set_set_lufs_ceil_val(LUFS_CEIL_CHOICES[cl].1.into());
+        app.set_set_lufs_boost_idx(mb as i32);
+        app.set_set_lufs_boost_val(LUFS_BOOST_CHOICES[mb].1.into());
+        app.set_set_lufs_speed_idx(sp as i32);
+        app.set_set_lufs_speed_val(LUFS_SPEED_CHOICES[sp].1.into());
+    };
 
     let label = match preset_id {
         1 => {
@@ -1181,7 +1195,10 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             app.set_set_dugan(true);
             app.set_set_spectral_unmask(true);
             set_comfort(0);
+            app.set_set_ducking(true);
+            set_tx_duck(1);
             app.set_set_rx_lufs(true);
+            set_lufs(1, 0, 1, 2);
             set_deesser(1);
             set_eq(1);
             set_lim(0);
@@ -1203,7 +1220,10 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             app.set_set_dugan(true);
             app.set_set_spectral_unmask(true);
             set_comfort(2);
+            app.set_set_ducking(true);
+            set_tx_duck(2);
             app.set_set_rx_lufs(true);
+            set_lufs(1, 0, 2, 1);
             set_deesser(2);
             set_eq(1);
             set_lim(1);
@@ -1218,6 +1238,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             set_rx_ns(0);
             app.set_set_hpf(false);
             app.set_set_agc(false);
+            app.set_set_aec(false);
             app.set_set_neteq_timescale(false);
             set_opus_enh(1);
             app.set_set_opus_bwe(false);
@@ -1225,7 +1246,10 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             app.set_set_dugan(false);
             app.set_set_spectral_unmask(false);
             set_comfort(0);
+            app.set_set_ducking(false);
+            set_tx_duck(0);
             app.set_set_rx_lufs(false);
+            set_lufs(1, 0, 0, 0);
             set_deesser(0);
             set_eq(0);
             set_lim(0);
@@ -1247,7 +1271,10 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             app.set_set_dugan(true);
             app.set_set_spectral_unmask(true);
             set_comfort(1);
+            app.set_set_ducking(true);
+            set_tx_duck(0);
             app.set_set_rx_lufs(true);
+            set_lufs(1, 0, 1, 1);
             set_deesser(1);
             set_eq(0);
             set_lim(0);
@@ -1263,7 +1290,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
     app.set_set_preset_notice(notice.into());
 }
 
-pub fn format_user_telemetry(user: &UserView) -> String {
+pub fn format_user_telemetry(user: &UserView, global_rx_ns_enabled: bool) -> String {
     let lufs_state = if user.prefs.gated_lufs_enabled {
         if user.lufs_frozen {
             format!("LUFS {:+.1} dB (silence hold)", user.lufs_gain_db)
@@ -1279,11 +1306,14 @@ pub fn format_user_telemetry(user: &UserView) -> String {
         UserRxNsOverride::Off => "Off",
         UserRxNsOverride::ForceDeepFilter => "ForceDF3",
     };
-    let ns_state = if user.ns_active {
-        if user.ns_suspended {
-            format!("DeepFilter3: idle [{ns_override}]")
-        } else {
+    let effective_ns = matches!(user.prefs.ns_mode, UserRxNsOverride::ForceDeepFilter)
+        || (matches!(user.prefs.ns_mode, UserRxNsOverride::FollowGlobal) && global_rx_ns_enabled)
+        || user.ns_active;
+    let ns_state = if effective_ns {
+        if user.ns_active && !user.ns_suspended {
             format!("DeepFilter3: active [{ns_override}]")
+        } else {
+            format!("DeepFilter3: idle [{ns_override}]")
         }
     } else {
         format!("DeepFilter3: off [{ns_override}]")
@@ -1385,7 +1415,8 @@ pub fn sync_user_modal_live(
     dark: bool,
     avatar_cache: &mut HashMap<String, slint::Image>,
 ) {
-    app.set_um_telemetry(format_user_telemetry(user).into());
+    let global_rx_ns = snap.audio_settings.rx_denoise_strength != ConfigDeepFilterStrength::Off;
+    app.set_um_telemetry(format_user_telemetry(user, global_rx_ns).into());
     app.set_um_in_comfort_window(user.in_comfort_window);
     app.set_um_badges(format_user_badges_summary(user).into());
     app.set_um_registered(user.user_id.is_some());

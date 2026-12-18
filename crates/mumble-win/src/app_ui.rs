@@ -1827,6 +1827,9 @@ impl UiRuntime {
         if app.get_set_lang_zh() != zh {
             app.invoke_apply_language(zh);
         }
+        if app.get_set_minimize_tray() != cfg.ui.minimize_to_tray {
+            app.set_set_minimize_tray(cfg.ui.minimize_to_tray);
+        }
         // Footer speaking-mode dropdown + About dialog
         let tx_idx = match cfg.audio.transmit_mode {
             ConfigTransmitMode::PushToTalk => 0,
@@ -1836,11 +1839,13 @@ impl UiRuntime {
         if app.get_tx_mode_idx() != tx_idx {
             app.set_tx_mode_idx(tx_idx);
         }
-        let ptt_name = PTT_KEY_CHOICES
-            .iter()
-            .find(|(k, _)| *k == cfg.audio.ptt_key)
-            .map(|(_, n)| *n)
-            .unwrap_or("Ctrl");
+        let custom_ptt;
+        let ptt_name = if let Some((_, n)) = PTT_KEY_CHOICES.iter().find(|(k, _)| *k == cfg.audio.ptt_key) {
+            *n
+        } else {
+            custom_ptt = cfg.audio.ptt_key.label();
+            custom_ptt.as_str()
+        };
         if app.get_ptt_key_name().as_str() != ptt_name {
             app.set_ptt_key_name(ptt_name.into());
         }
@@ -2083,6 +2088,7 @@ impl UiRuntime {
             let state_tick = Rc::clone(&self.state);
             let timer_tick = Rc::clone(&self.diag_timer);
             let app_weak = app.as_weak();
+            let mut tick_n: u32 = 0;
             self.diag_timer.start(
                 TimerMode::Repeated,
                 std::time::Duration::from_millis(80),
@@ -2091,10 +2097,33 @@ impl UiRuntime {
                         timer_tick.stop();
                         return;
                     };
-                    let (active, diag) = {
+                    tick_n = tick_n.wrapping_add(1);
+                    let (active, diag, user_tele) = {
                         let c = core_tick.borrow();
-                        (c.is_audio_active(), c.diagnostics_snapshot())
+                        let active = c.is_audio_active();
+                        let diag = c.diagnostics_snapshot();
+                        let user_tele = if tick_n.is_multiple_of(3)
+                            && app.get_active_modal().as_str() == "user-menu"
+                        {
+                            let sid = app.get_um_session() as u32;
+                            let snap = c.snapshot();
+                            let global_rx_ns = snap.audio_settings.rx_denoise_strength
+                                != mumble_core::ConfigDeepFilterStrength::Off;
+                            snap.users.get(&sid).map(|u| {
+                                (
+                                    format_user_telemetry(u, global_rx_ns),
+                                    u.in_comfort_window,
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        (active, diag, user_tele)
                     };
+                    if let Some((tele_str, in_window)) = user_tele {
+                        app.set_um_telemetry(tele_str.into());
+                        app.set_um_in_comfort_window(in_window);
+                    }
                     {
                         let mut st = state_tick.borrow_mut();
                         st.meta.is_audio_active = active;

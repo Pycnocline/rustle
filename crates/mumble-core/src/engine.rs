@@ -217,7 +217,7 @@ impl CoreEngine {
         let audio_active = Arc::new(AtomicBool::new(false));
         let effective_deaf = Arc::new(AtomicBool::new(false));
         let loopback_active = Arc::new(AtomicBool::new(false));
-        let tx_loss_hint = Arc::new(AtomicI32::new(5));
+        let tx_loss_hint = Arc::new(AtomicI32::new(0));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel::<CoreCommand>();
@@ -689,7 +689,7 @@ fn tx_dsp_thread_main(
         if ren_avail > 0
             && let Ok(chunk) = render_rx.read_chunk(ren_avail)
         {
-            if tx_cfg.enable_aec3 && !effective_muted && !ptt_idle {
+            if tx_cfg.enable_aec3 && ((!effective_muted && !ptt_idle) || loopback_now) {
                 let (s1, s2) = chunk.as_slices();
                 ren_resampler.push_interleaved(s1);
                 if !s2.is_empty() {
@@ -741,8 +741,7 @@ fn tx_dsp_thread_main(
             }
             tx_cleared = false;
             if tx_cfg.enable_aec3
-                && !muted_now
-                && !ptt_is_idle
+                && ((!muted_now && !ptt_is_idle) || loopback_now)
                 && ren_resampler.pop_exact(&mut frame_ren)
             {
                 pipe.feed_render_10ms(&frame_ren);
@@ -761,6 +760,7 @@ fn tx_dsp_thread_main(
                 }
             }
             if recording_flag.load(Ordering::Relaxed)
+                && !loopback_now
                 && !muted_now
                 && !ptt_is_idle
                 && diagnostics.snapshot().tx_active
@@ -777,7 +777,7 @@ fn tx_dsp_thread_main(
                 chunk.commit_all();
             }
         }
-        if tx_cfg.enable_aec3 && !effective_muted && !ptt_idle {
+        if tx_cfg.enable_aec3 && ((!effective_muted && !ptt_idle) || loopback_now) {
             while ren_resampler.available_samples() > FRAME_SAMPLES_10MS * 2
                 && ren_resampler.pop_exact(&mut frame_ren)
             {
@@ -825,6 +825,7 @@ fn tx_dsp_thread_main(
 // =========================================================================
 // RX Spatial Mixer Thread
 // =========================================================================
+#[allow(clippy::too_many_arguments)]
 fn apply_mixer_message(
     msg: MixerMessage,
     mixer: &mut SpatialMixer,
@@ -832,6 +833,10 @@ fn apply_mixer_message(
     out_resampler: &mut StreamingResampler,
     cue_player: &mut mumble_dsp::CuePlayer,
     recorder: &mut Option<mumble_dsp::WavRecorder>,
+    recording_flag: &Arc<AtomicBool>,
+    snapshot: &Arc<RwLock<UiSnapshot>>,
+    snapshot_version: &Arc<AtomicU64>,
+    ui_notify: &UiNotifyCallback,
 ) -> bool {
     match msg {
         MixerMessage::Packet(pkt, listener_gain) => {
@@ -862,10 +867,28 @@ fn apply_mixer_message(
                 let _ = prev.stop();
             }
             *recorder = Some(*rec);
+            recording_flag.store(true, Ordering::Release);
         }
         MixerMessage::StopRecording => {
-            if let Some(rec) = recorder.take() {
+            let stopped_path = if let Some(rec) = recorder.take() {
+                let p = rec.path().display().to_string();
                 let _ = rec.stop();
+                Some(p)
+            } else {
+                None
+            };
+            let mut cleared = false;
+            if let Ok(mut s) = snapshot.write()
+                && s.recording_active
+                && (stopped_path.is_none() || s.recording_path == stopped_path)
+            {
+                s.recording_active = false;
+                cleared = true;
+            }
+            if cleared {
+                recording_flag.store(false, Ordering::Release);
+                push_system_log(snapshot, "Recording saved.");
+                notify_structural(snapshot_version, ui_notify);
             }
         }
         MixerMessage::LoopbackPacket { seq, payload, is_last } => {
@@ -944,6 +967,10 @@ fn rx_mixer_thread_main(
                         &mut out_resampler,
                         &mut cue_player,
                         &mut recorder,
+                        &recording_flag,
+                        &snapshot,
+                        &snapshot_version,
+                        &ui_notify,
                     ) {
                         break;
                     }
@@ -964,6 +991,10 @@ fn rx_mixer_thread_main(
                 &mut out_resampler,
                 &mut cue_player,
                 &mut recorder,
+                &recording_flag,
+                &snapshot,
+                &snapshot_version,
+                &ui_notify,
             ) {
                 return;
             }
@@ -1020,6 +1051,10 @@ fn rx_mixer_thread_main(
                         &mut out_resampler,
                         &mut cue_player,
                         &mut recorder,
+                        &recording_flag,
+                        &snapshot,
+                        &snapshot_version,
+                        &ui_notify,
                     ) {
                         return;
                     }
@@ -1148,6 +1183,9 @@ fn rx_mixer_thread_main(
                             if u.is_speaking != t.is_speaking
                                 || u.is_whispering != t.is_whispering
                                 || u.in_comfort_window != t.in_comfort_window
+                                || u.ns_active != t.ns_active
+                                || u.ns_suspended != t.ns_suspended
+                                || (u.spatial_pan - t.spatial_pan).abs() > 0.02
                             {
                                 changed = true;
                             }
@@ -1160,10 +1198,21 @@ fn rx_mixer_thread_main(
                             u.ns_active = t.ns_active;
                             u.ns_suspended = t.ns_suspended;
                             u.spatial_pan = t.spatial_pan;
-                        } else if u.is_speaking || u.is_whispering {
+                        } else if u.is_speaking
+                            || u.is_whispering
+                            || u.rms_db > -95.0
+                            || u.ns_active
+                            || !u.ns_suspended
+                            || u.spatial_pan.abs() > 0.005
+                            || !u.lufs_frozen
+                        {
                             u.is_speaking = false;
                             u.is_whispering = false;
                             u.rms_db = -96.0;
+                            u.lufs_frozen = true;
+                            u.ns_active = false;
+                            u.ns_suspended = true;
+                            u.spatial_pan = 0.0;
                             changed = true;
                         }
                     }
@@ -1560,7 +1609,7 @@ fn reset_session_state(
     server_rx_deaf.store(false, Ordering::Release);
     effective_deaf.store(self_deaf, Ordering::Release);
     server_max_bw.store(0, Ordering::Release);
-    tx_loss_hint.store(5, Ordering::Relaxed);
+    tx_loss_hint.store(0, Ordering::Relaxed);
     if let Some(t) = tx_wake {
         t.unpark();
     }
@@ -2464,11 +2513,6 @@ async fn network_control_loop(
                             if audio_cfg.audio_cues_enabled && audio_cfg.cue_mute_deaf {
                                 let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::RecordingStop));
                             }
-                            if let Ok(mut s) = snapshot.write() {
-                                s.recording_active = false;
-                            }
-                            push_system_log(&snapshot, "Recording saved.");
-                            notify_structural(&snapshot_version, &ui_notify);
                         }
                     }
                     CoreCommand::PlayCue(kind) => {
@@ -2797,10 +2841,12 @@ async fn network_control_loop(
                         let _ = mixer_tx.send(MixerMessage::ResetUserLufs(session));
                     }
                     CoreCommand::UpdateAudioSettings(new_audio) => {
+                        let prev_aec =
+                            applied_audio.enable_aec3 && applied_audio.loopback_aec_enabled;
+                        let next_aec = new_audio.enable_aec3 && new_audio.loopback_aec_enabled;
                         let need_stream_restart = applied_audio.input_device_id != new_audio.input_device_id
                             || applied_audio.output_device_id != new_audio.output_device_id
-                            || applied_audio.enable_aec3 != new_audio.enable_aec3
-                            || applied_audio.loopback_aec_enabled != new_audio.loopback_aec_enabled;
+                            || prev_aec != next_aec;
                         applied_audio = new_audio.clone();
 
                         {
@@ -3414,7 +3460,11 @@ async fn network_control_loop(
                             payload: pkt.payload,
                             is_last: pkt.is_last,
                         });
-                    } else if let Some(sess) = &active && let Some(vt) = &sess.voice {
+                    } else if let Some(sess) = &active
+                        && let Some(vt) = &sess.voice
+                        && ((!self_muted && !server_tx_blocked.load(Ordering::Relaxed))
+                            || pkt.is_last)
+                    {
                         vt.send_audio(
                             OutgoingAudio::new(pkt.payload, pkt.frames_10ms, pkt.is_last)
                                 .to_target(pkt.target),

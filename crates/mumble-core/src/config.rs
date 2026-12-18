@@ -313,7 +313,7 @@ pub struct AudioSettings {
     /// None = Default device with Windows Automatic Stream Routing.
     #[serde(default)]
     pub output_device_id: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub loopback_aec_enabled: bool,
     #[serde(default = "default_true")]
     pub enable_hpf: bool,
@@ -402,7 +402,7 @@ impl Default for AudioSettings {
         Self {
             input_device_id: None,
             output_device_id: None,
-            loopback_aec_enabled: true,
+            loopback_aec_enabled: false,
             enable_hpf: true,
             enable_aec3: false,
             enable_ns: true,
@@ -456,7 +456,7 @@ impl AudioSettings {
         };
         TxConfig {
             enable_hpf: self.enable_hpf,
-            enable_aec3: self.enable_aec3,
+            enable_aec3: self.enable_aec3 && self.loopback_aec_enabled,
             denoise_strength,
             enable_agc2: self.enable_agc2,
             aec_initial_delay_ms: self.aec_initial_delay_ms,

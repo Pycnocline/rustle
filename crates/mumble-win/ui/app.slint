@@ -155,7 +155,7 @@ export component AppWindow inherits Window {
     // ---- Stitch Layout State ----
     in property <string> app-version: "";
     in property <int> tx-mode-idx: 1; // 0=PTT, 1=VAD, 2=Continuous
-    in property <string> ptt-key-name: "V";
+    in property <string> ptt-key-name: "Right Ctrl";
     in-out property <bool> compact-mode: false;     // hides chat pane
     in-out property <bool> hide-empty-channels: false;
     in-out property <bool> tree-search-open: false;
@@ -452,9 +452,9 @@ export component AppWindow inherits Window {
     in-out property <bool> um-gated-lufs: true;
     in-out property <bool> um-in-comfort-window: false;
     in-out property <float> um-volume-pct: 100.0;
-    in property <[string]> um-ns-modes: ["Off", "Light WebRTC", "DeepFilter3"];
+    in property <[string]> um-ns-modes: ["Follow Global", "Off", "DeepFilterNet3 (AI)"];
     in-out property <int> um-ns-idx: 0;
-    in-out property <string> um-ns-val: "Off";
+    in-out property <string> um-ns-val: "Follow Global";
     in-out property <string> um-local-comment: "";
     in property <bool> um-is-self: false;
     in property <bool> um-registered: false;
@@ -537,9 +537,9 @@ export component AppWindow inherits Window {
     in property <[string]> set-tx-modes: ["Push-to-Talk", "Neural VAD", "Continuous"];
     in-out property <int> set-tx-idx: 1;
     in-out property <string> set-tx-val: "Neural VAD";
-    in property <[string]> set-ptt-options: ["Left Ctrl", "Right Ctrl", "Right Alt", "Caps Lock", "F9", "Mouse 4", "Mouse 5", "Space", "V"];
+    in property <[string]> set-ptt-options: ["Right Ctrl", "Right Alt", "Left Alt", "Caps Lock", "V", "B", "F1", "F2", "F3", "F4", "Mouse 4", "Mouse 5"];
     in-out property <int> set-ptt-idx: 0;
-    in-out property <string> set-ptt-val: "Left Ctrl";
+    in-out property <string> set-ptt-val: "Right Ctrl";
     in property <[string]> set-vad-options: ["Sensitive", "Balanced", "Strict"];
     in-out property <int> set-vad-idx: 1;
     in-out property <string> set-vad-val: "Balanced";
@@ -597,7 +597,7 @@ export component AppWindow inherits Window {
     in-out property <bool> set-ducking: true;
     in-out property <bool> set-cues: true;
     in-out property <string> set-preset-notice: "";
-    in property <[string]> shortcut-key-names: ["Disabled", "Left Alt", "F9", "F10", "F11", "Pause", "Mouse 4", "Mouse 5"];
+    in property <[string]> shortcut-key-names: ["Disabled", "Left Alt", "F1", "F2", "F3", "F4", "B", "V", "Caps Lock", "Right Alt", "Right Ctrl", "Mouse 4", "Mouse 5"];
     in-out property <int> set-hk-mute-idx: 0;
     in-out property <string> set-hk-mute-val: "Disabled";
     in-out property <int> set-hk-deaf-idx: 0;
@@ -624,7 +624,7 @@ export component AppWindow inherits Window {
     in-out property <bool> set-force-tcp: false;
     in-out property <bool> set-auto-reconnect: true;
     in-out property <bool> set-auto-connect-startup: false;
-    in-out property <string> set-reconnect-secs: "5";
+    in-out property <string> set-reconnect-secs: "3";
     in property <string> cert-path: "";
     in property <string> cert-sha1: "";
     in property <string> cert-sha256: "";
@@ -1247,7 +1247,7 @@ export component AppWindow inherits Window {
                                 x: 0px;
                                 width: max(120px, tree-scroll.visible-width - 4px);
                                 padding: 8px;
-                                spacing: 2px;
+                                spacing: 0px;
                                 alignment: start;
 
                                 for row in root.tree-rows : tr := Rectangle {
@@ -1260,24 +1260,24 @@ export component AppWindow inherits Window {
                                             ? Theme.surface-selected
                                             : (row-ta.has-hover && !(tr.is-root || row.is-group) ? Theme.surface-hover : transparent));
 
-                                    height: tr.is-active-ch ? 38px : 36px;
+                                    height: tr.is-active-ch ? 40px : 38px;
                                     clip: true;
 
-                                    // 16px per depth vertical guide lines matching Stitch ml-4 pl-2 border-l
+                                    // 22px per depth vertical guide lines with continuous alignment and 6px pill clearance
                                     for gi in tr.lvl : Rectangle {
-                                        x: 8px + gi * 16px + 7px;
+                                        x: 15px + gi * 22px;
                                         y: 0px;
                                         width: 1px;
                                         height: parent.height;
                                         background: Theme.border;
                                     }
 
-                                    // Row surface container (indented past ancestor guide lines cleanly)
+                                    // Row surface container (indented past ancestor guide lines cleanly with 6px clearance)
                                     Rectangle {
-                                        x: tr.lvl * 16px;
-                                        y: 0px;
-                                        width: max(40px, parent.width - tr.lvl * 16px);
-                                        height: parent.height;
+                                        x: tr.lvl * 22px;
+                                        y: 1px;
+                                        width: max(40px, parent.width - tr.lvl * 22px);
+                                        height: parent.height - 2px;
                                         border-radius: tr.is-active-ch ? Theme.radius-default : Theme.radius-sm;
                                         background: tr.row-bg;
                                         clip: true;
@@ -1335,9 +1335,9 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    // Row foreground content (8px inner padding matching p-2)
+                                    // Row foreground content (8px inner padding matching p-2 + 22px per depth)
                                     HorizontalLayout {
-                                        padding-left: 8px + tr.lvl * 16px;
+                                        padding-left: 8px + tr.lvl * 22px;
                                         padding-right: 8px;
                                         spacing: 8px;
 
@@ -1355,10 +1355,10 @@ export component AppWindow inherits Window {
                                                     y: (parent.height - self.height) / 2;
                                                     name: tr.is-root
                                                         ? "folder"
-                                                        : (tr.is-active-ch
-                                                            ? "volume"
-                                                            : (row.has-children && !row.expanded
-                                                                ? "chevron-right"
+                                                        : (row.has-children && !row.expanded
+                                                            ? "chevron-right"
+                                                            : (tr.is-active-ch
+                                                                ? "volume"
                                                                 : (row.is-group ? "chevron-down" : "channel")));
                                                     icon-size: (tr.is-root || tr.is-active-ch || row.is-group) ? 16px : 14px;
                                                     icon-color: tr.is-active-ch
@@ -1378,6 +1378,17 @@ export component AppWindow inherits Window {
                                                     clicked => {
                                                         Tooltip.hide();
                                                         root.tree-row-expand-toggled(row.id);
+                                                    }
+                                                    pointer-event(ev) => {
+                                                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                                            Tooltip.hide();
+                                                            root.tree-row-context-requested(
+                                                                row.is-channel,
+                                                                row.id,
+                                                                self.absolute-position.x + self.mouse-x,
+                                                                self.absolute-position.y + self.mouse-y
+                                                            );
+                                                        }
                                                     }
                                                 }
                                             }
@@ -3110,8 +3121,8 @@ export component AppWindow inherits Window {
 
                 Text {
                     text: I18n.zh
-                        ? "极简、低占用的 Mumble 语音客户端：软件渲染（0 MB 显存）、空闲 0 Hz 重绘，搭载纯 Rust Opus 1.6.1（Deep PLC / OSCE / BWE）、降噪与自动电平。"
-                        : "A minimal, low-footprint Mumble voice client: software rendering (0 MB VRAM), 0 Hz idle redraws, pure-Rust Opus 1.6.1 (Deep PLC / OSCE / BWE), noise suppression & auto-level.";
+                        ? "极简、低占用的 Mumble 语音客户端：软件渲染（0 MB 显存）、空闲 0 Hz 重绘，搭载纯 Rust Opus 1.6.1（Deep PLC / OSCE / BWE / DRED）、TX/RX DeepFilterNet3、Silero VAD 预录、NetEQ WSOLA 与 Dugan 空间混音。"
+                        : "A minimal, low-footprint Mumble client: software rendering (0 MB VRAM), 0 Hz idle redraws, pure-Rust Opus 1.6.1 (Deep PLC / OSCE / BWE / DRED), TX/RX DeepFilterNet3, Silero VAD pre-roll, NetEQ WSOLA & Dugan spatial mix.";
                     font-size: Theme.fs-body-sm;
                     color: Theme.text-muted;
                     wrap: word-wrap;

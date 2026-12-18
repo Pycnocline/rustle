@@ -30,31 +30,55 @@ impl DuganAutomixer {
         if energies.is_empty() {
             return;
         }
+        if energies.len() == 1 {
+            out_targets.push(1.0);
+            return;
+        }
         let any_prio = is_priority.iter().any(|&p| p);
         let prio_cap = 10.0f32.powf(-priority_duck_db.clamp(0.0, 18.0) / 20.0);
 
-        let mut total_weighted = Self::NOISE_REG_FLOOR;
-        for (&e, &prio) in energies.iter().zip(is_priority.iter()) {
-            let e = e.max(Self::NOISE_REG_FLOOR);
-            let w = if any_prio {
-                if prio { 3.5 } else { prio_cap }
-            } else {
-                1.0
-            };
-            total_weighted += e * w;
+        if any_prio {
+            let mut prio_count = 0usize;
+            let mut total_prio = Self::NOISE_REG_FLOOR;
+            let mut total_weighted = Self::NOISE_REG_FLOOR;
+            for (&e, &prio) in energies.iter().zip(is_priority.iter()) {
+                let e = e.max(Self::NOISE_REG_FLOOR);
+                if prio {
+                    prio_count += 1;
+                    total_prio += e;
+                    total_weighted += e * 3.5;
+                } else {
+                    total_weighted += e * prio_cap;
+                }
+            }
+
+            for (&e, &prio) in energies.iter().zip(is_priority.iter()) {
+                let e = e.max(Self::NOISE_REG_FLOOR);
+                if prio {
+                    let g = if prio_count == 1 {
+                        1.0
+                    } else {
+                        (e / total_prio).clamp(Self::MIN_LINEAR_GAIN, 1.0)
+                    };
+                    out_targets.push(g);
+                } else {
+                    let g = ((e * prio_cap) / total_weighted)
+                        .clamp(Self::MIN_LINEAR_GAIN.min(prio_cap), prio_cap)
+                        .min(prio_cap);
+                    out_targets.push(g);
+                }
+            }
+            return;
         }
 
-        for (&e, &prio) in energies.iter().zip(is_priority.iter()) {
+        let mut total_energy = Self::NOISE_REG_FLOOR;
+        for &e in energies {
+            total_energy += e.max(Self::NOISE_REG_FLOOR);
+        }
+
+        for &e in energies {
             let e = e.max(Self::NOISE_REG_FLOOR);
-            let w = if any_prio {
-                if prio { 3.5 } else { prio_cap }
-            } else {
-                1.0
-            };
-            let mut g = ((e * w) / total_weighted).clamp(Self::MIN_LINEAR_GAIN, 1.0);
-            if any_prio && !prio {
-                g = g.min(prio_cap);
-            }
+            let g = (e / total_energy).clamp(Self::MIN_LINEAR_GAIN, 1.0);
             out_targets.push(g);
         }
     }
@@ -267,5 +291,33 @@ mod tests {
             (0.95..=1.05).contains(&low_ratio),
             "expected 300 Hz unaffected by 2-4 kHz unmasker, ratio={low_ratio}"
         );
+    }
+
+    #[test]
+    fn dugan_priority_speaker_keeps_full_gain_even_when_non_priority_is_much_louder() {
+        let mut gains = Vec::new();
+        // Very quiet solo speaker still gets exact 1.0 unity fast-path
+        DuganAutomixer::compute_gains(&[0.0005], &[false], 12.0, &mut gains);
+        assert_eq!(gains, vec![1.0]);
+
+        // Quiet priority speaker vs 16x louder non-priority speaker
+        DuganAutomixer::compute_gains(&[0.05, 0.80], &[true, false], 7.0, &mut gains);
+        let prio_cap = 10.0f32.powf(-7.0 / 20.0);
+        assert!(
+            (gains[0] - 1.0).abs() < 1e-5,
+            "solo priority speaker should stay at 1.0, got {}",
+            gains[0]
+        );
+        assert!(
+            gains[1] <= prio_cap + 1e-5,
+            "non-priority speaker must not exceed prio_cap ({prio_cap}), got {}",
+            gains[1]
+        );
+
+        // Two equal priority speakers share 1.0 equally regardless of a loud non-priority speaker
+        DuganAutomixer::compute_gains(&[0.2, 0.2, 0.9], &[true, true, false], 12.0, &mut gains);
+        assert!((gains[0] - 0.5).abs() < 0.01 && (gains[1] - 0.5).abs() < 0.01);
+        let prio_cap_12 = 10.0f32.powf(-12.0 / 20.0);
+        assert!(gains[2] <= prio_cap_12 + 1e-5);
     }
 }

@@ -25,6 +25,7 @@ impl WavRecorder {
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
         let header = build_wav_header(INTERNAL_SAMPLE_RATE, 2, 16, 0);
         writer.write_all(&header)?;
+        writer.flush()?;
         Ok(Self {
             path,
             writer: Some(writer),

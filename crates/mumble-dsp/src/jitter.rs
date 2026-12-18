@@ -119,7 +119,9 @@ impl AdaptiveJitterBuffer {
         let total_10ms = pkt_10ms.saturating_add(fifo_10ms);
 
         // Excess backlog (>= target + 40 ms): pitch-preserving Accelerate removes 1 pitch cycle
-        if total_10ms >= self.target_delay_frames_10ms.saturating_add(4) && fifo_samples >= 1440 {
+        if total_10ms >= self.target_delay_frames_10ms.saturating_add(4)
+            && (fifo_samples >= 1440 || pkt_10ms > 0)
+        {
             return TimeScaleAction::Accelerate;
         }
         // Empty packet queue mid-stream while PCM FIFO has >= 20 ms left (< 30 ms): Preemptive Expand!
@@ -263,11 +265,6 @@ impl AdaptiveJitterBuffer {
         // Expected packet missing! Check next sequential packet for LBRR FEC, then ahead for DRED.
         self.clean_in_order_packets = 0;
         self.consecutive_plc += 1;
-        if self.consecutive_plc > 6 {
-            // Talkspurt ended abruptly without terminator packet (>120 ms lost)
-            self.reset();
-            return JitterPop::Silence;
-        }
 
         let step = u64::from(self.last_packet_frames);
         if let Some(next_pkt) = self.packets.get(&expected.saturating_add(step)) {
@@ -291,10 +288,22 @@ impl AdaptiveJitterBuffer {
                     missing_frames_10ms: missing_10ms,
                 };
             }
+            if self.consecutive_plc > 6 {
+                // Gap exceeds DRED horizon (>200 ms): jump cleanly to ahead_seq instead of looping PLC
+                self.next_seq = Some(ahead_seq);
+                self.consecutive_plc = 0;
+                return self.pop_next();
+            }
             return JitterPop::Plc {
                 frames_10ms: missing_10ms,
                 consecutive: self.consecutive_plc,
             };
+        }
+
+        if self.consecutive_plc > 6 {
+            // Talkspurt ended abruptly without terminator packet (>120 ms lost)
+            self.reset();
+            return JitterPop::Silence;
         }
 
         // Buffer ran dry mid-stream -> short PLC until packet arrives or timeout resets
@@ -526,6 +535,46 @@ mod tests {
         match jb.pop_next() {
             JitterPop::Packet { payload, .. } => assert_eq!(payload.as_ref(), b"b"),
             other => panic!("expected seq=202 second, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn jitter_buffer_recovers_160ms_burst_loss_with_dred_without_early_reset() {
+        let mut jb = AdaptiveJitterBuffer::new();
+        for k in 0..4u64 {
+            jb.push(k * 2, Bytes::from_static(b"ok"), 2, false);
+        }
+        for _ in 0..4 {
+            assert!(matches!(jb.pop_next(), JitterPop::Packet { .. }));
+        }
+
+        // Lose 8 packets (seq 8..=22, 160 ms) and receive seq 24 carrying DRED recovery data.
+        jb.push(24, Bytes::from_static(b"dred24"), 2, false);
+
+        for i in 0..7u64 {
+            let expected_offset = (16 - i * 2) as u8;
+            match jb.pop_next() {
+                JitterPop::UseDred {
+                    future_payload,
+                    future_seq,
+                    offset_10ms,
+                    missing_frames_10ms,
+                } => {
+                    assert_eq!(future_seq, 24);
+                    assert_eq!(offset_10ms, expected_offset);
+                    assert_eq!(missing_frames_10ms, 2);
+                    assert_eq!(future_payload.as_ref(), b"dred24");
+                }
+                other => panic!("step {i} (consecutive={}): expected UseDred, got {other:?}", i + 1),
+            }
+        }
+
+        // Seq 22 is immediately before seq 24 -> LBRR FEC check runs before timeout reset
+        assert!(matches!(jb.pop_next(), JitterPop::UseFec { .. }));
+        // Seq 24 itself arrives intact
+        match jb.pop_next() {
+            JitterPop::Packet { payload, .. } => assert_eq!(payload.as_ref(), b"dred24"),
+            other => panic!("expected packet 24 after recovery, got {other:?}"),
         }
     }
 }
