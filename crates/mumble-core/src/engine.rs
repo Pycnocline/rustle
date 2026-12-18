@@ -4864,6 +4864,7 @@ fn mixer_cfg_from(audio: &AudioSettings, self_deaf: bool) -> MixerConfig {
         limiter_ceiling_dbtp: audio.limiter_ceiling_dbtp,
         eq_preset: audio.rx_eq_preset.into(),
         self_deaf,
+        opus_decoder: audio.to_opus_decoder_config(),
     }
 }
 

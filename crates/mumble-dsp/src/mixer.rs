@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
+use crate::codec::{OpusDecoderConfig, OpusDecoderEnhanceMode};
 use crate::eq::{RxEqPreset, StereoVoiceEq};
 use crate::gated_lufs::AutoLevelConfig;
 use crate::limiter::LookaheadSoftLimiter;
@@ -26,6 +27,7 @@ pub struct MixerConfig {
     /// Master RX voice EQ preset.
     pub eq_preset: RxEqPreset,
     pub self_deaf: bool,
+    pub opus_decoder: OpusDecoderConfig,
 }
 
 impl Default for MixerConfig {
@@ -39,6 +41,7 @@ impl Default for MixerConfig {
             limiter_ceiling_dbtp: -1.0,
             eq_preset: RxEqPreset::Flat,
             self_deaf: false,
+            opus_decoder: OpusDecoderConfig::default(),
         }
     }
 }
@@ -114,13 +117,19 @@ impl SpatialMixer {
 
     pub fn update_config(&mut self, config: MixerConfig) {
         let auto_changed = self.config.auto_level != config.auto_level;
+        let dec_changed = self.config.opus_decoder != config.opus_decoder;
         self.config = config;
         self.eq.set_preset(config.eq_preset);
         self.master_limiter.set_ceiling_dbtp(config.limiter_ceiling_dbtp);
-        if auto_changed {
+        if auto_changed || dec_changed {
             for (&sid, track) in self.tracks.iter_mut() {
-                let p = self.prefs.get(&sid).copied().unwrap_or_default();
-                track.apply_prefs(p, config.auto_level);
+                if auto_changed {
+                    let p = self.prefs.get(&sid).copied().unwrap_or_default();
+                    track.apply_prefs(p, config.auto_level);
+                }
+                if dec_changed {
+                    track.set_decoder_config(config.opus_decoder);
+                }
             }
         }
     }
@@ -204,6 +213,7 @@ impl SpatialMixer {
             }
         });
         if let Ok(mut track) = RxUserTrack::new(session_id, prefs, self.config.auto_level) {
+            track.set_decoder_config(self.config.opus_decoder);
             track.server_priority = self.server_priorities.get(&session_id).copied().unwrap_or(false);
             track.push_packet_with_target_and_gain(seq, payload, is_last, target, listener_gain);
             self.tracks.insert(session_id, track);
@@ -220,12 +230,34 @@ impl SpatialMixer {
         self.active_sessions_scratch.clear();
         self.stale_sessions_scratch.clear();
 
+        let concurrent_remote_active = self
+            .tracks
+            .iter()
+            .filter(|(sid, t)| **sid != LOOPBACK_SESSION_ID && t.has_pending_audio())
+            .count();
+        let overload_guard = !self.config.self_deaf && concurrent_remote_active > 4;
+
         // 1. Render each user's 10 ms track
         for (&sid, track) in self.tracks.iter_mut() {
             let mut mono = [0.0f32; FRAME_SAMPLES_10MS];
             let active = if self.config.self_deaf && sid != LOOPBACK_SESSION_ID {
                 track.discard_10ms_deaf()
             } else {
+                let target_dec = if overload_guard
+                    && sid != LOOPBACK_SESSION_ID
+                    && !track.is_priority()
+                    && matches!(
+                        self.config.opus_decoder.enhance_mode,
+                        OpusDecoderEnhanceMode::Lace | OpusDecoderEnhanceMode::NoLace
+                    ) {
+                    OpusDecoderConfig {
+                        enhance_mode: OpusDecoderEnhanceMode::DeepPlc,
+                        osce_bwe: self.config.opus_decoder.osce_bwe,
+                    }
+                } else {
+                    self.config.opus_decoder
+                };
+                track.set_decoder_config(target_dec);
                 track.render_10ms(&mut mono)
             };
             if active {
@@ -605,6 +637,51 @@ mod tests {
         if let Some(u42) = tele.iter().find(|t| t.session_id == 42) {
             assert!(!u42.is_speaking);
         }
+    }
+
+    #[test]
+    fn opus_decoder_guardrail_caps_non_priority_when_over_four_speakers() {
+        let cfg = MixerConfig {
+            opus_decoder: OpusDecoderConfig {
+                enhance_mode: OpusDecoderEnhanceMode::NoLace,
+                osce_bwe: true,
+            },
+            ..MixerConfig::default()
+        };
+        let mut mixer = SpatialMixer::new(cfg);
+        mixer.set_server_priority(1, true);
+        let p = make_opus_packet(380.0);
+        let mut stereo = [0.0f32; FRAME_SAMPLES_20MS];
+
+        // 5 active remote speakers (>4): priority speaker keeps NoLace (complexity 7),
+        // non-priority speakers step down to DeepPlc (complexity 5).
+        for k in 0..4u64 {
+            for sid in 1..=5u32 {
+                mixer.push_voice_packet(sid, k * 2, p.clone(), false);
+            }
+            mixer.mix_10ms(&mut stereo);
+            mixer.mix_10ms(&mut stereo);
+        }
+        assert_eq!(mixer.tracks[&1].decoder_complexity(), 7);
+        assert_eq!(mixer.tracks[&2].decoder_complexity(), 5);
+        assert_eq!(mixer.tracks[&5].decoder_complexity(), 5);
+        assert!(mixer.tracks[&2].decoder_osce_bwe());
+
+        // Stop pushing session 5 so it drains past the 200 ms active tail and drops active speakers <= 4
+        mixer.push_voice_packet(5, 8, Bytes::new(), true);
+        for k in 4..20u64 {
+            for sid in 1..=4u32 {
+                mixer.push_voice_packet(sid, k * 2, p.clone(), false);
+            }
+            mixer.mix_10ms(&mut stereo);
+            mixer.mix_10ms(&mut stereo);
+        }
+        assert_eq!(mixer.tracks[&1].decoder_complexity(), 7);
+        assert_eq!(
+            mixer.tracks[&2].decoder_complexity(),
+            7,
+            "remaining non-priority tracks should restore NoLace once <=4 speakers remain"
+        );
     }
 }
 

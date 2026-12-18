@@ -16,9 +16,10 @@ pub use cert::{
     regenerate_client_identity,
 };
 pub use config::{
-    AppConfig, AudioSettings, ConfigNsMode, ConfigRxEqPreset, ConfigTransmitMode, ConfigTxNsLevel,
-    NetworkSettings, PinnedCert, PttKeyBind, SavedServer, SavedUserPrefs, ShortcutsConfig,
-    UiLanguage, UiSettings, UiTheme, WhisperConfig, WhisperTargetMode,
+    AppConfig, AudioSettings, ConfigNsMode, ConfigOpusEnhanceMode, ConfigRxEqPreset,
+    ConfigTransmitMode, ConfigTxNsLevel, NetworkSettings, PinnedCert, PttKeyBind, SavedServer,
+    SavedUserPrefs, ShortcutsConfig, UiLanguage, UiSettings, UiTheme, WhisperConfig,
+    WhisperTargetMode,
 };
 pub use engine::{CoreEngine, UiNotifyCallback};
 pub use model::{
@@ -29,6 +30,7 @@ pub use model::{
     strip_chat_html_for_display, strip_html_basic,
 };
 pub use mumble_dsp::{
-    AtomicAudioDiagnostics, AudioDiagnosticsSnapshot, AutoLevelConfig, CueKind, RxEqPreset,
-    RxNoiseSuppressionMode, TransmitMode, TxNsLevel, UserRxPrefs,
+    AtomicAudioDiagnostics, AudioDiagnosticsSnapshot, AutoLevelConfig, CueKind,
+    OpusDecoderConfig, OpusDecoderEnhanceMode, RxEqPreset, RxNoiseSuppressionMode, TransmitMode,
+    TxNsLevel, UserRxPrefs, opus_backend_label, opus_supports_neural_decoder,
 };

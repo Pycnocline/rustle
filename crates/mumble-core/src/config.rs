@@ -3,9 +3,41 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use mumble_dsp::{
-    AutoLevelConfig, RxEqPreset, RxNoiseSuppressionMode, TransmitMode, TxConfig, TxNsLevel,
+    AutoLevelConfig, OpusDecoderConfig, OpusDecoderEnhanceMode, RxEqPreset,
+    RxNoiseSuppressionMode, TransmitMode, TxConfig, TxNsLevel,
 };
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ConfigOpusEnhanceMode {
+    Off,
+    #[default]
+    DeepPlc,
+    Lace,
+    NoLace,
+}
+
+impl From<ConfigOpusEnhanceMode> for OpusDecoderEnhanceMode {
+    fn from(m: ConfigOpusEnhanceMode) -> Self {
+        match m {
+            ConfigOpusEnhanceMode::Off => OpusDecoderEnhanceMode::Off,
+            ConfigOpusEnhanceMode::DeepPlc => OpusDecoderEnhanceMode::DeepPlc,
+            ConfigOpusEnhanceMode::Lace => OpusDecoderEnhanceMode::Lace,
+            ConfigOpusEnhanceMode::NoLace => OpusDecoderEnhanceMode::NoLace,
+        }
+    }
+}
+
+impl From<OpusDecoderEnhanceMode> for ConfigOpusEnhanceMode {
+    fn from(m: OpusDecoderEnhanceMode) -> Self {
+        match m {
+            OpusDecoderEnhanceMode::Off => ConfigOpusEnhanceMode::Off,
+            OpusDecoderEnhanceMode::DeepPlc => ConfigOpusEnhanceMode::DeepPlc,
+            OpusDecoderEnhanceMode::Lace => ConfigOpusEnhanceMode::Lace,
+            OpusDecoderEnhanceMode::NoLace => ConfigOpusEnhanceMode::NoLace,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -259,6 +291,10 @@ pub struct AudioSettings {
     pub limiter_ceiling_dbtp: f32,
     #[serde(default)]
     pub rx_eq_preset: ConfigRxEqPreset,
+    #[serde(default)]
+    pub opus_enhance_mode: ConfigOpusEnhanceMode,
+    #[serde(default = "default_true")]
+    pub opus_osce_bwe: bool,
     #[serde(default = "default_true")]
     pub spatial_pan_enabled: bool,
     #[serde(default = "default_ducking_db")]
@@ -306,6 +342,8 @@ impl Default for AudioSettings {
             mic_gain_db: 0.0,
             limiter_ceiling_dbtp: -1.0,
             rx_eq_preset: ConfigRxEqPreset::Flat,
+            opus_enhance_mode: ConfigOpusEnhanceMode::DeepPlc,
+            opus_osce_bwe: true,
             spatial_pan_enabled: true,
             smart_ducking_db: 7.0,
             master_volume: 1.0,
@@ -351,6 +389,13 @@ impl AudioSettings {
             speed: self.auto_level_speed,
         }
         .sanitized()
+    }
+
+    pub fn to_opus_decoder_config(&self) -> OpusDecoderConfig {
+        OpusDecoderConfig {
+            enhance_mode: self.opus_enhance_mode.into(),
+            osce_bwe: self.opus_osce_bwe,
+        }
     }
 }
 
@@ -728,6 +773,8 @@ mod tests {
         cfg.audio.mic_gain_db = 6.0;
         cfg.audio.limiter_ceiling_dbtp = -3.0;
         cfg.audio.rx_eq_preset = ConfigRxEqPreset::VoiceClarity;
+        cfg.audio.opus_enhance_mode = ConfigOpusEnhanceMode::NoLace;
+        cfg.audio.opus_osce_bwe = false;
         cfg.ui.theme = UiTheme::Dark;
         cfg.ui.language = UiLanguage::En;
         cfg.per_user_prefs.insert(
@@ -764,6 +811,8 @@ mod tests {
         assert_eq!(decoded.audio.mic_gain_db, 6.0);
         assert_eq!(decoded.audio.limiter_ceiling_dbtp, -3.0);
         assert_eq!(decoded.audio.rx_eq_preset, ConfigRxEqPreset::VoiceClarity);
+        assert_eq!(decoded.audio.opus_enhance_mode, ConfigOpusEnhanceMode::NoLace);
+        assert!(!decoded.audio.opus_osce_bwe);
         assert_eq!(decoded.ui.theme, UiTheme::Dark);
         assert_eq!(decoded.ui.language, UiLanguage::En);
         assert!(decoded.per_user_prefs["name:Bob"].ignore_messages);
@@ -789,6 +838,8 @@ last_username = "LegacyUser"
         assert_eq!(decoded.audio.auto_level_speed, 1);
         assert_eq!(decoded.audio.limiter_ceiling_dbtp, -1.0);
         assert_eq!(decoded.audio.rx_eq_preset, ConfigRxEqPreset::Flat);
+        assert_eq!(decoded.audio.opus_enhance_mode, ConfigOpusEnhanceMode::DeepPlc);
+        assert!(decoded.audio.opus_osce_bwe);
         assert_eq!(decoded.ui.theme, UiTheme::Light);
         assert_eq!(decoded.ui.language, UiLanguage::Zh);
         assert!(!decoded.ui.compact_mode);

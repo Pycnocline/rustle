@@ -14,7 +14,8 @@ name = "mumble-lite"
 path = "src/main.rs"
 
 [features]
-default = ["codec-rusty-opus"]
+default = ["codec-opus1"]
+codec-opus1 = ["mumble-core/codec-opus1"]
 codec-rusty-opus = ["mumble-core/codec-rusty-opus"]
 codec-libopus = ["mumble-core/codec-libopus"]
 codec-libopus-dred = ["mumble-core/codec-libopus-dred"]

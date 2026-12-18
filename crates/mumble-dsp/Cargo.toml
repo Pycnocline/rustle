@@ -6,7 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["codec-rusty-opus"]
+default = ["codec-opus1"]
+codec-opus1 = ["dep:opus1"]
 codec-rusty-opus = ["dep:rusty-opus"]
 codec-libopus = ["dep:opus-codec"]
 codec-libopus-dred = ["codec-libopus", "opus-codec/dred"]
@@ -18,6 +19,7 @@ bytes = { workspace = true }
 earshot = { workspace = true }
 thiserror = { workspace = true }
 
+opus1 = { workspace = true, optional = true }
 rusty-opus = { workspace = true, optional = true }
 opus-codec = { workspace = true, optional = true }
 deep-filter-rt = { workspace = true, optional = true }

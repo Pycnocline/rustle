@@ -23,7 +23,10 @@ pub const VAD_SAMPLE_RATE: u32 = 16_000;
 /// Earshot VAD frame size (256 samples = 16 ms @ 16 kHz).
 pub const VAD_FRAME_SAMPLES: usize = 256;
 
-pub use codec::{CodecError, VoiceDecoder, VoiceEncoder, opus_packet_10ms_frames};
+pub use codec::{
+    CodecError, OpusDecoderConfig, OpusDecoderEnhanceMode, VoiceDecoder, VoiceEncoder,
+    opus_backend_label, opus_packet_10ms_frames, opus_supports_neural_decoder,
+};
 pub use cues::{CueKind, CuePlayer};
 pub use diagnostics::{AtomicAudioDiagnostics, AudioDiagnosticsSnapshot, linear_to_dbfs};
 pub use eq::{RxEqPreset, StereoVoiceEq};

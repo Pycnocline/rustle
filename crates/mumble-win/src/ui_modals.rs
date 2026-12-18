@@ -5,10 +5,10 @@ use std::sync::Arc;
 use mumble_core::cert::inspect_client_identity;
 use mumble_core::{
     AclRuleView, AclView, AppConfig, AudioDeviceList, AudioSettings, BanView, ChannelView,
-    ChatImage, ConfigRxEqPreset, ConfigTransmitMode, ConfigTxNsLevel, DecodedAvatar,
-    NetworkSettings, PttKeyBind, RichLink, RxNoiseSuppressionMode, SavedServer, ShortcutsConfig,
-    TofuPrompt, TofuReason, UiLanguage, UiSettings, UiSnapshot, UiTheme, UserStatsView, UserView,
-    WhisperConfig, WhisperTargetMode, parse_mumble_url, strip_html_basic,
+    ChatImage, ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigTransmitMode, ConfigTxNsLevel,
+    DecodedAvatar, NetworkSettings, PttKeyBind, RichLink, RxNoiseSuppressionMode, SavedServer,
+    ShortcutsConfig, TofuPrompt, TofuReason, UiLanguage, UiSettings, UiSnapshot, UiTheme,
+    UserStatsView, UserView, WhisperConfig, WhisperTargetMode, parse_mumble_url, strip_html_basic,
 };
 use slint::{ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
@@ -144,6 +144,13 @@ pub const RX_EQ_CHOICES: &[(ConfigRxEqPreset, &str)] = &[
     (ConfigRxEqPreset::Flat, "Flat"),
     (ConfigRxEqPreset::VoiceClarity, "Voice Clarity"),
     (ConfigRxEqPreset::WarmSoft, "Warm Soft"),
+];
+
+pub const OPUS_ENHANCE_CHOICES: &[(ConfigOpusEnhanceMode, &str)] = &[
+    (ConfigOpusEnhanceMode::Off, "Off (Classic)"),
+    (ConfigOpusEnhanceMode::DeepPlc, "Deep PLC (Default)"),
+    (ConfigOpusEnhanceMode::Lace, "Deep PLC + LACE"),
+    (ConfigOpusEnhanceMode::NoLace, "Deep PLC + NoLACE"),
 ];
 
 pub fn decoded_avatar_to_slint(av: &DecodedAvatar) -> slint::Image {
@@ -692,6 +699,14 @@ pub fn open_settings_modal(
     app.set_set_eq_idx(eq_idx as i32);
     app.set_set_eq_val(RX_EQ_CHOICES[eq_idx].1.into());
 
+    let enhance_idx = OPUS_ENHANCE_CHOICES
+        .iter()
+        .position(|(m, _)| *m == cfg.audio.opus_enhance_mode)
+        .unwrap_or(1);
+    app.set_set_opus_enhance_idx(enhance_idx as i32);
+    app.set_set_opus_enhance_val(OPUS_ENHANCE_CHOICES[enhance_idx].1.into());
+    app.set_set_opus_bwe(cfg.audio.opus_osce_bwe);
+
     app.set_set_spatial(cfg.audio.spatial_pan_enabled);
     app.set_set_ducking(cfg.audio.smart_ducking_db > 0.0);
     app.set_set_cues(cfg.audio.audio_cues_enabled);
@@ -882,6 +897,12 @@ pub fn read_settings_from_ui(
         .get_set_eq_idx()
         .clamp(0, (RX_EQ_CHOICES.len() - 1) as i32) as usize;
     audio.rx_eq_preset = RX_EQ_CHOICES[eq_i].0;
+
+    let enhance_i = app
+        .get_set_opus_enhance_idx()
+        .clamp(0, (OPUS_ENHANCE_CHOICES.len() - 1) as i32) as usize;
+    audio.opus_enhance_mode = OPUS_ENHANCE_CHOICES[enhance_i].0;
+    audio.opus_osce_bwe = app.get_set_opus_bwe();
 
     audio.spatial_pan_enabled = app.get_set_spatial();
     audio.smart_ducking_db = if app.get_set_ducking() {

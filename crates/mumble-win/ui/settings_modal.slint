@@ -72,6 +72,10 @@ export component SettingsModal inherits Rectangle {
     in-out property <string> set-limiter-ceil-val: "-1 dBTP";
     in-out property <int> set-eq-idx: 0;
     in-out property <string> set-eq-val: "Flat";
+    in property <[string]> set-opus-enhance-options: ["Off (Classic)", "Deep PLC (Default)", "Deep PLC + LACE", "Deep PLC + NoLACE"];
+    in-out property <int> set-opus-enhance-idx: 1;
+    in-out property <string> set-opus-enhance-val: "Deep PLC (Default)";
+    in-out property <bool> set-opus-bwe: true;
     in-out property <bool> set-spatial: true;
     in-out property <bool> set-ducking: true;
     in-out property <bool> set-cues: true;
@@ -143,7 +147,7 @@ export component SettingsModal inherits Rectangle {
 
     Rectangle {
         width: min(630px, host-width - 28px);
-        height: min(515px, host-height - 28px);
+        height: min(600px, host-height - 28px);
         x: (host-width - self.width) / 2;
         y: (host-height - self.height) / 2;
         border-radius: Theme.radius-md;
@@ -405,7 +409,7 @@ export component SettingsModal inherits Rectangle {
 
                     // ---- TAB 1: HIGH-COMFORT AUDIO & DSP ----
                     if root.set-tab == 1 : VerticalLayout {
-                        spacing: 9px;
+                        spacing: 7px;
 
                         SectionLabel { text: I18n.zh ? "发送端语音前端 (TX DSP)" : "TX FRONT-END DSP"; }
                         GridLayout {
@@ -557,6 +561,52 @@ export component SettingsModal inherits Rectangle {
                                 AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "多人微声像分离 (±22%)" : "Spatial Separation (±22%)"; checked <=> root.set-spatial; }
                                 AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "优先发言人智能压低他人" : "Priority Smart Ducking"; checked <=> root.set-ducking; }
                             }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+                        SectionLabel { text: I18n.zh ? "OPUS 1.6 神经解码增强 (RX DECODER)" : "OPUS 1.6 NEURAL DECODER (RX)"; }
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                width: 102px;
+                                text: I18n.zh ? "解码增强档位:" : "Enhance Mode:";
+                                font-size: Theme.fs-label-sm;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            AppComboBox {
+                                combo-id: "set-opus-enhance";
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                preferred-width: 0px;
+                                model: root.set-opus-enhance-options;
+                                current-index <=> root.set-opus-enhance-idx;
+                                current-value <=> root.set-opus-enhance-val;
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                preferred-width: 0px;
+                                alignment: center;
+                                AppCheckBox {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    preferred-width: 0px;
+                                    text: I18n.zh ? "BWE 高频扩展 (16→48 kHz)" : "OSCE BWE (16→48 kHz)";
+                                    checked <=> root.set-opus-bwe;
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: I18n.zh
+                                ? "Deep PLC 神经修补丢包；LACE / NoLACE 增强低码率语音；BWE 重建 8–20 kHz 高频（>4 人同时讲话时非优先发言人自动回退至 Deep PLC 保流畅）。"
+                                : "Deep PLC conceals packet loss; LACE/NoLACE enhance low-bitrate SILK; BWE extends 8–20 kHz (>4 active speakers auto-step down non-priority tracks to Deep PLC).";
+                            font-size: 10.5px;
+                            color: Theme.text-muted;
+                            wrap: word-wrap;
                         }
                     }
 

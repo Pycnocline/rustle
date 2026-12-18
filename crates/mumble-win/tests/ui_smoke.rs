@@ -14,9 +14,9 @@ use mumble_core::cert::load_or_generate_identity;
 use mumble_core::{
     AclGroupView, AclRuleView, AclView, AppConfig, AudioDeviceInfo, AudioDeviceList,
     AudioDiagnosticsSnapshot, AudioSettings, BanView, ChannelView, ChatEntry, ChatImage,
-    ChatTargetMode, ConfigRxEqPreset, ConfigTransmitMode, ConfigTxNsLevel, ConnectionStatus,
-    ContextActionView, CoreEngine, DecodedAvatar, NetworkSettings, PinnedCert, PttKeyBind,
-    RegisteredUserView, RichLink, RxNoiseSuppressionMode, SavedServer, ServerInfoView,
+    ChatTargetMode, ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigTransmitMode, ConfigTxNsLevel,
+    ConnectionStatus, ContextActionView, CoreEngine, DecodedAvatar, NetworkSettings, PinnedCert,
+    PttKeyBind, RegisteredUserView, RichLink, RxNoiseSuppressionMode, SavedServer, ServerInfoView,
     ServerPingView, ShortcutsConfig, TofuPrompt, TofuReason, TransportKind, UiLanguage, UiSettings,
     UiSnapshot, UiTheme, UserRxPrefs, UserStatsView, UserView, WhisperConfig, WhisperTargetMode,
     decode_avatar_rgba, decode_chat_image,
@@ -1552,6 +1552,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         open_settings_modal(&app, &cfg, &snap.devices, &snap, &cert_tmp_dir);
     assert_eq!(app.get_set_tx_ns_idx(), 2);
     assert!(app.get_set_rx_lufs());
+    assert_eq!(app.get_set_opus_enhance_idx(), 1);
+    assert!(app.get_set_opus_bwe());
 
     // Preserving unsaved device dropdown selection during background device refresh
     {
@@ -1589,6 +1591,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.set_set_mic_gain_idx(3); // +12 dB
     app.set_set_limiter_ceil_idx(1); // -3 dBTP
     app.set_set_eq_idx(2); // WarmSoft
+    app.set_set_opus_enhance_idx(3); // NoLACE
+    app.set_set_opus_bwe(false);
     app.set_set_hpf(false);
     app.set_set_force_tcp(true);
     app.set_set_minimize_tray(false);
@@ -1614,6 +1618,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert!((saved.0.mic_gain_db - 12.0).abs() < 0.01);
     assert!((saved.0.limiter_ceiling_dbtp - (-3.0)).abs() < 0.01);
     assert_eq!(saved.0.rx_eq_preset, ConfigRxEqPreset::WarmSoft);
+    assert_eq!(saved.0.opus_enhance_mode, ConfigOpusEnhanceMode::NoLace);
+    assert!(!saved.0.opus_osce_bwe);
     assert!(!saved.0.enable_hpf);
     assert_eq!(saved.1.toggle_mute, Some(PttKeyBind::RightCtrl));
     assert_eq!(saved.1.push_to_mute, Some(PttKeyBind::KeyB));
@@ -2272,6 +2278,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         live_app.set_set_mic_gain_idx(3); // +12 dB
         live_app.set_set_limiter_ceil_idx(1); // -3 dBTP
         live_app.set_set_eq_idx(2); // WarmSoft
+        live_app.set_set_opus_enhance_idx(3); // NoLACE
+        live_app.set_set_opus_bwe(false);
         live_app.set_set_hpf(false);
         live_app.set_set_force_tcp(true);
         live_app.set_set_show_user_count(false);
@@ -2295,6 +2303,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         assert!((persisted.audio.mic_gain_db - 12.0).abs() < 0.01);
         assert!((persisted.audio.limiter_ceiling_dbtp - (-3.0)).abs() < 0.01);
         assert_eq!(persisted.audio.rx_eq_preset, ConfigRxEqPreset::WarmSoft);
+        assert_eq!(persisted.audio.opus_enhance_mode, ConfigOpusEnhanceMode::NoLace);
+        assert!(!persisted.audio.opus_osce_bwe);
         assert!(!persisted.audio.enable_hpf);
         assert!(persisted.network.force_tcp);
         assert!(!persisted.ui.show_user_count);

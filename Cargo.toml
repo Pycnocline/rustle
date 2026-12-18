@@ -7,9 +7,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.1"
+version = "0.9.0"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.98"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
@@ -23,6 +23,7 @@ slint = { version = "1.19.1", default-features = false, features = ["std", "back
 slint-build = "1.19.1"
 i-slint-backend-testing = { version = "1.19.1", features = ["renderer-software"] }
 rtrb = "0.4.1"
+opus1 = { version = "0.3.0", features = ["osce-bwe"] }
 rusty-opus = "1.2.1"
 opus-codec = "0.2.0"
 earshot = "2.0.0"
@@ -51,4 +52,7 @@ panic = "abort"
 strip = true
 
 [profile.release.package.mumble-dsp]
+opt-level = 3
+
+[profile.release.package.opus1]
 opt-level = 3

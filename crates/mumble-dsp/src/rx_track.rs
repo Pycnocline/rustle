@@ -6,7 +6,7 @@ use aec3::audio_processing::ns::{NoiseSuppressor, NsConfig, SuppressionLevel};
 use aec3::audio_processing::stream_config::StreamConfig;
 use bytes::Bytes;
 
-use crate::codec::{VoiceDecoder, opus_packet_10ms_frames};
+use crate::codec::{OpusDecoderConfig, VoiceDecoder, opus_packet_10ms_frames};
 use crate::diagnostics::linear_to_dbfs;
 use crate::gated_lufs::{AutoLevelConfig, GatedLufsNormalizer};
 use crate::jitter::{AdaptiveJitterBuffer, JitterPop};
@@ -286,6 +286,20 @@ impl RxUserTrack {
         self.lufs.reset();
     }
 
+    pub fn set_decoder_config(&mut self, cfg: OpusDecoderConfig) {
+        self.decoder.apply_config(cfg);
+    }
+
+    #[inline]
+    pub const fn decoder_complexity(&self) -> u8 {
+        self.decoder.applied_complexity()
+    }
+
+    #[inline]
+    pub const fn decoder_osce_bwe(&self) -> bool {
+        self.decoder.osce_bwe_enabled()
+    }
+
     pub fn push_packet(&mut self, seq: u64, payload: Bytes, is_last: bool) {
         self.push_packet_with_target(seq, payload, is_last, 0);
     }
@@ -374,10 +388,7 @@ impl RxUserTrack {
                 } => {
                     let req = (usize::from(missing_frames_10ms) * FRAME_SAMPLES_10MS)
                         .min(self.decode_scratch.len());
-                    let is_mono_silk_or_hybrid = next_payload.first().is_some_and(|&toc| {
-                        (toc & 0x04) == 0 && (toc >> 3) < 16 && (toc & 0x03) == 0
-                    });
-                    if is_mono_silk_or_hybrid
+                    if VoiceDecoder::packet_has_fec(&next_payload)
                         && let Ok(n) =
                             self.decoder
                                 .decode_fec(&next_payload, req, &mut self.decode_scratch)
