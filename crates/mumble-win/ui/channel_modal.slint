@@ -8,6 +8,8 @@ import {
     I18n,
     ModalBackdrop,
     ModalCloseBtn,
+    RichImageModel,
+    RichLinkModel,
     SectionLabel,
     TabChip,
     Theme,
@@ -16,14 +18,17 @@ import {
 import { VectorIcon } from "icons.slint";
 
 export component ChannelModal inherits Rectangle {
-    in property <length> host-width: 960px;
-    in property <length> host-height: 620px;
+    in property <length> host-width: 1000px;
+    in property <length> host-height: 680px;
 
     in-out property <int> cm-tab: 0; // 0=Info&Listen, 1=Edit/Create, 2=ACL
     in-out property <int> cm-id: 0;
     in property <string> cm-name: "";
     in property <string> cm-info-summary: "";
     in property <string> cm-description-ro: "";
+    in property <[RichLinkModel]> cm-desc-links: [];
+    in property <[RichImageModel]> cm-desc-images: [];
+    in property <bool> cm-desc-loading: false;
     in property <string> cm-links-text: "";
     in-out property <bool> cm-listening: false;
     in-out property <int> cm-listen-vol-idx: 2;
@@ -36,6 +41,7 @@ export component ChannelModal inherits Rectangle {
     in-out property <bool> cm-create-mode: false;
     in-out property <string> cm-edit-name: "";
     in-out property <string> cm-edit-desc: "";
+    in-out property <bool> cm-edit-desc-dirty: false;
     in-out property <string> cm-edit-pos: "0";
     in-out property <string> cm-edit-max-users: "0";
     in-out property <bool> cm-edit-temp: false;
@@ -71,6 +77,8 @@ export component ChannelModal inherits Rectangle {
     callback remove-acl-rule(int);
     callback add-acl-rule(bool);
     callback save-acl-clicked();
+    callback open-url(string);
+    callback open-desc-image(int);
 
     width: 100%;
     height: 100%;
@@ -80,13 +88,13 @@ export component ChannelModal inherits Rectangle {
 
     Rectangle {
         width: min(580px, host-width - 28px);
-        height: min(490px, host-height - 28px);
+        height: min(500px, host-height - 28px);
         x: (host-width - self.width) / 2;
         y: (host-height - self.height) / 2;
-        border-radius: 10px;
-        background: Theme.surface;
+        border-radius: Theme.radius-md;
+        background: Theme.surface-raised;
         border-width: 1px;
-        border-color: Theme.border;
+        border-color: Theme.border-strong;
         clip: true;
 
         VerticalLayout {
@@ -205,20 +213,90 @@ export component ChannelModal inherits Rectangle {
                         }
 
                         Rectangle {
-                            border-radius: 7px;
+                            border-radius: Theme.radius-default;
                             border-width: 1px;
                             border-color: Theme.border;
                             background: Theme.surface-alt;
                             VerticalLayout {
                                 padding: 10px;
+                                spacing: 8px;
+
+                                if root.cm-desc-loading : Text {
+                                    width: 100%;
+                                    text: I18n.zh ? "正在加载完整频道描述…" : "Loading channel description…";
+                                    font-size: Theme.fs-label-sm;
+                                    color: Theme.accent;
+                                }
+
                                 Text {
                                     width: 100%;
                                     text: root.cm-description-ro != ""
                                         ? root.cm-description-ro
-                                        : (I18n.zh ? "(暂无频道描述)" : "(No description)");
-                                    font-size: 12px;
+                                        : ((root.cm-desc-links.length == 0 && root.cm-desc-images.length == 0)
+                                            ? (I18n.zh ? "(暂无频道描述)" : "(No description)")
+                                            : "");
+                                    font-size: Theme.fs-body-sm;
                                     color: root.cm-description-ro != "" ? Theme.text : Theme.text-muted;
                                     wrap: word-wrap;
+                                }
+
+                                if root.cm-desc-links.length > 0 : VerticalLayout {
+                                    spacing: 4px;
+                                    for lnk in root.cm-desc-links : Rectangle {
+                                        height: 26px;
+                                        border-radius: Theme.radius-sm;
+                                        border-width: 1px;
+                                        border-color: cl-ta.has-hover ? Theme.accent-border : Theme.border;
+                                        background: cl-ta.has-hover ? Theme.surface-hover : Theme.surface-raised;
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            spacing: 5px;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 0;
+                                                VectorIcon { name: "link"; icon-size: 12px; icon-color: Theme.accent; }
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                text: lnk.label == lnk.url ? lnk.url : (lnk.label + " · " + lnk.url);
+                                                font-size: Theme.fs-label-sm;
+                                                color: Theme.accent;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        cl-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.open-url(lnk.url); }
+                                        }
+                                    }
+                                }
+
+                                if root.cm-desc-images.length > 0 : HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: start;
+                                    for im[idx] in root.cm-desc-images : Rectangle {
+                                        property <float> r: min(1.0, min(140.0 / max(1.0, im.width-px), 90.0 / max(1.0, im.height-px)));
+                                        width: max(36.0, im.width-px * self.r) * 1px;
+                                        height: max(28.0, im.height-px * self.r) * 1px;
+                                        border-radius: Theme.radius-sm;
+                                        border-width: 1px;
+                                        border-color: ci-ta.has-hover ? Theme.accent : Theme.border;
+                                        background: Theme.surface-chat;
+                                        clip: true;
+                                        Image {
+                                            width: 100%;
+                                            height: 100%;
+                                            source: im.img;
+                                            image-fit: contain;
+                                        }
+                                        ci-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.open-desc-image(idx); }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -262,11 +340,12 @@ export component ChannelModal inherits Rectangle {
                             }
                             Text {
                                 text: I18n.zh ? "旁听音量:" : "Vol:";
-                                font-size: 12px;
+                                font-size: Theme.fs-label-sm;
                                 color: Theme.text;
                                 vertical-alignment: center;
                             }
                             AppComboBox {
+                                combo-id: "cm-listen-vol";
                                 width: 110px;
                                 model: ["50%", "75%", "100%", "125%", "150%", "200%"];
                                 current-index <=> root.cm-listen-vol-idx;
@@ -282,6 +361,7 @@ export component ChannelModal inherits Rectangle {
                             HorizontalLayout {
                                 spacing: 8px;
                                 AppComboBox {
+                                    combo-id: "cm-link-target";
                                     horizontal-stretch: 1;
                                     min-width: 0px;
                                     model: root.cm-other-channel-names;
@@ -317,7 +397,7 @@ export component ChannelModal inherits Rectangle {
                             Text {
                                 width: 92px;
                                 text: I18n.zh ? "频道名称:" : "Name:";
-                                font-size: 12px;
+                                font-size: Theme.fs-label-sm;
                                 font-weight: 600;
                                 color: Theme.text;
                                 vertical-alignment: center;
@@ -331,13 +411,19 @@ export component ChannelModal inherits Rectangle {
                             Text {
                                 width: 92px;
                                 text: I18n.zh ? "频道描述:" : "Description:";
-                                font-size: 12px;
+                                font-size: Theme.fs-label-sm;
                                 font-weight: 600;
                                 color: Theme.text;
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
-                            AppLineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.cm-edit-desc; clearable: true; }
+                            AppLineEdit {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                text <=> root.cm-edit-desc;
+                                clearable: true;
+                                edited => { root.cm-edit-desc-dirty = true; }
+                            }
                         }
 
                         HorizontalLayout {

@@ -137,9 +137,11 @@ pub fn read_clipboard_image_bytes() -> Option<Vec<u8>> {
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW,
     };
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+    use windows::core::w;
 
     const CF_DIB: u32 = 8;
     const CF_HDROP: u32 = 15;
@@ -189,7 +191,30 @@ pub fn read_clipboard_image_bytes() -> Option<Vec<u8>> {
         }
     }
 
-    // 2. Raw clipboard bitmap (screenshots, Snipping Tool, browser Copy Image)
+    // 2. Registered "PNG" clipboard format (preserves transparency and skips BMP transcode)
+    let png_fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+    if png_fmt != 0
+        && unsafe { IsClipboardFormatAvailable(png_fmt) }.is_ok()
+        && let Ok(handle) = unsafe { GetClipboardData(png_fmt) }
+        && !handle.0.is_null()
+    {
+        let hglobal = HGLOBAL(handle.0);
+        let size = unsafe { GlobalSize(hglobal) };
+        if (8..=MAX_CLIP_DIB_BYTES).contains(&size) {
+            let ptr = unsafe { GlobalLock(hglobal) } as *const u8;
+            if !ptr.is_null() {
+                let bytes = unsafe { std::slice::from_raw_parts(ptr, size) }.to_vec();
+                unsafe {
+                    let _ = GlobalUnlock(hglobal);
+                }
+                if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+
+    // 3. Raw clipboard bitmap fallback (screenshots, Snipping Tool, browser Copy Image)
     if unsafe { IsClipboardFormatAvailable(CF_DIB) }.is_ok()
         && let Ok(handle) = unsafe { GetClipboardData(CF_DIB) }
         && !handle.0.is_null()

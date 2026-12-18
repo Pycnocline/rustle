@@ -319,6 +319,248 @@ pub fn decode_chat_image(bytes: &[u8], max_dim: u32, mime_hint: Option<&str>) ->
     })
 }
 
+/// Decodes full-resolution RGBA pixel buffer from `ChatImage.raw_bytes` for the zoomable viewer.
+pub fn decode_chat_image_full_rgba(img: &ChatImage) -> Option<(u32, u32, Vec<u8>)> {
+    if img.width == img.orig_width
+        && img.height == img.orig_height
+        && !img.rgba.is_empty()
+        && img.rgba.len() == (img.width as usize).saturating_mul(img.height as usize).saturating_mul(4)
+    {
+        return Some((img.width, img.height, img.rgba.clone()));
+    }
+    if !img.raw_bytes.is_empty()
+        && let Ok(decoded) = image::load_from_memory(&img.raw_bytes)
+    {
+        let (w, h) = decoded.dimensions();
+        if w > 0 && h > 0 {
+            let bounded = if w > 4096 || h > 4096 {
+                decoded.resize(4096, 4096, FilterType::Triangle)
+            } else {
+                decoded
+            };
+            let rgba = bounded.to_rgba8();
+            let (rw, rh) = rgba.dimensions();
+            return Some((rw, rh, rgba.into_raw()));
+        }
+    }
+    (!img.rgba.is_empty()).then(|| (img.width, img.height, img.rgba.clone()))
+}
+
+fn unescape_basic_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+}
+
+fn strip_html_tags_inline(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    unescape_basic_html_entities(out.trim())
+}
+
+fn is_supported_link_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    (lower.starts_with("http://") && url.len() > 7)
+        || (lower.starts_with("https://") && url.len() > 8)
+        || (lower.starts_with("mumble://") && url.len() > 9)
+}
+
+fn extract_tag_attr(tag_orig: &str, tag_lower: &str, attr_name: &str) -> Option<String> {
+    let mut search_from = 0usize;
+    while let Some(rel) = tag_lower[search_from..].find(attr_name) {
+        let idx = search_from + rel;
+        let preceded_ok = idx == 0 || tag_orig.as_bytes()[idx - 1].is_ascii_whitespace();
+        let after_name = idx + attr_name.len();
+        search_from = after_name;
+        if !preceded_ok {
+            continue;
+        }
+        let rest_orig = &tag_orig[after_name..];
+        let ws_eq = rest_orig.len() - rest_orig.trim_start().len();
+        let after_ws = &rest_orig[ws_eq..];
+        let Some(after_eq) = after_ws.strip_prefix('=') else {
+            continue;
+        };
+        let after_eq = after_eq.trim_start();
+        let raw_val = if let Some(q) = after_eq.strip_prefix('"') {
+            q.split('"').next().unwrap_or("")
+        } else if let Some(q) = after_eq.strip_prefix('\'') {
+            q.split('\'').next().unwrap_or("")
+        } else {
+            after_eq
+                .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                .next()
+                .unwrap_or("")
+        };
+        return Some(unescape_basic_html_entities(raw_val.trim()));
+    }
+    None
+}
+
+fn is_bare_url_stop(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '<' | '>'
+                | '"'
+                | '\''
+                | '。'
+                | '，'
+                | '！'
+                | '？'
+                | '：'
+                | '；'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '、'
+        )
+}
+
+/// Extracts clickable HTTP/HTTPS/Mumble links and external `<img src="https://...">` URLs from Mumble HTML or plain text.
+pub fn extract_rich_links(input: &str) -> Vec<crate::model::RichLink> {
+    const MAX_LINKS: usize = 16;
+    if input.is_empty() {
+        return Vec::new();
+    }
+
+    let lower = input.to_ascii_lowercase();
+    let mut links = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    // Pass 1: Extract explicit <a href="...">label</a> and external <img src="http(s)://...">.
+    let mut cursor = 0usize;
+    while links.len() < MAX_LINKS
+        && let Some(rel_lt) = lower[cursor..].find('<')
+    {
+        let tag_start = cursor + rel_lt;
+        let Some(rel_gt) = lower[tag_start..].find('>') else {
+            break;
+        };
+        let tag_end = tag_start + rel_gt;
+        let tag_orig = &input[tag_start..=tag_end];
+        let tag_lower = &lower[tag_start..=tag_end];
+
+        if tag_lower.starts_with("<a")
+            && tag_lower.as_bytes().get(2).is_some_and(|b| b.is_ascii_whitespace())
+            && let Some(url) = extract_tag_attr(tag_orig, tag_lower, "href")
+            && is_supported_link_url(&url)
+        {
+            let label = if let Some(rel_close) = lower[tag_end + 1..].find("</a>") {
+                let inner = strip_html_tags_inline(&input[tag_end + 1..tag_end + 1 + rel_close]);
+                if inner.is_empty() { url.clone() } else { inner }
+            } else {
+                url.clone()
+            };
+            let dedup_key = url.to_ascii_lowercase();
+            if seen.insert(dedup_key) {
+                links.push(crate::model::RichLink { label, url });
+            }
+        } else if tag_lower.starts_with("<img")
+            && tag_lower.as_bytes().get(4).is_some_and(|b| b.is_ascii_whitespace())
+            && let Some(url) = extract_tag_attr(tag_orig, tag_lower, "src")
+        {
+            let url_lower = url.to_ascii_lowercase();
+            if (url_lower.starts_with("http://") && url.len() > 7)
+                || (url_lower.starts_with("https://") && url.len() > 8)
+            {
+                let alt = extract_tag_attr(tag_orig, tag_lower, "alt").unwrap_or_default();
+                let label = if alt.is_empty() {
+                    format!("[IMG] {url}")
+                } else {
+                    format!("[IMG] {alt}")
+                };
+                if seen.insert(url_lower) {
+                    links.push(crate::model::RichLink { label, url });
+                }
+            }
+        }
+
+        cursor = tag_end + 1;
+    }
+
+    // Pass 2: Extract bare URLs outside HTML tags (handling CJK characters adjacent to https://).
+    let mut in_tag = false;
+    let mut idx = 0usize;
+    let bytes = lower.as_bytes();
+    while links.len() < MAX_LINKS && idx < bytes.len() {
+        if bytes[idx] == b'<' {
+            in_tag = true;
+            idx += 1;
+            continue;
+        }
+        if bytes[idx] == b'>' {
+            in_tag = false;
+            idx += 1;
+            continue;
+        }
+        if in_tag {
+            idx += 1;
+            continue;
+        }
+
+        let rest_lower = &lower[idx..];
+        let matched_scheme = rest_lower.starts_with("https://")
+            || rest_lower.starts_with("http://")
+            || rest_lower.starts_with("mumble://");
+        if matched_scheme {
+            let prev_is_alnum = idx > 0
+                && input[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            if !prev_is_alnum {
+                let raw_end = input[idx..]
+                    .char_indices()
+                    .find(|&(_, c)| is_bare_url_stop(c))
+                    .map_or(input.len(), |(rel, _)| idx + rel);
+                let slice = &input[idx..raw_end];
+                let trimmed_len = slice
+                    .char_indices()
+                    .rev()
+                    .find(|&(_, c)| !matches!(c, '.' | ',' | '!' | '?' | ':' | ';' | ')' | ']'))
+                    .map_or(0, |(rel, c)| rel + c.len_utf8());
+                let clean = unescape_basic_html_entities(&slice[..trimmed_len]);
+                if is_supported_link_url(&clean) && seen.insert(clean.to_ascii_lowercase()) {
+                    links.push(crate::model::RichLink {
+                        label: clean.clone(),
+                        url: clean,
+                    });
+                }
+                idx = raw_end.max(idx + 1);
+                continue;
+            }
+        }
+
+        let step = input[idx..].chars().next().map_or(1, char::len_utf8);
+        idx += step;
+    }
+
+    links
+}
+
 pub fn encode_base64_ascii(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -444,7 +686,7 @@ pub fn extract_inline_chat_images(html: &str) -> Vec<std::sync::Arc<ChatImage>> 
 
             if let Some(bytes) =
                 decode_base64_ascii(unescaped.as_ref(), MAX_ENCODED_BYTES, MAX_DECODED_BYTES)
-                && let Some(decoded) = decode_chat_image(&bytes, 720, mime_subtype)
+                && let Some(decoded) = decode_chat_image(&bytes, 260, mime_subtype)
             {
                 images.push(std::sync::Arc::new(decoded));
             }
@@ -628,7 +870,7 @@ pub fn encode_chat_image_html(
         if let Some((mime_str, ext_str)) = mime {
             let candidate_html = wrap_img(mime_str, raw_bytes);
             if candidate_html.len() <= effective_limit
-                && let Some(decoded) = decode_chat_image(raw_bytes, 720, Some(ext_str))
+                && let Some(decoded) = decode_chat_image(raw_bytes, 260, Some(ext_str))
             {
                 return Ok((candidate_html, std::sync::Arc::new(decoded)));
             }
@@ -651,7 +893,7 @@ pub fn encode_chat_image_html(
             {
                 let html = wrap_img("png", &buf);
                 if html.len() <= effective_limit
-                    && let Some(decoded) = decode_chat_image(&buf, 720, Some("png"))
+                    && let Some(decoded) = decode_chat_image(&buf, 260, Some("png"))
                 {
                     return Ok((html, std::sync::Arc::new(decoded)));
                 }
@@ -682,7 +924,7 @@ pub fn encode_chat_image_html(
         {
             let html = wrap_img("jpeg", &buf);
             if html.len() <= effective_limit
-                && let Some(decoded) = decode_chat_image(&buf, 720, Some("jpg"))
+                && let Some(decoded) = decode_chat_image(&buf, 260, Some("jpg"))
             {
                 return Ok((html, std::sync::Arc::new(decoded)));
             }
@@ -965,5 +1207,42 @@ mod tests {
             .expect("max_html_bytes == 0 means unlimited in Murmur");
         assert!(img_html.contains("data:image/png;base64,"));
         assert!(decoded.id > 0);
+    }
+
+    #[test]
+    fn decode_chat_image_full_rgba_restores_full_dimensions_from_raw_bytes() {
+        let mut rgba = vec![0u8; 640 * 320 * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[10, 120, 220, 255]);
+        }
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&rgba, 640, 320, ExtendedColorType::Rgba8)
+            .unwrap();
+
+        let thumb = decode_chat_image(&png, 260, Some("png")).expect("thumbnail decodes");
+        assert!(thumb.width <= 260 && thumb.height <= 260);
+        assert_eq!((thumb.orig_width, thumb.orig_height), (640, 320));
+
+        let (fw, fh, full_rgba) = decode_chat_image_full_rgba(&thumb).expect("full image decodes");
+        assert_eq!((fw, fh), (640, 320));
+        assert_eq!(full_rgba.len(), 640 * 320 * 4);
+    }
+
+    #[test]
+    fn extract_rich_links_handles_anchors_external_images_cjk_and_punctuation() {
+        let html = concat!(
+            "<p>官网：<a href=\"https://mumble.info/docs?a=1&amp;b=2\">Mumble 文档</a>，",
+            "看图：<img src=\"https://cdn.example.com/pic.png\" alt=\"Banner\"/>，",
+            "直接链接https://example.org/path_(1).png），还有 mumble://voice.example.org/Room！</p>"
+        );
+        let links = extract_rich_links(html);
+        assert_eq!(links.len(), 4);
+        assert_eq!(links[0].label, "Mumble 文档");
+        assert_eq!(links[0].url, "https://mumble.info/docs?a=1&b=2");
+        assert_eq!(links[1].label, "[IMG] Banner");
+        assert_eq!(links[1].url, "https://cdn.example.com/pic.png");
+        assert_eq!(links[2].url, "https://example.org/path_(1).png");
+        assert_eq!(links[3].url, "mumble://voice.example.org/Room");
     }
 }

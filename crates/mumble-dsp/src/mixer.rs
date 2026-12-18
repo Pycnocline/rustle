@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_4;
+use std::time::Duration;
 
 use bytes::Bytes;
 
@@ -65,6 +66,7 @@ pub struct SpatialMixer {
 
 impl SpatialMixer {
     const IDLE_EVICT_TICKS: u32 = 3000; // 30 seconds at 10 ms per tick
+    const IDLE_EVICT_DURATION: Duration = Duration::from_secs(30);
     /// Smooth pan slew (~100 ms time constant per 10 ms tick).
     const PAN_SLEW_ALPHA: f32 = 0.095;
     /// Fast ducking attack (~15 ms -> alpha ~ 0.49 per 10 ms tick).
@@ -91,7 +93,19 @@ impl SpatialMixer {
     }
 
     pub fn has_pending_work(&self) -> bool {
-        !self.tracks.is_empty() || self.tail_ticks_remaining > 0
+        self.tail_ticks_remaining > 0 || self.tracks.values().any(RxUserTrack::has_pending_audio)
+    }
+
+    pub fn has_warm_tracks(&self) -> bool {
+        !self.tracks.is_empty()
+    }
+
+    pub fn sweep_idle_tracks(&mut self) {
+        self.tracks.retain(|_, t| {
+            t.has_pending_audio()
+                || (t.total_idle_ticks < Self::IDLE_EVICT_TICKS
+                    && !t.is_idle_for(Self::IDLE_EVICT_DURATION))
+        });
     }
 
     pub fn set_self_tx_active(&mut self, active: bool) {
@@ -212,7 +226,9 @@ impl SpatialMixer {
             let active = track.render_10ms(&mut mono);
             if active {
                 self.active_sessions_scratch.push(sid);
-            } else if track.total_idle_ticks >= Self::IDLE_EVICT_TICKS {
+            } else if track.total_idle_ticks >= Self::IDLE_EVICT_TICKS
+                || track.is_idle_for(Self::IDLE_EVICT_DURATION)
+            {
                 self.stale_sessions_scratch.push(sid);
             }
             self.rendered_scratch
@@ -431,8 +447,19 @@ mod tests {
         mixer.push_voice_packet(42, 0, pkt, true);
         assert!(mixer.has_pending_work());
 
-        // Pump active audio and drain past idle eviction + limiter tail
-        for _ in 0..=SpatialMixer::IDLE_EVICT_TICKS + 20 {
+        // Shortly after the 20 ms packet finishes + 200 ms NS/release tail (~35 frames),
+        // 100 Hz work stops while keeping the warm track cached for resumption.
+        for _ in 0..40 {
+            mixer.mix_10ms(&mut stereo);
+        }
+        assert!(
+            !mixer.has_pending_work(),
+            "mixer must stop spinning within ~400ms after talkspurt ends"
+        );
+        assert!(mixer.has_warm_tracks());
+
+        // Pump active audio and drain past idle eviction
+        for _ in 0..=SpatialMixer::IDLE_EVICT_TICKS {
             mixer.mix_10ms(&mut stereo);
         }
         assert!(!mixer.has_pending_work());

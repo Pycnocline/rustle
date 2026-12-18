@@ -9,6 +9,8 @@ use mumble_core::{AppConfig, CoreCommand, CoreEngine};
 #[cfg(windows)]
 use mumble_core::{ConfigTransmitMode, ConnectionStatus, CueKind};
 #[cfg(windows)]
+use mumble_win::i18n::is_zh;
+#[cfg(windows)]
 use mumble_win::win_tray::{HotkeyConfig, TrayAction, TrayStatusKind, WinTray};
 use mumble_win::{
     AppWindow,
@@ -98,6 +100,7 @@ impl AppController {
         }
         let existing = self.live.borrow().clone();
         if let Some(live) = existing {
+            live.app.window().set_minimized(false);
             if let Err(err) = live.app.show() {
                 tracing::error!(error = %err, "failed to show AppWindow");
             }
@@ -176,6 +179,7 @@ impl AppController {
 
         #[cfg(windows)]
         if let Some(ref tray) = *self.tray.borrow() {
+            let zh = is_zh(cfg.ui.language);
             let (kind, mut tooltip) = if audio_active
                 && snap.diagnostics.capture_silent_alert
                 && !snap.self_mute
@@ -183,43 +187,84 @@ impl AppController {
             {
                 (
                     TrayStatusKind::SilentAlert,
-                    "Mumble Lite — Silent microphone detected!".to_owned(),
+                    if zh {
+                        "Mumble Lite — 检测到麦克风无声！"
+                    } else {
+                        "Mumble Lite — Silent microphone detected!"
+                    }
+                    .to_owned(),
                 )
             } else if snap.self_deaf {
-                (TrayStatusKind::Muted, "Mumble Lite — Deafened".to_owned())
+                (
+                    TrayStatusKind::Muted,
+                    if zh {
+                        "Mumble Lite — 已闭麦"
+                    } else {
+                        "Mumble Lite — Deafened"
+                    }
+                    .to_owned(),
+                )
             } else if snap.self_mute {
-                (TrayStatusKind::Muted, "Mumble Lite — Muted".to_owned())
+                (
+                    TrayStatusKind::Muted,
+                    if zh {
+                        "Mumble Lite — 已静音"
+                    } else {
+                        "Mumble Lite — Muted"
+                    }
+                    .to_owned(),
+                )
             } else {
                 match &snap.status {
                     ConnectionStatus::Connected { host, port, .. } => (
                         TrayStatusKind::Connected,
-                        format!("Mumble Lite — Connected ({host}:{port})"),
+                        if zh {
+                            format!("Mumble Lite — 已连接 ({host}:{port})")
+                        } else {
+                            format!("Mumble Lite — Connected ({host}:{port})")
+                        },
                     ),
                     ConnectionStatus::Connecting { host, port } => (
                         TrayStatusKind::Disconnected,
                         if snap.pending_tofu.is_some() {
-                            format!("Mumble Lite — Certificate Check ({host}:{port})")
+                            if zh {
+                                format!("Mumble Lite — 待验证证书 ({host}:{port})")
+                            } else {
+                                format!("Mumble Lite — Certificate Check ({host}:{port})")
+                            }
+                        } else if zh {
+                            format!("Mumble Lite — 连接中 ({host}:{port})")
                         } else {
                             format!("Mumble Lite — Connecting ({host}:{port})")
                         },
                     ),
                     ConnectionStatus::Error(_) => (
                         TrayStatusKind::SilentAlert,
-                        "Mumble Lite — Connection Error".to_owned(),
+                        if zh {
+                            "Mumble Lite — 连接异常"
+                        } else {
+                            "Mumble Lite — Connection Error"
+                        }
+                        .to_owned(),
                     ),
                     ConnectionStatus::Disconnected => (
                         TrayStatusKind::Disconnected,
-                        "Mumble Lite — Disconnected".to_owned(),
+                        if zh {
+                            "Mumble Lite — 未连接"
+                        } else {
+                            "Mumble Lite — Disconnected"
+                        }
+                        .to_owned(),
                     ),
                 }
             };
             if snap.recording_active {
-                tooltip.push_str(" (Recording)");
+                tooltip.push_str(if zh { " (录音中)" } else { " (Recording)" });
             }
             if snap.whisper_active {
-                tooltip.push_str(" (Whispering)");
+                tooltip.push_str(if zh { " (耳语)" } else { " (Whispering)" });
             }
-            tray.update_status(kind, snap.self_mute, snap.self_deaf, &tooltip);
+            tray.update_status(kind, snap.self_mute, snap.self_deaf, zh, &tooltip);
         }
 
         #[cfg(not(windows))]
@@ -348,6 +393,7 @@ fn main() {
             whisper_flag,
             ptm_flag,
             hotkeys,
+            is_zh(cfg.ui.language),
             Arc::new(|action| {
                 let _ = slint::invoke_from_event_loop(move || {
                     with_controller(|ctrl| ctrl.handle_tray_action(action));
@@ -399,13 +445,20 @@ fn main() {
                 .flatten()
         })
     {
+        let initial_channel: Vec<String> = bookmark
+            .channel
+            .split('/')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
         core.borrow().send(CoreCommand::Connect {
             host: bookmark.host.clone(),
             port: bookmark.port,
             username: bookmark.username.clone(),
             password: bookmark.password.clone(),
             tokens: bookmark.tokens.clone(),
-            initial_channel: Vec::new(),
+            initial_channel,
         });
     }
 

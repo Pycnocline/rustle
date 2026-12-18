@@ -16,9 +16,9 @@ use mumble_core::{
     AudioDiagnosticsSnapshot, AudioSettings, BanView, ChannelView, ChatEntry, ChatImage,
     ChatTargetMode, ConfigRxEqPreset, ConfigTransmitMode, ConfigTxNsLevel, ConnectionStatus,
     ContextActionView, CoreEngine, DecodedAvatar, NetworkSettings, PinnedCert, PttKeyBind,
-    RegisteredUserView, RxNoiseSuppressionMode, SavedServer, ServerInfoView, ServerPingView,
-    ShortcutsConfig, TofuPrompt, TofuReason, TransportKind, UiLanguage, UiSettings, UiSnapshot,
-    UiTheme, UserRxPrefs, UserStatsView, UserView, WhisperConfig, WhisperTargetMode,
+    RegisteredUserView, RichLink, RxNoiseSuppressionMode, SavedServer, ServerInfoView,
+    ServerPingView, ShortcutsConfig, TofuPrompt, TofuReason, TransportKind, UiLanguage, UiSettings,
+    UiSnapshot, UiTheme, UserRxPrefs, UserStatsView, UserView, WhisperConfig, WhisperTargetMode,
     decode_avatar_rgba, decode_chat_image,
 };
 use mumble_win::app_ui::{
@@ -27,10 +27,10 @@ use mumble_win::app_ui::{
     open_channel_modal, open_connect_modal, open_server_hub_modal, open_settings_modal,
     open_tofu_modal, open_user_modal, parse_connect_inputs, read_new_acl_rule_from_ui,
     read_settings_from_ui, stage_pending_chat_image, sync_acl_model, sync_diagnostics,
-    sync_settings_device_models, sync_structural, update_chat_target_ui,
+    sync_settings_device_models, sync_structural, sync_user_modal_live, update_chat_target_ui,
 };
 use mumble_win::ui_modals::SettingsModalChoices;
-use mumble_win::{AppWindow, I18n, Theme, Tooltip};
+use mumble_win::{AppWindow, ComboPopup, I18n, Theme, Tooltip};
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, Model, PhysicalSize};
 
@@ -188,15 +188,16 @@ fn capture_and_save_png(app: &AppWindow, width: u32, height: u32, filename: &str
 
 fn tree_row_center_y(app: &AppWindow, is_channel: bool, target_id: i32) -> f32 {
     let rows = app.get_tree_rows();
-    // Outer border (1) + Menu bar (48) + hairline (1) + collapsed search row (0) + list top padding (6)
-    let mut y = 56.0f32;
+    // Outer border (1) + Header (60) + hairline (1) + list top padding (8)
+    let mut y = 70.0f32 + if app.get_tree_search_open() { 65.0 } else { 0.0 };
     for i in 0..rows.row_count() {
         let row = rows.row_data(i).expect("tree row in bounds");
-        let h = if row.is_channel { 32.0f32 } else { 34.0f32 };
+        let is_active_ch = row.is_channel && (row.is_current_channel || row.is_active_channel);
+        let h = if is_active_ch { 38.0f32 } else { 36.0f32 };
         if row.is_channel == is_channel && row.id == target_id {
             return y + h * 0.5;
         }
-        y += h;
+        y += h + 2.0;
     }
     panic!("tree row (is_channel={is_channel}, id={target_id}) not found in tree_rows");
 }
@@ -263,6 +264,7 @@ fn build_rich_config() -> AppConfig {
                 username: "测试玩家_Me".to_owned(),
                 password: Some("guild-pass".to_owned()),
                 tokens: vec!["vip-room".to_owned(), "raid-alpha".to_owned()],
+                channel: "Lobby".to_owned(),
                 auto_connect: true,
             },
             SavedServer {
@@ -272,6 +274,7 @@ fn build_rich_config() -> AppConfig {
                 username: "Tester_Backup".to_owned(),
                 password: None,
                 tokens: vec!["guest".to_owned()],
+                channel: String::new(),
                 auto_connect: false,
             },
             SavedServer {
@@ -281,6 +284,7 @@ fn build_rich_config() -> AppConfig {
                 username: "DevTester".to_owned(),
                 password: None,
                 tokens: Vec::new(),
+                channel: String::new(),
                 auto_connect: false,
             },
         ],
@@ -334,6 +338,23 @@ fn build_rich_config() -> AppConfig {
 fn build_rich_snapshot() -> UiSnapshot {
     let (own_png, own_avatar) = make_emblem_avatar([37, 99, 235], [14, 165, 233]);
     let (_alice_png, alice_avatar) = make_emblem_avatar([16, 185, 129], [245, 158, 11]);
+    let mut wide_rgba = vec![0u8; 160 * 90 * 4];
+    for y in 0..90u32 {
+        for x in 0..160u32 {
+            let idx = ((y * 160 + x) * 4) as usize;
+            wide_rgba[idx] = (30 + (x * 180 / 160)) as u8;
+            wide_rgba[idx + 1] = (100 + (y * 120 / 90)) as u8;
+            wide_rgba[idx + 2] = 225;
+            wide_rgba[idx + 3] = 255;
+        }
+    }
+    let wide_png = encode_rgba8_png(160, 90, &wide_rgba);
+    let chat_img_wide: Arc<ChatImage> = Arc::new(
+        decode_chat_image(&wide_png, 720, Some("png")).expect("valid widescreen chat image"),
+    );
+    let chat_img_badge: Arc<ChatImage> = Arc::new(
+        decode_chat_image(&own_png, 720, Some("png")).expect("valid secondary chat image"),
+    );
 
     let mut channels = BTreeMap::new();
     channels.insert(
@@ -361,6 +382,14 @@ fn build_rich_snapshot() -> UiSnapshot {
             temporary: false,
             user_count: 3,
             description: Some("Main gaming squad lobby — voice + low-latency DSP active.".to_owned()),
+            description_html: Some(
+                "<p>Main gaming squad lobby — <b>voice + low-latency DSP active</b>. Docs: <a href=\"https://mumble.info/docs\">Mumble Docs</a></p>".to_owned(),
+            ),
+            description_images: vec![Arc::clone(&chat_img_wide)],
+            description_links: vec![RichLink {
+                label: "Mumble Docs".to_owned(),
+                url: "https://mumble.info/docs".to_owned(),
+            }],
             description_hash: None,
             is_listening: false,
             listener_volume: 1.0,
@@ -379,6 +408,9 @@ fn build_rich_snapshot() -> UiSnapshot {
             temporary: false,
             user_count: 1,
             description: Some("Tactical sub-channel with channel listener enabled.".to_owned()),
+            description_html: None,
+            description_images: Vec::new(),
+            description_links: Vec::new(),
             description_hash: None,
             is_listening: true,
             listener_volume: 0.75,
@@ -420,6 +452,9 @@ fn build_rich_snapshot() -> UiSnapshot {
             cert_hash: Some("aabbccddeeff0011223344556677889900112233".to_owned()),
             user_id: Some(1),
             comment: Some("Ready for raid".to_owned()),
+            comment_html: Some("<p>Ready for raid</p>".to_owned()),
+            comment_images: Vec::new(),
+            comment_links: Vec::new(),
             local_comment: None,
             comment_hash: None,
             texture_hash: Some("own-tex-hash-01".to_owned()),
@@ -452,6 +487,12 @@ fn build_rich_snapshot() -> UiSnapshot {
             cert_hash: Some("11223344556677889900aabbccddeeff00112233".to_owned()),
             user_id: Some(2),
             comment: Some("Raid leader — ping on channel 1".to_owned()),
+            comment_html: Some("<p>Raid leader — <a href=\"https://mumble.info\">Squad Plan</a></p>".to_owned()),
+            comment_images: vec![Arc::clone(&chat_img_badge)],
+            comment_links: vec![RichLink {
+                label: "Squad Plan".to_owned(),
+                url: "https://mumble.info".to_owned(),
+            }],
             local_comment: Some("Boost +25%, light NS".to_owned()),
             comment_hash: None,
             texture_hash: Some("alice-tex-hash-01".to_owned()),
@@ -490,6 +531,9 @@ fn build_rich_snapshot() -> UiSnapshot {
             cert_hash: None,
             user_id: Some(3),
             comment: None,
+            comment_html: None,
+            comment_images: Vec::new(),
+            comment_links: Vec::new(),
             local_comment: None,
             comment_hash: None,
             texture_hash: None,
@@ -528,6 +572,9 @@ fn build_rich_snapshot() -> UiSnapshot {
             cert_hash: None,
             user_id: Some(4),
             comment: None,
+            comment_html: None,
+            comment_images: Vec::new(),
+            comment_links: Vec::new(),
             local_comment: None,
             comment_hash: None,
             texture_hash: None,
@@ -544,82 +591,94 @@ fn build_rich_snapshot() -> UiSnapshot {
         },
     );
 
-    let mut wide_rgba = vec![0u8; 160 * 90 * 4];
-    for y in 0..90u32 {
-        for x in 0..160u32 {
-            let idx = ((y * 160 + x) * 4) as usize;
-            wide_rgba[idx] = (30 + (x * 180 / 160)) as u8;
-            wide_rgba[idx + 1] = (100 + (y * 120 / 90)) as u8;
-            wide_rgba[idx + 2] = 225;
-            wide_rgba[idx + 3] = 255;
-        }
-    }
-    let wide_png = encode_rgba8_png(160, 90, &wide_rgba);
-    let chat_img_wide: Arc<ChatImage> = Arc::new(
-        decode_chat_image(&wide_png, 720, Some("png")).expect("valid widescreen chat image"),
-    );
-    let chat_img_badge: Arc<ChatImage> = Arc::new(
-        decode_chat_image(&own_png, 720, Some("png")).expect("valid secondary chat image"),
-    );
-
     let chat_log = vec![
         ChatEntry {
             timestamp: "09:30:12".to_owned(),
             sender: "System".to_owned(),
+            sender_session: None,
+            is_self: false,
             text: "Connected via UDP low-latency path (TOFU pinned fingerprint verified)."
                 .to_owned(),
             is_system: true,
             target_mode: ChatTargetMode::System,
             target_label: "System".to_owned(),
             inline_images: Vec::new(),
+            links: Vec::new(),
         },
         ChatEntry {
             timestamp: "09:31:04".to_owned(),
             sender: "Alice_优先指挥官".to_owned(),
+            sender_session: Some(11),
+            is_self: false,
             text: "欢迎来到测试频道！文档见 https://mumble.info/docs — 这是一条中英文混排消息，验证链接识别徽章、头像渲染和窄窗口自动换行。".to_owned(),
             is_system: false,
             target_mode: ChatTargetMode::Channel,
             target_label: "#游戏开黑大厅 / Gaming Lobby".to_owned(),
             inline_images: Vec::new(),
+            links: vec![
+                RichLink {
+                    label: "mumble.info/docs".to_owned(),
+                    url: "https://mumble.info/docs".to_owned(),
+                },
+                RichLink {
+                    label: "GitHub Repo".to_owned(),
+                    url: "https://github.com/Pycnocline/mumble-lite".to_owned(),
+                },
+            ],
         },
         ChatEntry {
             timestamp: "09:31:28".to_owned(),
             sender: "Bob_极长用户名".to_owned(),
+            sender_session: Some(12),
+            is_self: false,
             text: "第二条Tree广播消息：全子频道广播测试，确认行距、滚动条留白以及字体渲染清晰无重叠。"
                 .to_owned(),
             is_system: false,
             target_mode: ChatTargetMode::Tree,
             target_label: "Tree #游戏开黑大厅".to_owned(),
             inline_images: Vec::new(),
+            links: Vec::new(),
         },
         ChatEntry {
             timestamp: "09:31:45".to_owned(),
             sender: "Alice_优先指挥官".to_owned(),
+            sender_session: Some(11),
+            is_self: false,
             text: "Direct DM ping: Whisper target Sub-Channel + Linked channels enabled."
                 .to_owned(),
             is_system: false,
             target_mode: ChatTargetMode::DirectUser,
             target_label: "@测试玩家_Me".to_owned(),
             inline_images: Vec::new(),
+            links: Vec::new(),
         },
         ChatEntry {
             timestamp: "09:32:05".to_owned(),
             sender: "System".to_owned(),
+            sender_session: None,
+            is_self: false,
             text: "Smart Ducking engaged (-7 dB) while Priority Speaker Alice is talking."
                 .to_owned(),
             is_system: true,
             target_mode: ChatTargetMode::System,
             target_label: "System".to_owned(),
             inline_images: Vec::new(),
+            links: Vec::new(),
         },
         ChatEntry {
             timestamp: "09:32:18".to_owned(),
             sender: "Alice_优先指挥官".to_owned(),
+            sender_session: Some(11),
+            is_self: false,
             text: "内联图片缩略图与超长链接省略验证 https://mumble.info/docs/releases/v1.5/very-long-changelog-segment-for-overflow-elide-verification".to_owned(),
             is_system: false,
             target_mode: ChatTargetMode::Channel,
             target_label: "#游戏开黑大厅 / Gaming Lobby".to_owned(),
             inline_images: vec![chat_img_wide, chat_img_badge],
+            links: vec![RichLink {
+                label: "mumble.info/docs/releases/v1.5/changelog".to_owned(),
+                url: "https://mumble.info/docs/releases/v1.5/very-long-changelog-segment-for-overflow-elide-verification".to_owned(),
+            }],
         },
     ];
 
@@ -746,6 +805,11 @@ fn build_rich_snapshot() -> UiSnapshot {
                 "<p>Welcome to <b>Pycnocline Mumble</b>! Low-latency Opus 40kbps active.</p>"
                     .to_owned(),
             ),
+            welcome_images: Vec::new(),
+            welcome_links: vec![RichLink {
+                label: "Project Repo".to_owned(),
+                url: "https://github.com/Pycnocline/mumble-lite".to_owned(),
+            }],
             cert_sha256: Some(
                 "AB:CD:EF:01:23:45:67:89:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:12:34:56:78:9A:BC:DE:F0".to_owned(),
             ),
@@ -968,6 +1032,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
     let collapsed = HashSet::new();
     let mut avatar_cache = HashMap::new();
     let mut last_chat_seq = 0u64;
+    let mut last_chat_zh = true;
+    let mut last_chat_dark = false;
     let mut meter_cache = MeterCache::default();
     let mut meta = DiagBarMeta::from_snapshot(&snap, true);
     meta.zh = true;
@@ -983,7 +1049,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "",
         true,
         true,
+        false,
         &mut last_chat_seq,
+        &mut last_chat_zh,
+        &mut last_chat_dark,
         &mut avatar_cache,
     );
     sync_diagnostics(&app, &snap.diagnostics, &meta, &mut meter_cache);
@@ -1108,18 +1177,18 @@ fn slint_ui_interactive_and_visual_screenshots() {
     );
     assert_eq!(rich_row.extra_image_count, 1);
 
-    // Screenshot 1: 01_main_light_zh.png (960x620, Light, ZH, avatars + meter + rich chat + URL badge)
-    capture_and_save_png(&app, 960, 620, "01_main_light_zh.png");
+    // Screenshot 1: 01_main_light_zh.png (1000x680, Light, ZH, Stitch layout + wash avatars + meter + rich chat + URL pills)
+    capture_and_save_png(&app, 1000, 680, "01_main_light_zh.png");
 
     // Stitch menu bar: 配置 dropdown, footer speaking-mode dropdown, compact mode + hide-empty
     app.set_bar_menu_x(250.0);
-    app.set_bar_menu_y(44.0);
+    app.set_bar_menu_y(56.0);
     app.set_bar_menu("config".into());
-    capture_and_save_png(&app, 960, 620, "01c_menu_config_light_zh.png");
+    capture_and_save_png(&app, 1000, 680, "01c_menu_config_light_zh.png");
     app.set_bar_menu_x(300.0);
     app.set_bar_menu_y(420.0);
     app.set_bar_menu("txmode".into());
-    capture_and_save_png(&app, 960, 620, "01d_menu_txmode_light_zh.png");
+    capture_and_save_png(&app, 1000, 680, "01d_menu_txmode_light_zh.png");
     app.set_bar_menu("".into());
     app.set_compact_mode(true);
     app.set_hide_empty_channels(true);
@@ -1133,7 +1202,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "",
         true,
         true,
+        false,
         &mut last_chat_seq,
+        &mut last_chat_zh,
+        &mut last_chat_dark,
         &mut avatar_cache,
     );
     {
@@ -1159,7 +1231,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "AFK",
         true,
         true,
+        false,
         &mut last_chat_seq,
+        &mut last_chat_zh,
+        &mut last_chat_dark,
         &mut avatar_cache,
     );
     {
@@ -1192,16 +1267,34 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "",
         true,
         true,
+        false,
         &mut last_chat_seq,
+        &mut last_chat_zh,
+        &mut last_chat_dark,
         &mut avatar_cache,
     );
     app.set_active_modal("about".into());
-    capture_and_save_png(&app, 960, 620, "01f_about_light_zh.png");
+    capture_and_save_png(&app, 1000, 680, "01f_about_light_zh.png");
     app.set_active_modal("".into());
 
-    // Screenshot 1b: 01b_main_tooltip_dark_zh.png (960x620, Dark, ZH, real PointerMoved hover Tooltip)
+    // Screenshot 1b & 2: 01b_main_tooltip_dark_zh.png + clean Dark Stitch shell 02_main_dark_zh.png (1000x680)
     app.invoke_apply_theme(true);
-    app.window().set_size(PhysicalSize::new(960, 620));
+    sync_structural(
+        &app,
+        &snap,
+        &collapsed,
+        Some((false, 11)),
+        true,
+        "",
+        true,
+        true,
+        true,
+        &mut last_chat_seq,
+        &mut last_chat_zh,
+        &mut last_chat_dark,
+        &mut avatar_cache,
+    );
+    app.window().set_size(PhysicalSize::new(1000, 680));
     mock_elapsed_time(Duration::from_millis(50));
     app.window().request_redraw();
     let _ = app.window().take_snapshot();
@@ -1211,7 +1304,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         !app.global::<Tooltip>().get_text().is_empty(),
         "hovering Alice row must populate Tooltip.text"
     );
-    capture_and_save_png(&app, 960, 620, "01b_main_tooltip_dark_zh.png");
+    capture_and_save_png(&app, 1000, 680, "01b_main_tooltip_dark_zh.png");
     dispatch_hover(&app, 4.0, 4.0);
     app.window().dispatch_event(WindowEvent::KeyPressed {
         text: slint::platform::Key::Escape.into(),
@@ -1221,17 +1314,20 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "Escape / moving cursor away must hide FloatingTooltip"
     );
 
-    // Screenshot 2: 02_main_dark_zh.png (960x620, Dark, ZH, floating right-click ContextMenu on Alice)
+    // Clean Dark Stitch shell screenshot at 1000x680
+    capture_and_save_png(&app, 1000, 680, "02_main_dark_zh.png");
+
+    // Screenshot 2c: floating right-click ContextMenu on Alice (Dark, ZH)
     let (menu_title, menu_items) = build_context_menu_for_user(&snap, 11, true);
     app.set_ctx_menu_title(menu_title.into());
     app.set_ctx_menu_items(slint::ModelRc::new(slint::VecModel::from(menu_items)));
     app.set_ctx_menu_x(190.0);
-    app.set_ctx_menu_y(155.0);
+    app.set_ctx_menu_y(165.0);
     app.set_ctx_menu_open(true);
-    capture_and_save_png(&app, 960, 620, "02_main_dark_zh.png");
+    capture_and_save_png(&app, 1000, 680, "02c_context_menu_dark_zh.png");
     app.set_ctx_menu_open(false);
 
-    // Screenshot 3: 03_main_light_en.png (960x620, Light, EN, DM header + Exit DM + silent-mic banner)
+    // Screenshot 3: 03_main_light_en.png (1000x680, Light, EN, DM header + Exit DM + silent-mic banner)
     app.invoke_apply_theme(false);
     app.invoke_apply_language(false);
     let mut snap_silent = snap.clone();
@@ -1248,14 +1344,17 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "",
         true,
         false,
+        false,
         &mut last_chat_seq,
+        &mut last_chat_zh,
+        &mut last_chat_dark,
         &mut avatar_cache,
     );
     sync_diagnostics(&app, &snap_silent.diagnostics, &meta_en, &mut meter_cache);
     update_chat_target_ui(&app, &snap_silent, ChatSendTarget::DirectUser(11), false);
     assert_eq!(app.get_chat_target_mode(), 2);
     assert!(app.get_silent_mic_alert());
-    capture_and_save_png(&app, 960, 620, "03_main_light_en.png");
+    capture_and_save_png(&app, 1000, 680, "03_main_light_en.png");
 
     // Screenshot 4: 04_main_narrow_dark.png (580x460, Dark, ZH, narrow responsive layout)
     app.invoke_apply_theme(true);
@@ -1269,7 +1368,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "",
         true,
         true,
+        true,
         &mut last_chat_seq,
+        &mut last_chat_zh,
+        &mut last_chat_dark,
         &mut avatar_cache,
     );
     sync_diagnostics(&app, &snap.diagnostics, &meta, &mut meter_cache);
@@ -1287,7 +1389,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "Alice",
         true,
         true,
+        true,
         &mut last_chat_seq,
+        &mut last_chat_zh,
+        &mut last_chat_dark,
         &mut avatar_cache,
     );
     let filtered_rows = app.get_tree_rows();
@@ -1312,7 +1417,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "",
         true,
         true,
+        true,
         &mut last_chat_seq,
+        &mut last_chat_zh,
+        &mut last_chat_dark,
         &mut avatar_cache,
     );
     assert_eq!(app.get_tree_rows().row_count(), unfiltered_count);
@@ -1325,7 +1433,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert_eq!(app.get_bookmarks().row_count(), 3);
     assert!(app.get_bookmarks().row_data(0).expect("bm 0").selected);
     assert!(app.get_bookmarks().row_data(0).expect("bm 0").ping_ok);
-    capture_and_save_png(&app, 960, 620, "05_connect_light_zh.png");
+    capture_and_save_png(&app, 1000, 680, "05_connect_light_zh.png");
 
     app.invoke_apply_theme(true);
     capture_and_save_png(&app, 580, 480, "06_connect_dark_narrow.png");
@@ -1360,7 +1468,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
             64738,
             "测试玩家_Me".to_owned(),
             Some("secret123".to_owned()),
-            Vec::new(),
+            vec!["Lobby".to_owned()],
         ))
     );
 
@@ -1383,11 +1491,11 @@ fn slint_ui_interactive_and_visual_screenshots() {
         open_settings_modal(&app, &cfg, &snap.devices, &snap, &cert_tmp_dir);
     assert_eq!(app.get_active_modal().as_str(), "settings");
     app.set_set_tab(0);
-    capture_and_save_png(&app, 960, 620, "06b_settings_audio_light_zh.png");
+    capture_and_save_png(&app, 1000, 680, "06b_settings_audio_light_zh.png");
     app.set_set_tab(1);
-    capture_and_save_png(&app, 960, 620, "07_settings_dsp_light_zh.png");
+    capture_and_save_png(&app, 1000, 680, "07_settings_dsp_light_zh.png");
     app.set_set_tab(2);
-    capture_and_save_png(&app, 960, 620, "07b_settings_hotkeys_ui_light_zh.png");
+    capture_and_save_png(&app, 1000, 680, "07b_settings_hotkeys_ui_light_zh.png");
 
     app.invoke_apply_theme(true);
     app.invoke_apply_language(false);
@@ -1402,7 +1510,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "",
         true,
         false,
+        true,
         &mut last_chat_seq,
+        &mut last_chat_zh,
+        &mut last_chat_dark,
         &mut avatar_cache,
     );
     sync_diagnostics(&app, &snap.diagnostics, &meta_en_ok, &mut meter_cache);
@@ -1410,7 +1521,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.set_set_tab(3);
     assert!(!app.get_cert_sha256().is_empty());
     assert_eq!(app.get_known_certs().row_count(), 2);
-    capture_and_save_png(&app, 960, 620, "08_settings_profile_dark_en.png");
+    capture_and_save_png(&app, 1000, 680, "08_settings_profile_dark_en.png");
 
     app.invoke_apply_language(true);
     sync_structural(
@@ -1422,7 +1533,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "",
         true,
         true,
+        true,
         &mut last_chat_seq,
+        &mut last_chat_zh,
+        &mut last_chat_dark,
         &mut avatar_cache,
     );
     sync_diagnostics(&app, &snap.diagnostics, &meta, &mut meter_cache);
@@ -1445,7 +1559,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
             .expect("alt input device");
         app.set_set_in_idx(alt_in_idx);
         app.set_set_in_val(alt_in_val.clone());
-        sync_settings_device_models(&app, &snap.devices, &cfg, &cert_tmp_dir, true);
+        sync_settings_device_models(&app, &snap.devices, &cfg, true);
         assert_eq!(
             app.get_set_in_idx(),
             alt_in_idx,
@@ -1456,7 +1570,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
             alt_in_val,
             "preserve_selection=true must keep unsaved input device label"
         );
-        sync_settings_device_models(&app, &snap.devices, &cfg, &cert_tmp_dir, false);
+        sync_settings_device_models(&app, &snap.devices, &cfg, false);
         assert_eq!(app.get_set_in_idx(), prev_in_idx);
     }
 
@@ -1521,7 +1635,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.invoke_apply_theme(false);
     app.invoke_apply_language(true);
     let alice = snap.users.get(&11).expect("Alice in mock snapshot");
-    open_user_modal(&app, &snap, alice);
+    open_user_modal(&app, &snap, alice, &mut avatar_cache);
     assert_eq!(app.get_active_modal().as_str(), "user-menu");
     assert!(app.get_um_has_avatar());
     assert!(app.get_um_in_comfort_window());
@@ -1536,7 +1650,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.invoke_apply_theme(true);
     app.invoke_apply_language(true);
     let ch1 = snap.channels.get(&1).expect("Channel 1 in mock snapshot");
-    let other_ids = open_channel_modal(&app, &snap, ch1);
+    let other_ids = open_channel_modal(&app, &snap, ch1, &mut avatar_cache);
     assert!(!other_ids.is_empty());
     sync_acl_model(&app, snap.active_acl.as_ref());
     assert_eq!(app.get_active_modal().as_str(), "channel-menu");
@@ -1550,7 +1664,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     // 7. Server Hub modal: verify tokens/bans/registered/context-actions & screenshot 11 (Tab 2 Bans Light ZH)
     app.invoke_apply_theme(false);
     app.invoke_apply_language(true);
-    open_server_hub_modal(&app, &snap);
+    open_server_hub_modal(&app, &snap, &mut avatar_cache);
     assert_eq!(app.get_active_modal().as_str(), "server");
     let srv_info = app.get_server_info_text();
     assert!(srv_info.contains("Welcome to Pycnocline Mumble"));
@@ -1581,7 +1695,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "",
         true,
         false,
+        false,
         &mut last_chat_seq,
+        &mut last_chat_zh,
+        &mut last_chat_dark,
         &mut avatar_cache,
     );
     sync_diagnostics(&app, &snap.diagnostics, &meta_en_ok, &mut meter_cache);
@@ -1619,7 +1736,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
             "",
             true,
             false,
+            false,
             &mut last_chat_seq,
+            &mut last_chat_zh,
+            &mut last_chat_dark,
             &mut avatar_cache,
         );
         let double_clicks: Rc<RefCell<Vec<(bool, i32)>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1643,7 +1763,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
                     "",
                     true,
                     false,
+                    false,
                     &mut cb_seq,
+                    &mut false,
+                    &mut false,
                     &mut cache_cl.borrow_mut(),
                 );
             }
@@ -1671,11 +1794,14 @@ fn slint_ui_interactive_and_visual_screenshots() {
             .map(|i| ChatEntry {
                 timestamp: "10:00:00".to_owned(),
                 sender: "Alice_优先指挥官".to_owned(),
+                sender_session: Some(11),
+                is_self: false,
                 text: format!("msg-{i}"),
                 is_system: false,
                 target_mode: ChatTargetMode::Channel,
                 target_label: "#Lobby".to_owned(),
                 inline_images: Vec::new(),
+                links: Vec::new(),
             })
             .collect();
         cap_snap.chat_seq = 205;
@@ -1688,7 +1814,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
             "",
             true,
             true,
+            false,
             &mut last_chat_seq,
+            &mut last_chat_zh,
+            &mut last_chat_dark,
             &mut avatar_cache,
         );
         assert_eq!(last_chat_seq, 205);
@@ -1698,11 +1827,14 @@ fn slint_ui_interactive_and_visual_screenshots() {
         cap_snap.chat_log.push(ChatEntry {
             timestamp: "10:00:01".to_owned(),
             sender: "Alice_优先指挥官".to_owned(),
+            sender_session: Some(11),
+            is_self: false,
             text: "msg-200-rotated".to_owned(),
             is_system: false,
             target_mode: ChatTargetMode::Channel,
             target_label: "#Lobby".to_owned(),
             inline_images: Vec::new(),
+            links: Vec::new(),
         });
         cap_snap.chat_seq = 206;
         sync_structural(
@@ -1714,7 +1846,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
             "",
             true,
             true,
+            false,
             &mut last_chat_seq,
+            &mut last_chat_zh,
+            &mut last_chat_dark,
             &mut avatar_cache,
         );
         assert_eq!(last_chat_seq, 206);
@@ -1796,6 +1931,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
                 username: "PingTester".to_owned(),
                 password: None,
                 tokens: Vec::new(),
+                channel: "Lobby".to_owned(),
                 auto_connect: false,
             });
         });
@@ -1858,7 +1994,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         assert_eq!(live_app.get_active_modal().as_str(), "connect");
         live_app.invoke_close_modal();
 
-        // 9b. Bookmark save & delete persist to config.toml
+        // 9b. Bookmark save (with channel) & delete persist to config.toml
         live_app.invoke_open_connect();
         live_app.invoke_save_bookmark_clicked(
             "E2E Server".into(),
@@ -1866,16 +2002,48 @@ fn slint_ui_interactive_and_visual_screenshots() {
             "64739".into(),
             "E2EUser".into(),
             "tok1, tok2".into(),
-            "Lobby".into(),
+            "Lobby/Sub".into(),
             true,
         );
         assert_eq!(core.borrow().config_copy().servers.len(), 2);
+        assert_eq!(core.borrow().config_copy().servers[1].channel, "Lobby/Sub");
         live_app.invoke_bookmark_delete_clicked(1);
         assert_eq!(core.borrow().config_copy().servers.len(), 1);
         live_app.invoke_bookmark_delete_clicked(0);
         assert!(core.borrow().config_copy().servers.is_empty());
         live_app.invoke_close_modal();
         assert_eq!(live_app.get_active_modal().as_str(), "");
+
+        // 9b2. Offline chat draft & pending image preservation while disconnected
+        let (stage_png, _) = make_emblem_avatar([37, 99, 235], [16, 185, 129]);
+        assert!(stage_pending_chat_image(
+            &live_app,
+            &mut rt.state.borrow_mut(),
+            &stage_png,
+            true
+        ));
+        live_app.set_chat_draft("离线草稿".into());
+        live_app.invoke_send_chat("离线草稿".into());
+        assert!(
+            live_app.get_pending_chat_image_ready(),
+            "sending while disconnected must preserve staged image"
+        );
+        assert_eq!(
+            live_app.get_chat_draft().as_str(),
+            "离线草稿",
+            "sending while disconnected must preserve composer draft"
+        );
+        rt.refresh_from_core(&live_app);
+        assert!(
+            core.borrow()
+                .snapshot()
+                .chat_log
+                .iter()
+                .any(|e| e.is_system && (e.text.contains("Not connected") || e.text.contains("未连接"))),
+            "sending while disconnected must emit offline system notice"
+        );
+        live_app.invoke_clear_pending_chat_image();
+        live_app.set_chat_draft("".into());
 
         // 9c. Seed snapshot into CoreEngine -> test image viewer, pending attach/send, theme/lang, collapse/expand, DM, clear chat, context menu
         core.borrow().seed_snapshot_for_test(build_rich_snapshot());
@@ -1891,7 +2059,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         assert_eq!(live_app.get_active_modal().as_str(), "image-viewer");
         assert_eq!(live_app.get_iv_total(), 2);
         assert_eq!(live_app.get_iv_idx(), 0);
-        capture_and_save_png(&live_app, 960, 620, "13_image_viewer_dark_zh.png");
+        assert!(live_app.get_iv_natural_w() > 0.0);
+        capture_and_save_png(&live_app, 1000, 680, "13_image_viewer_dark_zh.png");
         live_app.invoke_viewer_next_image();
         assert_eq!(live_app.get_iv_idx(), 1);
         live_app.invoke_viewer_prev_image();
@@ -1901,9 +2070,9 @@ fn slint_ui_interactive_and_visual_screenshots() {
             text: slint::platform::Key::Escape.into(),
         });
         assert_eq!(live_app.get_active_modal().as_str(), "");
+        assert_eq!(live_app.get_iv_natural_w(), 0.0);
 
-        // Pending chat image stage / clear / SendRichMessage dispatch
-        let (stage_png, _) = make_emblem_avatar([37, 99, 235], [16, 185, 129]);
+        // Pending chat image stage / clear / SendRichMessage dispatch while snapshot is Connected
         assert!(stage_pending_chat_image(
             &live_app,
             &mut rt.state.borrow_mut(),
@@ -1919,8 +2088,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
             &stage_png,
             true
         ));
+        live_app.set_chat_draft("看这张图".into());
         live_app.invoke_send_chat("看这张图".into());
         assert!(!live_app.get_pending_chat_image_ready());
+        assert_eq!(live_app.get_chat_draft().as_str(), "");
         thread::sleep(Duration::from_millis(60));
         rt.refresh_from_core(&live_app);
         assert!(
@@ -1928,7 +2099,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
                 .snapshot()
                 .chat_log
                 .iter()
-                .any(|e| e.is_system && e.text.contains("Not connected")),
+                .any(|e| e.is_system && (e.text.contains("Not connected") || e.text.contains("未连接"))),
             "sending rich message without live TCP session should emit offline system notice"
         );
 
@@ -1953,7 +2124,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
 
         // Real pointer double-click on Alice (user row id = 11) must preserve TouchArea across Click #1
         // and switch chat target to DM mode (2) on Click #2, then Exit DM -> Channel (0).
-        live_app.window().set_size(PhysicalSize::new(960, 620));
+        live_app.window().set_size(PhysicalSize::new(1000, 680));
         live_app.show().expect("show live_app for tree double-click");
         mock_elapsed_time(Duration::from_millis(50));
         live_app.window().request_redraw();
@@ -2142,6 +2313,173 @@ fn slint_ui_interactive_and_visual_screenshots() {
         assert!(live_app.get_window_maximized());
         live_app.invoke_window_toggle_maximize();
         assert!(!live_app.get_window_maximized());
+
+        // 9k. Clickable comment badge -> DetailModal -> ImageViewerModal zoom/pan/return
+        core.borrow().seed_snapshot_for_test(build_rich_snapshot());
+        live_app.invoke_theme_toggled(false);
+        live_app.invoke_language_toggled(true);
+        rt.refresh_from_core(&live_app);
+
+        live_app.invoke_tree_comment_clicked(true, 1);
+        assert_eq!(live_app.get_active_modal().as_str(), "detail");
+        assert_eq!(live_app.get_detail_kind().as_str(), "channel");
+        assert_eq!(live_app.get_detail_id(), 1);
+        assert!(live_app.get_detail_links().row_count() >= 1);
+        assert!(live_app.get_detail_images().row_count() >= 1);
+        assert!(live_app.get_detail_can_edit());
+        capture_and_save_png(&live_app, 1000, 680, "14_detail_modal_light_zh.png");
+
+        live_app.invoke_detail_open_image(0);
+        assert_eq!(live_app.get_active_modal().as_str(), "image-viewer");
+        assert!(live_app.get_iv_natural_w() > 0.0);
+        let zoom_seq_before = live_app.get_iv_zoom_cmd_seq();
+        live_app.window().dispatch_event(WindowEvent::KeyPressed {
+            text: "+".into(),
+        });
+        assert!(live_app.get_iv_zoom_cmd_seq() > zoom_seq_before);
+        assert_eq!(live_app.get_iv_zoom_cmd(), 1);
+        live_app.window().dispatch_event(WindowEvent::KeyPressed {
+            text: "-".into(),
+        });
+        assert_eq!(live_app.get_iv_zoom_cmd(), -1);
+        live_app.window().dispatch_event(WindowEvent::KeyPressed {
+            text: "0".into(),
+        });
+        assert_eq!(live_app.get_iv_zoom_cmd(), 0);
+        assert_eq!(live_app.get_iv_zoom_cmd_seq(), zoom_seq_before + 3);
+        live_app.invoke_close_modal();
+        assert_eq!(live_app.get_iv_natural_w(), 0.0);
+        assert_eq!(
+            live_app.get_active_modal().as_str(),
+            "detail",
+            "closing ImageViewerModal opened from DetailModal must return to DetailModal"
+        );
+        live_app.invoke_close_modal();
+        assert_eq!(live_app.get_active_modal().as_str(), "");
+
+        live_app.invoke_tree_comment_clicked(false, 11);
+        assert_eq!(live_app.get_active_modal().as_str(), "detail");
+        assert_eq!(live_app.get_detail_kind().as_str(), "user");
+        assert!(live_app.get_detail_links().row_count() >= 1);
+        assert!(live_app.get_detail_images().row_count() >= 1);
+        live_app.invoke_close_modal();
+
+        // 9l. Anti-bounce sliders (Settings, User, Dock) + shared ComboPopupOverlay Escape handling
+        live_app.invoke_set_master_volume(1.0);
+        thread::sleep(Duration::from_millis(40));
+        rt.refresh_from_core(&live_app);
+
+        live_app.invoke_open_settings();
+        live_app.set_settings_vol_dragging(true);
+        live_app.set_master_vol_pct(165.0);
+        {
+            let c_ref = core.borrow();
+            let s_snap = c_ref.snapshot();
+            let s_cfg = c_ref.config_copy();
+            sync_settings_device_models(&live_app, &s_snap.devices, &s_cfg, true);
+        }
+        rt.refresh_from_core(&live_app);
+        assert!(
+            (live_app.get_master_vol_pct() - 165.0).abs() < 0.01,
+            "settings_vol_dragging must prevent config snapshot overwrite"
+        );
+        live_app.global::<ComboPopup>().invoke_show_combo(
+            "smoke-combo".into(),
+            slint::ModelRc::new(slint::VecModel::from(vec![
+                slint::SharedString::from("Opt A"),
+                slint::SharedString::from("Opt B"),
+            ])),
+            0,
+            120.0,
+            140.0,
+            180.0,
+            28.0,
+        );
+        assert!(live_app.global::<ComboPopup>().get_open());
+        assert_eq!(live_app.get_active_modal().as_str(), "settings", "pre-escape active_modal");
+        mock_elapsed_time(Duration::from_millis(16));
+        live_app.window().dispatch_event(WindowEvent::KeyPressed {
+            text: slint::platform::Key::Escape.into(),
+        });
+        live_app.window().dispatch_event(WindowEvent::KeyReleased {
+            text: slint::platform::Key::Escape.into(),
+        });
+        assert!(!live_app.global::<ComboPopup>().get_open());
+        assert_eq!(live_app.get_active_modal().as_str(), "settings");
+        live_app.invoke_close_modal();
+        assert!(!live_app.get_settings_vol_dragging());
+
+        live_app.invoke_context_menu_action("u:props:11".into());
+        assert_eq!(live_app.get_active_modal().as_str(), "user-menu");
+        live_app.set_user_vol_dragging(true);
+        live_app.set_um_volume_pct(170.0);
+        {
+            let u_snap = core.borrow().snapshot();
+            let alice = u_snap.users.get(&11).expect("Alice in snapshot");
+            let mut u_cache = HashMap::new();
+            sync_user_modal_live(&live_app, &u_snap, alice, &mut u_cache);
+        }
+        assert!(
+            (live_app.get_um_volume_pct() - 170.0).abs() < 0.01,
+            "user_vol_dragging must prevent live user slider bounce"
+        );
+        live_app.invoke_close_modal();
+        assert!(!live_app.get_user_vol_dragging());
+
+        // Real pointer press on Dock Volume Slider holds dock_vol_dragging and prevents sync overwrite
+        live_app.window().set_size(PhysicalSize::new(1000, 680));
+        mock_elapsed_time(Duration::from_millis(50));
+        live_app.window().request_redraw();
+        let _ = live_app.window().take_snapshot();
+        let dock_pos = slint::LogicalPosition::new(225.0, 645.0);
+        live_app.window().dispatch_event(WindowEvent::PointerMoved { position: dock_pos });
+        live_app.window().dispatch_event(WindowEvent::PointerPressed {
+            position: dock_pos,
+            button: slint::platform::PointerEventButton::Left,
+        });
+        if live_app.get_dock_vol_dragging() {
+            live_app.set_master_vol_pct(140.0);
+            rt.refresh_from_core(&live_app);
+            assert!(
+                (live_app.get_master_vol_pct() - 140.0).abs() < 0.01,
+                "dock_vol_dragging must block sync_structural overwrite"
+            );
+        }
+        live_app.window().dispatch_event(WindowEvent::PointerReleased {
+            position: dock_pos,
+            button: slint::platform::PointerEventButton::Left,
+        });
+
+        // 9m. Settings Cancel reverts previewed theme, language, and master volume
+        live_app.invoke_theme_toggled(false);
+        live_app.invoke_language_toggled(true);
+        live_app.invoke_set_master_volume(1.0);
+        thread::sleep(Duration::from_millis(40));
+        rt.refresh_from_core(&live_app);
+        assert!(!live_app.global::<Theme>().get_dark());
+        assert!(live_app.global::<I18n>().get_zh());
+        assert!((live_app.get_master_vol_pct() - 100.0).abs() < 1.0);
+
+        live_app.invoke_open_settings();
+        live_app.invoke_theme_toggled(true);
+        live_app.invoke_language_toggled(false);
+        live_app.set_master_vol_pct(155.0);
+        live_app.invoke_set_master_volume_live(1.55);
+        assert!(live_app.global::<Theme>().get_dark());
+        assert!(!live_app.global::<I18n>().get_zh());
+        live_app.invoke_close_modal();
+        assert!(
+            !live_app.global::<Theme>().get_dark(),
+            "closing Settings without Save must revert previewed Dark theme"
+        );
+        assert!(
+            live_app.global::<I18n>().get_zh(),
+            "closing Settings without Save must revert previewed language"
+        );
+        assert!(
+            (live_app.get_master_vol_pct() - 100.0).abs() < 1.0,
+            "closing Settings without Save must revert previewed master volume"
+        );
 
         mock_elapsed_time(Duration::from_millis(50));
         assert!(slint::platform::duration_until_next_timer_update().is_none());

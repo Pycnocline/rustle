@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use aec3::audio_processing::audio_buffer::AudioBuffer;
 use aec3::audio_processing::ns::{NoiseSuppressor, NsConfig, SuppressionLevel};
@@ -228,6 +229,7 @@ pub struct RxUserTrack {
     pub last_target: u8,
     pub last_rms_db: f32,
     pub total_idle_ticks: u32,
+    last_packet_at: Instant,
 }
 
 impl RxUserTrack {
@@ -262,6 +264,7 @@ impl RxUserTrack {
             last_target: 0,
             last_rms_db: -96.0,
             total_idle_ticks: 0,
+            last_packet_at: Instant::now(),
         })
     }
 
@@ -306,6 +309,7 @@ impl RxUserTrack {
         self.idle_frames = 0;
         self.total_idle_ticks = 0;
         self.ns_suspended = false;
+        self.last_packet_at = Instant::now();
     }
 
     /// Produces one 10 ms 48 kHz mono frame for this user. Returns `true` if audio is active.
@@ -484,6 +488,18 @@ impl RxUserTrack {
 
     pub fn is_ns_allocated(&self) -> bool {
         !matches!(self.ns_instance, LazyNsInstance::None)
+    }
+
+    pub fn has_pending_audio(&self) -> bool {
+        self.jitter.is_active()
+            || self.decoded_fifo.len() >= FRAME_SAMPLES_10MS
+            || self.tail_drain_frames > 0
+            || self.idle_frames < Self::NS_IDLE_SUSPEND_FRAMES
+            || self.is_speaking
+    }
+
+    pub fn is_idle_for(&self, dur: Duration) -> bool {
+        self.last_packet_at.elapsed() >= dur
     }
 
     pub fn telemetry(&self) -> RxTrackTelemetry {

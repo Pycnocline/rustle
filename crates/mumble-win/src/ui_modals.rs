@@ -1,22 +1,22 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use mumble_core::cert::inspect_client_identity;
 use mumble_core::{
     AclRuleView, AclView, AppConfig, AudioDeviceList, AudioSettings, BanView, ChannelView,
     ChatImage, ConfigRxEqPreset, ConfigTransmitMode, ConfigTxNsLevel, DecodedAvatar,
-    NetworkSettings, PttKeyBind, RxNoiseSuppressionMode, SavedServer, ShortcutsConfig,
-    TofuPrompt, TofuReason, UiLanguage,
-    UiSettings, UiSnapshot, UiTheme, UserStatsView, UserView, WhisperConfig, WhisperTargetMode,
-    parse_mumble_url, strip_html_basic,
+    NetworkSettings, PttKeyBind, RichLink, RxNoiseSuppressionMode, SavedServer, ShortcutsConfig,
+    TofuPrompt, TofuReason, UiLanguage, UiSettings, UiSnapshot, UiTheme, UserStatsView, UserView,
+    WhisperConfig, WhisperTargetMode, parse_mumble_url, strip_html_basic,
 };
 use slint::{ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
 use crate::app_ui::sync_model_rc;
-use crate::i18n::{format_ping_badge, is_zh};
+use crate::i18n::{format_ping_badge, is_zh, tr};
 use crate::{
     AclRuleModel, AppWindow, BanEntryModel, BookmarkRowModel, ContextActionRowModel, KnownCertModel,
-    RegisteredUserModel,
+    RegisteredUserModel, RichImageModel, RichLinkModel,
 };
 
 pub const USER_VOL_CHOICES: &[(f32, &str)] = &[
@@ -170,6 +170,46 @@ pub fn name_initial(name: &str) -> SharedString {
         Some(ch) => SharedString::from(ch.to_uppercase().collect::<String>()),
         None => SharedString::from("?"),
     }
+}
+
+pub fn rich_links_to_model(links: &[RichLink]) -> ModelRc<RichLinkModel> {
+    let models: Vec<RichLinkModel> = links
+        .iter()
+        .map(|l| RichLinkModel {
+            label: SharedString::from(l.label.as_str()),
+            url: SharedString::from(l.url.as_str()),
+        })
+        .collect();
+    ModelRc::new(VecModel::from(models))
+}
+
+pub fn rich_images_to_model(
+    images: &[Arc<ChatImage>],
+    avatar_cache: &mut HashMap<String, slint::Image>,
+) -> ModelRc<RichImageModel> {
+    let models: Vec<RichImageModel> = images
+        .iter()
+        .map(|img| {
+            let key = format!("richimg:{}", img.id);
+            let slint_img = avatar_cache
+                .entry(key)
+                .or_insert_with(|| chat_image_to_slint(img))
+                .clone();
+            RichImageModel {
+                image_id: SharedString::from(img.id.to_string()),
+                img: slint_img,
+                width_px: img.width as i32,
+                height_px: img.height as i32,
+                dims_label: SharedString::from(format!(
+                    "{}×{} · {} KB",
+                    img.orig_width,
+                    img.orig_height,
+                    img.raw_bytes.len().div_ceil(1024)
+                )),
+            }
+        })
+        .collect();
+    ModelRc::new(VecModel::from(models))
 }
 
 pub fn parse_tokens_csv(raw: &str) -> Vec<String> {
@@ -358,7 +398,7 @@ pub fn fill_connect_fields_from_bookmark(app: &AppWindow, srv: &SavedServer) {
     app.set_server_user(srv.username.clone().into());
     app.set_server_pass(srv.password.clone().unwrap_or_default().into());
     app.set_server_tokens(srv.tokens.join(", ").into());
-    app.set_server_channel("".into());
+    app.set_server_channel(srv.channel.clone().into());
     app.set_conn_auto_connect(srv.auto_connect);
 }
 
@@ -378,6 +418,7 @@ pub fn open_connect_modal(app: &AppWindow, cfg: &AppConfig, snap: &UiSnapshot) {
         app.set_conn_auto_connect(false);
     }
     app.set_connect_error("".into());
+    app.invoke_dismiss_overlays();
     app.set_active_modal("connect".into());
 }
 
@@ -423,7 +464,6 @@ pub fn sync_settings_device_models(
     app: &AppWindow,
     devices: &AudioDeviceList,
     cfg: &AppConfig,
-    cfg_dir: &std::path::Path,
     preserve_selection: bool,
 ) {
     let mut in_names = vec![SharedString::from("System Default")];
@@ -447,7 +487,9 @@ pub fn sync_settings_device_models(
         cfg_in_idx
     };
     let in_val = in_names.get(in_idx).cloned().unwrap_or_default();
-    app.set_set_in_devices(ModelRc::new(VecModel::from(in_names)));
+    sync_model_rc(&app.get_set_in_devices(), in_names, |m| {
+        app.set_set_in_devices(m)
+    });
     app.set_set_in_idx(in_idx as i32);
     app.set_set_in_val(in_val);
 
@@ -472,17 +514,13 @@ pub fn sync_settings_device_models(
         cfg_out_idx
     };
     let out_val = out_names.get(out_idx).cloned().unwrap_or_default();
-    app.set_set_out_devices(ModelRc::new(VecModel::from(out_names)));
+    sync_model_rc(&app.get_set_out_devices(), out_names, |m| {
+        app.set_set_out_devices(m)
+    });
     app.set_set_out_idx(out_idx as i32);
     app.set_set_out_val(out_val);
 
     sync_known_certs_model(app, cfg);
-
-    if let Some(summary) = inspect_client_identity(cfg_dir) {
-        app.set_cert_path(summary.cert_path.into());
-        app.set_cert_sha1(summary.sha1_hex.into());
-        app.set_cert_sha256(summary.sha256_hex.into());
-    }
 }
 
 pub fn sync_known_certs_model(app: &AppWindow, cfg: &AppConfig) {
@@ -514,6 +552,13 @@ pub fn open_settings_modal(
 ) -> SettingsModalChoices {
     app.set_set_tab(0);
     app.set_cert_status("".into());
+    app.set_settings_vol_dragging(false);
+
+    if let Some(summary) = inspect_client_identity(cfg_dir) {
+        app.set_cert_path(summary.cert_path.into());
+        app.set_cert_sha1(summary.sha1_hex.into());
+        app.set_cert_sha256(summary.sha256_hex.into());
+    }
 
     let mut ptt_choices: Vec<PttKeyBind> = PTT_KEY_CHOICES.iter().map(|(b, _)| *b).collect();
     let mut ptt_names: Vec<SharedString> = PTT_KEY_CHOICES
@@ -524,7 +569,9 @@ pub fn open_settings_modal(
         ptt_choices.push(cfg.audio.ptt_key);
         ptt_names.push(SharedString::from(ptt_key_label(cfg.audio.ptt_key)));
     }
-    app.set_set_ptt_options(ModelRc::new(VecModel::from(ptt_names.clone())));
+    sync_model_rc(&app.get_set_ptt_options(), ptt_names.clone(), |m| {
+        app.set_set_ptt_options(m)
+    });
 
     let mut shortcut_choices: Vec<Option<PttKeyBind>> =
         SHORTCUT_KEY_CHOICES.iter().map(|(b, _)| *b).collect();
@@ -546,9 +593,11 @@ pub fn open_settings_modal(
             sc_names.push(SharedString::from(ptt_key_label(bind)));
         }
     }
-    app.set_shortcut_key_names(ModelRc::new(VecModel::from(sc_names.clone())));
+    sync_model_rc(&app.get_shortcut_key_names(), sc_names.clone(), |m| {
+        app.set_shortcut_key_names(m)
+    });
 
-    sync_settings_device_models(app, devices, cfg, cfg_dir, false);
+    sync_settings_device_models(app, devices, cfg, false);
 
     let tx_idx = match cfg.audio.transmit_mode {
         ConfigTransmitMode::PushToTalk => 0,
@@ -712,6 +761,7 @@ pub fn open_settings_modal(
     app.set_set_auto_connect_startup(cfg.network.auto_connect_first_bookmark);
     app.set_set_reconnect_secs(cfg.network.reconnect_delay_secs.to_string().into());
 
+    app.invoke_dismiss_overlays();
     app.set_active_modal("settings".into());
 
     SettingsModalChoices {
@@ -939,6 +989,7 @@ pub fn open_tofu_modal(app: &AppWindow, prompt: &TofuPrompt) {
     app.set_tofu_validity(validity.into());
     app.set_tofu_sha1(prompt.sha1_hex.clone().into());
     app.set_tofu_sha256(prompt.sha256_hex.clone().into());
+    app.invoke_dismiss_overlays();
     app.set_active_modal("tofu".into());
 }
 
@@ -1058,11 +1109,16 @@ pub fn format_user_badges_summary(user: &UserView) -> String {
     b.join(" · ")
 }
 
-pub fn open_user_modal(app: &AppWindow, snap: &UiSnapshot, user: &UserView) -> Vec<u32> {
-    app.set_um_tab(0);
-    app.set_um_session(user.session as i32);
-    app.set_um_name(user.name.clone().into());
-    app.set_um_initial(name_initial(&user.name));
+pub fn sync_user_modal_live(
+    app: &AppWindow,
+    snap: &UiSnapshot,
+    user: &UserView,
+    avatar_cache: &mut HashMap<String, slint::Image>,
+) {
+    app.set_um_telemetry(format_user_telemetry(user).into());
+    app.set_um_in_comfort_window(user.in_comfort_window);
+    app.set_um_badges(format_user_badges_summary(user).into());
+    app.set_um_registered(user.user_id.is_some());
     if let Some(av) = &user.avatar {
         app.set_um_avatar(decoded_avatar_to_slint(av));
         app.set_um_has_avatar(true);
@@ -1070,21 +1126,36 @@ pub fn open_user_modal(app: &AppWindow, snap: &UiSnapshot, user: &UserView) -> V
         app.set_um_avatar(slint::Image::default());
         app.set_um_has_avatar(false);
     }
-    app.set_um_badges(format_user_badges_summary(user).into());
+    app.set_um_comment(user.comment.clone().unwrap_or_default().into());
+    app.set_um_comment_links(rich_links_to_model(&user.comment_links));
+    app.set_um_comment_images(rich_images_to_model(&user.comment_images, avatar_cache));
+    app.set_um_comment_loading(user.comment_hash.is_some() && user.comment_html.is_none());
+    sync_user_stats_text(app, snap);
+}
+
+pub fn open_user_modal(
+    app: &AppWindow,
+    snap: &UiSnapshot,
+    user: &UserView,
+    avatar_cache: &mut HashMap<String, slint::Image>,
+) -> Vec<u32> {
+    app.set_um_tab(0);
+    app.set_um_session(user.session as i32);
+    app.set_um_name(user.name.clone().into());
+    app.set_um_initial(name_initial(&user.name));
     app.set_um_is_self(user.is_self);
-    app.set_um_registered(user.user_id.is_some());
     app.set_um_local_muted(user.prefs.local_mute);
     app.set_um_ignore_messages(user.ignore_messages);
     app.set_um_priority(user.prefs.local_priority);
     app.set_um_gated_lufs(user.prefs.gated_lufs_enabled);
-    app.set_um_in_comfort_window(user.in_comfort_window);
     app.set_um_volume_pct((user.prefs.volume * 100.0).clamp(0.0, 200.0));
+    app.set_user_vol_dragging(false);
 
     let ns_modes: Vec<SharedString> = USER_NS_LABELS
         .iter()
         .map(|s| SharedString::from(*s))
         .collect();
-    app.set_um_ns_modes(ModelRc::new(VecModel::from(ns_modes)));
+    sync_model_rc(&app.get_um_ns_modes(), ns_modes, |m| app.set_um_ns_modes(m));
     let ns_idx = match user.prefs.ns_mode {
         RxNoiseSuppressionMode::Off => 0,
         RxNoiseSuppressionMode::LightWebRtc => 1,
@@ -1093,20 +1164,13 @@ pub fn open_user_modal(app: &AppWindow, snap: &UiSnapshot, user: &UserView) -> V
     app.set_um_ns_idx(ns_idx as i32);
     app.set_um_ns_val(USER_NS_LABELS[ns_idx].into());
 
-    app.set_um_telemetry(format_user_telemetry(user).into());
-    app.set_um_stats_summary(format_user_stats(snap.user_stats.as_ref(), user.session).into());
-    let plain_comment = user
-        .comment
-        .as_deref()
-        .map(strip_html_basic)
-        .unwrap_or_default();
-    app.set_um_comment(plain_comment.into());
     app.set_um_local_comment(user.local_comment.clone().unwrap_or_default().into());
     app.set_um_server_muted(user.server_mute);
     app.set_um_server_deafened(user.server_deaf);
     app.set_um_server_suppress(user.suppressed);
     app.set_um_server_priority(user.server_priority);
     app.set_um_kick_reason("".into());
+    sync_user_modal_live(app, snap, user, avatar_cache);
 
     let chans = ordered_channels(snap);
     let move_ids: Vec<u32> = chans.iter().map(|c| c.id).collect();
@@ -1119,15 +1183,23 @@ pub fn open_user_modal(app: &AppWindow, snap: &UiSnapshot, user: &UserView) -> V
         .position(|c| c.id == user.channel_id)
         .unwrap_or(0);
     let ch_val = ch_names.get(ch_idx).cloned().unwrap_or_default();
-    app.set_um_channel_names(ModelRc::new(VecModel::from(ch_names)));
+    sync_model_rc(&app.get_um_channel_names(), ch_names, |m| {
+        app.set_um_channel_names(m)
+    });
     app.set_um_move_ch_idx(ch_idx as i32);
     app.set_um_move_ch_val(ch_val);
 
+    app.invoke_dismiss_overlays();
     app.set_active_modal("user-menu".into());
     move_ids
 }
 
-pub fn sync_channel_modal_live(app: &AppWindow, snap: &UiSnapshot, ch: &ChannelView) {
+pub fn sync_channel_modal_live(
+    app: &AppWindow,
+    snap: &UiSnapshot,
+    ch: &ChannelView,
+    avatar_cache: &mut HashMap<String, slint::Image>,
+) {
     app.set_cm_name(ch.name.clone().into());
     let max_u = ch
         .max_users
@@ -1148,12 +1220,16 @@ pub fn sync_channel_modal_live(app: &AppWindow, snap: &UiSnapshot, ch: &ChannelV
         )
         .into(),
     );
-    let desc_plain = ch
-        .description
-        .as_deref()
-        .map(strip_html_basic)
-        .unwrap_or_default();
-    app.set_cm_description_ro(desc_plain.into());
+    app.set_cm_description_ro(ch.description.clone().unwrap_or_default().into());
+    app.set_cm_desc_links(rich_links_to_model(&ch.description_links));
+    app.set_cm_desc_images(rich_images_to_model(&ch.description_images, avatar_cache));
+    app.set_cm_desc_loading(ch.description_hash.is_some() && ch.description_html.is_none());
+    if !app.get_cm_create_mode()
+        && !app.get_cm_edit_desc_dirty()
+        && let Some(html) = ch.description_html.as_deref()
+    {
+        app.set_cm_edit_desc(html.into());
+    }
 
     let link_names: Vec<String> = ch
         .links
@@ -1182,10 +1258,17 @@ pub fn sync_channel_modal_live(app: &AppWindow, snap: &UiSnapshot, ch: &ChannelV
     app.set_cm_listen_vol_val(USER_VOL_CHOICES[lv_idx].1.into());
 }
 
-pub fn open_channel_modal(app: &AppWindow, snap: &UiSnapshot, ch: &ChannelView) -> Vec<u32> {
+pub fn open_channel_modal(
+    app: &AppWindow,
+    snap: &UiSnapshot,
+    ch: &ChannelView,
+    avatar_cache: &mut HashMap<String, slint::Image>,
+) -> Vec<u32> {
     app.set_cm_tab(0);
     app.set_cm_id(ch.id as i32);
-    sync_channel_modal_live(app, snap, ch);
+    app.set_cm_create_mode(false);
+    app.set_cm_edit_desc_dirty(false);
+    sync_channel_modal_live(app, snap, ch, avatar_cache);
 
     let others: Vec<&ChannelView> = ordered_channels(snap)
         .into_iter()
@@ -1197,13 +1280,20 @@ pub fn open_channel_modal(app: &AppWindow, snap: &UiSnapshot, ch: &ChannelView) 
         .map(|c| SharedString::from(format!("{} (#{})", c.name, c.id)))
         .collect();
     let first_name = other_names.first().cloned().unwrap_or_default();
-    app.set_cm_other_channel_names(ModelRc::new(VecModel::from(other_names)));
+    sync_model_rc(&app.get_cm_other_channel_names(), other_names, |m| {
+        app.set_cm_other_channel_names(m)
+    });
     app.set_cm_link_target_idx(0);
     app.set_cm_link_target_val(first_name);
 
-    app.set_cm_create_mode(false);
     app.set_cm_edit_name(ch.name.clone().into());
-    app.set_cm_edit_desc(ch.description.clone().unwrap_or_default().into());
+    app.set_cm_edit_desc(
+        ch.description_html
+            .as_deref()
+            .or(ch.description.as_deref())
+            .unwrap_or_default()
+            .into(),
+    );
     app.set_cm_edit_pos(ch.position.to_string().into());
     app.set_cm_edit_max_users(ch.max_users.unwrap_or(0).to_string().into());
     app.set_cm_edit_temp(false);
@@ -1211,6 +1301,7 @@ pub fn open_channel_modal(app: &AppWindow, snap: &UiSnapshot, ch: &ChannelView) 
     let acl_for_ch = snap.active_acl.as_ref().filter(|a| a.channel_id == ch.id);
     sync_acl_model(app, acl_for_ch);
 
+    app.invoke_dismiss_overlays();
     app.set_active_modal("channel-menu".into());
     other_ids
 }
@@ -1382,7 +1473,11 @@ pub fn sync_ban_list_model(app: &AppWindow, bans: &[BanView]) {
     sync_model_rc(&app.get_ban_entries(), models, |m| app.set_ban_entries(m));
 }
 
-pub fn sync_server_hub_models(app: &AppWindow, snap: &UiSnapshot) {
+pub fn sync_server_hub_models(
+    app: &AppWindow,
+    snap: &UiSnapshot,
+    avatar_cache: &mut HashMap<String, slint::Image>,
+) {
     let info_text = if let Some(si) = &snap.server_info {
         let mut lines = Vec::new();
         lines.push(format!("Endpoint: {}:{}", si.host, si.port));
@@ -1423,6 +1518,21 @@ pub fn sync_server_hub_models(app: &AppWindow, snap: &UiSnapshot) {
     };
     app.set_server_info_text(info_text.into());
 
+    if let Some(si) = &snap.server_info {
+        let welcome_plain = si
+            .welcome_text
+            .as_deref()
+            .map(strip_html_basic)
+            .unwrap_or_default();
+        app.set_sh_welcome_text(welcome_plain.into());
+        app.set_sh_welcome_links(rich_links_to_model(&si.welcome_links));
+        app.set_sh_welcome_images(rich_images_to_model(&si.welcome_images, avatar_cache));
+    } else {
+        app.set_sh_welcome_text("".into());
+        app.set_sh_welcome_links(ModelRc::new(VecModel::default()));
+        app.set_sh_welcome_images(ModelRc::new(VecModel::default()));
+    }
+
     let tokens: Vec<SharedString> = snap
         .access_tokens
         .iter()
@@ -1431,8 +1541,6 @@ pub fn sync_server_hub_models(app: &AppWindow, snap: &UiSnapshot) {
     sync_model_rc(&app.get_access_tokens(), tokens, |m| {
         app.set_access_tokens(m)
     });
-
-    sync_ban_list_model(app, &snap.ban_list);
 
     let reg_models: Vec<RegisteredUserModel> = snap
         .registered_users
@@ -1478,12 +1586,16 @@ pub fn sync_server_hub_models(app: &AppWindow, snap: &UiSnapshot) {
     });
 }
 
-pub fn open_server_hub_modal(app: &AppWindow, snap: &UiSnapshot) {
+pub fn open_server_hub_modal(
+    app: &AppWindow,
+    snap: &UiSnapshot,
+    avatar_cache: &mut HashMap<String, slint::Image>,
+) {
     app.set_sh_tab(0);
     app.set_sh_own_comment(
         snap.own_session
             .and_then(|sid| snap.users.get(&sid))
-            .and_then(|u| u.comment.clone())
+            .and_then(|u| u.comment_html.as_deref().or(u.comment.as_deref()))
             .unwrap_or_default()
             .into(),
     );
@@ -1493,6 +1605,116 @@ pub fn open_server_hub_modal(app: &AppWindow, snap: &UiSnapshot) {
     app.set_sh_ban_mask("32".into());
     app.set_sh_ban_reason("".into());
     app.set_sh_ban_mins("0".into());
-    sync_server_hub_models(app, snap);
+    sync_server_hub_models(app, snap, avatar_cache);
+    sync_ban_list_model(app, &snap.ban_list);
+    app.invoke_dismiss_overlays();
     app.set_active_modal("server".into());
+}
+
+pub fn sync_detail_modal(
+    app: &AppWindow,
+    snap: &UiSnapshot,
+    kind: &str,
+    id: u32,
+    zh: bool,
+    avatar_cache: &mut HashMap<String, slint::Image>,
+) {
+    match kind {
+        "user" => {
+            app.set_detail_kind("user".into());
+            app.set_detail_id(id as i32);
+            if let Some(u) = snap.users.get(&id) {
+                app.set_detail_title(u.name.clone().into());
+                let ch_name = snap
+                    .channels
+                    .get(&u.channel_id)
+                    .map(|c| c.name.as_str())
+                    .unwrap_or("");
+                let sub = if u.is_self {
+                    format!("{} · #{ch_name}", tr(zh, "我自己", "Self"))
+                } else if u.user_id.is_some() {
+                    format!("{} · #{ch_name}", tr(zh, "已注册成员", "Registered"))
+                } else {
+                    format!("#{ch_name}")
+                };
+                app.set_detail_subtitle(sub.into());
+                app.set_detail_text(u.comment.clone().unwrap_or_default().into());
+                app.set_detail_local_note(u.local_comment.clone().unwrap_or_default().into());
+                app.set_detail_links(rich_links_to_model(&u.comment_links));
+                app.set_detail_images(rich_images_to_model(&u.comment_images, avatar_cache));
+                app.set_detail_loading(u.comment_hash.is_some() && u.comment_html.is_none());
+                app.set_detail_can_edit(u.is_self);
+            } else {
+                app.set_detail_title(format!("User #{id}").into());
+                app.set_detail_subtitle("".into());
+                app.set_detail_text("".into());
+                app.set_detail_local_note("".into());
+                app.set_detail_links(ModelRc::new(VecModel::default()));
+                app.set_detail_images(ModelRc::new(VecModel::default()));
+                app.set_detail_loading(false);
+                app.set_detail_can_edit(false);
+            }
+        }
+        "server" => {
+            app.set_detail_kind("server".into());
+            app.set_detail_id(0);
+            if let Some(si) = &snap.server_info {
+                app.set_detail_title(format!("{}:{}", si.host, si.port).into());
+                app.set_detail_subtitle(
+                    si.release.as_deref().unwrap_or("Mumble Server").into(),
+                );
+                let plain = si
+                    .welcome_text
+                    .as_deref()
+                    .map(strip_html_basic)
+                    .unwrap_or_default();
+                app.set_detail_text(plain.into());
+                app.set_detail_links(rich_links_to_model(&si.welcome_links));
+                app.set_detail_images(rich_images_to_model(&si.welcome_images, avatar_cache));
+            } else {
+                app.set_detail_title(tr(zh, "服务器欢迎信息", "Server Details").into());
+                app.set_detail_subtitle("".into());
+                app.set_detail_text("".into());
+                app.set_detail_links(ModelRc::new(VecModel::default()));
+                app.set_detail_images(ModelRc::new(VecModel::default()));
+            }
+            app.set_detail_local_note("".into());
+            app.set_detail_loading(false);
+            app.set_detail_can_edit(false);
+        }
+        _ => {
+            app.set_detail_kind("channel".into());
+            app.set_detail_id(id as i32);
+            if let Some(ch) = snap.channels.get(&id) {
+                app.set_detail_title(ch.name.clone().into());
+                let sub = if let Some(max_u) = ch.max_users.filter(|&m| m > 0) {
+                    format!(
+                        "#{} · {}/{} {}",
+                        ch.id,
+                        ch.user_count,
+                        max_u,
+                        tr(zh, "成员", "users")
+                    )
+                } else {
+                    format!("#{} · {} {}", ch.id, ch.user_count, tr(zh, "成员", "users"))
+                };
+                app.set_detail_subtitle(sub.into());
+                app.set_detail_text(ch.description.clone().unwrap_or_default().into());
+                app.set_detail_local_note("".into());
+                app.set_detail_links(rich_links_to_model(&ch.description_links));
+                app.set_detail_images(rich_images_to_model(&ch.description_images, avatar_cache));
+                app.set_detail_loading(ch.description_hash.is_some() && ch.description_html.is_none());
+                app.set_detail_can_edit(true);
+            } else {
+                app.set_detail_title(format!("Channel #{id}").into());
+                app.set_detail_subtitle("".into());
+                app.set_detail_text("".into());
+                app.set_detail_local_note("".into());
+                app.set_detail_links(ModelRc::new(VecModel::default()));
+                app.set_detail_images(ModelRc::new(VecModel::default()));
+                app.set_detail_loading(false);
+                app.set_detail_can_edit(false);
+            }
+        }
+    }
 }

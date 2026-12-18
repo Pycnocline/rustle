@@ -1,78 +1,8 @@
 import { ScrollView } from "std-widgets.slint";
 import { VectorIcon } from "icons.slint";
+import { I18n, Theme } from "tokens.slint";
 
-export global I18n {
-    in-out property <bool> zh: true;
-}
-
-export global Theme {
-    in-out property <bool> dark: false;
-
-    // Stitch "Mumble Lite" design tokens (surface ladder + single steel-blue primary)
-    out property <color> bg: root.dark ? #0C0E12 : #E4E7EE;                // surface-dim (window backdrop)
-    out property <color> surface: root.dark ? #101418 : #F6F7FA;           // surface (menu bar, tree, dock)
-    out property <color> surface-alt: root.dark ? #161A1F : #F2F4F8;       // surface-container-low
-    out property <color> surface-raised: root.dark ? #1B2026 : #FFFFFF;    // elevated controls, inputs, popovers
-    out property <color> surface-canvas: root.dark ? #0C0E12 : #FFFFFF;    // chat canvas container-lowest
-    out property <color> surface-hover: root.dark ? #1B2026 : #E5E9F0;     // surface-container-high
-    out property <color> surface-selected: root.dark ? #21262D : #DCE1EA;  // surface-container-highest
-    out property <color> backdrop: root.dark ? #000000b4 : #00000066;
-
-    // Borders & hairlines
-    out property <color> border: root.dark ? #434850 : #E2E6EE;            // outline-variant
-    out property <color> border-subtle: root.dark ? #21262D : #ECEFF4;
-    out property <color> outline: root.dark ? #70767E : #767B83;
-
-    // Typography hierarchy
-    out property <color> text: root.dark ? #E1E6EF : #1F242D;              // on-surface
-    out property <color> text-muted: root.dark ? #A6ABB4 : #5C6470;        // on-surface-variant
-    out property <color> text-subtle: root.dark ? #70767E : #767B83;       // outline
-
-    // Single primary accent
-    out property <color> accent: root.dark ? #ACC9EA : #3A6287;
-    out property <color> accent-hover: root.dark ? #C4DAF2 : #2F5476;
-    out property <color> accent-soft: root.dark ? #385571 : #E3EEFA;       // primary-container
-    out property <color> accent-soft-text: root.dark ? #D0E5FF : #1E486C;  // on-primary-container
-    out property <color> accent-border: root.dark ? #ACC9EA66 : #3A628740;
-    out property <color> on-accent: root.dark ? #25425D : #F7F9FF;
-
-    // Semantic status colors
-    out property <color> ok: root.dark ? #62DF7D : #15803D;
-    out property <color> ok-soft: root.dark ? #005320 : #E6F4EA;
-    out property <color> ok-text: root.dark ? #7FFC97 : #0F5132;
-    out property <color> ok-border: root.dark ? #62DF7D66 : #15803D66;
-
-    out property <color> warn: root.dark ? #FFB77D : #B45309;
-    out property <color> warn-soft: root.dark ? #6E3900 : #FEF3C7;
-    out property <color> warn-text: root.dark ? #FFDCC3 : #78350F;
-    out property <color> warn-border: root.dark ? #FFB77D66 : #B4530966;
-
-    out property <color> danger: root.dark ? #FA746F : #B42318;
-    out property <color> danger-soft: root.dark ? #871F21 : #FEE4E2;
-    out property <color> danger-text: root.dark ? #FF9993 : #7A271A;
-    out property <color> danger-border: root.dark ? #FA746F66 : #B4231866;
-    out property <color> on-danger: root.dark ? #490006 : #FFF7F6;
-
-    // Whisper halo (warm orange, reuses warning hue)
-    out property <color> whisper: root.dark ? #FFB77D : #B45309;
-    out property <color> whisper-soft: root.dark ? #FFB77D40 : #B4530938;
-    out property <color> ok-halo: root.dark ? #62DF7D44 : #15803D38;
-
-    // Meter scale colors
-    out property <color> meter-track: root.dark ? #1B2026 : #E5E9F0;
-    out property <color> meter-low: root.dark ? #62DF7D : #15803D;
-    out property <color> meter-mid: root.dark ? #FFB77D : #B45309;
-    out property <color> meter-hot: root.dark ? #FA746F : #B42318;
-    out property <color> meter-peak: root.dark ? #A6ABB4 : #5C6470;
-
-    // Typography scale (Stitch: label-sm 12 / label-md 13 / body-sm 14 / body-md 15 / title-sm 15)
-    out property <length> fs-label-sm: 12px;
-    out property <length> fs-label-md: 13px;
-    out property <length> fs-body-sm: 14px;
-    out property <length> fs-body-md: 15px;
-    out property <length> fs-title-sm: 15px;
-    out property <length> fs-title-md: 16px;
-}
+export { I18n, Theme }
 
 export global Tooltip {
     in-out property <string> text: "";
@@ -97,15 +27,82 @@ export global Tooltip {
     }
 }
 
+export global ComboPopup {
+    in-out property <bool> open: false;
+    in-out property <string> active-id: "";
+    in-out property <[string]> model: [];
+    in-out property <int> current-index: -1;
+    in-out property <length> anchor-x: 0px;
+    in-out property <length> anchor-y: 0px;
+    in-out property <length> anchor-w: 160px;
+    in-out property <length> anchor-h: 30px;
+    in-out property <int> commit-seq: 0;
+    in-out property <string> committed-id: "";
+    in-out property <int> committed-index: -1;
+    in-out property <string> committed-value: "";
+
+    public function show-combo(
+        id: string,
+        m: [string],
+        idx: int,
+        ax: length,
+        ay: length,
+        aw: length,
+        ah: length,
+    ) {
+        if (self.open && self.active-id == id) {
+            self.open = false;
+            return;
+        }
+        self.active-id = id;
+        self.model = m;
+        self.current-index = idx;
+        self.anchor-x = ax;
+        self.anchor-y = ay;
+        self.anchor-w = aw;
+        self.anchor-h = ah;
+        self.open = true;
+    }
+
+    public function pick(idx: int, val: string) {
+        self.committed-id = self.active-id;
+        self.committed-index = idx;
+        self.committed-value = val;
+        self.open = false;
+        self.commit-seq += 1;
+    }
+
+    public function close() {
+        self.open = false;
+    }
+}
+
+export struct RichLinkModel {
+    label: string,
+    url: string,
+}
+
+export struct RichImageModel {
+    image-id: string,
+    img: image,
+    width-px: int,
+    height-px: int,
+    dims-label: string,
+}
+
 export struct TreeRowModel {
     is-channel: bool,
     id: int,
     name: string,
     depth: int,
-    indent-px: length,
     selected: bool,
     expanded: bool,
     has-children: bool,
+    is-root: bool,
+    is-group: bool,
+    is-active-channel: bool,
+    user-count: int,
+    has-lock: bool,
     speaking: bool,
     talking-mode: int, // 0=silent, 1=speaking(green), 2=whispering(orange)
     is-current-channel: bool,
@@ -127,11 +124,13 @@ export struct TreeRowModel {
     initial: string,
     avatar: image,
     has-avatar: bool,
+    avatar-wash: image,
+    has-avatar-wash: bool,
     ignore-messages: bool,
     in-comfort-window: bool,
     hover-tip: string,
     hover-subtip: string,
-    empty-subtree: bool, // channel with no users anywhere in its subtree
+    empty-subtree: bool,
 }
 
 export struct ChatRowModel {
@@ -141,10 +140,12 @@ export struct ChatRowModel {
     time: string,
     body: string,
     target: string,
+    target-badge: string,
+    has-target-badge: bool,
     is-system: bool,
     is-self: bool,
-    has-link: bool,
-    first-url: string,
+    links: [RichLinkModel],
+    has-links: bool,
     has-inline-image: bool,
     inline-image: image,
     inline-image-w: float,
@@ -211,7 +212,7 @@ export component AvatarThumb inherits Rectangle {
     in property <bool> has-avatar: false;
     in property <string> initial: "?";
     in property <bool> speaking: false;
-    in property <int> talking-mode: 0; // 0=silent, 1=speaking(green), 2=whisper(orange)
+    in property <int> talking-mode: 0;
     in property <bool> muted-dim: false;
     in property <bool> is-self: false;
     in property <length> thumb-size: 24px;
@@ -224,7 +225,6 @@ export component AvatarThumb inherits Rectangle {
     background: transparent;
     opacity: root.muted-dim && root.effective-talk == 0 ? 0.65 : 1.0;
 
-    // Outer speaking/whisper halo ring
     if root.effective-talk > 0 : Rectangle {
         x: 0px;
         y: 0px;
@@ -243,7 +243,7 @@ export component AvatarThumb inherits Rectangle {
         border-width: root.effective-talk > 0 ? 2px : (root.is-self ? 1.5px : 1px);
         border-color: root.effective-talk == 2
             ? Theme.whisper
-            : (root.effective-talk == 1 ? Theme.meter-low : (root.is-self ? Theme.accent : Theme.border));
+            : (root.effective-talk == 1 ? Theme.meter-low : (root.is-self ? Theme.accent : Theme.border-strong));
         background: root.is-self ? Theme.accent-soft : Theme.surface-alt;
         clip: true;
 
@@ -261,7 +261,7 @@ export component AvatarThumb inherits Rectangle {
             vertical-alignment: center;
             text: root.initial;
             font-size: self.width * 0.44;
-            font-weight: 700;
+            font-weight: 600;
             color: root.effective-talk == 2
                 ? Theme.whisper
                 : (root.effective-talk == 1 ? Theme.ok : (root.is-self ? Theme.accent : Theme.text-muted));
@@ -295,9 +295,9 @@ export component ToolbarChip inherits Rectangle {
         (root.tone == 1 ? Theme.ok : Theme.text)))))))));
 
     horizontal-stretch: 0;
-    height: 28px;
+    height: 30px;
     min-width: root.text == "" ? 30px : 0px;
-    border-radius: 6px;
+    border-radius: Theme.radius-default;
     border-width: 1px;
     opacity: root.disabled ? 0.55 : 1.0;
 
@@ -321,9 +321,9 @@ export component ToolbarChip inherits Rectangle {
         ) : Theme.border);
 
     HorizontalLayout {
-        padding-left: 9px;
-        padding-right: 9px;
-        spacing: 5px;
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
         alignment: center;
 
         if root.icon-name != "" : VerticalLayout {
@@ -338,8 +338,8 @@ export component ToolbarChip inherits Rectangle {
 
         if root.text != "" : Text {
             text: root.text;
-            font-size: 12px;
-            font-weight: 600;
+            font-size: Theme.fs-label-md;
+            font-weight: 500;
             vertical-alignment: center;
             overflow: elide;
             color: root.fg;
@@ -349,9 +349,9 @@ export component ToolbarChip inherits Rectangle {
             alignment: center;
             horizontal-stretch: 0;
             Rectangle {
-                height: 15px;
+                height: 16px;
                 min-width: 18px;
-                border-radius: 4px;
+                border-radius: Theme.radius-sm;
                 background: root.tone == 4 && root.active ? #ffffff33 : Theme.surface-alt;
                 border-width: 1px;
                 border-color: root.tone == 4 && root.active ? #ffffff55 : Theme.border;
@@ -360,8 +360,8 @@ export component ToolbarChip inherits Rectangle {
                     padding-right: 4px;
                     Text {
                         text: root.badge;
-                        font-size: 9.5px;
-                        font-weight: 700;
+                        font-size: 10px;
+                        font-weight: 600;
                         vertical-alignment: center;
                         color: root.tone == 4 && root.active ? Theme.on-accent : Theme.text-muted;
                     }
@@ -401,7 +401,6 @@ export component IconBtn inherits Rectangle {
     in property <length> icon-size: 15px;
     in property <string> tooltip: "";
     in property <string> tooltip-sub: "";
-    // Ghost = borderless + transparent until hovered (Stitch toolbar/menu-bar style)
     in property <bool> ghost: false;
 
     callback clicked();
@@ -423,7 +422,7 @@ export component IconBtn inherits Rectangle {
     horizontal-stretch: 0;
     height: root.btn-height;
     min-width: root.label == "" ? root.btn-height : 0px;
-    border-radius: root.ghost ? 4px : 6px;
+    border-radius: root.ghost ? Theme.radius-sm : Theme.radius-default;
     border-width: root.ghost && !root.active ? 0px : 1px;
     opacity: root.disabled ? 0.55 : 1.0;
 
@@ -461,8 +460,8 @@ export component IconBtn inherits Rectangle {
         }
         if root.label != "" : Text {
             text: root.label;
-            font-size: 11px;
-            font-weight: 700;
+            font-size: Theme.fs-label-sm;
+            font-weight: 600;
             vertical-alignment: center;
             color: root.fg;
         }
@@ -495,7 +494,7 @@ export component AppButton inherits Rectangle {
     in property <bool> primary: false;
     in property <bool> danger: false;
     in property <bool> disabled: false;
-    in property <length> btn-height: 29px;
+    in property <length> btn-height: 30px;
     in property <string> tooltip: "";
     in property <string> tooltip-sub: "";
 
@@ -508,7 +507,7 @@ export component AppButton inherits Rectangle {
 
     horizontal-stretch: 0;
     height: root.btn-height;
-    border-radius: 6px;
+    border-radius: Theme.radius-default;
     border-width: 1px;
     opacity: root.disabled ? 0.55 : 1.0;
 
@@ -524,9 +523,9 @@ export component AppButton inherits Rectangle {
         (root.danger ? (ta.has-hover ? Theme.danger : Theme.danger-border) : Theme.border));
 
     HorizontalLayout {
-        padding-left: 11px;
-        padding-right: 11px;
-        spacing: 5px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
         alignment: center;
 
         if root.icon-name != "" : VerticalLayout {
@@ -535,13 +534,13 @@ export component AppButton inherits Rectangle {
             VectorIcon {
                 name: root.icon-name;
                 icon-color: root.fg;
-                icon-size: 13px;
+                icon-size: 14px;
             }
         }
 
         if root.text != "" : Text {
             text: root.text;
-            font-size: 12px;
+            font-size: Theme.fs-label-md;
             font-weight: 600;
             vertical-alignment: center;
             overflow: elide;
@@ -576,16 +575,16 @@ export component AppCheckBox inherits Rectangle {
 
     callback toggled(bool);
 
-    height: 24px;
+    height: 26px;
     min-width: 0px;
-    border-radius: 4px;
+    border-radius: Theme.radius-sm;
     opacity: root.disabled ? 0.55 : 1.0;
     background: ta.has-hover && !root.disabled ? Theme.surface-hover : transparent;
 
     HorizontalLayout {
-        padding-left: 3px;
+        padding-left: 4px;
         padding-right: 4px;
-        spacing: 7px;
+        spacing: 8px;
 
         VerticalLayout {
             alignment: center;
@@ -593,12 +592,12 @@ export component AppCheckBox inherits Rectangle {
             Rectangle {
                 width: 16px;
                 height: 16px;
-                border-radius: 4px;
+                border-radius: Theme.radius-sm;
                 border-width: 1.5px;
                 background: root.checked ? Theme.accent : Theme.surface-raised;
                 border-color: root.checked
                     ? Theme.accent
-                    : (ta.has-hover && !root.disabled ? Theme.accent-border : Theme.border);
+                    : (ta.has-hover && !root.disabled ? Theme.accent-border : Theme.border-strong);
 
                 if root.checked : VectorIcon {
                     x: (parent.width - self.width) / 2;
@@ -614,7 +613,7 @@ export component AppCheckBox inherits Rectangle {
             horizontal-stretch: 1;
             min-width: 0px;
             text: root.text;
-            font-size: 11.5px;
+            font-size: Theme.fs-body-sm;
             vertical-alignment: center;
             overflow: elide;
             color: root.disabled ? Theme.text-subtle : Theme.text;
@@ -638,13 +637,14 @@ export component AppSlider inherits Rectangle {
     in property <float> step: 1.0;
     in-out property <float> value: 0.0;
     in property <bool> disabled: false;
+    out property <bool> dragging: false;
 
     callback changed(float);
     callback released(float);
 
     property <float> span: max(0.0001, root.maximum - root.minimum);
     property <float> ratio: clamp((root.value - root.minimum) / root.span, 0.0, 1.0);
-    property <length> thumb-size: 14px;
+    property <length> thumb-size: 12px;
     property <length> usable-w: max(1px, root.width - root.thumb-size);
 
     function snap-value(mx: length) -> float {
@@ -661,19 +661,19 @@ export component AppSlider inherits Rectangle {
               );
     }
 
-    height: 24px;
-    preferred-width: 120px;
+    height: 22px;
+    preferred-width: 100px;
     opacity: root.disabled ? 0.55 : 1.0;
     background: transparent;
 
-    // Track
+    // Track (Stitch 4px pill)
     Rectangle {
         x: root.thumb-size / 2;
         y: (parent.height - self.height) / 2;
         width: root.usable-w;
         height: 4px;
         border-radius: 2px;
-        background: Theme.meter-track;
+        background: Theme.slider-track;
 
         Rectangle {
             x: 0px;
@@ -681,20 +681,20 @@ export component AppSlider inherits Rectangle {
             width: parent.width * root.ratio;
             height: 100%;
             border-radius: 2px;
-            background: Theme.accent;
+            background: Theme.slider-fill;
         }
     }
 
-    // Thumb
+    // Thumb (Stitch 12px circle)
     Rectangle {
         x: root.ratio * root.usable-w;
         y: (parent.height - self.height) / 2;
         width: root.thumb-size;
         height: root.thumb-size;
         border-radius: self.width / 2;
-        background: ta.has-hover || ta.pressed ? Theme.accent-hover : Theme.accent;
+        background: Theme.slider-fill;
         border-width: 2px;
-        border-color: Theme.surface-raised;
+        border-color: Theme.slider-thumb-border;
     }
 
     ta := TouchArea {
@@ -702,23 +702,48 @@ export component AppSlider inherits Rectangle {
         pointer-event(ev) => {
             if (!root.disabled && ev.button == PointerEventButton.left) {
                 if (ev.kind == PointerEventKind.down) {
+                    root.dragging = true;
                     root.value = root.snap-value(self.mouse-x);
                     root.changed(root.value);
                 } else if (ev.kind == PointerEventKind.up) {
-                    root.value = root.snap-value(self.mouse-x);
-                    root.changed(root.value);
-                    root.released(root.value);
+                    if (root.dragging) {
+                        root.dragging = false;
+                        root.value = root.snap-value(self.mouse-x);
+                        root.changed(root.value);
+                        root.released(root.value);
+                    }
                 }
             }
             if (!root.disabled && ev.kind == PointerEventKind.cancel) {
-                root.released(root.value);
+                root.dragging = false;
             }
         }
         moved => {
-            if (!root.disabled && self.pressed) {
+            if (!root.disabled && root.dragging && self.pressed) {
                 root.value = root.snap-value(self.mouse-x);
                 root.changed(root.value);
             }
+        }
+        scroll-event(ev) => {
+            if (!root.disabled && ev.delta-y != 0px) {
+                if (ev.delta-y > 0px) {
+                    root.value = clamp(
+                        root.value + (root.step > 0.0 ? root.step : max(1.0, root.span / 20.0)),
+                        root.minimum,
+                        root.maximum
+                    );
+                } else {
+                    root.value = clamp(
+                        root.value - (root.step > 0.0 ? root.step : max(1.0, root.span / 20.0)),
+                        root.minimum,
+                        root.maximum
+                    );
+                }
+                root.changed(root.value);
+                root.released(root.value);
+                return accept;
+            }
+            return reject;
         }
     }
 }
@@ -726,12 +751,12 @@ export component AppSlider inherits Rectangle {
 export component AppLineEdit inherits Rectangle {
     in-out property <string> text: "";
     in property <string> placeholder-text: "";
-    in property <length> font-size: 12px;
+    in property <length> font-size: Theme.fs-body-sm;
     in property <InputType> input-type: InputType.text;
     in property <bool> read-only: false;
     in property <bool> enabled: true;
     in property <bool> clearable: false;
-    in property <length> input-height: 30px;
+    in property <length> input-height: 32px;
     in property <string> tooltip: "";
     out property <bool> has-focus: ti.has-focus;
 
@@ -744,7 +769,7 @@ export component AppLineEdit inherits Rectangle {
 
     height: root.input-height;
     preferred-width: 120px;
-    border-radius: 6px;
+    border-radius: Theme.radius-default;
     border-width: ti.has-focus && root.enabled ? 1.5px : 1px;
     background: root.enabled ? Theme.surface-raised : Theme.surface-alt;
     border-color: !root.enabled
@@ -776,8 +801,8 @@ export component AppLineEdit inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 9px;
-        padding-right: root.clearable && root.text != "" && !root.read-only ? 5px : 9px;
+        padding-left: 10px;
+        padding-right: root.clearable && root.text != "" && !root.read-only ? 6px : 10px;
         spacing: 4px;
 
         Rectangle {
@@ -791,7 +816,7 @@ export component AppLineEdit inherits Rectangle {
                 vertical-alignment: center;
                 text: root.placeholder-text;
                 font-size: root.font-size;
-                color: Theme.text-subtle;
+                color: Theme.text-muted;
                 overflow: elide;
             }
 
@@ -831,7 +856,7 @@ export component AppLineEdit inherits Rectangle {
             Rectangle {
                 width: 18px;
                 height: 18px;
-                border-radius: 4px;
+                border-radius: Theme.radius-sm;
                 background: clear-ta.has-hover ? Theme.surface-hover : transparent;
                 VectorIcon {
                     x: (parent.width - self.width) / 2;
@@ -854,6 +879,7 @@ export component AppLineEdit inherits Rectangle {
 }
 
 export component AppComboBox inherits Rectangle {
+    in property <string> combo-id: "";
     in property <[string]> model: [];
     in-out property <int> current-index: -1;
     in-out property <string> current-value: "";
@@ -863,6 +889,17 @@ export component AppComboBox inherits Rectangle {
 
     callback selected(string);
 
+    property <int> _commit-seq: ComboPopup.commit-seq;
+    changed _commit-seq => {
+        if (root.combo-id != ""
+            && ComboPopup.committed-id == root.combo-id
+            && ComboPopup.committed-index >= 0) {
+            root.current-index = ComboPopup.committed-index;
+            root.current-value = ComboPopup.committed-value;
+            root.selected(ComboPopup.committed-value);
+        }
+    }
+
     property <string> display-text:
         root.current-index >= 0 && root.current-index < root.model.length
             ? root.model[root.current-index]
@@ -870,14 +907,18 @@ export component AppComboBox inherits Rectangle {
 
     height: root.input-height;
     preferred-width: 120px;
-    border-radius: 6px;
+    border-radius: Theme.radius-default;
     border-width: 1px;
     background: !root.enabled
         ? Theme.surface-alt
-        : (ta.has-hover ? Theme.surface-hover : Theme.surface-raised);
+        : (ComboPopup.open && ComboPopup.active-id == root.combo-id
+            ? Theme.surface-hover
+            : (ta.has-hover ? Theme.surface-hover : Theme.surface-raised));
     border-color: !root.enabled
         ? Theme.border-subtle
-        : (ta.has-hover ? Theme.outline : Theme.border);
+        : (ComboPopup.open && ComboPopup.active-id == root.combo-id
+            ? Theme.accent
+            : (ta.has-hover ? Theme.outline : Theme.border));
     opacity: root.enabled ? 1.0 : 0.6;
     clip: true;
 
@@ -890,7 +931,7 @@ export component AppComboBox inherits Rectangle {
             horizontal-stretch: 1;
             min-width: 0px;
             text: root.display-text;
-            font-size: 12px;
+            font-size: Theme.fs-label-md;
             color: root.enabled ? Theme.text : Theme.text-subtle;
             vertical-alignment: center;
             overflow: elide;
@@ -920,84 +961,107 @@ export component AppComboBox inherits Rectangle {
         }
         clicked => {
             Tooltip.hide();
-            if (root.enabled && root.model.length > 0) {
-                popup.show();
+            if (root.enabled && root.model.length > 0 && root.combo-id != "") {
+                ComboPopup.show-combo(
+                    root.combo-id,
+                    root.model,
+                    root.current-index,
+                    root.absolute-position.x,
+                    root.absolute-position.y,
+                    root.width,
+                    root.height,
+                );
+            }
+        }
+    }
+}
+
+export component ComboPopupOverlay inherits Rectangle {
+    in property <length> host-width: 1000px;
+    in property <length> host-height: 680px;
+
+    property <length> pop-w: max(ComboPopup.anchor-w, 168px);
+    property <length> pop-h: min(230px, max(1, ComboPopup.model.length) * 28px + 10px);
+    property <bool> flip-above: ComboPopup.anchor-y + ComboPopup.anchor-h + 2px + root.pop-h > root.host-height - 8px;
+    property <length> raw-y: root.flip-above
+        ? (ComboPopup.anchor-y - root.pop-h - 2px)
+        : (ComboPopup.anchor-y + ComboPopup.anchor-h + 2px);
+
+    width: 100%;
+    height: 100%;
+    visible: ComboPopup.open;
+    background: transparent;
+
+    TouchArea {
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                ComboPopup.close();
             }
         }
     }
 
-    popup := PopupWindow {
-        x: 0px;
-        y: root.height + 2px;
-        width: max(root.width, 160px);
-        height: min(220px, max(1, root.model.length) * 28px + 10px);
-        close-policy: close-on-click-outside;
+    Rectangle {
+        x: clamp(ComboPopup.anchor-x, 8px, max(8px, root.host-width - root.pop-w - 8px));
+        y: clamp(root.raw-y, 8px, max(8px, root.host-height - root.pop-h - 8px));
+        width: root.pop-w;
+        height: root.pop-h;
+        border-radius: Theme.radius-default;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.surface-raised;
+        clip: true;
 
-        Rectangle {
+        TouchArea {}
+
+        pop-scroll := ScrollView {
             width: 100%;
             height: 100%;
-            border-radius: 7px;
-            border-width: 1px;
-            border-color: Theme.border;
-            background: Theme.surface-raised;
-            clip: true;
-            drop-shadow-blur: 14px;
-            drop-shadow-offset-y: 4px;
-            drop-shadow-color: Theme.dark ? #00000080 : #00000028;
+            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+            content-width: self.visible-width;
 
-            pop-scroll := ScrollView {
-                width: 100%;
-                height: 100%;
-                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                content-width: self.visible-width;
+            VerticalLayout {
+                x: 0px;
+                width: max(140px, pop-scroll.visible-width - 2px);
+                padding: 4px;
+                spacing: 2px;
+                alignment: start;
 
-                VerticalLayout {
-                    x: 0px;
-                    width: max(120px, pop-scroll.visible-width - 4px);
-                    padding: 4px;
-                    spacing: 2px;
-                    alignment: start;
+                for item-text[idx] in ComboPopup.model : Rectangle {
+                    height: 26px;
+                    border-radius: Theme.radius-sm;
+                    background: idx == ComboPopup.current-index
+                        ? Theme.active-channel-bg
+                        : (opt-ta.has-hover ? Theme.surface-hover : transparent);
 
-                    for item-text[idx] in root.model : Rectangle {
-                        height: 26px;
-                        border-radius: 5px;
-                        background: idx == root.current-index
-                            ? Theme.accent-soft
-                            : (opt-ta.has-hover ? Theme.surface-hover : transparent);
-
-                        HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            spacing: 6px;
-                            Text {
-                                horizontal-stretch: 1;
-                                min-width: 0px;
-                                text: item-text;
-                                font-size: 12px;
-                                font-weight: idx == root.current-index ? 700 : 400;
-                                vertical-alignment: center;
-                                overflow: elide;
-                                color: idx == root.current-index ? Theme.accent-soft-text : Theme.text;
-                            }
-                            if idx == root.current-index : VerticalLayout {
-                                alignment: center;
-                                horizontal-stretch: 0;
-                                VectorIcon {
-                                    name: "check";
-                                    icon-size: 12px;
-                                    icon-color: Theme.accent-soft-text;
-                                }
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 6px;
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: item-text;
+                            font-size: Theme.fs-label-md;
+                            font-weight: idx == ComboPopup.current-index ? 600 : 400;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            color: idx == ComboPopup.current-index ? Theme.active-channel-fg : Theme.text;
+                        }
+                        if idx == ComboPopup.current-index : VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            VectorIcon {
+                                name: "check";
+                                icon-size: 12px;
+                                icon-color: Theme.active-channel-icon;
                             }
                         }
+                    }
 
-                        opt-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                root.current-index = idx;
-                                root.current-value = item-text;
-                                root.selected(item-text);
-                                popup.close();
-                            }
+                    opt-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            ComboPopup.pick(idx, item-text);
                         }
                     }
                 }
@@ -1012,18 +1076,18 @@ export component TabChip inherits Rectangle {
     callback clicked();
 
     horizontal-stretch: 0;
-    height: 29px;
-    border-radius: 6px;
+    height: 30px;
+    border-radius: Theme.radius-default;
     border-width: 1px;
     background: root.selected ? Theme.accent-soft : (ta.has-hover ? Theme.surface-hover : Theme.surface-raised);
     border-color: root.selected ? Theme.accent-border : Theme.border;
 
     HorizontalLayout {
-        padding-left: 11px;
-        padding-right: 11px;
+        padding-left: 12px;
+        padding-right: 12px;
         Text {
             text: root.text;
-            font-size: 12px;
+            font-size: Theme.fs-label-md;
             font-weight: 600;
             vertical-alignment: center;
             horizontal-alignment: center;
@@ -1047,7 +1111,7 @@ export component ModalCloseBtn inherits Rectangle {
     horizontal-stretch: 0;
     width: 28px;
     height: 28px;
-    border-radius: 6px;
+    border-radius: Theme.radius-sm;
     border-width: 1px;
     border-color: ta.has-hover ? Theme.danger-border : Theme.border;
     background: ta.has-hover ? Theme.danger-soft : Theme.surface-alt;
@@ -1086,22 +1150,22 @@ export component ModalBackdrop inherits Rectangle {
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
                 Tooltip.hide();
+                ComboPopup.close();
             }
         }
     }
 }
 
 export component SectionLabel inherits Text {
-    font-size: 10.5px;
-    font-weight: 700;
+    font-size: Theme.fs-label-sm;
+    font-weight: 600;
     color: Theme.text-muted;
-    letter-spacing: 0.4px;
     overflow: elide;
 }
 
 export component FloatingTooltip inherits Rectangle {
-    in property <length> host-width: 960px;
-    in property <length> host-height: 620px;
+    in property <length> host-width: 1000px;
+    in property <length> host-height: 680px;
 
     property <length> tip-w: min(max(60px, tip-layout.preferred-width), min(320px, root.host-width - 16px));
     property <length> tip-h: tip-layout.preferred-height;
@@ -1114,24 +1178,21 @@ export component FloatingTooltip inherits Rectangle {
     y: clamp(root.raw-y, 8px, max(8px, root.host-height - root.tip-h - 8px));
     width: root.tip-w;
     height: root.tip-h;
-    border-radius: 6px;
+    border-radius: Theme.radius-sm;
     border-width: 1px;
-    border-color: Theme.dark ? Theme.border : Theme.text;
+    border-color: Theme.border-strong;
     background: Theme.dark ? Theme.surface-selected : Theme.text;
-    drop-shadow-blur: 12px;
-    drop-shadow-offset-y: 3px;
-    drop-shadow-color: Theme.dark ? #00000090 : #00000028;
 
     tip-layout := VerticalLayout {
-        padding-left: 9px;
-        padding-right: 9px;
-        padding-top: 6px;
-        padding-bottom: 6px;
+        padding-left: 8px;
+        padding-right: 8px;
+        padding-top: 5px;
+        padding-bottom: 5px;
         spacing: 2px;
 
         Text {
             text: Tooltip.text;
-            font-size: 11px;
+            font-size: Theme.fs-label-sm;
             font-weight: 600;
             color: Theme.dark ? Theme.text : Theme.surface;
             wrap: word-wrap;
@@ -1139,7 +1200,7 @@ export component FloatingTooltip inherits Rectangle {
 
         if Tooltip.subtext != "" : Text {
             text: Tooltip.subtext;
-            font-size: 10.5px;
+            font-size: 11px;
             color: Theme.dark ? Theme.text-muted : Theme.border;
             wrap: word-wrap;
         }

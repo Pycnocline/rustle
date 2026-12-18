@@ -9,6 +9,8 @@ import {
     I18n,
     ModalBackdrop,
     ModalCloseBtn,
+    RichImageModel,
+    RichLinkModel,
     SectionLabel,
     TabChip,
     Theme,
@@ -17,8 +19,8 @@ import {
 import { VectorIcon } from "icons.slint";
 
 export component UserModal inherits Rectangle {
-    in property <length> host-width: 960px;
-    in property <length> host-height: 620px;
+    in property <length> host-width: 1000px;
+    in property <length> host-height: 680px;
 
     in-out property <int> um-tab: 0; // 0=Audio & Level, 1=Comment & Stats, 2=Admin
     in property <int> um-session: 0;
@@ -29,14 +31,17 @@ export component UserModal inherits Rectangle {
     in property <string> um-badges: "";
     in property <string> um-telemetry: "";
     in property <string> um-comment: "";
+    in property <[RichLinkModel]> um-comment-links: [];
+    in property <[RichImageModel]> um-comment-images: [];
+    in property <bool> um-comment-loading: false;
     in property <string> um-stats-summary: "";
     in-out property <bool> um-local-muted: false;
     in-out property <bool> um-ignore-messages: false;
     in-out property <bool> um-priority: false;
     in-out property <bool> um-gated-lufs: true;
     in-out property <bool> um-in-comfort-window: false;
-    in-out property <bool> um-mic-duck: false;
     in-out property <float> um-volume-pct: 100.0;
+    in-out property <bool> um-vol-dragging: false;
     in property <[string]> um-ns-modes: ["Off", "Light WebRTC", "DeepFilter3"];
     in-out property <int> um-ns-idx: 0;
     in-out property <string> um-ns-val: "Off";
@@ -54,6 +59,7 @@ export component UserModal inherits Rectangle {
 
     callback close-clicked();
     callback apply-user-prefs(int, bool, float, int, bool, bool, bool);
+    callback set-user-volume-live(int, float);
     callback reset-user-lufs(int);
     callback save-local-comment(int, string);
     callback send-dm-target(int);
@@ -63,6 +69,8 @@ export component UserModal inherits Rectangle {
     callback apply-admin-user-state(int, bool, bool, bool, bool);
     callback move-user-to-channel(int, int);
     callback register-other-user(int);
+    callback open-url(string);
+    callback open-comment-image(int);
 
     width: 100%;
     height: 100%;
@@ -71,14 +79,14 @@ export component UserModal inherits Rectangle {
     ModalBackdrop { }
 
     Rectangle {
-        width: min(550px, host-width - 28px);
-        height: min(470px, host-height - 28px);
+        width: min(560px, host-width - 28px);
+        height: min(490px, host-height - 28px);
         x: (host-width - self.width) / 2;
         y: (host-height - self.height) / 2;
-        border-radius: 10px;
-        background: Theme.surface;
+        border-radius: Theme.radius-md;
+        background: Theme.surface-raised;
         border-width: 1px;
-        border-color: Theme.border;
+        border-color: Theme.border-strong;
         clip: true;
 
         VerticalLayout {
@@ -252,11 +260,15 @@ export component UserModal inherits Rectangle {
                                     horizontal-stretch: 1;
                                     min-width: 0px;
                                     alignment: center;
-                                    AppSlider {
+                                    um-vol-slider := AppSlider {
                                         minimum: 0;
                                         maximum: 200;
                                         step: 1;
                                         value <=> root.um-volume-pct;
+                                        changed dragging => { root.um-vol-dragging = self.dragging; }
+                                        changed(v) => {
+                                            root.set-user-volume-live(root.um-session, v / 100.0);
+                                        }
                                         released => {
                                             root.apply-user-prefs(
                                                 root.um-session,
@@ -273,8 +285,8 @@ export component UserModal inherits Rectangle {
                                 Text {
                                     width: 46px;
                                     text: Math.round(root.um-volume-pct) + "%";
-                                    font-size: 12px;
-                                    font-weight: 700;
+                                    font-size: Theme.fs-label-md;
+                                    font-weight: 600;
                                     color: Theme.accent;
                                     vertical-alignment: center;
                                     horizontal-alignment: right;
@@ -306,13 +318,14 @@ export component UserModal inherits Rectangle {
                                 Text {
                                     width: 112px;
                                     text: I18n.zh ? "接收端降噪 (NS):" : "Per-User NS:";
-                                    font-size: 12px;
+                                    font-size: Theme.fs-label-sm;
                                     font-weight: 600;
                                     color: Theme.text;
                                     vertical-alignment: center;
                                     overflow: elide;
                                 }
                                 AppComboBox {
+                                    combo-id: "um-ns";
                                     horizontal-stretch: 1;
                                     min-width: 0px;
                                     model: root.um-ns-modes;
@@ -438,20 +451,90 @@ export component UserModal inherits Rectangle {
 
                         SectionLabel { text: I18n.zh ? "用户个人签名 / 备注" : "USER COMMENT / BIO"; }
                         Rectangle {
-                            border-radius: 7px;
+                            border-radius: Theme.radius-md;
                             border-width: 1px;
                             border-color: Theme.border;
                             background: Theme.surface-alt;
                             VerticalLayout {
                                 padding: 10px;
+                                spacing: 8px;
+
+                                if root.um-comment-loading : Text {
+                                    width: 100%;
+                                    text: I18n.zh ? "正在加载完整签名…" : "Loading user comment…";
+                                    font-size: Theme.fs-label-sm;
+                                    color: Theme.accent;
+                                }
+
                                 Text {
                                     width: 100%;
                                     text: root.um-comment != ""
                                         ? root.um-comment
-                                        : (I18n.zh ? "(未设置签名)" : "(No user comment)");
-                                    font-size: 12px;
+                                        : ((root.um-comment-links.length == 0 && root.um-comment-images.length == 0)
+                                            ? (I18n.zh ? "(未设置签名)" : "(No user comment)")
+                                            : "");
+                                    font-size: Theme.fs-body-sm;
                                     color: root.um-comment != "" ? Theme.text : Theme.text-muted;
                                     wrap: word-wrap;
+                                }
+
+                                if root.um-comment-links.length > 0 : VerticalLayout {
+                                    spacing: 4px;
+                                    for lnk in root.um-comment-links : Rectangle {
+                                        height: 26px;
+                                        border-radius: Theme.radius-sm;
+                                        border-width: 1px;
+                                        border-color: ucl-ta.has-hover ? Theme.accent-border : Theme.border;
+                                        background: ucl-ta.has-hover ? Theme.surface-hover : Theme.surface-raised;
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            spacing: 5px;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 0;
+                                                VectorIcon { name: "link"; icon-size: 12px; icon-color: Theme.accent; }
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                text: lnk.label == lnk.url ? lnk.url : (lnk.label + " · " + lnk.url);
+                                                font-size: Theme.fs-label-sm;
+                                                color: Theme.accent;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        ucl-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.open-url(lnk.url); }
+                                        }
+                                    }
+                                }
+
+                                if root.um-comment-images.length > 0 : HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: start;
+                                    for im[idx] in root.um-comment-images : Rectangle {
+                                        property <float> r: min(1.0, min(140.0 / max(1.0, im.width-px), 90.0 / max(1.0, im.height-px)));
+                                        width: max(36.0, im.width-px * self.r) * 1px;
+                                        height: max(28.0, im.height-px * self.r) * 1px;
+                                        border-radius: Theme.radius-sm;
+                                        border-width: 1px;
+                                        border-color: uci-ta.has-hover ? Theme.accent : Theme.border;
+                                        background: Theme.surface-chat;
+                                        clip: true;
+                                        Image {
+                                            width: 100%;
+                                            height: 100%;
+                                            source: im.img;
+                                            image-fit: contain;
+                                        }
+                                        uci-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.open-comment-image(idx); }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -558,6 +641,7 @@ export component UserModal inherits Rectangle {
                             HorizontalLayout {
                                 spacing: 8px;
                                 AppComboBox {
+                                    combo-id: "um-move-ch";
                                     horizontal-stretch: 1;
                                     min-width: 0px;
                                     model: root.um-channel-names;

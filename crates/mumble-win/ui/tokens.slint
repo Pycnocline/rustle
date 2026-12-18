@@ -1,0 +1,108 @@
+// Stitch "Mumble Lite" design tokens & localization state (acyclic root imported by icons, common, modals, app).
+
+export global I18n {
+    in-out property <bool> zh: true;
+}
+
+export global Theme {
+    in-out property <bool> dark: false;
+
+    // Surface ladder (exact Stitch mumble_lite_1 Light / mumble_lite_2 Dark)
+    out property <color> bg: root.dark ? #0C0E12 : #E4E7EE;                  // surface-dim
+    out property <color> surface: root.dark ? #161A1F : #F6F7FA;             // header, tree pane, bottom dock
+    out property <color> surface-chat: root.dark ? #101418 : #FFFFFF;        // main window frame & chat pane
+    out property <color> surface-canvas: root.dark ? #101418 : #FFFFFF;      // alias for chat canvas
+    out property <color> surface-alt: root.dark ? #161A1F : #F2F4F8;         // notice card & low containers
+    out property <color> surface-raised: root.dark ? #1B2026 : #FFFFFF;      // dropdown menus, modals, popovers
+    out property <color> surface-dock-btn: root.dark ? #21262D : #FFFFFF;    // idle dock buttons & volume capsule
+    out property <color> surface-hover: root.dark ? #1B2026 : #E5E9F0;       // hover background
+    out property <color> surface-selected: root.dark ? #21262D : #DCE1EA;    // pressed / selected neutral
+    out property <color> backdrop: root.dark ? #000000B4 : #00000066;
+
+    // Borders & hairlines (1px)
+    out property <color> border: root.dark ? #272D33 : #E2E6EE;              // primary pane/bar hairline
+    out property <color> border-subtle: root.dark ? #272D33 : #E2E6EE;
+    out property <color> border-strong: root.dark ? #434850 : #E2E6EE;
+    out property <color> outline: root.dark ? #70767E : #767B83;
+
+    // Typography hierarchy
+    out property <color> text: root.dark ? #E1E6EF : #1F242D;                // on-surface
+    out property <color> text-muted: root.dark ? #A6ABB4 : #5C6470;          // on-surface-variant
+    out property <color> text-subtle: root.dark ? #70767E : #767B83;         // muted / placeholder
+
+    // Single steel-blue primary & active channel tokens
+    out property <color> accent: root.dark ? #ACC9EA : #3A6287;
+    out property <color> accent-hover: root.dark ? #C4DAF2 : #2F5476;
+    out property <color> accent-soft: root.dark ? #385571 : #E3EEFA;         // primary-container
+    out property <color> accent-soft-text: root.dark ? #D0E5FF : #1E486C;    // on-primary-container
+    out property <color> accent-border: root.dark ? #ACC9EA59 : #3A628740;
+    out property <color> on-accent: root.dark ? #25425D : #F7F9FF;
+
+    out property <color> active-channel-bg: root.dark ? #ACC9EA26 : #E3EEFA;
+    out property <color> active-channel-fg: root.dark ? #E1E6EF : #1E486C;
+    out property <color> active-channel-icon: root.dark ? #ACC9EA : #1E486C;
+    out property <color> badge-bg: root.dark ? #ACC9EA33 : #FFFFFF;
+    out property <color> badge-fg: root.dark ? #ACC9EA : #1E486C;
+
+    // Slider tokens (exact Stitch Light #2f6196/#dfe4ec & Dark #ACC9EA/#21262D)
+    out property <color> slider-fill: root.dark ? #ACC9EA : #2F6196;
+    out property <color> slider-track: root.dark ? #21262D : #DFE4EC;
+    out property <color> slider-thumb-border: root.dark ? #0C0E12 : #FFFFFF;
+
+    // Semantic status colors
+    out property <color> ok: root.dark ? #62DF7D : #15803D;
+    out property <color> ok-soft: root.dark ? #62DF7D26 : #E6F4EA;
+    out property <color> ok-text: root.dark ? #62DF7D : #0F5132;
+    out property <color> ok-border: root.dark ? #62DF7D59 : #15803D66;
+
+    out property <color> warn: root.dark ? #FFB77D : #B45309;
+    out property <color> warn-soft: root.dark ? #6E3900 : #FEF3C7;
+    out property <color> warn-text: root.dark ? #FFDCC3 : #78350F;
+    out property <color> warn-border: root.dark ? #FFB77D66 : #B4530966;
+
+    out property <color> danger: root.dark ? #FA746F : #B42318;
+    out property <color> danger-soft: root.dark ? #871F21 : #FEE4E2;
+    out property <color> danger-text: root.dark ? #FF9993 : #7A271A;
+    out property <color> danger-border: root.dark ? #FA746F66 : #B4231866;
+    out property <color> on-danger: root.dark ? #490006 : #FFF7F6;
+
+    // Whisper halo
+    out property <color> whisper: root.dark ? #FFB77D : #B45309;
+    out property <color> whisper-soft: root.dark ? #FFB77D40 : #B4530938;
+    out property <color> ok-halo: root.dark ? #62DF7D44 : #15803D38;
+
+    // Meter scale colors
+    out property <color> meter-track: root.dark ? #1B2026 : #E5E9F0;
+    out property <color> meter-track-border: root.dark ? #272D3399 : #E2E6EE99;
+    out property <color> meter-divider: root.dark ? #161A1FCC : #F6F7FACC;
+    out property <color> meter-low: root.dark ? #62DF7D : #15803D;
+    out property <color> meter-mid: root.dark ? #FFB77D : #B45309;
+    out property <color> meter-hot: root.dark ? #FA746F : #B42318;
+    out property <color> meter-peak: root.dark ? #A6ABB499 : #5C647099;
+
+    // Spacing tokens (4px base grid)
+    out property <length> gutter-xs: 4px;
+    out property <length> gutter-sm: 8px;
+    out property <length> gutter-md: 12px;
+    out property <length> gutter-lg: 16px;
+    out property <length> gutter-xl: 24px;
+
+    // Radii tokens
+    out property <length> radius-sm: 4px;
+    out property <length> radius-default: 6px;
+    out property <length> radius-md: 8px;
+    out property <length> radius-lg: 12px;
+
+    // Typography scale
+    out property <length> fs-label-sm: 12px;
+    out property <length> fs-mono-sm: 12px;
+    out property <length> fs-label-md: 13px;
+    out property <length> fs-body-sm: 14px;
+    out property <length> fs-label-lg: 14px;
+    out property <length> fs-body-md: 15px;
+    out property <length> fs-title-sm: 15px;
+    out property <length> fs-title-md: 16px;
+    out property <length> fs-title-lg: 18px;
+    out property <length> fs-headline-md: 20px;
+    out property <length> fs-headline-lg: 24px;
+}

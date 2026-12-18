@@ -1,6 +1,6 @@
 use mumble_core::{
-    AudioDiagnosticsSnapshot, ConfigTransmitMode, ConnectionStatus, TransportKind, UiLanguage,
-    UiSnapshot, ServerPingView,
+    AudioDiagnosticsSnapshot, ConnectionStatus, ServerPingView, TransportKind, UiLanguage,
+    UiSnapshot,
 };
 
 pub fn is_zh(lang: UiLanguage) -> bool {
@@ -99,25 +99,6 @@ pub fn format_connection_tooltip(zh: bool, snap: &UiSnapshot) -> String {
             } else {
                 format!("Connection error: {msg} · Click to reconnect")
             }
-        }
-    }
-}
-
-pub fn format_tx_mode_badge(
-    zh: bool,
-    mode: ConfigTransmitMode,
-    self_muted: bool,
-    self_deaf: bool,
-) -> &'static str {
-    if self_deaf {
-        tr(zh, "闭麦", "DEAF")
-    } else if self_muted {
-        tr(zh, "静音", "MUTE")
-    } else {
-        match mode {
-            ConfigTransmitMode::PushToTalk => "PTT",
-            ConfigTransmitMode::Vad => "VAD",
-            ConfigTransmitMode::Continuous => tr(zh, "持续", "CONT"),
         }
     }
 }

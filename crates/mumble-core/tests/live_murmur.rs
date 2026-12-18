@@ -233,10 +233,14 @@ fn live_murmur_end_to_end_suite() {
             .map(|c| c.id)
     });
 
+    let desc_png = make_test_png(32, 16, [58, 98, 135, 255]);
+    let desc_b64 = mumble_core::avatar::encode_base64_ascii(&desc_png);
     admin.send(CoreCommand::EditChannel {
         channel_id: room_a_id,
         name: None,
-        description: Some("RoomA Updated Desc".to_owned()),
+        description: Some(format!(
+            r#"<p>RoomA Updated Desc <a href="https://example.com/room-doc">Room Doc</a></p><img src="data:image/png;base64,{desc_b64}"/>"#
+        )),
         position: Some(15),
         max_users: None,
         add_links: vec![room_b_id],
@@ -250,6 +254,31 @@ fn live_murmur_end_to_end_suite() {
             s.channels.get(&room_a_id).and_then(|c| {
                 (c.links.contains(&room_b_id) && c.position == 15).then_some(())
             })
+        },
+    );
+    alice.send(CoreCommand::RequestBlobs {
+        texture_sessions: Vec::new(),
+        comment_sessions: Vec::new(),
+        channel_descriptions: vec![room_a_id],
+    });
+    wait_snap(
+        &alice,
+        Duration::from_secs(5),
+        "Alice receives rich RoomA description blob",
+        |s| {
+            let c = s.channels.get(&room_a_id)?;
+            let has_text = c
+                .description
+                .as_deref()
+                .is_some_and(|d| d.contains("RoomA Updated Desc"));
+            let has_link = c
+                .description_links
+                .iter()
+                .any(|l| l.url == "https://example.com/room-doc");
+            let has_img = c.description_images.len() == 1
+                && c.description_images[0].orig_width == 32
+                && c.description_images[0].orig_height == 16;
+            (has_text && has_link && has_img).then_some(())
         },
     );
 
@@ -480,9 +509,13 @@ fn live_murmur_end_to_end_suite() {
         priority_speaker: None,
     });
 
-    // 7. Avatar & Comment delivery
+    // 7. Avatar & Rich Comment delivery + Live Volume + Un-deaf mute restore
     let avatar_png = make_test_png(96, 96, [220, 60, 80, 255]);
-    alice.send(CoreCommand::SetOwnComment("Live test comment".to_owned()));
+    let cmt_png = make_test_png(40, 20, [21, 128, 61, 255]);
+    let cmt_b64 = mumble_core::avatar::encode_base64_ascii(&cmt_png);
+    alice.send(CoreCommand::SetOwnComment(format!(
+        r#"<p>Live test comment <a href="https://example.com/profile">Alice Profile</a></p><img src="data:image/png;base64,{cmt_b64}"/>"#
+    )));
     alice.send(CoreCommand::SetOwnAvatar(Some(avatar_png)));
 
     wait_snap(
@@ -504,13 +537,89 @@ fn live_murmur_end_to_end_suite() {
     wait_snap(
         &bob,
         Duration::from_secs(5),
-        "Bob receives decoded Alice avatar & comment",
+        "Bob receives decoded Alice avatar & rich comment",
         |s| {
             let u = s.users.get(&alice_sid)?;
-            (u.avatar.is_some() && u.comment.as_deref() == Some("Live test comment"))
-                .then_some(())
+            let has_text = u
+                .comment
+                .as_deref()
+                .is_some_and(|c| c.contains("Live test comment"));
+            let has_link = u
+                .comment_links
+                .iter()
+                .any(|l| l.url == "https://example.com/profile");
+            let has_img = u.comment_images.len() == 1
+                && u.comment_images[0].orig_width == 40
+                && u.comment_images[0].orig_height == 20;
+            (u.avatar.is_some() && has_text && has_link && has_img).then_some(())
         },
     );
+
+    alice.set_master_volume_live(1.35);
+    assert!(
+        (alice.snapshot().audio_settings.master_volume - 1.35).abs() < 0.01,
+        "master_volume should update live"
+    );
+    alice.set_master_volume_live(1.0);
+
+    alice.send(CoreCommand::SetSelfMute(false));
+    wait_snap(&bob, Duration::from_secs(5), "Alice starts unmuted/undeaf", |s| {
+        s.users
+            .get(&alice_sid)
+            .is_some_and(|u| !u.self_mute && !u.self_deaf)
+            .then_some(())
+    });
+
+    alice.send(CoreCommand::SetSelfDeaf(true));
+    wait_snap(&alice, Duration::from_secs(5), "Alice self_deaf implies self_mute", |s| {
+        (s.self_deaf && s.self_mute).then_some(())
+    });
+    wait_snap(&bob, Duration::from_secs(5), "Bob sees Alice self_deaf + self_mute", |s| {
+        s.users
+            .get(&alice_sid)
+            .is_some_and(|u| u.self_deaf && u.self_mute)
+            .then_some(())
+    });
+
+    alice.send(CoreCommand::SetSelfDeaf(false));
+    wait_snap(&alice, Duration::from_secs(5), "Alice un-deaf restores unmuted state", |s| {
+        (!s.self_deaf && !s.self_mute).then_some(())
+    });
+    wait_snap(&bob, Duration::from_secs(5), "Bob sees Alice un-deaf + unmuted", |s| {
+        s.users
+            .get(&alice_sid)
+            .is_some_and(|u| !u.self_deaf && !u.self_mute)
+            .then_some(())
+    });
+
+    alice.send(CoreCommand::SetSelfMute(true));
+    wait_snap(&bob, Duration::from_secs(5), "Bob sees Alice self_mute=true before deaf", |s| {
+        s.users
+            .get(&alice_sid)
+            .is_some_and(|u| u.self_mute && !u.self_deaf)
+            .then_some(())
+    });
+    alice.send(CoreCommand::SetSelfDeaf(true));
+    wait_snap(&bob, Duration::from_secs(5), "Bob sees Alice self_deaf=true while muted", |s| {
+        s.users
+            .get(&alice_sid)
+            .is_some_and(|u| u.self_deaf && u.self_mute)
+            .then_some(())
+    });
+    alice.send(CoreCommand::SetSelfDeaf(false));
+    wait_snap(&alice, Duration::from_secs(5), "Alice un-deaf preserves muted_before_deaf", |s| {
+        (!s.self_deaf && s.self_mute).then_some(())
+    });
+    wait_snap(&bob, Duration::from_secs(5), "Bob sees Alice un-deaf preserves self_mute", |s| {
+        s.users
+            .get(&alice_sid)
+            .is_some_and(|u| !u.self_deaf && u.self_mute)
+            .then_some(())
+    });
+    alice.send(CoreCommand::SetSelfMute(false));
+    wait_snap(&alice, Duration::from_secs(5), "Alice restores unmuted state", |s| {
+        (!s.self_mute && !s.self_deaf).then_some(())
+    });
 
     // 8. ACL Inherited-Group Preservation
     admin.send(CoreCommand::QueryAcl(room_a_id));

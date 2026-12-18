@@ -29,10 +29,10 @@ export component TofuModal inherits Rectangle {
         height: min(370px, host-height - 28px);
         x: (host-width - self.width) / 2;
         y: (host-height - self.height) / 2;
-        border-radius: 10px;
-        background: Theme.surface;
+        border-radius: Theme.radius-md;
+        background: Theme.surface-raised;
         border-width: 1px;
-        border-color: root.mismatch ? Theme.danger-border : Theme.border;
+        border-color: root.mismatch ? Theme.danger-border : Theme.border-strong;
         clip: true;
 
         VerticalLayout {

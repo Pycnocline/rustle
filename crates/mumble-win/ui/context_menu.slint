@@ -37,13 +37,10 @@ export component ContextMenu inherits Rectangle {
         width: root.menu-width;
         height: min(content-layout.preferred-height, root.host-height - 16px);
         clip: true;
-        border-radius: 8px;
+        border-radius: Theme.radius-md;
         border-width: 1px;
-        border-color: Theme.border;
+        border-color: Theme.border-strong;
         background: Theme.surface-raised;
-        drop-shadow-blur: 14px;
-        drop-shadow-offset-y: 4px;
-        drop-shadow-color: Theme.dark ? #00000080 : #00000028;
 
         // Swallow inner clicks so backdrop doesn't dismiss prematurely.
         TouchArea { }

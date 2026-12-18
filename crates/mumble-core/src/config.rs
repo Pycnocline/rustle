@@ -62,6 +62,8 @@ pub struct SavedServer {
     #[serde(default)]
     pub tokens: Vec<String>,
     #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
     pub auto_connect: bool,
 }
 
@@ -710,6 +712,7 @@ mod tests {
             port: 64738,
             username: "Alice".to_owned(),
             password: None,
+            channel: String::new(),
             tokens: vec!["vip".to_owned()],
             auto_connect: true,
         });

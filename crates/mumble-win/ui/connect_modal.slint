@@ -27,7 +27,6 @@ export component ConnectModal inherits Rectangle {
     in-out property <string> server-channel: "";
     in-out property <bool> conn-auto-connect: false;
     in property <string> connect-error: "";
-    in property <string> url-preview: "";
     in property <[BookmarkRowModel]> bookmarks: [];
     in property <bool> connected: false;
     in property <bool> connecting: false;
@@ -54,10 +53,10 @@ export component ConnectModal inherits Rectangle {
         height: root.narrow ? min(520px, host-height - 24px) : min(465px, host-height - 32px);
         x: (host-width - self.width) / 2;
         y: (host-height - self.height) / 2;
-        border-radius: 10px;
-        background: Theme.surface;
+        border-radius: Theme.radius-md;
+        background: Theme.surface-raised;
         border-width: 1px;
-        border-color: Theme.border;
+        border-color: Theme.border-strong;
         clip: true;
 
         VerticalLayout {

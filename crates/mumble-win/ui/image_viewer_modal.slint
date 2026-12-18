@@ -1,49 +1,118 @@
-import { AppButton, I18n, ModalBackdrop, ModalCloseBtn, Theme, Tooltip } from "common.slint";
+import { AppButton, I18n, IconBtn, ModalBackdrop, ModalCloseBtn, Theme, Tooltip } from "common.slint";
 import { VectorIcon } from "icons.slint";
 
 export component ImageViewerModal inherits Rectangle {
-    in property <length> host-width: 960px;
-    in property <length> host-height: 620px;
+    in property <length> host-width: 1000px;
+    in property <length> host-height: 680px;
 
     in property <image> viewer-image;
     in property <string> viewer-title: "";
     in property <string> viewer-meta: "";
     in property <int> viewer-idx: 0;
     in property <int> viewer-total: 1;
+    in property <float> viewer-natural-w: 0.0;
+    in property <float> viewer-natural-h: 0.0;
+    in property <int> viewer-open-seq: 0;
+    in property <int> zoom-cmd: 0;
+    in property <int> zoom-cmd-seq: 0;
+
+    in-out property <int> zoom-mode: 0; // 0 = fit-to-viewport, 1 = manual zoom
+    in-out property <float> zoom-factor: 1.0;
+    in-out property <length> pan-x: 0px;
+    in-out property <length> pan-y: 0px;
 
     callback close-clicked();
     callback prev-clicked();
     callback next-clicked();
     callback save-clicked();
 
+    property <length> vp-w: max(120px, canvas.width - 24px);
+    property <length> vp-h: max(120px, canvas.height - 24px);
+    property <float> nat-w-num: max(1.0, root.viewer-natural-w > 0.0 ? root.viewer-natural-w : 600.0);
+    property <float> nat-h-num: max(1.0, root.viewer-natural-h > 0.0 ? root.viewer-natural-h : 400.0);
+    property <float> fit-factor: clamp(min((root.vp-w / 1px) / root.nat-w-num, (root.vp-h / 1px) / root.nat-h-num), 0.1, 1.0);
+    property <float> active-zoom: root.zoom-mode == 0 ? root.fit-factor : clamp(root.zoom-factor, 0.2, 8.0);
+    property <length> disp-w: root.nat-w-num * root.active-zoom * 1px;
+    property <length> disp-h: root.nat-h-num * root.active-zoom * 1px;
+
+    public function reset-view() {
+        root.zoom-mode = 0;
+        root.zoom-factor = root.fit-factor;
+        root.pan-x = 0px;
+        root.pan-y = 0px;
+    }
+
+    public function zoom-by(mult: float) {
+        root.zoom-factor = clamp(root.active-zoom * mult, 0.2, 8.0);
+        root.zoom-mode = 1;
+        root.pan-x = clamp(root.pan-x, -root.disp-w * 0.45, root.disp-w * 0.45);
+        root.pan-y = clamp(root.pan-y, -root.disp-h * 0.45, root.disp-h * 0.45);
+    }
+
+    public function toggle-fit-one-to-one() {
+        if (root.zoom-mode == 0 || Math.abs(root.active-zoom - root.fit-factor) < 0.03) {
+            root.zoom-mode = 1;
+            root.zoom-factor = root.fit-factor < 0.96 ? 1.0 : 2.0;
+        } else {
+            root.zoom-mode = 0;
+            root.zoom-factor = root.fit-factor;
+        }
+        root.pan-x = 0px;
+        root.pan-y = 0px;
+    }
+
+    changed viewer-open-seq => {
+        root.reset-view();
+    }
+
+    changed viewer-idx => {
+        root.reset-view();
+    }
+
+    changed zoom-cmd-seq => {
+        if (root.zoom-cmd == 1) {
+            root.zoom-by(1.25);
+        } else if (root.zoom-cmd == -1) {
+            root.zoom-by(1.0 / 1.25);
+        } else if (root.zoom-cmd == 2) {
+            root.toggle-fit-one-to-one();
+        } else {
+            root.reset-view();
+        }
+    }
+
     width: 100%;
     height: 100%;
     background: transparent;
 
-    ModalBackdrop { }
+    ModalBackdrop {
+        TouchArea { clicked => { Tooltip.hide(); root.close-clicked(); } }
+    }
 
     Rectangle {
-        width: min(820px, host-width - 36px);
-        height: min(560px, host-height - 36px);
+        width: min(880px, host-width - 32px);
+        height: min(600px, host-height - 32px);
         x: (host-width - self.width) / 2;
         y: (host-height - self.height) / 2;
-        border-radius: 10px;
-        background: Theme.surface;
+        border-radius: Theme.radius-md;
+        background: Theme.surface-raised;
         border-width: 1px;
-        border-color: Theme.border;
+        border-color: Theme.border-strong;
         clip: true;
+
+        TouchArea {}
 
         VerticalLayout {
             spacing: 0px;
 
             // Header
             Rectangle {
-                height: 44px;
+                height: 46px;
                 clip: true;
-                background: Theme.surface-alt;
+                background: Theme.surface;
                 HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 10px;
+                    padding-left: 16px;
+                    padding-right: 12px;
                     spacing: 8px;
 
                     VerticalLayout {
@@ -60,11 +129,74 @@ export component ImageViewerModal inherits Rectangle {
                         horizontal-stretch: 1;
                         min-width: 0px;
                         text: root.viewer-title != "" ? root.viewer-title : (I18n.zh ? "图片预览" : "Image Viewer");
-                        font-size: 13.5px;
-                        font-weight: 700;
+                        font-size: Theme.fs-title-sm;
+                        font-weight: 600;
                         color: Theme.text;
                         vertical-alignment: center;
                         overflow: elide;
+                    }
+
+                    // Zoom toolbar inside header
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        IconBtn {
+                            icon-name: "zoom-out";
+                            btn-height: 28px;
+                            icon-size: 14px;
+                            disabled: root.active-zoom <= 0.21;
+                            tooltip: I18n.zh ? "缩小 (-)" : "Zoom Out (-)";
+                            clicked => { root.zoom-by(1.0 / 1.25); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Rectangle {
+                            width: 52px;
+                            height: 28px;
+                            border-radius: Theme.radius-sm;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: Theme.surface-alt;
+                            Text {
+                                x: 0px;
+                                y: 0px;
+                                width: 52px;
+                                height: 28px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                text: Math.round(root.active-zoom * 100.0) + "%";
+                                font-size: Theme.fs-mono-sm;
+                                font-weight: 500;
+                                color: Theme.text;
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        IconBtn {
+                            icon-name: "zoom-in";
+                            btn-height: 28px;
+                            icon-size: 14px;
+                            disabled: root.active-zoom >= 7.99;
+                            tooltip: I18n.zh ? "放大 (+)" : "Zoom In (+)";
+                            clicked => { root.zoom-by(1.25); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        AppButton {
+                            btn-height: 28px;
+                            icon-name: "zoom-reset";
+                            text: root.zoom-mode == 0 ? "1:1" : (I18n.zh ? "适应" : "Fit");
+                            clicked => { root.toggle-fit-one-to-one(); }
+                        }
                     }
 
                     VerticalLayout {
@@ -76,21 +208,71 @@ export component ImageViewerModal inherits Rectangle {
             }
             Rectangle { height: 1px; background: Theme.border; }
 
-            // Image viewport
-            Rectangle {
+            // Interactive zoom/pan viewport
+            canvas := Rectangle {
                 vertical-stretch: 1;
-                min-height: 120px;
+                min-height: 160px;
                 background: Theme.bg;
                 clip: true;
 
-                VerticalLayout {
-                    padding: 14px;
-                    alignment: center;
-                    Image {
-                        horizontal-stretch: 1;
-                        vertical-stretch: 1;
-                        source: root.viewer-image;
-                        image-fit: contain;
+                Image {
+                    x: (parent.width - self.width) / 2 + root.pan-x;
+                    y: (parent.height - self.height) / 2 + root.pan-y;
+                    width: root.disp-w;
+                    height: root.disp-h;
+                    source: root.viewer-image;
+                    image-fit: fill;
+                    image-rendering: root.active-zoom >= 2.5 ? ImageRendering.pixelated : ImageRendering.smooth;
+                }
+
+                canvas-ta := TouchArea {
+                    property <length> drag-start-mx: 0px;
+                    property <length> drag-start-my: 0px;
+                    property <length> drag-start-px: 0px;
+                    property <length> drag-start-py: 0px;
+                    property <bool> dragging: false;
+
+                    mouse-cursor: self.pressed && root.active-zoom > root.fit-factor ? grabbing : grab;
+
+                    pointer-event(ev) => {
+                        if (ev.button == PointerEventButton.left) {
+                            if (ev.kind == PointerEventKind.down) {
+                                self.dragging = true;
+                                self.drag-start-mx = self.mouse-x;
+                                self.drag-start-my = self.mouse-y;
+                                self.drag-start-px = root.pan-x;
+                                self.drag-start-py = root.pan-y;
+                            } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                                self.dragging = false;
+                            }
+                        }
+                    }
+
+                    moved => {
+                        if (self.dragging && self.pressed) {
+                            root.pan-x = clamp(
+                                self.drag-start-px + (self.mouse-x - self.drag-start-mx),
+                                -root.disp-w * 0.45,
+                                root.disp-w * 0.45
+                            );
+                            root.pan-y = clamp(
+                                self.drag-start-py + (self.mouse-y - self.drag-start-my),
+                                -root.disp-h * 0.45,
+                                root.disp-h * 0.45
+                            );
+                        }
+                    }
+
+                    double-clicked => {
+                        root.toggle-fit-one-to-one();
+                    }
+
+                    scroll-event(ev) => {
+                        if (ev.delta-y != 0px) {
+                            root.apply-wheel-zoom(ev.delta-y > 0px ? 1.15 : (1.0 / 1.15), self.mouse-x, self.mouse-y);
+                            return accept;
+                        }
+                        return reject;
                     }
                 }
             }
@@ -101,17 +283,19 @@ export component ImageViewerModal inherits Rectangle {
             Rectangle {
                 height: 48px;
                 clip: true;
-                background: Theme.surface-alt;
+                background: Theme.surface;
                 HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 14px;
+                    padding-left: 16px;
+                    padding-right: 16px;
                     spacing: 8px;
 
                     Text {
                         horizontal-stretch: 1;
                         min-width: 0px;
-                        text: root.viewer-meta + (root.viewer-total > 1 ? (" · " + (root.viewer-idx + 1) + " / " + root.viewer-total) : "");
-                        font-size: 11.5px;
+                        text: root.viewer-meta
+                            + (root.viewer-total > 1 ? (" · " + (root.viewer-idx + 1) + " / " + root.viewer-total) : "")
+                            + (I18n.zh ? " · 滚轮缩放 / 拖拽移动 / 双击切换" : " · Wheel zoom / Drag pan / Dbl-click Fit");
+                        font-size: Theme.fs-label-sm;
                         color: Theme.text-muted;
                         vertical-alignment: center;
                         overflow: elide;
@@ -142,7 +326,7 @@ export component ImageViewerModal inherits Rectangle {
                         horizontal-stretch: 0;
                         AppButton {
                             icon-name: "download";
-                            text: I18n.zh ? "保存图片..." : "Save Image...";
+                            text: I18n.zh ? "保存图片…" : "Save Image…";
                             primary: true;
                             clicked => { Tooltip.hide(); root.save-clicked(); }
                         }
@@ -158,6 +342,27 @@ export component ImageViewerModal inherits Rectangle {
                     }
                 }
             }
+        }
+    }
+
+    function apply-wheel-zoom(mult: float, mx: length, my: length) {
+        root.apply-wheel-with-old(root.active-zoom, clamp(root.active-zoom * mult, 0.2, 8.0), mx, my);
+    }
+
+    function apply-wheel-with-old(old-z: float, next-z: float, mx: length, my: length) {
+        root.zoom-mode = 1;
+        root.zoom-factor = next-z;
+        if (old-z > 0.01) {
+            root.pan-x = clamp(
+                (mx - canvas.width / 2) - ((mx - canvas.width / 2) - root.pan-x) * (next-z / old-z),
+                -(root.nat-w-num * next-z * 0.45) * 1px,
+                (root.nat-w-num * next-z * 0.45) * 1px
+            );
+            root.pan-y = clamp(
+                (my - canvas.height / 2) - ((my - canvas.height / 2) - root.pan-y) * (next-z / old-z),
+                -(root.nat-h-num * next-z * 0.45) * 1px,
+                (root.nat-h-num * next-z * 0.45) * 1px
+            );
         }
     }
 }

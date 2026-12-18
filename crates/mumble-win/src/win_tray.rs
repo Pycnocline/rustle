@@ -87,6 +87,7 @@ struct TrayDesiredState {
     status: TrayStatusKind,
     muted: bool,
     deaf: bool,
+    zh: bool,
     tooltip: String,
     hotkeys: HotkeyConfig,
 }
@@ -107,13 +108,19 @@ impl WinTray {
         whisper_flag: Arc<AtomicBool>,
         push_to_mute_flag: Arc<AtomicBool>,
         hotkeys: HotkeyConfig,
+        initial_zh: bool,
         on_action: TrayActionCallback,
     ) -> Result<Self, String> {
         let desired = Arc::new(Mutex::new(TrayDesiredState {
             status: TrayStatusKind::Disconnected,
             muted: false,
             deaf: false,
-            tooltip: "Mumble Lite — Disconnected".to_owned(),
+            zh: initial_zh,
+            tooltip: if initial_zh {
+                "Mumble Lite — 未连接".to_owned()
+            } else {
+                "Mumble Lite — Disconnected".to_owned()
+            },
             hotkeys,
         }));
         let desired_thr = Arc::clone(&desired);
@@ -149,16 +156,23 @@ impl WinTray {
         status: TrayStatusKind,
         muted: bool,
         deaf: bool,
+        zh: bool,
         tooltip: &str,
     ) {
         let changed = {
             let mut d = self.desired.lock().unwrap_or_else(|e| e.into_inner());
-            if d.status == status && d.muted == muted && d.deaf == deaf && d.tooltip == tooltip {
+            if d.status == status
+                && d.muted == muted
+                && d.deaf == deaf
+                && d.zh == zh
+                && d.tooltip == tooltip
+            {
                 false
             } else {
                 d.status = status;
                 d.muted = muted;
                 d.deaf = deaf;
+                d.zh = zh;
                 d.tooltip.clear();
                 d.tooltip.push_str(tooltip);
                 true
@@ -223,6 +237,7 @@ struct TrayWndData {
     applied_status: Cell<TrayStatusKind>,
     applied_muted: Cell<bool>,
     applied_deaf: Cell<bool>,
+    applied_zh: Cell<bool>,
     applied_tip: Mutex<String>,
     applied_hotkeys: Cell<HotkeyConfig>,
     ptt_held: Cell<bool>,
@@ -279,6 +294,7 @@ fn tray_thread_main(
         applied_status: Cell::new(init_desired.status),
         applied_muted: Cell::new(init_desired.muted),
         applied_deaf: Cell::new(init_desired.deaf),
+        applied_zh: Cell::new(init_desired.zh),
         applied_tip: Mutex::new(init_desired.tooltip.clone()),
         applied_hotkeys: Cell::new(init_desired.hotkeys),
         ptt_held: Cell::new(false),
@@ -441,6 +457,7 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             st.applied_muted.set(next.muted);
             st.applied_deaf.set(next.deaf);
+            st.applied_zh.set(next.zh);
 
             let mut tip_guard = st.applied_tip.lock().unwrap_or_else(|e| e.into_inner());
             if st.applied_status.get() != next.status || *tip_guard != next.tooltip {
@@ -514,23 +531,34 @@ fn show_tray_menu(tray_hwnd: HWND, st: &TrayWndData) {
         let Ok(menu) = CreatePopupMenu() else { return };
         let muted = st.applied_muted.get();
         let deaf = st.applied_deaf.get();
+        let zh = st.applied_zh.get();
 
-        let _ = AppendMenuW(menu, MF_STRING, IDM_SHOW, w!("Show Mumble Lite"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            IDM_SHOW,
+            if zh { w!("显示 Mumble Lite") } else { w!("Show Mumble Lite") },
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             menu,
             MF_STRING | if muted { MF_CHECKED } else { MF_UNCHECKED },
             IDM_MUTE,
-            w!("Mute Microphone"),
+            if zh { w!("静音麦克风") } else { w!("Mute Microphone") },
         );
         let _ = AppendMenuW(
             menu,
             MF_STRING | if deaf { MF_CHECKED } else { MF_UNCHECKED },
             IDM_DEAF,
-            w!("Deafen Audio"),
+            if zh { w!("关闭声音（拒听）") } else { w!("Deafen Audio") },
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Exit"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            IDM_EXIT,
+            if zh { w!("退出") } else { w!("Exit") },
+        );
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);

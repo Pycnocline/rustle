@@ -46,6 +46,12 @@ pub enum ChatTargetMode {
     System,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RichLink {
+    pub label: String,
+    pub url: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChannelView {
     pub id: u32,
@@ -55,6 +61,9 @@ pub struct ChannelView {
     pub temporary: bool,
     pub user_count: usize,
     pub description: Option<String>,
+    pub description_html: Option<String>,
+    pub description_images: Vec<Arc<ChatImage>>,
+    pub description_links: Vec<RichLink>,
     pub description_hash: Option<String>,
     pub is_listening: bool,
     pub listener_volume: f32,
@@ -79,6 +88,9 @@ pub struct UserView {
     pub cert_hash: Option<String>,
     pub user_id: Option<u32>,
     pub comment: Option<String>,
+    pub comment_html: Option<String>,
+    pub comment_images: Vec<Arc<ChatImage>>,
+    pub comment_links: Vec<RichLink>,
     pub local_comment: Option<String>,
     pub comment_hash: Option<String>,
     pub texture_hash: Option<String>,
@@ -99,11 +111,14 @@ pub struct UserView {
 pub struct ChatEntry {
     pub timestamp: String,
     pub sender: String,
+    pub sender_session: Option<u32>,
+    pub is_self: bool,
     pub text: String,
     pub is_system: bool,
     pub target_mode: ChatTargetMode,
     pub target_label: String,
     pub inline_images: Vec<Arc<ChatImage>>,
+    pub links: Vec<RichLink>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +148,8 @@ pub struct ServerInfoView {
     pub max_image_message_length: Option<u32>,
     pub recording_allowed: bool,
     pub welcome_text: Option<String>,
+    pub welcome_images: Vec<Arc<ChatImage>>,
+    pub welcome_links: Vec<RichLink>,
     pub cert_sha256: Option<String>,
     pub cert_sha1: Option<String>,
     pub cert_issuer: Option<String>,
@@ -424,6 +441,15 @@ pub enum CoreCommand {
     SetUserVolume {
         session: u32,
         volume: f32,
+    },
+    SetUserVolumeLive {
+        session: u32,
+        volume: f32,
+    },
+    UpdateUserPrefs {
+        session: u32,
+        prefs: UserRxPrefs,
+        ignore_messages: bool,
     },
     SetUserLocalMute {
         session: u32,
@@ -818,6 +844,9 @@ mod tests {
                 cert_hash: None,
                 user_id: None,
                 comment: None,
+                comment_html: None,
+                comment_images: Vec::new(),
+                comment_links: Vec::new(),
                 local_comment: None,
                 comment_hash: None,
                 texture_hash: None,
