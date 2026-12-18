@@ -1157,7 +1157,9 @@ fn rx_mixer_thread_main(
                             u.lufs_gain_db = t.lufs_gain_db;
                             u.lufs_frozen = t.lufs_frozen;
                             u.in_comfort_window = t.in_comfort_window;
+                            u.ns_active = t.ns_active;
                             u.ns_suspended = t.ns_suspended;
+                            u.spatial_pan = t.spatial_pan;
                         } else if u.is_speaking || u.is_whispering {
                             u.is_speaking = false;
                             u.is_whispering = false;
@@ -3440,9 +3442,9 @@ async fn network_control_loop(
                     let rtt = st.rtt.map(|d| d.as_millis() as u32);
                     let loss = st.loss * 100.0;
                     let loss_hint = if loss.is_finite() {
-                        (loss.round() as i32).clamp(5, 30)
+                        (loss.round() as i32).clamp(0, 40)
                     } else {
-                        5
+                        0
                     };
                     tx_loss_hint.store(loss_hint, Ordering::Relaxed);
                     let whisper_now = whisper_active.load(Ordering::Relaxed);
@@ -4425,7 +4427,9 @@ fn sync_server_state(
                 lufs_gain_db: 0.0,
                 lufs_frozen: true,
                 in_comfort_window: true,
+                ns_active: false,
                 ns_suspended: true,
+                spatial_pan: 0.0,
                 prefs,
             },
         );
@@ -4446,7 +4450,9 @@ fn sync_server_state(
                 u.lufs_gain_db = prev.lufs_gain_db;
                 u.lufs_frozen = prev.lufs_frozen;
                 u.in_comfort_window = prev.in_comfort_window;
+                u.ns_active = prev.ns_active;
                 u.ns_suspended = prev.ns_suspended;
+                u.spatial_pan = prev.spatial_pan;
             }
         }
         s.own_session = state.session;
@@ -4855,17 +4861,7 @@ fn pref_key_for(cert_hash: Option<&str>, name: &str) -> String {
 }
 
 fn mixer_cfg_from(audio: &AudioSettings, self_deaf: bool) -> MixerConfig {
-    MixerConfig {
-        master_volume: audio.master_volume,
-        auto_level: audio.to_auto_level_config(),
-        spatial_pan_enabled: audio.spatial_pan_enabled,
-        ducking_db: audio.smart_ducking_db,
-        tx_ducking_db: audio.tx_ducking_db,
-        limiter_ceiling_dbtp: audio.limiter_ceiling_dbtp,
-        eq_preset: audio.rx_eq_preset.into(),
-        self_deaf,
-        opus_decoder: audio.to_opus_decoder_config(),
-    }
+    audio.to_mixer_config(self_deaf)
 }
 
 fn map_transport(t: Transport) -> TransportKind {
@@ -5178,7 +5174,9 @@ mod tests {
                 lufs_gain_db: 0.0,
                 lufs_frozen: true,
                 in_comfort_window: true,
+                ns_active: false,
                 ns_suspended: true,
+                spatial_pan: 0.0,
                 prefs: UserRxPrefs::default(),
             },
         );
@@ -5253,7 +5251,9 @@ mod tests {
                 lufs_gain_db: 0.0,
                 lufs_frozen: true,
                 in_comfort_window: true,
+                ns_active: false,
                 ns_suspended: true,
+                spatial_pan: 0.0,
                 prefs: UserRxPrefs::default(),
             },
         );
@@ -5316,7 +5316,9 @@ mod tests {
                 lufs_gain_db: 0.0,
                 lufs_frozen: true,
                 in_comfort_window: true,
+                ns_active: false,
                 ns_suspended: true,
+                spatial_pan: 0.0,
                 prefs: UserRxPrefs::default(),
             },
         );
@@ -5445,7 +5447,9 @@ mod tests {
                 lufs_gain_db: 0.0,
                 lufs_frozen: true,
                 in_comfort_window: true,
+                ns_active: false,
                 ns_suspended: true,
+                spatial_pan: 0.0,
                 prefs: UserRxPrefs::default(),
             },
         );
@@ -5469,7 +5473,7 @@ mod tests {
             volume: 1.35,
             local_mute: true,
             local_priority: true,
-            ns_mode: mumble_dsp::RxNoiseSuppressionMode::LightWebRtc,
+            ns_mode: mumble_dsp::UserRxNsOverride::ForceDeepFilter,
             gated_lufs_enabled: true,
         };
         engine.send(CoreCommand::UpdateUserPrefs {

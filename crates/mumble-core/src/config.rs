@@ -3,8 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use mumble_dsp::{
-    AutoLevelConfig, OpusDecoderConfig, OpusDecoderEnhanceMode, RxEqPreset,
-    RxNoiseSuppressionMode, TransmitMode, TxConfig, TxNsLevel,
+    AutoLevelConfig, ComfortAmbienceMode, DEFAULT_PREROLL_MS, DeEsserMode, DeepFilterStrength,
+    MixerConfig, OpusDecoderConfig, OpusDecoderEnhanceMode, RxEqPreset, TransmitMode, TxConfig,
+    TxRedundancyMode, UserRxNsOverride,
 };
 use serde::{Deserialize, Serialize};
 
@@ -181,60 +182,125 @@ impl From<ConfigTransmitMode> for TransmitMode {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub enum ConfigNsMode {
+pub enum ConfigUserNsOverride {
     #[default]
+    #[serde(alias = "LightWebRtc")]
+    FollowGlobal,
     Off,
-    LightWebRtc,
-    HeavyDeepFilter,
+    #[serde(alias = "HeavyDeepFilter")]
+    ForceDeepFilter,
 }
 
-impl From<ConfigNsMode> for RxNoiseSuppressionMode {
-    fn from(m: ConfigNsMode) -> Self {
+pub type ConfigNsMode = ConfigUserNsOverride;
+
+impl From<ConfigUserNsOverride> for UserRxNsOverride {
+    fn from(m: ConfigUserNsOverride) -> Self {
         match m {
-            ConfigNsMode::Off => RxNoiseSuppressionMode::Off,
-            ConfigNsMode::LightWebRtc => RxNoiseSuppressionMode::LightWebRtc,
-            ConfigNsMode::HeavyDeepFilter => RxNoiseSuppressionMode::HeavyDeepFilter,
+            ConfigUserNsOverride::FollowGlobal => UserRxNsOverride::FollowGlobal,
+            ConfigUserNsOverride::Off => UserRxNsOverride::Off,
+            ConfigUserNsOverride::ForceDeepFilter => UserRxNsOverride::ForceDeepFilter,
         }
     }
 }
 
-impl From<RxNoiseSuppressionMode> for ConfigNsMode {
-    fn from(m: RxNoiseSuppressionMode) -> Self {
+impl From<UserRxNsOverride> for ConfigUserNsOverride {
+    fn from(m: UserRxNsOverride) -> Self {
         match m {
-            RxNoiseSuppressionMode::Off => ConfigNsMode::Off,
-            RxNoiseSuppressionMode::LightWebRtc => ConfigNsMode::LightWebRtc,
-            RxNoiseSuppressionMode::HeavyDeepFilter => ConfigNsMode::HeavyDeepFilter,
+            UserRxNsOverride::FollowGlobal => ConfigUserNsOverride::FollowGlobal,
+            UserRxNsOverride::Off => ConfigUserNsOverride::Off,
+            UserRxNsOverride::ForceDeepFilter => ConfigUserNsOverride::ForceDeepFilter,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub enum ConfigTxNsLevel {
+pub enum ConfigDeepFilterStrength {
     Off,
     Light12dB,
     #[default]
-    Moderate18dB,
-    Aggressive21dB,
+    #[serde(alias = "Moderate18dB")]
+    Balanced18dB,
+    #[serde(alias = "Aggressive21dB")]
+    Strong30dB,
+    Max,
 }
 
-impl From<ConfigTxNsLevel> for TxNsLevel {
-    fn from(level: ConfigTxNsLevel) -> Self {
+pub type ConfigTxNsLevel = ConfigDeepFilterStrength;
+
+impl From<ConfigDeepFilterStrength> for DeepFilterStrength {
+    fn from(level: ConfigDeepFilterStrength) -> Self {
         match level {
-            ConfigTxNsLevel::Off => TxNsLevel::Off,
-            ConfigTxNsLevel::Light12dB => TxNsLevel::Light12dB,
-            ConfigTxNsLevel::Moderate18dB => TxNsLevel::Moderate18dB,
-            ConfigTxNsLevel::Aggressive21dB => TxNsLevel::Aggressive21dB,
+            ConfigDeepFilterStrength::Off => DeepFilterStrength::Off,
+            ConfigDeepFilterStrength::Light12dB => DeepFilterStrength::Light12dB,
+            ConfigDeepFilterStrength::Balanced18dB => DeepFilterStrength::Balanced18dB,
+            ConfigDeepFilterStrength::Strong30dB => DeepFilterStrength::Strong30dB,
+            ConfigDeepFilterStrength::Max => DeepFilterStrength::Max,
         }
     }
 }
 
-impl From<TxNsLevel> for ConfigTxNsLevel {
-    fn from(level: TxNsLevel) -> Self {
+impl From<DeepFilterStrength> for ConfigDeepFilterStrength {
+    fn from(level: DeepFilterStrength) -> Self {
         match level {
-            TxNsLevel::Off => ConfigTxNsLevel::Off,
-            TxNsLevel::Light12dB => ConfigTxNsLevel::Light12dB,
-            TxNsLevel::Moderate18dB => ConfigTxNsLevel::Moderate18dB,
-            TxNsLevel::Aggressive21dB => ConfigTxNsLevel::Aggressive21dB,
+            DeepFilterStrength::Off => ConfigDeepFilterStrength::Off,
+            DeepFilterStrength::Light12dB => ConfigDeepFilterStrength::Light12dB,
+            DeepFilterStrength::Balanced18dB => ConfigDeepFilterStrength::Balanced18dB,
+            DeepFilterStrength::Strong30dB => ConfigDeepFilterStrength::Strong30dB,
+            DeepFilterStrength::Max => ConfigDeepFilterStrength::Max,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ConfigTxRedundancyMode {
+    Off,
+    #[default]
+    AutoAdaptive,
+    AlwaysOn,
+}
+
+impl From<ConfigTxRedundancyMode> for TxRedundancyMode {
+    fn from(m: ConfigTxRedundancyMode) -> Self {
+        match m {
+            ConfigTxRedundancyMode::Off => TxRedundancyMode::Off,
+            ConfigTxRedundancyMode::AutoAdaptive => TxRedundancyMode::AutoAdaptive,
+            ConfigTxRedundancyMode::AlwaysOn => TxRedundancyMode::AlwaysOn,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ConfigDeEsserMode {
+    Off,
+    #[default]
+    Gentle,
+    Strong,
+}
+
+impl From<ConfigDeEsserMode> for DeEsserMode {
+    fn from(m: ConfigDeEsserMode) -> Self {
+        match m {
+            ConfigDeEsserMode::Off => DeEsserMode::Off,
+            ConfigDeEsserMode::Gentle => DeEsserMode::Gentle,
+            ConfigDeEsserMode::Strong => DeEsserMode::Strong,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ConfigComfortAmbience {
+    Off,
+    #[default]
+    Subtle,
+    RoomCozy,
+}
+
+impl From<ConfigComfortAmbience> for ComfortAmbienceMode {
+    fn from(m: ConfigComfortAmbience) -> Self {
+        match m {
+            ConfigComfortAmbience::Off => ComfortAmbienceMode::Off,
+            ConfigComfortAmbience::Subtle => ComfortAmbienceMode::Subtle,
+            ConfigComfortAmbience::RoomCozy => ComfortAmbienceMode::RoomCozy,
         }
     }
 }
@@ -255,8 +321,10 @@ pub struct AudioSettings {
     pub enable_aec3: bool,
     #[serde(default = "default_true")]
     pub enable_ns: bool,
-    #[serde(default)]
-    pub tx_ns_level: ConfigTxNsLevel,
+    #[serde(default, alias = "tx_denoise_strength")]
+    pub tx_ns_level: ConfigDeepFilterStrength,
+    #[serde(default = "default_rx_denoise_off")]
+    pub rx_denoise_strength: ConfigDeepFilterStrength,
     #[serde(default = "default_true")]
     pub enable_agc2: bool,
     #[serde(default = "default_aec_delay")]
@@ -269,8 +337,16 @@ pub struct AudioSettings {
     pub vad_threshold: f32,
     #[serde(default = "default_hangover_ms")]
     pub vad_hangover_ms: u32,
+    #[serde(default = "default_preroll_ms")]
+    pub vad_preroll_ms: u32,
     #[serde(default = "default_bitrate")]
     pub opus_bitrate_bps: i32,
+    #[serde(default)]
+    pub tx_redundancy_mode: ConfigTxRedundancyMode,
+    #[serde(default = "default_true")]
+    pub neteq_time_scale_enabled: bool,
+    #[serde(default)]
+    pub deesser_mode: ConfigDeEsserMode,
     #[serde(default = "default_true")]
     pub rx_auto_level_enabled: bool,
     #[serde(default = "default_target_lufs")]
@@ -295,8 +371,14 @@ pub struct AudioSettings {
     pub opus_enhance_mode: ConfigOpusEnhanceMode,
     #[serde(default = "default_true")]
     pub opus_osce_bwe: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "spatial_externalize_enabled")]
     pub spatial_pan_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dugan_automixer_enabled: bool,
+    #[serde(default = "default_true")]
+    pub spectral_unmasking_enabled: bool,
+    #[serde(default)]
+    pub comfort_ambience: ConfigComfortAmbience,
     #[serde(default = "default_ducking_db")]
     pub smart_ducking_db: f32,
     #[serde(default = "default_one")]
@@ -324,14 +406,19 @@ impl Default for AudioSettings {
             enable_hpf: true,
             enable_aec3: false,
             enable_ns: true,
-            tx_ns_level: ConfigTxNsLevel::Moderate18dB,
+            tx_ns_level: ConfigDeepFilterStrength::Balanced18dB,
+            rx_denoise_strength: ConfigDeepFilterStrength::Off,
             enable_agc2: true,
             aec_initial_delay_ms: 40,
             transmit_mode: ConfigTransmitMode::Vad,
             ptt_key: PttKeyBind::RightCtrl,
-            vad_threshold: 0.35,
+            vad_threshold: 0.45,
             vad_hangover_ms: 420,
+            vad_preroll_ms: DEFAULT_PREROLL_MS,
             opus_bitrate_bps: 40_000,
+            tx_redundancy_mode: ConfigTxRedundancyMode::AutoAdaptive,
+            neteq_time_scale_enabled: true,
+            deesser_mode: ConfigDeEsserMode::Gentle,
             rx_auto_level_enabled: true,
             target_lufs: -20.0,
             auto_level_floor_lufs: -24.0,
@@ -345,6 +432,9 @@ impl Default for AudioSettings {
             opus_enhance_mode: ConfigOpusEnhanceMode::DeepPlc,
             opus_osce_bwe: true,
             spatial_pan_enabled: true,
+            dugan_automixer_enabled: true,
+            spectral_unmasking_enabled: true,
+            comfort_ambience: ConfigComfortAmbience::Subtle,
             smart_ducking_db: 7.0,
             master_volume: 1.0,
             audio_cues_enabled: true,
@@ -359,23 +449,24 @@ impl Default for AudioSettings {
 
 impl AudioSettings {
     pub fn to_tx_config(&self) -> TxConfig {
-        let ns_level = if !self.enable_ns {
-            TxNsLevel::Off
+        let denoise_strength = if !self.enable_ns {
+            DeepFilterStrength::Off
         } else {
             self.tx_ns_level.into()
         };
         TxConfig {
             enable_hpf: self.enable_hpf,
             enable_aec3: self.enable_aec3,
-            enable_ns: ns_level != TxNsLevel::Off,
-            ns_level,
+            denoise_strength,
             enable_agc2: self.enable_agc2,
             aec_initial_delay_ms: self.aec_initial_delay_ms,
             transmit_mode: self.transmit_mode.into(),
             vad_threshold: self.vad_threshold,
             vad_hangover_ms: self.vad_hangover_ms,
+            vad_preroll_ms: self.vad_preroll_ms.clamp(100, 150),
             bitrate_bps: self.opus_bitrate_bps,
             mic_gain_db: self.mic_gain_db,
+            redundancy_mode: self.tx_redundancy_mode.into(),
         }
     }
 
@@ -395,6 +486,26 @@ impl AudioSettings {
         OpusDecoderConfig {
             enhance_mode: self.opus_enhance_mode.into(),
             osce_bwe: self.opus_osce_bwe,
+        }
+    }
+
+    pub fn to_mixer_config(&self, self_deaf: bool) -> MixerConfig {
+        MixerConfig {
+            master_volume: self.master_volume,
+            auto_level: self.to_auto_level_config(),
+            rx_denoise_strength: self.rx_denoise_strength.into(),
+            neteq_time_scale_enabled: self.neteq_time_scale_enabled,
+            deesser_mode: self.deesser_mode.into(),
+            spatial_pan_enabled: self.spatial_pan_enabled,
+            dugan_automixer_enabled: self.dugan_automixer_enabled,
+            spectral_unmasking_enabled: self.spectral_unmasking_enabled,
+            comfort_ambience: self.comfort_ambience.into(),
+            ducking_db: self.smart_ducking_db,
+            tx_ducking_db: self.tx_ducking_db,
+            limiter_ceiling_dbtp: self.limiter_ceiling_dbtp,
+            eq_preset: self.rx_eq_preset.into(),
+            self_deaf,
+            opus_decoder: self.to_opus_decoder_config(),
         }
     }
 }
@@ -491,7 +602,7 @@ impl Default for SavedUserPrefs {
             volume: 1.0,
             local_mute: false,
             local_priority: false,
-            ns_mode: ConfigNsMode::Off,
+            ns_mode: ConfigUserNsOverride::FollowGlobal,
             gated_lufs_enabled: true,
             ignore_messages: false,
         }
@@ -686,14 +797,20 @@ impl AppConfig {
 fn default_true() -> bool {
     true
 }
+fn default_rx_denoise_off() -> ConfigDeepFilterStrength {
+    ConfigDeepFilterStrength::Off
+}
 fn default_aec_delay() -> i32 {
     40
 }
 fn default_vad_thresh() -> f32 {
-    0.35
+    0.45
 }
 fn default_hangover_ms() -> u32 {
     420
+}
+fn default_preroll_ms() -> u32 {
+    DEFAULT_PREROLL_MS
 }
 fn default_bitrate() -> i32 {
     40_000
@@ -765,6 +882,15 @@ mod tests {
         cfg.shortcuts.whisper = Some(PttKeyBind::LeftAlt);
         cfg.shortcuts.push_to_mute = Some(PttKeyBind::KeyB);
         cfg.shortcuts.toggle_record = Some(PttKeyBind::F4);
+        cfg.audio.tx_ns_level = ConfigDeepFilterStrength::Max;
+        cfg.audio.rx_denoise_strength = ConfigDeepFilterStrength::Balanced18dB;
+        cfg.audio.vad_preroll_ms = 140;
+        cfg.audio.tx_redundancy_mode = ConfigTxRedundancyMode::AlwaysOn;
+        cfg.audio.neteq_time_scale_enabled = false;
+        cfg.audio.deesser_mode = ConfigDeEsserMode::Strong;
+        cfg.audio.dugan_automixer_enabled = false;
+        cfg.audio.spectral_unmasking_enabled = false;
+        cfg.audio.comfort_ambience = ConfigComfortAmbience::RoomCozy;
         cfg.audio.auto_level_floor_lufs = -24.0;
         cfg.audio.auto_level_ceiling_lufs = -16.0;
         cfg.audio.auto_level_max_boost_db = 12.0;
@@ -781,6 +907,7 @@ mod tests {
             "name:Bob".to_owned(),
             SavedUserPrefs {
                 ignore_messages: true,
+                ns_mode: ConfigUserNsOverride::ForceDeepFilter,
                 ..Default::default()
             },
         );
@@ -804,6 +931,15 @@ mod tests {
         assert_eq!(decoded.shortcuts.whisper, Some(PttKeyBind::LeftAlt));
         assert_eq!(decoded.shortcuts.push_to_mute, Some(PttKeyBind::KeyB));
         assert_eq!(decoded.shortcuts.toggle_record, Some(PttKeyBind::F4));
+        assert_eq!(decoded.audio.tx_ns_level, ConfigDeepFilterStrength::Max);
+        assert_eq!(decoded.audio.rx_denoise_strength, ConfigDeepFilterStrength::Balanced18dB);
+        assert_eq!(decoded.audio.vad_preroll_ms, 140);
+        assert_eq!(decoded.audio.tx_redundancy_mode, ConfigTxRedundancyMode::AlwaysOn);
+        assert!(!decoded.audio.neteq_time_scale_enabled);
+        assert_eq!(decoded.audio.deesser_mode, ConfigDeEsserMode::Strong);
+        assert!(!decoded.audio.dugan_automixer_enabled);
+        assert!(!decoded.audio.spectral_unmasking_enabled);
+        assert_eq!(decoded.audio.comfort_ambience, ConfigComfortAmbience::RoomCozy);
         assert_eq!(decoded.audio.auto_level_floor_lufs, -24.0);
         assert_eq!(decoded.audio.auto_level_ceiling_lufs, -16.0);
         assert_eq!(decoded.audio.auto_level_speed, 2);
@@ -816,6 +952,10 @@ mod tests {
         assert_eq!(decoded.ui.theme, UiTheme::Dark);
         assert_eq!(decoded.ui.language, UiLanguage::En);
         assert!(decoded.per_user_prefs["name:Bob"].ignore_messages);
+        assert_eq!(
+            decoded.per_user_prefs["name:Bob"].ns_mode,
+            ConfigUserNsOverride::ForceDeepFilter
+        );
         assert!(decoded.network.force_tcp);
         assert_eq!(decoded.whisper.channel_id, Some(4));
         assert_eq!(decoded.known_certs["voice.example.org:64738"].sha256_hex, "deadbeef");
@@ -831,7 +971,15 @@ last_username = "LegacyUser"
         let decoded: AppConfig = toml::from_str(legacy).unwrap();
         assert!(decoded.audio.audio_cues_enabled);
         assert!(decoded.audio.rx_auto_level_enabled);
-        assert_eq!(decoded.audio.tx_ns_level, ConfigTxNsLevel::Moderate18dB);
+        assert_eq!(decoded.audio.tx_ns_level, ConfigDeepFilterStrength::Balanced18dB);
+        assert_eq!(decoded.audio.rx_denoise_strength, ConfigDeepFilterStrength::Off);
+        assert_eq!(decoded.audio.vad_preroll_ms, 120);
+        assert_eq!(decoded.audio.tx_redundancy_mode, ConfigTxRedundancyMode::AutoAdaptive);
+        assert!(decoded.audio.neteq_time_scale_enabled);
+        assert_eq!(decoded.audio.deesser_mode, ConfigDeEsserMode::Gentle);
+        assert!(decoded.audio.dugan_automixer_enabled);
+        assert!(decoded.audio.spectral_unmasking_enabled);
+        assert_eq!(decoded.audio.comfort_ambience, ConfigComfortAmbience::Subtle);
         assert_eq!(decoded.audio.auto_level_floor_lufs, -24.0);
         assert_eq!(decoded.audio.auto_level_ceiling_lufs, -16.0);
         assert_eq!(decoded.audio.auto_level_max_boost_db, 12.0);
@@ -870,32 +1018,45 @@ last_username = "LegacyUser"
     }
 
     #[test]
-    fn legacy_enable_ns_maps_to_tx_ns_level_cleanly() {
+    fn v0_9_0_toml_aliases_migrate_cleanly() {
+        let legacy_v09 = r#"
+[audio]
+enable_ns = true
+tx_ns_level = "Moderate18dB"
+
+[per_user_prefs."name:Alice"]
+ns_mode = "LightWebRtc"
+
+[per_user_prefs."name:Bob"]
+ns_mode = "HeavyDeepFilter"
+"#;
+        let cfg: AppConfig = toml::from_str(legacy_v09).unwrap();
+        assert_eq!(cfg.audio.tx_ns_level, ConfigDeepFilterStrength::Balanced18dB);
+        assert_eq!(
+            cfg.per_user_prefs["name:Alice"].ns_mode,
+            ConfigUserNsOverride::FollowGlobal
+        );
+        assert_eq!(
+            cfg.per_user_prefs["name:Bob"].ns_mode,
+            ConfigUserNsOverride::ForceDeepFilter
+        );
+
         let legacy_off = r#"
 [audio]
 enable_ns = false
 "#;
         let cfg_off: AppConfig = toml::from_str(legacy_off).unwrap();
-        let tx_off = cfg_off.audio.to_tx_config();
-        assert!(!tx_off.enable_ns);
-        assert_eq!(tx_off.ns_level, TxNsLevel::Off);
+        assert_eq!(cfg_off.audio.to_tx_config().denoise_strength, DeepFilterStrength::Off);
 
-        let legacy_on = r#"
+        let legacy_strong = r#"
 [audio]
 enable_ns = true
+tx_ns_level = "Aggressive21dB"
 "#;
-        let cfg_on: AppConfig = toml::from_str(legacy_on).unwrap();
-        let tx_on = cfg_on.audio.to_tx_config();
-        assert!(tx_on.enable_ns);
-        assert_eq!(tx_on.ns_level, TxNsLevel::Moderate18dB);
-
-        let mut custom = AppConfig::default();
-        custom.audio.tx_ns_level = ConfigTxNsLevel::Aggressive21dB;
-        custom.audio.rx_auto_level_enabled = false;
-        let serialized = toml::to_string_pretty(&custom).unwrap();
-        let roundtrip: AppConfig = toml::from_str(&serialized).unwrap();
-        assert_eq!(roundtrip.audio.tx_ns_level, ConfigTxNsLevel::Aggressive21dB);
-        assert!(!roundtrip.audio.rx_auto_level_enabled);
-        assert!(!roundtrip.audio.to_auto_level_config().enabled);
+        let cfg_strong: AppConfig = toml::from_str(legacy_strong).unwrap();
+        assert_eq!(
+            cfg_strong.audio.to_tx_config().denoise_strength,
+            DeepFilterStrength::Strong30dB
+        );
     }
 }

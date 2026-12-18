@@ -7,10 +7,9 @@ use mumble_core::cert::regenerate_client_identity;
 use mumble_core::{
     AclView, AppConfig, AudioDiagnosticsSnapshot, BanView, ChannelView, ChatEntry, ChatImage,
     ChatMessageTarget, ChatTargetMode, ConfigTransmitMode, ContextActionScope, CoreCommand,
-    CoreEngine, CueKind, DecodedAvatar, PttKeyBind, RxNoiseSuppressionMode, SavedServer,
-    ShortcutsConfig, TofuDecision, UiLanguage, UiSnapshot, UiTheme, UserRxPrefs, UserView,
-    WhisperTargetMode, decode_chat_image, decode_chat_image_full_rgba, parse_mumble_url,
-    prepare_upload_avatar_png,
+    CoreEngine, CueKind, DecodedAvatar, PttKeyBind, SavedServer, ShortcutsConfig, TofuDecision,
+    UiLanguage, UiSnapshot, UiTheme, UserRxNsOverride, UserRxPrefs, UserView, WhisperTargetMode,
+    decode_chat_image, decode_chat_image_full_rgba, parse_mumble_url, prepare_upload_avatar_png,
 };
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{
@@ -53,15 +52,16 @@ pub fn sync_model_rc<T: Clone + PartialEq + 'static>(
 }
 
 pub use crate::ui_modals::{
-    BITRATE_CHOICES, LIMITER_CEIL_CHOICES, LUFS_BOOST_CHOICES, LUFS_CEIL_CHOICES,
-    LUFS_FLOOR_CHOICES, LUFS_SPEED_CHOICES, MIC_GAIN_CHOICES, PTT_KEY_CHOICES, RX_EQ_CHOICES,
-    SHORTCUT_KEY_CHOICES, TX_DUCK_CHOICES, TX_MODE_LABELS, USER_NS_LABELS, USER_VOL_CHOICES,
-    VAD_CHOICES, bind_from_hotkey_idx, chat_image_to_slint, child_channel_ids,
-    decoded_avatar_to_slint, fill_connect_fields_from_bookmark, format_acl_rule_model,
-    format_ban_duration, format_user_badges_summary, format_user_stats, format_user_telemetry,
-    hotkey_idx_from_bind, name_initial, open_channel_modal, open_connect_modal,
-    open_server_hub_modal, open_settings_modal, open_tofu_modal, open_user_modal,
-    ordered_channels, parse_ban_inputs, parse_channel_path, parse_connect_inputs,
+    BITRATE_CHOICES, COMFORT_CHOICES, DEESSER_CHOICES, LIMITER_CEIL_CHOICES, LUFS_BOOST_CHOICES,
+    LUFS_CEIL_CHOICES, LUFS_FLOOR_CHOICES, LUFS_SPEED_CHOICES, MIC_GAIN_CHOICES, PREROLL_CHOICES,
+    PTT_KEY_CHOICES, RX_EQ_CHOICES, RX_NS_CHOICES, SHORTCUT_KEY_CHOICES, TX_DUCK_CHOICES,
+    TX_MODE_LABELS, TX_NS_CHOICES, TX_REDUNDANCY_CHOICES, USER_NS_LABELS, USER_VOL_CHOICES,
+    VAD_CHOICES, apply_audio_preset_to_ui, bind_from_hotkey_idx, chat_image_to_slint,
+    child_channel_ids, decoded_avatar_to_slint, fill_connect_fields_from_bookmark,
+    format_acl_rule_model, format_ban_duration, format_user_badges_summary, format_user_stats,
+    format_user_telemetry, hotkey_idx_from_bind, name_initial, open_channel_modal,
+    open_connect_modal, open_server_hub_modal, open_settings_modal, open_tofu_modal,
+    open_user_modal, ordered_channels, parse_ban_inputs, parse_channel_path, parse_connect_inputs,
     parse_tokens_csv, perm_mask_labels, read_new_acl_rule_from_ui, read_settings_from_ui,
     rich_images_to_model, rich_links_to_model, sync_acl_model, sync_ban_list_model,
     sync_bookmarks_model, sync_channel_modal_live, sync_detail_modal, sync_known_certs_model,
@@ -1671,14 +1671,10 @@ pub fn build_context_menu_for_user(
             danger: false,
             disabled: false,
         });
-        #[cfg(feature = "deep-filter")]
-        let heavy_ns_label = tr(zh, "DeepFilter3 深度", "DeepFilter3");
-        #[cfg(not(feature = "deep-filter"))]
-        let heavy_ns_label = tr(zh, "强力 21dB", "Strong 21dB");
         let ns_mode_name = match u.prefs.ns_mode {
-            RxNoiseSuppressionMode::Off => tr(zh, "关", "Off"),
-            RxNoiseSuppressionMode::LightWebRtc => tr(zh, "轻量 12dB", "Light 12dB"),
-            RxNoiseSuppressionMode::HeavyDeepFilter => heavy_ns_label,
+            UserRxNsOverride::FollowGlobal => tr(zh, "跟随全局", "Follow Global"),
+            UserRxNsOverride::ForceDeepFilter => tr(zh, "DeepFilterNet3 (AI)", "DeepFilterNet3 (AI)"),
+            UserRxNsOverride::Off => tr(zh, "强制关闭", "Force Off"),
         };
         items.push(ContextMenuItemModel {
             id: SharedString::from(format!("u:ns:{sid}")),
@@ -1689,7 +1685,7 @@ pub fn build_context_menu_for_user(
             }),
             icon: SharedString::from("mic"),
             separator_before: false,
-            checked: u.prefs.ns_mode != RxNoiseSuppressionMode::Off,
+            checked: u.prefs.ns_mode == UserRxNsOverride::ForceDeepFilter,
             danger: false,
             disabled: false,
         });
@@ -2790,9 +2786,9 @@ pub fn bind_app_window(
                     "ns" => {
                         if let Some(u) = snap.users.get(&sid) {
                             let next_mode = match u.prefs.ns_mode {
-                                RxNoiseSuppressionMode::Off => RxNoiseSuppressionMode::LightWebRtc,
-                                RxNoiseSuppressionMode::LightWebRtc => RxNoiseSuppressionMode::HeavyDeepFilter,
-                                RxNoiseSuppressionMode::HeavyDeepFilter => RxNoiseSuppressionMode::Off,
+                                UserRxNsOverride::FollowGlobal => UserRxNsOverride::ForceDeepFilter,
+                                UserRxNsOverride::ForceDeepFilter => UserRxNsOverride::Off,
+                                UserRxNsOverride::Off => UserRxNsOverride::FollowGlobal,
                             };
                             c.send(CoreCommand::SetUserNsMode {
                                 session: sid,
@@ -2839,7 +2835,7 @@ pub fn bind_app_window(
                             st.settings_snapshot_before_open =
                                 Some((cfg.ui.theme, cfg.ui.language, cfg.audio.master_volume));
                         }
-                        app.set_set_tab(3);
+                        app.set_set_tab(4);
                     }
                     "self_clear_avatar" => {
                         c.send(CoreCommand::SetOwnAvatar(None));
@@ -3680,6 +3676,15 @@ pub fn bind_app_window(
         });
     }
 
+    {
+        let app_w = app.as_weak();
+        app.on_apply_audio_preset(move |preset_id| {
+            let Some(app) = app_w.upgrade() else { return };
+            let zh = app.get_set_lang_zh();
+            apply_audio_preset_to_ui(&app, preset_id, zh);
+        });
+    }
+
     // Footer speaking-mode dropdown: switch PTT / VAD / Continuous without opening Settings.
     app.set_app_version(env!("CARGO_PKG_VERSION").into());
     {
@@ -3929,9 +3934,9 @@ pub fn bind_app_window(
         app.on_apply_user_prefs(move |sid, local_mute, vol, ns_idx, prio, gated_lufs, ignore_msg| {
             let session = sid as u32;
             let ns_mode = match ns_idx {
-                1 => RxNoiseSuppressionMode::LightWebRtc,
-                2 => RxNoiseSuppressionMode::HeavyDeepFilter,
-                _ => RxNoiseSuppressionMode::Off,
+                1 => UserRxNsOverride::Off,
+                2 => UserRxNsOverride::ForceDeepFilter,
+                _ => UserRxNsOverride::FollowGlobal,
             };
             core.borrow().send(CoreCommand::UpdateUserPrefs {
                 session,

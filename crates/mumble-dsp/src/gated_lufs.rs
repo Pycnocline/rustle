@@ -1,9 +1,6 @@
-use earshot::{Detector, FRAME_SIZE as EARSHOT_FRAME_16K};
+use crate::{FRAME_SAMPLES_10MS, INTERNAL_SAMPLE_RATE};
 
-use crate::FRAME_SAMPLES_10MS;
-use crate::resampler::Decimator3to1;
-
-/// Direct Form II Transposed biquad filter for ITU-R BS.1770-4 K-weighting.
+/// Direct Form II Transposed biquad filter for ITU-R BS.1770-4 K-weighting and vocal band gating.
 #[derive(Debug, Clone, Copy)]
 struct Biquad {
     b0: f64,
@@ -28,6 +25,20 @@ impl Biquad {
         }
     }
 
+    fn bandpass(center_hz: f64, q: f64) -> Self {
+        let w0 = std::f64::consts::TAU * center_hz / INTERNAL_SAMPLE_RATE as f64;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q.max(0.1));
+        let a0 = 1.0 + alpha;
+        Self::new(
+            alpha / a0,
+            0.0,
+            -alpha / a0,
+            (-2.0 * cos_w0) / a0,
+            (1.0 - alpha) / a0,
+        )
+    }
+
     fn reset(&mut self) {
         self.z1 = 0.0;
         self.z2 = 0.0;
@@ -42,7 +53,7 @@ impl Biquad {
     }
 }
 
-/// Configuration for the Earshot-gated LUFS comfort-window auto-leveler.
+/// Configuration for the speech-gated LUFS comfort-window auto-leveler.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AutoLevelConfig {
     pub enabled: bool,
@@ -101,11 +112,12 @@ pub fn compute_window_gain_db(cfg: &AutoLevelConfig, measured_lufs: f32) -> (f32
     }
 }
 
-/// Per-user Gated LUFS normalizer using ITU-R BS.1770-4 K-weighting and `earshot` 2.0 speech gating.
+/// Per-user Gated LUFS normalizer using ITU-R BS.1770-4 K-weighting and zero-alloc
+/// speech-band SNR gating (optionally assisted by neural DeepFilterNet3 local SNR).
 ///
-/// Crucially, gain estimation and adaptation ONLY update during genuine human speech frames;
-/// during silence, mic mute, or background noise, the gain freezes completely so background
-/// noise is never boosted. Speech already inside `[floor_lufs, ceiling_lufs]` stays at `0.0 dB`.
+/// Gain estimation and adaptation ONLY update during genuine human speech frames;
+/// during silence, mic mute, or stationary background noise, the gain freezes completely
+/// so background noise is never boosted.
 pub struct GatedLufsNormalizer {
     enabled: bool,
     config: AutoLevelConfig,
@@ -114,13 +126,9 @@ pub struct GatedLufsNormalizer {
     shelf: Biquad,
     highpass: Biquad,
 
-    // Speech gate via Earshot 2.0
-    vad_detector: Box<Detector>,
-    decimator: Decimator3to1,
-    stage_16k: [f32; EARSHOT_FRAME_16K * 2],
-    stage_len: usize,
-    decim_scratch: [f32; 160],
-    last_speech_prob: f32,
+    // Zero-alloc vocal bandpass (~300-3400 Hz) + rolling background noise floor tracker
+    speech_bp: Biquad,
+    noise_floor_lufs: f32,
     speech_hangover: u8,
 
     // Gated loudness & gain state
@@ -135,9 +143,8 @@ pub struct GatedLufsNormalizer {
 }
 
 impl GatedLufsNormalizer {
-    /// Default target loudness for voice tracks (-20.0 LUFS leaves clean headroom before limiter).
     pub const DEFAULT_TARGET_LUFS: f32 = -20.0;
-    const SPEECH_GATE_ABS_LUFS: f32 = -55.0;
+    const SPEECH_GATE_ABS_LUFS: f32 = -48.0;
 
     pub fn new(target_lufs: f32) -> Self {
         let clamped = target_lufs.clamp(-30.0, -10.0);
@@ -150,7 +157,6 @@ impl GatedLufsNormalizer {
 
     pub fn new_with_config(cfg: AutoLevelConfig) -> Self {
         let cfg = cfg.sanitized();
-        // Exact ITU-R BS.1770-4 coefficients for 48 kHz
         let shelf = Biquad::new(
             1.53512485958697,
             -2.69169618940638,
@@ -165,6 +171,7 @@ impl GatedLufsNormalizer {
             -1.99004745483398,
             0.99007225036621,
         );
+        let speech_bp = Biquad::bandpass(1_010.0, 0.55);
 
         let mid = 0.5 * (cfg.floor_lufs + cfg.ceiling_lufs);
         Self {
@@ -172,12 +179,8 @@ impl GatedLufsNormalizer {
             config: cfg,
             shelf,
             highpass,
-            vad_detector: Detector::default_boxed(),
-            decimator: Decimator3to1::new(),
-            stage_16k: [0.0; EARSHOT_FRAME_16K * 2],
-            stage_len: 0,
-            decim_scratch: [0.0; 160],
-            last_speech_prob: 0.0,
+            speech_bp,
+            noise_floor_lufs: -60.0,
             speech_hangover: 0,
             ema_speech_ms: 0.0,
             has_speech_measurement: false,
@@ -203,7 +206,6 @@ impl GatedLufsNormalizer {
 
     pub fn mark_idle(&mut self) {
         self.frozen = true;
-        self.last_speech_prob = 0.0;
         self.speech_hangover = 0;
     }
 
@@ -230,11 +232,8 @@ impl GatedLufsNormalizer {
     pub fn reset(&mut self) {
         self.shelf.reset();
         self.highpass.reset();
-        self.vad_detector.reset();
-        self.decimator.reset();
-        self.stage_16k.fill(0.0);
-        self.stage_len = 0;
-        self.last_speech_prob = 0.0;
+        self.speech_bp.reset();
+        self.noise_floor_lufs = -60.0;
         self.speech_hangover = 0;
         self.ema_speech_ms = 0.0;
         self.has_speech_measurement = false;
@@ -264,10 +263,12 @@ impl GatedLufsNormalizer {
 
     /// Processes a 10 ms 48 kHz mono frame in place.
     /// `has_active_packet` should be false during PLC/idle so gain never tracks synthetic frames.
+    /// `external_lsnr_db` may supply DeepFilterNet3's local SNR estimate when active.
     pub fn process_10ms_in_place(
         &mut self,
         frame_48k: &mut [f32; FRAME_SAMPLES_10MS],
         has_active_packet: bool,
+        external_lsnr_db: Option<f32>,
     ) {
         if !self.enabled || !self.config.enabled {
             self.frozen = true;
@@ -275,45 +276,64 @@ impl GatedLufsNormalizer {
             return;
         }
 
-        // 1. Compute K-weighted momentary energy for this 10 ms frame.
-        let mut sum_sq = 0.0f64;
+        // 1. Compute BS.1770-4 K-weighted energy AND 300-3400 Hz speech-band energy in one zero-alloc pass.
+        let mut raw_sq = 0.0f64;
+        let mut kw_sq = 0.0f64;
+        let mut bp_sq = 0.0f64;
         for &s in frame_48k.iter() {
             let x = if s.is_finite() { s as f64 } else { 0.0 };
+            raw_sq += x * x;
             let y1 = self.shelf.process(x);
             let y2 = self.highpass.process(y1);
-            sum_sq += y2 * y2;
+            kw_sq += y2 * y2;
+            let bp = self.speech_bp.process(x);
+            bp_sq += bp * bp;
         }
-        let frame_ms = sum_sq / FRAME_SAMPLES_10MS as f64;
+
+        let inv_n = 1.0 / FRAME_SAMPLES_10MS as f64;
+        let raw_ms = raw_sq * inv_n;
+        let frame_ms = kw_sq * inv_n;
+        let bp_ms = bp_sq * inv_n;
+
         let momentary_lufs = (-0.691 + 10.0 * frame_ms.max(1e-12).log10()) as f32;
+        let speech_band_ratio = if raw_ms > 1e-11 {
+            (bp_ms / raw_ms) as f32
+        } else {
+            0.0
+        };
 
-        // 2. Run Earshot speech detector on downsampled 16 kHz stream.
-        let produced = self
-            .decimator
-            .process_48k_to_16k(frame_48k, &mut self.decim_scratch);
-        if self.stage_len + produced <= self.stage_16k.len() {
-            self.stage_16k[self.stage_len..self.stage_len + produced]
-                .copy_from_slice(&self.decim_scratch[..produced]);
-            self.stage_len += produced;
-        }
-        while self.stage_len >= EARSHOT_FRAME_16K {
-            let score = self.vad_detector.predict(&self.stage_16k[..EARSHOT_FRAME_16K]);
-            self.last_speech_prob = score.as_f32();
-            let rem = self.stage_len - EARSHOT_FRAME_16K;
-            if rem > 0 {
-                self.stage_16k.copy_within(EARSHOT_FRAME_16K..self.stage_len, 0);
+        // 2. Asymmetric noise floor tracker (drops swiftly during pauses, rises slowly when steady)
+        if has_active_packet && momentary_lufs > -75.0 {
+            if momentary_lufs < self.noise_floor_lufs {
+                self.noise_floor_lufs += (momentary_lufs - self.noise_floor_lufs) * 0.12;
+            } else if momentary_lufs < self.noise_floor_lufs + 5.0 {
+                // Slow upward tracking handles steady fans/hum without inflating into speech
+                self.noise_floor_lufs = (self.noise_floor_lufs + 0.035).min(-35.0);
             }
-            self.stage_len = rem;
         }
 
-        let is_voice = self.last_speech_prob >= 0.50;
+        let is_voice = match external_lsnr_db {
+            Some(lsnr) => {
+                lsnr > -1.0
+                    && momentary_lufs > Self::SPEECH_GATE_ABS_LUFS
+                    && momentary_lufs > self.noise_floor_lufs + 5.0
+            }
+            None => {
+                momentary_lufs > Self::SPEECH_GATE_ABS_LUFS
+                    && momentary_lufs > self.noise_floor_lufs + 6.5
+                    && speech_band_ratio > 0.30
+            }
+        };
+
         if is_voice && has_active_packet {
             self.speech_hangover = 4; // 40 ms brief syllable bridge
         } else if self.speech_hangover > 0 {
             self.speech_hangover -= 1;
         }
 
-        let speech_gate_open =
-            has_active_packet && (is_voice || self.speech_hangover > 0) && momentary_lufs > Self::SPEECH_GATE_ABS_LUFS;
+        let speech_gate_open = has_active_packet
+            && (is_voice || self.speech_hangover > 0)
+            && momentary_lufs > Self::SPEECH_GATE_ABS_LUFS;
 
         if speech_gate_open {
             self.frozen = false;
@@ -333,7 +353,6 @@ impl GatedLufsNormalizer {
             self.target_gain_db = target_db;
             self.in_comfort_window = in_window;
 
-            // Asymmetric slew by response speed (fast cut to tame loud speech, smooth boost/release)
             let slew = if self.target_gain_db < self.current_gain_db {
                 match self.config.speed {
                     0 => 0.020,
@@ -355,9 +374,9 @@ impl GatedLufsNormalizer {
 
         let next_linear_gain = 10.0f32.powf(self.current_gain_db / 20.0);
         let start_gain = self.prev_linear_gain;
-        let inv_n = 1.0 / FRAME_SAMPLES_10MS as f32;
+        let inv_samples = 1.0 / FRAME_SAMPLES_10MS as f32;
         for (i, s) in frame_48k.iter_mut().enumerate() {
-            let t = (i + 1) as f32 * inv_n;
+            let t = (i + 1) as f32 * inv_samples;
             let g = start_gain + (next_linear_gain - start_gain) * t;
             *s = if s.is_finite() { *s * g } else { 0.0 };
         }
@@ -368,11 +387,12 @@ impl GatedLufsNormalizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::TAU;
 
     #[test]
     fn gain_stays_frozen_during_noise_and_silence() {
         let mut norm = GatedLufsNormalizer::new(-20.0);
-        // Low-level white-ish / deterministic hum noise (-52 dBFS)
+        // Low-level deterministic hum noise (-52 dBFS)
         let mut noise = [0.0f32; FRAME_SAMPLES_10MS];
         for (i, s) in noise.iter_mut().enumerate() {
             *s = ((i as f32 * 0.37).sin() * 0.002) + ((i as f32 * 1.91).cos() * 0.001);
@@ -380,13 +400,45 @@ mod tests {
 
         for _ in 0..200 {
             let mut frame = noise;
-            norm.process_10ms_in_place(&mut frame, true);
+            norm.process_10ms_in_place(&mut frame, true, None);
         }
         assert!(norm.is_frozen());
         assert!(
             norm.current_gain_db().abs() < 0.05,
             "gain drifted on noise/silence: {}",
             norm.current_gain_db()
+        );
+    }
+
+    #[test]
+    fn gated_lufs_boosts_quiet_speech_and_attenuates_loud_speech() {
+        let mut norm_q = GatedLufsNormalizer::new(-20.0);
+        let mut norm_l = GatedLufsNormalizer::new(-20.0);
+
+        let mut phase = 0usize;
+        for _ in 0..120 {
+            let mut quiet = [0.0f32; FRAME_SAMPLES_10MS];
+            let mut loud = [0.0f32; FRAME_SAMPLES_10MS];
+            for idx in 0..FRAME_SAMPLES_10MS {
+                let t = phase as f32 / 48_000.0;
+                phase += 1;
+                let wave = (TAU * 550.0 * t).sin() + 0.4 * (TAU * 1_100.0 * t).sin();
+                quiet[idx] = wave * 0.02; // ~ -34 LUFS -> needs boost
+                loud[idx] = wave * 0.40;  // ~ -8 LUFS -> needs cut
+            }
+            norm_q.process_10ms_in_place(&mut quiet, true, None);
+            norm_l.process_10ms_in_place(&mut loud, true, None);
+        }
+
+        assert!(
+            norm_q.current_gain_db() > 5.0 && norm_q.current_gain_db() <= 12.01,
+            "expected positive boost on quiet speech, got {}",
+            norm_q.current_gain_db()
+        );
+        assert!(
+            norm_l.current_gain_db() < -5.0,
+            "expected attenuation on loud speech, got {}",
+            norm_l.current_gain_db()
         );
     }
 
@@ -402,20 +454,14 @@ mod tests {
         }
         .sanitized();
 
-        // Inside [-23, -17] -> 0 dB unity
         assert_eq!(compute_window_gain_db(&cfg, -20.0), (0.0, true));
         assert_eq!(compute_window_gain_db(&cfg, -23.0), (0.0, true));
         assert_eq!(compute_window_gain_db(&cfg, -17.0), (0.0, true));
-
-        // Too quiet -> boosted toward -23 LUFS, capped at +12 dB
         assert_eq!(compute_window_gain_db(&cfg, -29.0), (6.0, false));
         assert_eq!(compute_window_gain_db(&cfg, -45.0), (12.0, false));
-
-        // Too loud -> attenuated toward -17 LUFS, capped at -20 dB
         assert_eq!(compute_window_gain_db(&cfg, -10.0), (-7.0, false));
         assert_eq!(compute_window_gain_db(&cfg, 10.0), (-20.0, false));
 
-        // Inverted window is sanitized so ceiling >= floor + 2.0
         let inv = AutoLevelConfig {
             floor_lufs: -18.0,
             ceiling_lufs: -22.0,

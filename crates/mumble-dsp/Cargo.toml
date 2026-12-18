@@ -6,21 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["codec-opus1"]
-codec-opus1 = ["dep:opus1"]
-codec-rusty-opus = ["dep:rusty-opus"]
-codec-libopus = ["dep:opus-codec"]
-codec-libopus-dred = ["codec-libopus", "opus-codec/dred"]
-deep-filter = ["dep:deep-filter-rt", "dep:ndarray"]
+default = []
 
 [dependencies]
 aec3 = { workspace = true }
 bytes = { workspace = true }
-earshot = { workspace = true }
+deep-filter-rt = { workspace = true }
+ndarray = { workspace = true }
+opus1 = { workspace = true }
+silero-vad-pure = { workspace = true }
 thiserror = { workspace = true }
-
-opus1 = { workspace = true, optional = true }
-rusty-opus = { workspace = true, optional = true }
-opus-codec = { workspace = true, optional = true }
-deep-filter-rt = { workspace = true, optional = true }
-ndarray = { workspace = true, optional = true }

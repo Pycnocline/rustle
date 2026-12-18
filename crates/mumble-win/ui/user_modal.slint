@@ -44,9 +44,9 @@ export component UserModal inherits Rectangle {
     in-out property <bool> um-in-comfort-window: false;
     in-out property <float> um-volume-pct: 100.0;
     in-out property <bool> um-vol-dragging: false;
-    in property <[string]> um-ns-modes: ["Off", "Light WebRTC", "DeepFilter3"];
+    in property <[string]> um-ns-modes: ["Follow Global", "Off", "DeepFilterNet3 (AI)"];
     in-out property <int> um-ns-idx: 0;
-    in-out property <string> um-ns-val: "Off";
+    in-out property <string> um-ns-val: "Follow Global";
     in-out property <string> um-local-comment: "";
     in property <bool> um-is-self: false;
     in property <bool> um-registered: false;
@@ -355,6 +355,16 @@ export component UserModal inherits Rectangle {
                                         );
                                     }
                                 }
+                            }
+
+                            Text {
+                                width: 100%;
+                                text: I18n.zh
+                                    ? "“跟随全局”继承设置页中的全局接收 AI 降噪；“DeepFilterNet3 (AI)”为该成员单独挂载神经降噪与去混响（静音自动休眠）。"
+                                    : "Follow Global inherits the global RX DeepFilterNet3 setting; DeepFilterNet3 (AI) mounts a per-user neural denoiser/dereverb (idle-suspended during silence).";
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                wrap: word-wrap;
                             }
 
                             GridLayout {

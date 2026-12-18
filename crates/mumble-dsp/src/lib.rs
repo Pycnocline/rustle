@@ -1,5 +1,9 @@
+pub mod automixer;
 pub mod codec;
+pub mod comfort_noise;
 pub mod cues;
+pub mod deesser;
+pub mod denoise;
 pub mod diagnostics;
 pub mod eq;
 pub mod gated_lufs;
@@ -9,6 +13,8 @@ pub mod mixer;
 pub mod recorder;
 pub mod resampler;
 pub mod rx_track;
+pub mod spatial;
+pub mod time_scale;
 pub mod tx_pipeline;
 pub mod vad;
 
@@ -18,16 +24,21 @@ pub const INTERNAL_SAMPLE_RATE: u32 = 48_000;
 pub const FRAME_SAMPLES_10MS: usize = 480;
 /// 20 ms frame length in samples per channel at 48 kHz (also 10 ms stereo interleaved length).
 pub const FRAME_SAMPLES_20MS: usize = 960;
-/// Earshot VAD sample rate (16 kHz).
+/// Neural VAD sample rate (16 kHz).
 pub const VAD_SAMPLE_RATE: u32 = 16_000;
-/// Earshot VAD frame size (256 samples = 16 ms @ 16 kHz).
-pub const VAD_FRAME_SAMPLES: usize = 256;
+/// Silero VAD v6.2 frame size (512 samples = 32 ms @ 16 kHz).
+pub const VAD_FRAME_SAMPLES: usize = 512;
 
+pub use automixer::{DuganAutomixer, SpectralUnmasker};
 pub use codec::{
-    CodecError, OpusDecoderConfig, OpusDecoderEnhanceMode, VoiceDecoder, VoiceEncoder,
-    opus_backend_label, opus_packet_10ms_frames, opus_supports_neural_decoder,
+    CodecError, OpusDecoderConfig, OpusDecoderEnhanceMode, OpusDredParse, OpusDredState,
+    TxRedundancyMode, VoiceDecoder, VoiceEncoder, opus_backend_label, opus_packet_10ms_frames,
+    opus_supports_neural_decoder,
 };
+pub use comfort_noise::{ComfortAmbience, ComfortAmbienceMode};
 pub use cues::{CueKind, CuePlayer};
+pub use deesser::{DeEsserMode, VocalDeEsser};
+pub use denoise::{DeepFilterEngine, DeepFilterStrength};
 pub use diagnostics::{AtomicAudioDiagnostics, AudioDiagnosticsSnapshot, linear_to_dbfs};
 pub use eq::{RxEqPreset, StereoVoiceEq};
 pub use gated_lufs::{AutoLevelConfig, GatedLufsNormalizer};
@@ -36,6 +47,8 @@ pub use limiter::{LIMITER_CEILING_DBTP, LIMITER_CEILING_LINEAR, LookaheadSoftLim
 pub use mixer::{LOOPBACK_SESSION_ID, MixerConfig, SpatialMixer};
 pub use recorder::WavRecorder;
 pub use resampler::{Decimator3to1, StreamingResampler};
-pub use rx_track::{RxNoiseSuppressionMode, RxTrackTelemetry, RxUserTrack, UserRxPrefs};
+pub use rx_track::{RxNoiseSuppressionMode, RxTrackTelemetry, RxUserTrack, UserRxNsOverride, UserRxPrefs};
+pub use spatial::{SpatialSeatTable, SpeakerExternalizer};
+pub use time_scale::{TimeScaleAction, WsolaTimeScaler};
 pub use tx_pipeline::{TransmitMode, TxConfig, TxEncodedPacket, TxNsLevel, TxPipeline};
-pub use vad::{EarshotVad, VadDecision};
+pub use vad::{DEFAULT_PREROLL_MS, MAX_PREROLL_FRAMES, SileroVadGate, VadDecision};

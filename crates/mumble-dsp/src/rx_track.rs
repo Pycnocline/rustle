@@ -1,32 +1,53 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use aec3::audio_processing::audio_buffer::AudioBuffer;
-use aec3::audio_processing::ns::{NoiseSuppressor, NsConfig, SuppressionLevel};
-use aec3::audio_processing::stream_config::StreamConfig;
 use bytes::Bytes;
 
-use crate::codec::{OpusDecoderConfig, VoiceDecoder, opus_packet_10ms_frames};
+use crate::automixer::{SpectralUnmasker, update_smoothed_rms};
+use crate::codec::{OpusDecoderConfig, OpusDredState, VoiceDecoder, opus_packet_10ms_frames};
+use crate::deesser::{DeEsserMode, VocalDeEsser};
+use crate::denoise::{DeepFilterEngine, DeepFilterStrength};
 use crate::diagnostics::linear_to_dbfs;
 use crate::gated_lufs::{AutoLevelConfig, GatedLufsNormalizer};
 use crate::jitter::{AdaptiveJitterBuffer, JitterPop};
 use crate::limiter::LookaheadSoftLimiter;
+use crate::spatial::SpeakerExternalizer;
+use crate::time_scale::{TimeScaleAction, WsolaTimeScaler};
 use crate::{FRAME_SAMPLES_10MS, INTERNAL_SAMPLE_RATE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RxNoiseSuppressionMode {
+pub enum UserRxNsOverride {
     #[default]
+    FollowGlobal,
     Off,
-    LightWebRtc,
-    HeavyDeepFilter,
+    ForceDeepFilter,
 }
+
+impl UserRxNsOverride {
+    #[inline]
+    pub const fn resolve(self, global: DeepFilterStrength) -> DeepFilterStrength {
+        match self {
+            Self::FollowGlobal => global,
+            Self::Off => DeepFilterStrength::Off,
+            Self::ForceDeepFilter => {
+                if global.is_enabled() {
+                    global
+                } else {
+                    DeepFilterStrength::Balanced18dB
+                }
+            }
+        }
+    }
+}
+
+pub type RxNoiseSuppressionMode = UserRxNsOverride;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UserRxPrefs {
     pub volume: f32,
     pub local_mute: bool,
     pub local_priority: bool,
-    pub ns_mode: RxNoiseSuppressionMode,
+    pub ns_mode: UserRxNsOverride,
     pub gated_lufs_enabled: bool,
 }
 
@@ -36,7 +57,7 @@ impl Default for UserRxPrefs {
             volume: 1.0,
             local_mute: false,
             local_priority: false,
-            ns_mode: RxNoiseSuppressionMode::Off,
+            ns_mode: UserRxNsOverride::FollowGlobal,
             gated_lufs_enabled: true,
         }
     }
@@ -51,155 +72,16 @@ pub struct RxTrackTelemetry {
     pub lufs_gain_db: f32,
     pub lufs_frozen: bool,
     pub in_comfort_window: bool,
-    pub ns_mode: RxNoiseSuppressionMode,
+    pub ns_mode: UserRxNsOverride,
+    pub ns_active: bool,
     pub ns_suspended: bool,
-}
-
-/// Lightweight 2nd-order Butterworth 80 Hz high-pass biquad @ 48 kHz (zero allocations).
-struct RxHpf80Hz {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-    z1: f32,
-    z2: f32,
-}
-
-impl RxHpf80Hz {
-    fn new() -> Self {
-        let w0 = std::f32::consts::TAU * 80.0 / INTERNAL_SAMPLE_RATE as f32;
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / std::f32::consts::SQRT_2;
-        let a0 = 1.0 + alpha;
-        let b0 = ((1.0 + cos_w0) * 0.5) / a0;
-        let b1 = -(1.0 + cos_w0) / a0;
-        let b2 = b0;
-        let a1 = (-2.0 * cos_w0) / a0;
-        let a2 = (1.0 - alpha) / a0;
-        Self {
-            b0,
-            b1,
-            b2,
-            a1,
-            a2,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    fn process_in_place(&mut self, frame: &mut [f32; FRAME_SAMPLES_10MS]) {
-        let (b0, b1, b2, a1, a2) = (self.b0, self.b1, self.b2, self.a1, self.a2);
-        let (mut z1, mut z2) = (self.z1, self.z2);
-        for s in frame.iter_mut() {
-            let x = if s.is_finite() { *s } else { 0.0 };
-            let y = b0 * x + z1;
-            z1 = b1 * x - a1 * y + z2;
-            z2 = b2 * x - a2 * y;
-            *s = if y.is_finite() { y } else { 0.0 };
-        }
-        self.z1 = if z1.is_finite() { z1 } else { 0.0 };
-        self.z2 = if z2.is_finite() { z2 } else { 0.0 };
-    }
-}
-
-struct WebRtcBandNs {
-    hpf: RxHpf80Hz,
-    ns: NoiseSuppressor,
-    buf: AudioBuffer,
-    cfg: StreamConfig,
-    scratch_out: [f32; FRAME_SAMPLES_10MS],
-}
-
-impl WebRtcBandNs {
-    fn new(target_level: SuppressionLevel) -> Self {
-        let rate = INTERNAL_SAMPLE_RATE as usize;
-        Self {
-            hpf: RxHpf80Hz::new(),
-            ns: NoiseSuppressor::new(
-                NsConfig {
-                    target_level,
-                    analyze_linear_aec_output_when_available: false,
-                },
-                rate,
-                1,
-            ),
-            buf: AudioBuffer::from_sample_rates(rate, 1, rate, 1, rate),
-            cfg: StreamConfig::new(rate, 1, false),
-            scratch_out: [0.0; FRAME_SAMPLES_10MS],
-        }
-    }
-
-    fn process_10ms(&mut self, frame: &mut [f32; FRAME_SAMPLES_10MS]) {
-        self.hpf.process_in_place(frame);
-        let in_ref: [&[f32]; 1] = [&frame[..]];
-        self.buf.copy_from(&in_ref, &self.cfg);
-        self.buf.split_into_frequency_bands();
-        self.ns.analyze(&self.buf);
-        self.ns.process(&mut self.buf);
-        self.buf.merge_frequency_bands();
-        {
-            let mut out_ref: [&mut [f32]; 1] = [&mut self.scratch_out[..]];
-            self.buf.copy_to_stream(&self.cfg, &mut out_ref);
-        }
-        frame.copy_from_slice(&self.scratch_out);
-    }
-}
-
-#[cfg(feature = "deep-filter")]
-struct DeepFilterHeavyNs {
-    hpf: RxHpf80Hz,
-    df: deep_filter_rt::tract::DfTract,
-    in_arr: ndarray::Array2<f32>,
-    out_arr: ndarray::Array2<f32>,
-}
-
-#[cfg(feature = "deep-filter")]
-impl DeepFilterHeavyNs {
-    fn new() -> Self {
-        let df = deep_filter_rt::tract::DfTract::default();
-        let ch = df.ch;
-        let hop = df.hop_size;
-        Self {
-            hpf: RxHpf80Hz::new(),
-            df,
-            in_arr: ndarray::Array2::zeros((ch, hop)),
-            out_arr: ndarray::Array2::zeros((ch, hop)),
-        }
-    }
-
-    fn process_10ms(&mut self, frame: &mut [f32; FRAME_SAMPLES_10MS]) {
-        self.hpf.process_in_place(frame);
-        if let Some(dst) = self.in_arr.as_slice_mut() {
-            let n = dst.len().min(FRAME_SAMPLES_10MS);
-            dst[..n].copy_from_slice(&frame[..n]);
-        }
-        if self
-            .df
-            .process(self.in_arr.view(), self.out_arr.view_mut())
-            .is_ok()
-            && let Some(src) = self.out_arr.as_slice()
-        {
-            let n = src.len().min(FRAME_SAMPLES_10MS);
-            for (dst, &s) in frame[..n].iter_mut().zip(&src[..n]) {
-                *dst = if s.is_finite() { s } else { 0.0 };
-            }
-        }
-    }
-}
-
-enum LazyNsInstance {
-    None,
-    Light(Box<WebRtcBandNs>),
-    #[cfg(not(feature = "deep-filter"))]
-    HeavyWebRtc(Box<WebRtcBandNs>),
-    #[cfg(feature = "deep-filter")]
-    Heavy(Box<DeepFilterHeavyNs>),
+    pub spatial_pan: f32,
 }
 
 /// Per-user RX track keyed by `session_id`:
-/// Jitter -> Opus Decode (PLC/FEC) -> Lazy NS (auto-suspended after 200 ms idle) ->
-/// Gated LUFS -> User Volume -> 1.5 ms Lookahead Soft Limiter (-1 dBTP).
+/// NetEQ Jitter (FEC / DRED / Deep PLC) -> Opus 1.6.1 Decode (OSCE / BWE) ->
+/// Pitch-Preserving WSOLA Time-Scale -> Lazy DeepFilterNet3 (Global / Per-User) ->
+/// Gated LUFS Auto-Leveler -> 5–8 kHz De-Esser -> User Volume -> 1.5 ms Soft Limiter.
 pub struct RxUserTrack {
     pub session_id: u32,
     pub server_priority: bool,
@@ -207,23 +89,33 @@ pub struct RxUserTrack {
 
     jitter: AdaptiveJitterBuffer,
     decoder: VoiceDecoder,
+    dred_cache: Option<(u64, Box<OpusDredState>)>,
     decoded_fifo: VecDeque<f32>,
     fifo_real_samples: usize,
     fifo_plc_consecutive: u32,
     decode_scratch: Vec<f32>,
+    time_scaler: WsolaTimeScaler,
+    neteq_time_scale_enabled: bool,
 
-    ns_instance: LazyNsInstance,
+    global_ns_strength: DeepFilterStrength,
+    df_engine: Option<Box<DeepFilterEngine>>,
+    last_lsnr_db: Option<f32>,
     idle_frames: u32,
     ns_suspended: bool,
     tail_drain_frames: u8,
 
     lufs: GatedLufsNormalizer,
+    deesser: VocalDeEsser,
     limiter: LookaheadSoftLimiter,
     listener_gain: f32,
 
-    // Mixer smoothing state (updated by SpatialMixer)
+    // Mixer-owned spatial & automix state (persistent across talkspurts)
+    pub(crate) externalizer: SpeakerExternalizer,
+    pub(crate) unmasker: SpectralUnmasker,
     pub(crate) current_pan: f32,
-    pub(crate) duck_gain: f32,
+    pub(crate) dugan_gain: f32,
+    pub(crate) smoothed_rms: f32,
+    pub(crate) speech_streak_ticks: u32,
 
     pub is_speaking: bool,
     pub last_target: u8,
@@ -233,10 +125,14 @@ pub struct RxUserTrack {
 }
 
 impl RxUserTrack {
-    /// Suspend per-user noise suppression after 200 ms (20 x 10 ms frames) without packets.
+    /// Suspend per-user DeepFilterNet3 after 200 ms (20 x 10 ms frames) without packets.
     pub const NS_IDLE_SUSPEND_FRAMES: u32 = 20;
 
-    pub fn new(session_id: u32, prefs: UserRxPrefs, auto_level: AutoLevelConfig) -> Result<Self, String> {
+    pub fn new(
+        session_id: u32,
+        prefs: UserRxPrefs,
+        auto_level: AutoLevelConfig,
+    ) -> Result<Self, String> {
         let decoder = VoiceDecoder::new().map_err(|e| e.to_string())?;
         let mut lufs = GatedLufsNormalizer::new_with_config(auto_level);
         lufs.set_enabled(prefs.gated_lufs_enabled);
@@ -247,19 +143,29 @@ impl RxUserTrack {
             prefs,
             jitter: AdaptiveJitterBuffer::new(),
             decoder,
+            dred_cache: None,
             decoded_fifo: VecDeque::with_capacity(5760),
             fifo_real_samples: 0,
             fifo_plc_consecutive: 0,
             decode_scratch: vec![0.0; 5760],
-            ns_instance: LazyNsInstance::None,
+            time_scaler: WsolaTimeScaler::new(),
+            neteq_time_scale_enabled: true,
+            global_ns_strength: DeepFilterStrength::Off,
+            df_engine: None,
+            last_lsnr_db: None,
             idle_frames: Self::NS_IDLE_SUSPEND_FRAMES,
             ns_suspended: true,
             tail_drain_frames: 0,
             lufs,
+            deesser: VocalDeEsser::new(DeEsserMode::Gentle),
             limiter: LookaheadSoftLimiter::new(INTERNAL_SAMPLE_RATE, 1),
             listener_gain: 1.0,
+            externalizer: SpeakerExternalizer::new(),
+            unmasker: SpectralUnmasker::new(),
             current_pan: 0.0,
-            duck_gain: 1.0,
+            dugan_gain: 1.0,
+            smoothed_rms: 0.0,
+            speech_streak_ticks: 0,
             is_speaking: false,
             last_target: 0,
             last_rms_db: -96.0,
@@ -272,14 +178,38 @@ impl RxUserTrack {
         self.server_priority || self.prefs.local_priority
     }
 
+    #[inline]
+    pub const fn effective_ns_strength(&self) -> DeepFilterStrength {
+        self.prefs.ns_mode.resolve(self.global_ns_strength)
+    }
+
+    pub fn set_global_audio_options(
+        &mut self,
+        global_ns_strength: DeepFilterStrength,
+        neteq_time_scale_enabled: bool,
+        deesser_mode: DeEsserMode,
+    ) {
+        self.global_ns_strength = global_ns_strength;
+        self.neteq_time_scale_enabled = neteq_time_scale_enabled;
+        self.deesser.set_mode(deesser_mode);
+        self.sync_ns_engine_state();
+    }
+
     pub fn apply_prefs(&mut self, prefs: UserRxPrefs, auto_level: AutoLevelConfig) {
-        if self.prefs.ns_mode != prefs.ns_mode {
-            // Release old model immediately if switched off/changed; lazy-instantiate on next packet.
-            self.ns_instance = LazyNsInstance::None;
-        }
         self.prefs = prefs;
         self.lufs.set_enabled(prefs.gated_lufs_enabled);
         self.lufs.set_config(auto_level);
+        self.sync_ns_engine_state();
+    }
+
+    fn sync_ns_engine_state(&mut self) {
+        let strength = self.effective_ns_strength();
+        if !strength.is_enabled() {
+            self.df_engine = None;
+            self.last_lsnr_db = None;
+        } else if let Some(df) = self.df_engine.as_mut() {
+            df.set_strength(strength);
+        }
     }
 
     pub fn reset_lufs(&mut self) {
@@ -335,7 +265,9 @@ impl RxUserTrack {
                         had_real = true;
                     }
                 }
-                JitterPop::UseFec { .. } | JitterPop::Plc { .. } => {}
+                JitterPop::UseFec { .. }
+                | JitterPop::UseDred { .. }
+                | JitterPop::Plc { .. } => {}
                 JitterPop::Silence => break,
             }
         }
@@ -345,6 +277,8 @@ impl RxUserTrack {
         self.tail_drain_frames = 0;
         self.lufs.mark_idle();
         self.is_speaking = false;
+        self.smoothed_rms = 0.0;
+        self.speech_streak_ticks = 0;
         self.last_rms_db = -96.0;
         if had_real {
             self.idle_frames = 0;
@@ -361,9 +295,15 @@ impl RxUserTrack {
 
     /// Produces one 10 ms 48 kHz mono frame for this user. Returns `true` if audio is active.
     pub fn render_10ms(&mut self, out_frame: &mut [f32; FRAME_SAMPLES_10MS]) -> bool {
+        self.time_scaler.tick_cooldown();
+
         while self.decoded_fifo.len() < FRAME_SAMPLES_10MS {
             match self.jitter.pop_next() {
-                JitterPop::Packet { payload, frames_10ms, .. } => {
+                JitterPop::Packet {
+                    payload,
+                    frames_10ms,
+                    ..
+                } => {
                     if payload.is_empty() {
                         self.fifo_plc_consecutive = 0;
                         continue;
@@ -397,6 +337,41 @@ impl RxUserTrack {
                         self.fifo_real_samples =
                             (self.fifo_real_samples + n).min(self.decoded_fifo.len());
                         self.fifo_plc_consecutive = 0;
+                    } else if let Ok(n) = self.decode_via_dred_or_plc(
+                        &next_payload,
+                        u64::MAX,
+                        missing_frames_10ms,
+                        req,
+                    ) {
+                        self.decoded_fifo.extend(&self.decode_scratch[..n]);
+                        self.fifo_real_samples =
+                            (self.fifo_real_samples + n).min(self.decoded_fifo.len());
+                        self.fifo_plc_consecutive = 0;
+                    } else if let Ok(n) = self.decoder.decode_plc(req, &mut self.decode_scratch) {
+                        self.decoded_fifo.extend(&self.decode_scratch[..n]);
+                        self.fifo_plc_consecutive = self.fifo_plc_consecutive.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+                JitterPop::UseDred {
+                    future_payload,
+                    future_seq,
+                    offset_10ms,
+                    missing_frames_10ms,
+                } => {
+                    let req = (usize::from(missing_frames_10ms) * FRAME_SAMPLES_10MS)
+                        .min(self.decode_scratch.len());
+                    if let Ok(n) = self.decode_via_dred_or_plc(
+                        &future_payload,
+                        future_seq,
+                        offset_10ms,
+                        req,
+                    ) {
+                        self.decoded_fifo.extend(&self.decode_scratch[..n]);
+                        self.fifo_real_samples =
+                            (self.fifo_real_samples + n).min(self.decoded_fifo.len());
+                        self.fifo_plc_consecutive = 0;
                     } else if let Ok(n) = self.decoder.decode_plc(req, &mut self.decode_scratch) {
                         self.decoded_fifo.extend(&self.decode_scratch[..n]);
                         self.fifo_plc_consecutive = self.fifo_plc_consecutive.saturating_add(1);
@@ -421,6 +396,26 @@ impl RxUserTrack {
             }
         }
 
+        // NetEQ-inspired pitch-preserving WSOLA time-scale adaptation
+        if self.neteq_time_scale_enabled && self.fifo_real_samples >= self.decoded_fifo.len() {
+            match self.jitter.recommend_time_scale(self.decoded_fifo.len()) {
+                TimeScaleAction::Accelerate => {
+                    let removed = self.time_scaler.try_accelerate(&mut self.decoded_fifo);
+                    self.fifo_real_samples = self.fifo_real_samples.saturating_sub(removed);
+                }
+                TimeScaleAction::PreemptiveExpand => {
+                    let inserted = self
+                        .time_scaler
+                        .try_preemptive_expand(&mut self.decoded_fifo);
+                    self.fifo_real_samples = self
+                        .fifo_real_samples
+                        .saturating_add(inserted)
+                        .min(self.decoded_fifo.len());
+                }
+                TimeScaleAction::Normal => {}
+            }
+        }
+
         if self.decoded_fifo.len() < FRAME_SAMPLES_10MS {
             out_frame.fill(0.0);
             self.idle_frames = self.idle_frames.saturating_add(1);
@@ -430,6 +425,8 @@ impl RxUserTrack {
             }
             self.lufs.mark_idle();
             self.is_speaking = false;
+            self.smoothed_rms = 0.0;
+            self.speech_streak_ticks = 0;
             self.last_rms_db = -96.0;
 
             if self.tail_drain_frames > 0 && !self.prefs.local_mute {
@@ -437,6 +434,7 @@ impl RxUserTrack {
                 if !self.ns_suspended {
                     self.run_lazy_ns(out_frame);
                 }
+                self.deesser.process_10ms_in_place(out_frame);
                 self.limiter.process_mono_in_place(out_frame);
                 if self.tail_drain_frames == 0 {
                     self.limiter.reset();
@@ -459,7 +457,6 @@ impl RxUserTrack {
             self.total_idle_ticks = 0;
             self.ns_suspended = false;
         } else {
-            // Smoothly fade deep consecutive PLC frames to prevent buzzing if terminator packet was lost
             if self.fifo_plc_consecutive >= 2 {
                 let plc_atten = 0.55f32.powi((self.fifo_plc_consecutive - 1) as i32);
                 for s in out_frame.iter_mut() {
@@ -477,18 +474,27 @@ impl RxUserTrack {
             self.lufs.mark_idle();
             self.tail_drain_frames = 0;
             self.limiter.reset();
+            self.deesser.reset();
             self.is_speaking = false;
+            self.smoothed_rms = 0.0;
+            self.speech_streak_ticks = 0;
             self.last_rms_db = -96.0;
             return false;
         }
 
-        // Lazy per-user Noise Suppression (ONLY runs while active & < 200 ms idle)
+        // Lazy DeepFilterNet3 AI Denoise + Dereverb (runs only while active & < 200 ms idle)
         if !self.ns_suspended {
             self.run_lazy_ns(out_frame);
+        } else {
+            self.last_lsnr_db = None;
         }
 
-        // Gated LUFS normalization (freezes gain during noise/silence/PLC)
-        self.lufs.process_10ms_in_place(out_frame, frame_is_real);
+        // Upgraded Gated LUFS normalization (freezes strictly on noise/silence/PLC)
+        self.lufs
+            .process_10ms_in_place(out_frame, frame_is_real, self.last_lsnr_db);
+
+        // 5-8 kHz split-band vocal De-Esser before final gain
+        self.deesser.process_10ms_in_place(out_frame);
 
         // Apply manual user volume * per-channel listener volume
         let vol = (self.prefs.volume.clamp(0.0, 2.5) * self.listener_gain).clamp(0.0, 4.0);
@@ -505,51 +511,78 @@ impl RxUserTrack {
         let sum_sq: f32 = out_frame.iter().map(|&s| s * s).sum();
         let rms = (sum_sq / FRAME_SAMPLES_10MS as f32).sqrt();
         self.last_rms_db = linear_to_dbfs(rms, -96.0);
+        self.smoothed_rms = update_smoothed_rms(self.smoothed_rms, out_frame);
         self.is_speaking = rms > 1e-4 || frame_is_real;
+        if self.is_speaking {
+            self.speech_streak_ticks = self.speech_streak_ticks.saturating_add(1);
+        } else {
+            self.speech_streak_ticks = 0;
+        }
         self.is_speaking
     }
 
+    fn decode_via_dred_or_plc(
+        &mut self,
+        future_payload: &[u8],
+        future_seq: u64,
+        offset_10ms: u8,
+        req_samples: usize,
+    ) -> Result<usize, ()> {
+        let offset_samples = i32::from(offset_10ms) * FRAME_SAMPLES_10MS as i32;
+        let cache_hit = self
+            .dred_cache
+            .as_ref()
+            .is_some_and(|(seq, _)| future_seq != u64::MAX && *seq == future_seq);
+
+        if !cache_hit {
+            let mut dred = self
+                .dred_cache
+                .take()
+                .map(|(_, d)| d)
+                .unwrap_or_else(|| Box::new(OpusDredState::new()));
+            let Ok(parsed) = VoiceDecoder::parse_dred(&mut dred, future_payload, offset_samples + 960)
+            else {
+                return Err(());
+            };
+            if parsed.samples <= 0 {
+                self.dred_cache = Some((future_seq, dred));
+                return Err(());
+            }
+            self.dred_cache = Some((future_seq, dred));
+        }
+
+        let Some((_, ref dred)) = self.dred_cache else {
+            return Err(());
+        };
+        if !dred.is_processed() {
+            return Err(());
+        }
+        self.decoder
+            .decode_dred(dred, offset_samples, req_samples, &mut self.decode_scratch)
+            .map_err(|_| ())
+    }
+
     fn run_lazy_ns(&mut self, frame: &mut [f32; FRAME_SAMPLES_10MS]) {
-        match self.prefs.ns_mode {
-            RxNoiseSuppressionMode::Off => {}
-            RxNoiseSuppressionMode::LightWebRtc => {
-                if !matches!(self.ns_instance, LazyNsInstance::Light(_)) {
-                    self.ns_instance =
-                        LazyNsInstance::Light(Box::new(WebRtcBandNs::new(SuppressionLevel::K12dB)));
-                }
-                if let LazyNsInstance::Light(ns) = &mut self.ns_instance {
-                    ns.process_10ms(frame);
-                }
-            }
-            RxNoiseSuppressionMode::HeavyDeepFilter => {
-                #[cfg(feature = "deep-filter")]
-                {
-                    if !matches!(self.ns_instance, LazyNsInstance::Heavy(_)) {
-                        self.ns_instance =
-                            LazyNsInstance::Heavy(Box::new(DeepFilterHeavyNs::new()));
-                    }
-                    if let LazyNsInstance::Heavy(df) = &mut self.ns_instance {
-                        df.process_10ms(frame);
-                    }
-                }
-                #[cfg(not(feature = "deep-filter"))]
-                {
-                    // Strong WebRTC NS (-21 dB + 80 Hz HPF) when DeepFilterNet3 feature is disabled
-                    if !matches!(self.ns_instance, LazyNsInstance::HeavyWebRtc(_)) {
-                        self.ns_instance = LazyNsInstance::HeavyWebRtc(Box::new(
-                            WebRtcBandNs::new(SuppressionLevel::K21dB),
-                        ));
-                    }
-                    if let LazyNsInstance::HeavyWebRtc(ns) = &mut self.ns_instance {
-                        ns.process_10ms(frame);
-                    }
-                }
-            }
+        let strength = self.effective_ns_strength();
+        if !strength.is_enabled() {
+            self.df_engine = None;
+            self.last_lsnr_db = None;
+            return;
+        }
+        if self.df_engine.is_none()
+            && let Ok(engine) = DeepFilterEngine::new(strength, true)
+        {
+            self.df_engine = Some(Box::new(engine));
+        }
+        if let Some(df) = self.df_engine.as_mut() {
+            df.set_strength(strength);
+            let lsnr = df.process_10ms(frame);
+            self.last_lsnr_db = Some(lsnr);
         }
     }
 
     pub fn is_ns_allocated(&self) -> bool {
-        !matches!(self.ns_instance, LazyNsInstance::None)
+        self.df_engine.is_some()
     }
 
     pub fn has_pending_audio(&self) -> bool {
@@ -574,7 +607,9 @@ impl RxUserTrack {
             lufs_frozen: self.lufs.is_frozen(),
             in_comfort_window: self.lufs.in_comfort_window(),
             ns_mode: self.prefs.ns_mode,
+            ns_active: self.effective_ns_strength().is_enabled() && !self.ns_suspended,
             ns_suspended: self.ns_suspended,
+            spatial_pan: self.current_pan,
         }
     }
 }
@@ -588,7 +623,7 @@ mod tests {
     #[test]
     fn lazy_ns_only_allocates_when_enabled_and_suspends_after_200ms_idle() {
         let prefs = UserRxPrefs {
-            ns_mode: RxNoiseSuppressionMode::Off,
+            ns_mode: UserRxNsOverride::FollowGlobal,
             ..Default::default()
         };
         let mut track = RxUserTrack::new(7, prefs, AutoLevelConfig::default()).unwrap();
@@ -601,7 +636,7 @@ mod tests {
         let mut pkt = [0u8; 512];
         let n = enc.encode(&pcm, &mut pkt).unwrap();
 
-        // Push packet with NS Off -> still not allocated
+        // With global Off + FollowGlobal -> still not allocated
         track.push_packet(0, Bytes::copy_from_slice(&pkt[..n]), false);
         let mut out = [0.0f32; FRAME_SAMPLES_10MS];
         for _ in 0..4 {
@@ -609,16 +644,17 @@ mod tests {
         }
         assert!(!track.is_ns_allocated());
 
-        // Enable LightWebRtc and push packet -> allocates & runs
+        // Enable ForceDeepFilter on this user -> lazy-allocates DeepFilterNet3 & runs
         let mut prefs_ns = prefs;
-        prefs_ns.ns_mode = RxNoiseSuppressionMode::LightWebRtc;
+        prefs_ns.ns_mode = UserRxNsOverride::ForceDeepFilter;
         track.apply_prefs(prefs_ns, AutoLevelConfig::default());
         track.push_packet(2, Bytes::copy_from_slice(&pkt[..n]), true);
         assert!(track.render_10ms(&mut out));
         assert!(track.is_ns_allocated());
+        assert!(track.telemetry().ns_active);
         assert!(!track.telemetry().ns_suspended);
 
-        // Drain & stay idle for > 200 ms (25 x 10 ms frames) -> auto-suspends
+        // Drain & stay idle for > 200 ms -> auto-suspends cleanly
         for _ in 0..30 {
             track.render_10ms(&mut out);
         }
@@ -639,7 +675,6 @@ mod tests {
                 .map(|_| {
                     let t = phase as f32 / 48_000.0;
                     phase += 1;
-                    // Formant-rich voiced speech envelope (fundamental + formants around 450/900/1400 Hz)
                     let f0 = 145.0 + 30.0 * (TAU * 2.5 * t).sin();
                     let env = 0.7 + 0.3 * (TAU * 4.0 * t).sin();
                     env * (((TAU * f0 * t).sin() * 0.12)
@@ -652,13 +687,9 @@ mod tests {
             Bytes::copy_from_slice(&pkt_buf[..n])
         };
 
-        // Prime initial 40 ms jitter cushion with 2 x 20 ms packets
         track.push_packet(0, make_pkt(), false);
         for k in 1..30u64 {
             track.push_packet(k * 2, make_pkt(), false);
-
-            // Render BOTH 10 ms halves from this queued 20 ms packet;
-            // neither half may treat the packet as PLC/idle!
             assert!(track.render_10ms(&mut out));
             assert_eq!(track.idle_frames, 0, "first 10ms half treated as non-real at k={k}");
             assert!(track.render_10ms(&mut out));
@@ -667,7 +698,7 @@ mod tests {
     }
 
     #[test]
-    fn rx_track_heavy_ns_suppresses_more_noise_than_light_ns() {
+    fn rx_track_deepfilternet3_suppresses_noise_globally_and_per_user() {
         let mut enc = VoiceEncoder::new(40_000).unwrap();
         let mut packets = Vec::with_capacity(80);
         let mut state = 0x9876_5432u32;
@@ -677,20 +708,21 @@ mod tests {
                 .map(|_| {
                     state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                     let u = ((state >> 8) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
-                    u * 0.05
+                    u * 0.06
                 })
                 .collect();
             let n = enc.encode(&pcm, &mut pkt_buf).unwrap();
             packets.push(Bytes::copy_from_slice(&pkt_buf[..n]));
         }
 
-        let eval_mode = |mode: RxNoiseSuppressionMode| -> f32 {
+        let eval_track = |global: DeepFilterStrength, ov: UserRxNsOverride| -> f32 {
             let prefs = UserRxPrefs {
-                ns_mode: mode,
+                ns_mode: ov,
                 gated_lufs_enabled: false,
                 ..Default::default()
             };
             let mut track = RxUserTrack::new(3, prefs, AutoLevelConfig::default()).unwrap();
+            track.set_global_audio_options(global, true, DeEsserMode::Off);
             let mut out = [0.0f32; FRAME_SAMPLES_10MS];
             let mut sq = 0.0f32;
             let mut cnt = 0usize;
@@ -707,17 +739,25 @@ mod tests {
             (sq / cnt.max(1) as f32).sqrt()
         };
 
-        let rms_off = eval_mode(RxNoiseSuppressionMode::Off);
-        let rms_light = eval_mode(RxNoiseSuppressionMode::LightWebRtc);
-        let rms_heavy = eval_mode(RxNoiseSuppressionMode::HeavyDeepFilter);
+        let rms_off = eval_track(DeepFilterStrength::Off, UserRxNsOverride::FollowGlobal);
+        let rms_global_bal =
+            eval_track(DeepFilterStrength::Balanced18dB, UserRxNsOverride::FollowGlobal);
+        let rms_user_off_override =
+            eval_track(DeepFilterStrength::Balanced18dB, UserRxNsOverride::Off);
+        let rms_per_user_max =
+            eval_track(DeepFilterStrength::Max, UserRxNsOverride::ForceDeepFilter);
 
         assert!(
-            rms_light < rms_off * 0.65,
-            "expected Light NS attenuation: off={rms_off}, light={rms_light}"
+            rms_global_bal < rms_off * 0.55,
+            "expected global DeepFilterNet3 suppression: off={rms_off}, bal={rms_global_bal}"
         );
         assert!(
-            rms_heavy < rms_light * 0.85,
-            "expected Heavy NS to attenuate more than Light NS: light={rms_light}, heavy={rms_heavy}"
+            rms_user_off_override > rms_global_bal * 1.5,
+            "per-user Off must override global DeepFilterNet3: off_ov={rms_user_off_override}, bal={rms_global_bal}"
+        );
+        assert!(
+            rms_per_user_max < rms_global_bal * 0.70,
+            "Max DeepFilterNet3 must suppress stronger than Balanced: bal={rms_global_bal}, max={rms_per_user_max}"
         );
     }
 
@@ -736,7 +776,6 @@ mod tests {
         let mut out = [0.0f32; FRAME_SAMPLES_10MS];
         assert!(track.render_10ms(&mut out));
         assert!(track.render_10ms(&mut out));
-        // Empty terminator must not decode PLC; speaking clears immediately while 2-frame limiter tail drains
         let _ = track.render_10ms(&mut out);
         assert!(!track.telemetry().is_speaking);
         assert!(track.decoded_fifo.is_empty());

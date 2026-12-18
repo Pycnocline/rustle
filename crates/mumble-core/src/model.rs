@@ -103,7 +103,9 @@ pub struct UserView {
     pub lufs_gain_db: f32,
     pub lufs_frozen: bool,
     pub in_comfort_window: bool,
+    pub ns_active: bool,
     pub ns_suspended: bool,
+    pub spatial_pan: f32,
     pub prefs: UserRxPrefs,
 }
 
@@ -863,7 +865,9 @@ mod tests {
                 lufs_gain_db: 0.0,
                 lufs_frozen: true,
                 in_comfort_window: true,
+                ns_active: false,
                 ns_suspended: true,
+                spatial_pan: 0.0,
                 prefs: UserRxPrefs::default(),
             },
         );

@@ -5,10 +5,11 @@ use std::sync::Arc;
 use mumble_core::cert::inspect_client_identity;
 use mumble_core::{
     AclRuleView, AclView, AppConfig, AudioDeviceList, AudioSettings, BanView, ChannelView,
-    ChatImage, ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigTransmitMode, ConfigTxNsLevel,
-    DecodedAvatar, NetworkSettings, PttKeyBind, RichLink, RxNoiseSuppressionMode, SavedServer,
-    ShortcutsConfig, TofuPrompt, TofuReason, UiLanguage, UiSettings, UiSnapshot, UiTheme,
-    UserStatsView, UserView, WhisperConfig, WhisperTargetMode, parse_mumble_url, strip_html_basic,
+    ChatImage, ConfigComfortAmbience, ConfigDeEsserMode, ConfigDeepFilterStrength,
+    ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigTransmitMode, ConfigTxRedundancyMode,
+    DecodedAvatar, NetworkSettings, PttKeyBind, RichLink, SavedServer, ShortcutsConfig, TofuPrompt,
+    TofuReason, UiLanguage, UiSettings, UiSnapshot, UiTheme, UserRxNsOverride, UserStatsView,
+    UserView, WhisperConfig, WhisperTargetMode, parse_mumble_url, strip_html_basic,
 };
 use slint::{ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
@@ -28,17 +29,17 @@ pub const USER_VOL_CHOICES: &[(f32, &str)] = &[
     (2.0, "200%"),
 ];
 
-#[cfg(feature = "deep-filter")]
-pub const USER_NS_LABELS: &[&str] = &["Off", "Light WebRTC (12 dB)", "DeepFilter3"];
-#[cfg(not(feature = "deep-filter"))]
-pub const USER_NS_LABELS: &[&str] = &["Off", "Light WebRTC (12 dB)", "Strong WebRTC (21 dB)"];
+pub const USER_NS_LABELS: &[&str] = &["Follow Global", "Off", "DeepFilterNet3 (AI)"];
 
-pub const TX_NS_CHOICES: &[(ConfigTxNsLevel, &str)] = &[
-    (ConfigTxNsLevel::Off, "Off"),
-    (ConfigTxNsLevel::Light12dB, "Light (12 dB)"),
-    (ConfigTxNsLevel::Moderate18dB, "Balanced (18 dB)"),
-    (ConfigTxNsLevel::Aggressive21dB, "Strong (21 dB)"),
+pub const TX_NS_CHOICES: &[(ConfigDeepFilterStrength, &str)] = &[
+    (ConfigDeepFilterStrength::Off, "Off"),
+    (ConfigDeepFilterStrength::Light12dB, "Light (12 dB)"),
+    (ConfigDeepFilterStrength::Balanced18dB, "Balanced (18 dB)"),
+    (ConfigDeepFilterStrength::Strong30dB, "Strong (30 dB)"),
+    (ConfigDeepFilterStrength::Max, "Max (Full AI)"),
 ];
+
+pub const RX_NS_CHOICES: &[(ConfigDeepFilterStrength, &str)] = TX_NS_CHOICES;
 
 pub const TX_MODE_LABELS: &[&str] = &["Push-to-Talk", "Neural VAD", "Continuous"];
 
@@ -81,16 +82,28 @@ pub struct SettingsModalChoices {
 }
 
 pub const VAD_CHOICES: &[(f32, &str)] = &[
-    (0.25, "Sensitive"),
-    (0.35, "Balanced"),
-    (0.55, "Strict"),
+    (0.30, "Sensitive"),
+    (0.45, "Balanced"),
+    (0.65, "Strict"),
+];
+
+pub const PREROLL_CHOICES: &[(u32, &str)] = &[
+    (100, "100 ms"),
+    (120, "120 ms (Std)"),
+    (150, "150 ms"),
 ];
 
 pub const BITRATE_CHOICES: &[(i32, &str)] = &[
     (24_000, "24 kbps (Voice)"),
-    (40_000, "40 kbps (Default)"),
+    (40_000, "40 kbps (Std)"),
     (48_000, "48 kbps (Music)"),
     (72_000, "72 kbps (High)"),
+];
+
+pub const TX_REDUNDANCY_CHOICES: &[(ConfigTxRedundancyMode, &str)] = &[
+    (ConfigTxRedundancyMode::Off, "Off"),
+    (ConfigTxRedundancyMode::AutoAdaptive, "Auto (FEC+DRED)"),
+    (ConfigTxRedundancyMode::AlwaysOn, "Always On (DRED)"),
 ];
 
 pub const MIC_GAIN_CHOICES: &[(f32, &str)] = &[
@@ -127,6 +140,12 @@ pub const LUFS_SPEED_CHOICES: &[(u8, &str)] = &[
     (2, "Fast"),
 ];
 
+pub const DEESSER_CHOICES: &[(ConfigDeEsserMode, &str)] = &[
+    (ConfigDeEsserMode::Off, "Off"),
+    (ConfigDeEsserMode::Gentle, "Gentle (5-8k)"),
+    (ConfigDeEsserMode::Strong, "Strong (5-8k)"),
+];
+
 pub const TX_DUCK_CHOICES: &[(f32, &str)] = &[
     (0.0, "Off"),
     (6.0, "-6 dB"),
@@ -151,6 +170,12 @@ pub const OPUS_ENHANCE_CHOICES: &[(ConfigOpusEnhanceMode, &str)] = &[
     (ConfigOpusEnhanceMode::DeepPlc, "Deep PLC (Default)"),
     (ConfigOpusEnhanceMode::Lace, "Deep PLC + LACE"),
     (ConfigOpusEnhanceMode::NoLace, "Deep PLC + NoLACE"),
+];
+
+pub const COMFORT_CHOICES: &[(ConfigComfortAmbience, &str)] = &[
+    (ConfigComfortAmbience::Off, "Off"),
+    (ConfigComfortAmbience::Subtle, "Pink (-64 dBFS)"),
+    (ConfigComfortAmbience::RoomCozy, "Micro Room (ER)"),
 ];
 
 pub fn decoded_avatar_to_slint(av: &DecodedAvatar) -> slint::Image {
@@ -628,9 +653,19 @@ pub fn open_settings_modal(
     app.set_set_ptt_idx(ptt_idx as i32);
     app.set_set_ptt_val(ptt_names[ptt_idx].clone());
 
+    app.set_set_preset_notice("".into());
     let (vad_idx, vad_val) = nearest_f32_choice(cfg.audio.vad_threshold, VAD_CHOICES, 1);
     app.set_set_vad_idx(vad_idx);
     app.set_set_vad_val(vad_val);
+
+    let pr_idx = PREROLL_CHOICES
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, (ms, _))| ms.abs_diff(cfg.audio.vad_preroll_ms))
+        .map(|(i, _)| i)
+        .unwrap_or(1);
+    app.set_set_preroll_idx(pr_idx as i32);
+    app.set_set_preroll_val(PREROLL_CHOICES[pr_idx].1.into());
 
     let br_idx = BITRATE_CHOICES
         .iter()
@@ -641,15 +676,22 @@ pub fn open_settings_modal(
     app.set_set_bitrate_idx(br_idx as i32);
     app.set_set_bitrate_val(BITRATE_CHOICES[br_idx].1.into());
 
+    let tr_idx = TX_REDUNDANCY_CHOICES
+        .iter()
+        .position(|(m, _)| *m == cfg.audio.tx_redundancy_mode)
+        .unwrap_or(1);
+    app.set_set_tx_redundancy_idx(tr_idx as i32);
+    app.set_set_tx_redundancy_val(TX_REDUNDANCY_CHOICES[tr_idx].1.into());
+
     let (mg_idx, mg_val) = nearest_f32_choice(cfg.audio.mic_gain_db, MIC_GAIN_CHOICES, 1);
     app.set_set_mic_gain_idx(mg_idx);
     app.set_set_mic_gain_val(mg_val);
     app.set_master_vol_pct((cfg.audio.master_volume.clamp(0.0, 2.0) * 100.0).round());
 
-    // DSP & Comfort Auto-Level
+    // DSP, DeepFilterNet3, NetEQ & Comfort Auto-Level
     app.set_set_aec(cfg.audio.enable_aec3 && cfg.audio.loopback_aec_enabled);
     let effective_tx_ns = if !cfg.audio.enable_ns {
-        ConfigTxNsLevel::Off
+        ConfigDeepFilterStrength::Off
     } else {
         cfg.audio.tx_ns_level
     };
@@ -659,6 +701,15 @@ pub fn open_settings_modal(
         .unwrap_or(2);
     app.set_set_tx_ns_idx(ns_idx as i32);
     app.set_set_tx_ns_val(TX_NS_CHOICES[ns_idx].1.into());
+
+    let rns_idx = RX_NS_CHOICES
+        .iter()
+        .position(|(lvl, _)| *lvl == cfg.audio.rx_denoise_strength)
+        .unwrap_or(0);
+    app.set_set_rx_ns_idx(rns_idx as i32);
+    app.set_set_rx_ns_val(RX_NS_CHOICES[rns_idx].1.into());
+    app.set_set_neteq_timescale(cfg.audio.neteq_time_scale_enabled);
+
     app.set_set_agc(cfg.audio.enable_agc2);
     app.set_set_hpf(cfg.audio.enable_hpf);
     app.set_set_rx_lufs(cfg.audio.rx_auto_level_enabled);
@@ -669,7 +720,7 @@ pub fn open_settings_modal(
     app.set_set_lufs_floor_val(fl_val);
 
     let (cl_idx, cl_val) =
-        nearest_f32_choice(cfg.audio.auto_level_ceiling_lufs, LUFS_CEIL_CHOICES, 2);
+        nearest_f32_choice(cfg.audio.auto_level_ceiling_lufs, LUFS_CEIL_CHOICES, 0);
     app.set_set_lufs_ceil_idx(cl_idx);
     app.set_set_lufs_ceil_val(cl_val);
 
@@ -681,6 +732,13 @@ pub fn open_settings_modal(
     let sp_idx = cfg.audio.auto_level_speed.min(2) as usize;
     app.set_set_lufs_speed_idx(sp_idx as i32);
     app.set_set_lufs_speed_val(LUFS_SPEED_CHOICES[sp_idx].1.into());
+
+    let ds_idx = DEESSER_CHOICES
+        .iter()
+        .position(|(m, _)| *m == cfg.audio.deesser_mode)
+        .unwrap_or(1);
+    app.set_set_deesser_idx(ds_idx as i32);
+    app.set_set_deesser_val(DEESSER_CHOICES[ds_idx].1.into());
 
     let (td_idx, td_val) =
         nearest_f32_choice(cfg.audio.tx_ducking_db.abs(), TX_DUCK_CHOICES, 0);
@@ -708,6 +766,15 @@ pub fn open_settings_modal(
     app.set_set_opus_bwe(cfg.audio.opus_osce_bwe);
 
     app.set_set_spatial(cfg.audio.spatial_pan_enabled);
+    app.set_set_dugan(cfg.audio.dugan_automixer_enabled);
+    app.set_set_spectral_unmask(cfg.audio.spectral_unmasking_enabled);
+    let ca_idx = COMFORT_CHOICES
+        .iter()
+        .position(|(m, _)| *m == cfg.audio.comfort_ambience)
+        .unwrap_or(1);
+    app.set_set_comfort_ambience_idx(ca_idx as i32);
+    app.set_set_comfort_ambience_val(COMFORT_CHOICES[ca_idx].1.into());
+
     app.set_set_ducking(cfg.audio.smart_ducking_db > 0.0);
     app.set_set_cues(cfg.audio.audio_cues_enabled);
 
@@ -839,10 +906,20 @@ pub fn read_settings_from_ui(
         .clamp(0, (VAD_CHOICES.len() - 1) as i32) as usize;
     audio.vad_threshold = VAD_CHOICES[vad_i].0;
 
+    let pr_i = app
+        .get_set_preroll_idx()
+        .clamp(0, (PREROLL_CHOICES.len() - 1) as i32) as usize;
+    audio.vad_preroll_ms = PREROLL_CHOICES[pr_i].0;
+
     let br_i = app
         .get_set_bitrate_idx()
         .clamp(0, (BITRATE_CHOICES.len() - 1) as i32) as usize;
     audio.opus_bitrate_bps = BITRATE_CHOICES[br_i].0;
+
+    let tr_i = app
+        .get_set_tx_redundancy_idx()
+        .clamp(0, (TX_REDUNDANCY_CHOICES.len() - 1) as i32) as usize;
+    audio.tx_redundancy_mode = TX_REDUNDANCY_CHOICES[tr_i].0;
 
     let mg_i = app
         .get_set_mic_gain_idx()
@@ -857,7 +934,14 @@ pub fn read_settings_from_ui(
         .get_set_tx_ns_idx()
         .clamp(0, (TX_NS_CHOICES.len() - 1) as i32) as usize;
     audio.tx_ns_level = TX_NS_CHOICES[ns_i].0;
-    audio.enable_ns = audio.tx_ns_level != ConfigTxNsLevel::Off;
+    audio.enable_ns = audio.tx_ns_level != ConfigDeepFilterStrength::Off;
+
+    let rns_i = app
+        .get_set_rx_ns_idx()
+        .clamp(0, (RX_NS_CHOICES.len() - 1) as i32) as usize;
+    audio.rx_denoise_strength = RX_NS_CHOICES[rns_i].0;
+    audio.neteq_time_scale_enabled = app.get_set_neteq_timescale();
+
     audio.enable_agc2 = app.get_set_agc();
     audio.enable_hpf = app.get_set_hpf();
 
@@ -883,6 +967,11 @@ pub fn read_settings_from_ui(
         .clamp(0, (LUFS_SPEED_CHOICES.len() - 1) as i32) as usize;
     audio.auto_level_speed = LUFS_SPEED_CHOICES[sp_i].0;
 
+    let ds_i = app
+        .get_set_deesser_idx()
+        .clamp(0, (DEESSER_CHOICES.len() - 1) as i32) as usize;
+    audio.deesser_mode = DEESSER_CHOICES[ds_i].0;
+
     let td_i = app
         .get_set_tx_duck_idx()
         .clamp(0, (TX_DUCK_CHOICES.len() - 1) as i32) as usize;
@@ -905,6 +994,14 @@ pub fn read_settings_from_ui(
     audio.opus_osce_bwe = app.get_set_opus_bwe();
 
     audio.spatial_pan_enabled = app.get_set_spatial();
+    audio.dugan_automixer_enabled = app.get_set_dugan();
+    audio.spectral_unmasking_enabled = app.get_set_spectral_unmask();
+
+    let ca_i = app
+        .get_set_comfort_ambience_idx()
+        .clamp(0, (COMFORT_CHOICES.len() - 1) as i32) as usize;
+    audio.comfort_ambience = COMFORT_CHOICES[ca_i].0;
+
     audio.smart_ducking_db = if app.get_set_ducking() {
         if cfg.audio.smart_ducking_db > 0.0 {
             cfg.audio.smart_ducking_db
@@ -1021,6 +1118,151 @@ pub fn open_tofu_modal(app: &AppWindow, prompt: &TofuPrompt) {
     app.set_active_modal("tofu".into());
 }
 
+pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
+    let set_vad = |i: usize| {
+        app.set_set_vad_idx(i as i32);
+        app.set_set_vad_val(VAD_CHOICES[i].1.into());
+    };
+    let set_preroll = |i: usize| {
+        app.set_set_preroll_idx(i as i32);
+        app.set_set_preroll_val(PREROLL_CHOICES[i].1.into());
+    };
+    let set_bitrate = |i: usize| {
+        app.set_set_bitrate_idx(i as i32);
+        app.set_set_bitrate_val(BITRATE_CHOICES[i].1.into());
+    };
+    let set_redundancy = |i: usize| {
+        app.set_set_tx_redundancy_idx(i as i32);
+        app.set_set_tx_redundancy_val(TX_REDUNDANCY_CHOICES[i].1.into());
+    };
+    let set_tx_ns = |i: usize| {
+        app.set_set_tx_ns_idx(i as i32);
+        app.set_set_tx_ns_val(TX_NS_CHOICES[i].1.into());
+    };
+    let set_rx_ns = |i: usize| {
+        app.set_set_rx_ns_idx(i as i32);
+        app.set_set_rx_ns_val(RX_NS_CHOICES[i].1.into());
+    };
+    let set_deesser = |i: usize| {
+        app.set_set_deesser_idx(i as i32);
+        app.set_set_deesser_val(DEESSER_CHOICES[i].1.into());
+    };
+    let set_opus_enh = |i: usize| {
+        app.set_set_opus_enhance_idx(i as i32);
+        app.set_set_opus_enhance_val(OPUS_ENHANCE_CHOICES[i].1.into());
+    };
+    let set_comfort = |i: usize| {
+        app.set_set_comfort_ambience_idx(i as i32);
+        app.set_set_comfort_ambience_val(COMFORT_CHOICES[i].1.into());
+    };
+    let set_eq = |i: usize| {
+        app.set_set_eq_idx(i as i32);
+        app.set_set_eq_val(RX_EQ_CHOICES[i].1.into());
+    };
+    let set_lim = |i: usize| {
+        app.set_set_limiter_ceil_idx(i as i32);
+        app.set_set_limiter_ceil_val(LIMITER_CEIL_CHOICES[i].1.into());
+    };
+
+    let label = match preset_id {
+        1 => {
+            set_vad(0);
+            set_preroll(0);
+            set_bitrate(1);
+            set_redundancy(1);
+            set_tx_ns(1);
+            set_rx_ns(0);
+            app.set_set_hpf(true);
+            app.set_set_agc(true);
+            app.set_set_neteq_timescale(true);
+            set_opus_enh(1);
+            app.set_set_opus_bwe(true);
+            app.set_set_spatial(true);
+            app.set_set_dugan(true);
+            app.set_set_spectral_unmask(true);
+            set_comfort(0);
+            app.set_set_rx_lufs(true);
+            set_deesser(1);
+            set_eq(1);
+            set_lim(0);
+            tr(zh, "低延迟开黑", "Low-Latency Gaming")
+        }
+        2 => {
+            set_vad(2);
+            set_preroll(2);
+            set_bitrate(1);
+            set_redundancy(2);
+            set_tx_ns(3);
+            set_rx_ns(2);
+            app.set_set_hpf(true);
+            app.set_set_agc(true);
+            app.set_set_neteq_timescale(true);
+            set_opus_enh(3);
+            app.set_set_opus_bwe(true);
+            app.set_set_spatial(true);
+            app.set_set_dugan(true);
+            app.set_set_spectral_unmask(true);
+            set_comfort(2);
+            app.set_set_rx_lufs(true);
+            set_deesser(2);
+            set_eq(1);
+            set_lim(1);
+            tr(zh, "嘈杂环境强降噪", "Noisy Room Max AI")
+        }
+        3 => {
+            set_vad(0);
+            set_preroll(1);
+            set_bitrate(3);
+            set_redundancy(0);
+            set_tx_ns(0);
+            set_rx_ns(0);
+            app.set_set_hpf(false);
+            app.set_set_agc(false);
+            app.set_set_neteq_timescale(false);
+            set_opus_enh(1);
+            app.set_set_opus_bwe(false);
+            app.set_set_spatial(false);
+            app.set_set_dugan(false);
+            app.set_set_spectral_unmask(false);
+            set_comfort(0);
+            app.set_set_rx_lufs(false);
+            set_deesser(0);
+            set_eq(0);
+            set_lim(0);
+            tr(zh, "录音棚直通", "Studio Raw")
+        }
+        _ => {
+            set_vad(1);
+            set_preroll(1);
+            set_bitrate(1);
+            set_redundancy(1);
+            set_tx_ns(2);
+            set_rx_ns(0);
+            app.set_set_hpf(true);
+            app.set_set_agc(true);
+            app.set_set_neteq_timescale(true);
+            set_opus_enh(1);
+            app.set_set_opus_bwe(true);
+            app.set_set_spatial(true);
+            app.set_set_dugan(true);
+            app.set_set_spectral_unmask(true);
+            set_comfort(1);
+            app.set_set_rx_lufs(true);
+            set_deesser(1);
+            set_eq(0);
+            set_lim(0);
+            tr(zh, "清晰人声", "Voice Clarity")
+        }
+    };
+
+    let notice = if zh {
+        format!("已应用「{label}」预设，点击下方“保存并生效”即可写入配置。")
+    } else {
+        format!("Applied \"{label}\" preset — click Save & Apply to persist.")
+    };
+    app.set_set_preset_notice(notice.into());
+}
+
 pub fn format_user_telemetry(user: &UserView) -> String {
     let lufs_state = if user.prefs.gated_lufs_enabled {
         if user.lufs_frozen {
@@ -1031,34 +1273,33 @@ pub fn format_user_telemetry(user: &UserView) -> String {
     } else {
         "LUFS auto-level off".to_owned()
     };
-    #[cfg(feature = "deep-filter")]
-    let heavy_active_label = "NS: DeepFilter3";
-    #[cfg(feature = "deep-filter")]
-    let heavy_idle_label = "NS: DeepFilter3 (idle)";
-    #[cfg(not(feature = "deep-filter"))]
-    let heavy_active_label = "NS: Strong 21dB";
-    #[cfg(not(feature = "deep-filter"))]
-    let heavy_idle_label = "NS: Strong 21dB (idle)";
 
-    let ns_state = match user.prefs.ns_mode {
-        RxNoiseSuppressionMode::Off => "NS: off",
-        RxNoiseSuppressionMode::LightWebRtc => {
-            if user.ns_suspended {
-                "NS: Light 12dB (idle)"
-            } else {
-                "NS: Light 12dB"
-            }
-        }
-        RxNoiseSuppressionMode::HeavyDeepFilter => {
-            if user.ns_suspended {
-                heavy_idle_label
-            } else {
-                heavy_active_label
-            }
-        }
+    let ns_override = match user.prefs.ns_mode {
+        UserRxNsOverride::FollowGlobal => "FollowGlobal",
+        UserRxNsOverride::Off => "Off",
+        UserRxNsOverride::ForceDeepFilter => "ForceDF3",
     };
+    let ns_state = if user.ns_active {
+        if user.ns_suspended {
+            format!("DeepFilter3: idle [{ns_override}]")
+        } else {
+            format!("DeepFilter3: active [{ns_override}]")
+        }
+    } else {
+        format!("DeepFilter3: off [{ns_override}]")
+    };
+
+    let pan_pct = (user.spatial_pan * 100.0).round() as i32;
+    let seat_state = if pan_pct.abs() < 3 {
+        "Seat: C".to_owned()
+    } else if pan_pct < 0 {
+        format!("Seat: L{}%", -pan_pct)
+    } else {
+        format!("Seat: R{}%", pan_pct)
+    };
+
     format!(
-        "Session {} | RMS {:.1} dBFS | {lufs_state} | {ns_state}",
+        "Session {} | RMS {:.1} dBFS | {lufs_state} | {ns_state} | {seat_state}",
         user.session, user.rms_db
     )
 }
@@ -1224,9 +1465,9 @@ pub fn open_user_modal(
         .collect();
     sync_model_rc(&app.get_um_ns_modes(), ns_modes, |m| app.set_um_ns_modes(m));
     let ns_idx = match user.prefs.ns_mode {
-        RxNoiseSuppressionMode::Off => 0,
-        RxNoiseSuppressionMode::LightWebRtc => 1,
-        RxNoiseSuppressionMode::HeavyDeepFilter => 2,
+        UserRxNsOverride::FollowGlobal => 0,
+        UserRxNsOverride::Off => 1,
+        UserRxNsOverride::ForceDeepFilter => 2,
     };
     app.set_um_ns_idx(ns_idx as i32);
     app.set_um_ns_val(USER_NS_LABELS[ns_idx].into());

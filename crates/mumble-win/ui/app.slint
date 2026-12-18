@@ -236,9 +236,9 @@ export component AppWindow inherits Window {
         } else if (id == "dsp") {
             root.open-settings-tab(1);
         } else if (id == "prefs" || id == "shortcuts") {
-            root.open-settings-tab(2);
-        } else if (id == "network") {
             root.open-settings-tab(3);
+        } else if (id == "network") {
+            root.open-settings-tab(4);
         } else if (id == "compact") {
             root.compact-mode = !root.compact-mode;
             root.compact-mode-toggled(root.compact-mode);
@@ -543,28 +543,41 @@ export component AppWindow inherits Window {
     in property <[string]> set-vad-options: ["Sensitive", "Balanced", "Strict"];
     in-out property <int> set-vad-idx: 1;
     in-out property <string> set-vad-val: "Balanced";
-    in property <[string]> set-bitrate-options: ["24 kbps (Voice)", "40 kbps (Default)", "48 kbps (Music)", "72 kbps (High)"];
+    in property <[string]> set-preroll-options: ["100 ms", "120 ms (Std)", "150 ms"];
+    in-out property <int> set-preroll-idx: 1;
+    in-out property <string> set-preroll-val: "120 ms (Std)";
+    in property <[string]> set-bitrate-options: ["24 kbps (Voice)", "40 kbps (Std)", "48 kbps (Music)", "72 kbps (High)"];
     in-out property <int> set-bitrate-idx: 1;
-    in-out property <string> set-bitrate-val: "40 kbps (Default)";
+    in-out property <string> set-bitrate-val: "40 kbps (Std)";
+    in property <[string]> set-tx-redundancy-options: ["Off", "Auto (FEC+DRED)", "Always On (DRED)"];
+    in-out property <int> set-tx-redundancy-idx: 1;
+    in-out property <string> set-tx-redundancy-val: "Auto (FEC+DRED)";
     in-out property <int> set-mic-gain-idx: 1;
     in-out property <string> set-mic-gain-val: "0 dB";
     in property <bool> set-mic-preview: false;
     in property <bool> set-loopback-test: false;
-    in-out property <bool> set-aec: true;
-    in property <[string]> set-tx-ns-options: ["Off", "Light (12 dB)", "Balanced (18 dB)", "Strong (21 dB)"];
+    in-out property <bool> set-aec: false;
+    in property <[string]> set-tx-ns-options: ["Off", "Light (12 dB)", "Balanced (18 dB)", "Strong (30 dB)", "Max (Full AI)"];
     in-out property <int> set-tx-ns-idx: 2;
     in-out property <string> set-tx-ns-val: "Balanced (18 dB)";
+    in property <[string]> set-rx-ns-options: ["Off", "Light (12 dB)", "Balanced (18 dB)", "Strong (30 dB)", "Max (Full AI)"];
+    in-out property <int> set-rx-ns-idx: 0;
+    in-out property <string> set-rx-ns-val: "Off";
+    in-out property <bool> set-neteq-timescale: true;
     in-out property <bool> set-agc: true;
     in-out property <bool> set-hpf: true;
     in-out property <bool> set-rx-lufs: true;
     in-out property <int> set-lufs-floor-idx: 1;
     in-out property <string> set-lufs-floor-val: "-24 LUFS";
-    in-out property <int> set-lufs-ceil-idx: 2;
-    in-out property <string> set-lufs-ceil-val: "-12 LUFS";
+    in-out property <int> set-lufs-ceil-idx: 0;
+    in-out property <string> set-lufs-ceil-val: "-16 LUFS";
     in-out property <int> set-lufs-boost-idx: 1;
     in-out property <string> set-lufs-boost-val: "+12 dB";
     in-out property <int> set-lufs-speed-idx: 1;
     in-out property <string> set-lufs-speed-val: "Balanced";
+    in property <[string]> set-deesser-options: ["Off", "Gentle (5-8k)", "Strong (5-8k)"];
+    in-out property <int> set-deesser-idx: 1;
+    in-out property <string> set-deesser-val: "Gentle (5-8k)";
     in-out property <int> set-tx-duck-idx: 0;
     in-out property <string> set-tx-duck-val: "Off";
     in-out property <int> set-limiter-ceil-idx: 0;
@@ -576,8 +589,14 @@ export component AppWindow inherits Window {
     in-out property <string> set-opus-enhance-val: "Deep PLC (Default)";
     in-out property <bool> set-opus-bwe: true;
     in-out property <bool> set-spatial: true;
+    in-out property <bool> set-dugan: true;
+    in-out property <bool> set-spectral-unmask: true;
+    in property <[string]> set-comfort-ambience-options: ["Off", "Pink (-64 dBFS)", "Micro Room (ER)"];
+    in-out property <int> set-comfort-ambience-idx: 1;
+    in-out property <string> set-comfort-ambience-val: "Pink (-64 dBFS)";
     in-out property <bool> set-ducking: true;
     in-out property <bool> set-cues: true;
+    in-out property <string> set-preset-notice: "";
     in property <[string]> shortcut-key-names: ["Disabled", "Left Alt", "F9", "F10", "F11", "Pause", "Mouse 4", "Mouse 5"];
     in-out property <int> set-hk-mute-idx: 0;
     in-out property <string> set-hk-mute-val: "Disabled";
@@ -731,6 +750,7 @@ export component AppWindow inherits Window {
 
     // Settings callbacks
     callback save-settings-clicked();
+    callback apply-audio-preset(int);
     callback toggle-mic-preview(bool);
     callback toggle-loopback-test(bool);
     callback test-cue-clicked();
@@ -2826,9 +2846,15 @@ export component AppWindow inherits Window {
         set-vad-options: root.set-vad-options;
         set-vad-idx <=> root.set-vad-idx;
         set-vad-val <=> root.set-vad-val;
+        set-preroll-options: root.set-preroll-options;
+        set-preroll-idx <=> root.set-preroll-idx;
+        set-preroll-val <=> root.set-preroll-val;
         set-bitrate-options: root.set-bitrate-options;
         set-bitrate-idx <=> root.set-bitrate-idx;
         set-bitrate-val <=> root.set-bitrate-val;
+        set-tx-redundancy-options: root.set-tx-redundancy-options;
+        set-tx-redundancy-idx <=> root.set-tx-redundancy-idx;
+        set-tx-redundancy-val <=> root.set-tx-redundancy-val;
         set-mic-gain-idx <=> root.set-mic-gain-idx;
         set-mic-gain-val <=> root.set-mic-gain-val;
         set-mic-preview: root.set-mic-preview;
@@ -2837,6 +2863,10 @@ export component AppWindow inherits Window {
         set-tx-ns-options: root.set-tx-ns-options;
         set-tx-ns-idx <=> root.set-tx-ns-idx;
         set-tx-ns-val <=> root.set-tx-ns-val;
+        set-rx-ns-options: root.set-rx-ns-options;
+        set-rx-ns-idx <=> root.set-rx-ns-idx;
+        set-rx-ns-val <=> root.set-rx-ns-val;
+        set-neteq-timescale <=> root.set-neteq-timescale;
         set-agc <=> root.set-agc;
         set-hpf <=> root.set-hpf;
         set-rx-lufs <=> root.set-rx-lufs;
@@ -2848,6 +2878,9 @@ export component AppWindow inherits Window {
         set-lufs-boost-val <=> root.set-lufs-boost-val;
         set-lufs-speed-idx <=> root.set-lufs-speed-idx;
         set-lufs-speed-val <=> root.set-lufs-speed-val;
+        set-deesser-options: root.set-deesser-options;
+        set-deesser-idx <=> root.set-deesser-idx;
+        set-deesser-val <=> root.set-deesser-val;
         set-tx-duck-idx <=> root.set-tx-duck-idx;
         set-tx-duck-val <=> root.set-tx-duck-val;
         set-limiter-ceil-idx <=> root.set-limiter-ceil-idx;
@@ -2859,8 +2892,14 @@ export component AppWindow inherits Window {
         set-opus-enhance-val <=> root.set-opus-enhance-val;
         set-opus-bwe <=> root.set-opus-bwe;
         set-spatial <=> root.set-spatial;
+        set-dugan <=> root.set-dugan;
+        set-spectral-unmask <=> root.set-spectral-unmask;
+        set-comfort-ambience-options: root.set-comfort-ambience-options;
+        set-comfort-ambience-idx <=> root.set-comfort-ambience-idx;
+        set-comfort-ambience-val <=> root.set-comfort-ambience-val;
         set-ducking <=> root.set-ducking;
         set-cues <=> root.set-cues;
+        set-preset-notice <=> root.set-preset-notice;
         shortcut-key-names: root.shortcut-key-names;
         set-hk-mute-idx <=> root.set-hk-mute-idx;
         set-hk-mute-val <=> root.set-hk-mute-val;
@@ -2902,6 +2941,7 @@ export component AppWindow inherits Window {
         known-certs: root.known-certs;
         close-clicked => { root.close-modal(); }
         save-clicked => { root.save-settings-clicked(); }
+        apply-audio-preset(id) => { root.apply-audio-preset(id); }
         toggle-mic-preview(en) => { root.toggle-mic-preview(en); }
         toggle-loopback-test(en) => { root.toggle-loopback-test(en); }
         test-cue-clicked => { root.test-cue-clicked(); }

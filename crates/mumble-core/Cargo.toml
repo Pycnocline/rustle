@@ -6,12 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["codec-opus1"]
-codec-opus1 = ["mumble-dsp/codec-opus1"]
-codec-rusty-opus = ["mumble-dsp/codec-rusty-opus"]
-codec-libopus = ["mumble-dsp/codec-libopus"]
-codec-libopus-dred = ["mumble-dsp/codec-libopus-dred"]
-deep-filter = ["mumble-dsp/deep-filter"]
+default = []
 
 [dependencies]
 mumble-dsp = { workspace = true }

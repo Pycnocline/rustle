@@ -16,9 +16,10 @@ pub use cert::{
     regenerate_client_identity,
 };
 pub use config::{
-    AppConfig, AudioSettings, ConfigNsMode, ConfigOpusEnhanceMode, ConfigRxEqPreset,
-    ConfigTransmitMode, ConfigTxNsLevel, NetworkSettings, PinnedCert, PttKeyBind, SavedServer,
-    SavedUserPrefs, ShortcutsConfig, UiLanguage, UiSettings, UiTheme, WhisperConfig,
+    AppConfig, AudioSettings, ConfigComfortAmbience, ConfigDeEsserMode, ConfigDeepFilterStrength,
+    ConfigNsMode, ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigTransmitMode, ConfigTxNsLevel,
+    ConfigTxRedundancyMode, ConfigUserNsOverride, NetworkSettings, PinnedCert, PttKeyBind,
+    SavedServer, SavedUserPrefs, ShortcutsConfig, UiLanguage, UiSettings, UiTheme, WhisperConfig,
     WhisperTargetMode,
 };
 pub use engine::{CoreEngine, UiNotifyCallback};
@@ -30,7 +31,9 @@ pub use model::{
     strip_chat_html_for_display, strip_html_basic,
 };
 pub use mumble_dsp::{
-    AtomicAudioDiagnostics, AudioDiagnosticsSnapshot, AutoLevelConfig, CueKind,
-    OpusDecoderConfig, OpusDecoderEnhanceMode, RxEqPreset, RxNoiseSuppressionMode, TransmitMode,
-    TxNsLevel, UserRxPrefs, opus_backend_label, opus_supports_neural_decoder,
+    AtomicAudioDiagnostics, AudioDiagnosticsSnapshot, AutoLevelConfig, ComfortAmbienceMode,
+    CueKind, DEFAULT_PREROLL_MS, DeEsserMode, DeepFilterStrength, MixerConfig, OpusDecoderConfig,
+    OpusDecoderEnhanceMode, RxEqPreset, RxNoiseSuppressionMode, TransmitMode, TxNsLevel,
+    TxRedundancyMode, UserRxNsOverride, UserRxPrefs, opus_backend_label,
+    opus_supports_neural_decoder,
 };

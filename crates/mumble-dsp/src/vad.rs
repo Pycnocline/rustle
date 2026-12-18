@@ -1,7 +1,11 @@
-use earshot::{Detector, FRAME_SIZE as EARSHOT_FRAME_16K};
+use silero_vad_pure::{SampleRate as SileroSampleRate, SileroVad};
 
-use crate::FRAME_SAMPLES_10MS;
 use crate::resampler::Decimator3to1;
+use crate::{FRAME_SAMPLES_10MS, VAD_FRAME_SAMPLES};
+
+/// Maximum pre-roll capacity in 10 ms frames (supports up to 150 ms + margin cleanly).
+pub const MAX_PREROLL_FRAMES: usize = 16;
+pub const DEFAULT_PREROLL_MS: u32 = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VadDecision {
@@ -14,12 +18,13 @@ pub struct VadDecision {
     pub just_opened: bool,
 }
 
-/// Zero-calibration minGRU Voice Activity Detector powered by `earshot` 2.0.
-/// Converts 48 kHz 10 ms mono frames to 16 kHz / 16 ms frames with hangover & pre-roll.
-pub struct EarshotVad {
-    detector: Box<Detector>,
+/// Neural Voice Activity Detector powered by pure-Rust `Silero VAD v6.2`.
+/// Downsamples 48 kHz 10 ms mono frames to 16 kHz / 32 ms (`512`-sample) chunks and
+/// maintains a configurable `100–150 ms` pre-roll ring buffer to prevent initial syllable clipping.
+pub struct SileroVadGate {
+    vad: SileroVad,
     decimator: Decimator3to1,
-    stage_16k: [f32; EARSHOT_FRAME_16K * 2],
+    stage_16k: [f32; VAD_FRAME_SAMPLES * 2],
     stage_len: usize,
     decim_scratch: [f32; 160],
     last_prob: f32,
@@ -27,17 +32,22 @@ pub struct EarshotVad {
     hangover_frames: u32,
     hangover_remaining: u32,
     prev_open: bool,
-    /// 30 ms (3 x 10 ms) pre-roll ring buffer to preserve initial consonant onsets.
-    preroll: [[f32; FRAME_SAMPLES_10MS]; 3],
+    preroll_target_frames: usize,
+    preroll: [[f32; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES],
+    preroll_write: usize,
     preroll_count: usize,
+    #[cfg(test)]
+    test_prob_override: Option<f32>,
 }
 
-impl EarshotVad {
-    pub fn new(threshold: f32, hangover_ms: u32) -> Self {
+impl SileroVadGate {
+    pub fn new(threshold: f32, hangover_ms: u32, preroll_ms: u32) -> Self {
+        let vad = SileroVad::new(SileroSampleRate::Hz16000)
+            .expect("embedded Silero VAD v6.2 weights must load");
         Self {
-            detector: Detector::default_boxed(),
+            vad,
             decimator: Decimator3to1::new(),
-            stage_16k: [0.0; EARSHOT_FRAME_16K * 2],
+            stage_16k: [0.0; VAD_FRAME_SAMPLES * 2],
             stage_len: 0,
             decim_scratch: [0.0; 160],
             last_prob: 0.0,
@@ -45,25 +55,59 @@ impl EarshotVad {
             hangover_frames: (hangover_ms / 10).clamp(5, 100),
             hangover_remaining: 0,
             prev_open: false,
-            preroll: [[0.0; FRAME_SAMPLES_10MS]; 3],
+            preroll_target_frames: preroll_ms_to_frames(preroll_ms),
+            preroll: [[0.0; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES],
+            preroll_write: 0,
             preroll_count: 0,
+            #[cfg(test)]
+            test_prob_override: None,
         }
     }
 
-    pub fn set_params(&mut self, threshold: f32, hangover_ms: u32) {
+    #[cfg(test)]
+    pub fn set_test_prob_override(&mut self, prob: Option<f32>) {
+        self.test_prob_override = prob;
+    }
+
+    pub fn set_params(&mut self, threshold: f32, hangover_ms: u32, preroll_ms: u32) {
         self.threshold = threshold.clamp(0.05, 0.95);
         self.hangover_frames = (hangover_ms / 10).clamp(5, 100);
+        self.preroll_target_frames = preroll_ms_to_frames(preroll_ms);
+        if self.preroll_count > self.preroll_target_frames {
+            self.preroll_count = self.preroll_target_frames;
+        }
+    }
+
+    #[inline]
+    pub const fn preroll_frames(&self) -> usize {
+        self.preroll_target_frames
+    }
+
+    #[inline]
+    pub const fn last_prob(&self) -> f32 {
+        self.last_prob
     }
 
     pub fn reset(&mut self) {
-        self.detector.reset();
+        self.vad.reset();
         self.decimator.reset();
         self.stage_16k.fill(0.0);
         self.stage_len = 0;
         self.last_prob = 0.0;
         self.hangover_remaining = 0;
         self.prev_open = false;
+        self.preroll_write = 0;
         self.preroll_count = 0;
+    }
+
+    #[inline]
+    fn push_preroll(&mut self, frame_48k: &[f32; FRAME_SAMPLES_10MS]) {
+        if self.preroll_target_frames == 0 {
+            return;
+        }
+        self.preroll[self.preroll_write] = *frame_48k;
+        self.preroll_write = (self.preroll_write + 1) % MAX_PREROLL_FRAMES;
+        self.preroll_count = (self.preroll_count + 1).min(self.preroll_target_frames);
     }
 
     /// Evaluates one 10 ms 48 kHz mono frame (`480` samples) with zero heap allocations.
@@ -77,17 +121,33 @@ impl EarshotVad {
             self.stage_len += produced;
         }
 
-        while self.stage_len >= EARSHOT_FRAME_16K {
-            let score = self.detector.predict(&self.stage_16k[..EARSHOT_FRAME_16K]);
-            self.last_prob = score.as_f32();
-            let rem = self.stage_len - EARSHOT_FRAME_16K;
+        while self.stage_len >= VAD_FRAME_SAMPLES {
+            if let Ok(prob) = self.vad.process(&self.stage_16k[..VAD_FRAME_SAMPLES]) {
+                self.last_prob = if prob.is_finite() {
+                    prob.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+            let rem = self.stage_len - VAD_FRAME_SAMPLES;
             if rem > 0 {
-                self.stage_16k.copy_within(EARSHOT_FRAME_16K..self.stage_len, 0);
+                self.stage_16k
+                    .copy_within(VAD_FRAME_SAMPLES..self.stage_len, 0);
             }
             self.stage_len = rem;
         }
 
-        let is_speech_now = self.last_prob >= self.threshold;
+        #[cfg(test)]
+        let effective_prob = if let Some(p) = self.test_prob_override {
+            self.last_prob = p;
+            p
+        } else {
+            self.last_prob
+        };
+        #[cfg(not(test))]
+        let effective_prob = self.last_prob;
+
+        let is_speech_now = effective_prob >= self.threshold;
         if is_speech_now {
             self.hangover_remaining = self.hangover_frames;
         } else if self.hangover_remaining > 0 {
@@ -100,11 +160,8 @@ impl EarshotVad {
         self.prev_open = gate_open;
 
         if !gate_open {
-            // Keep rolling 30 ms pre-roll while closed
-            self.preroll[0] = self.preroll[1];
-            self.preroll[1] = self.preroll[2];
-            self.preroll[2] = *frame_48k;
-            self.preroll_count = (self.preroll_count + 1).min(3);
+            // Keep rolling 100-150 ms pre-roll while closed so onset preserves consonants cleanly.
+            self.push_preroll(frame_48k);
         }
 
         VadDecision {
@@ -116,15 +173,39 @@ impl EarshotVad {
         }
     }
 
-    /// Returns stored pre-roll frames left-aligned at `out[0..count]` and clears pre-roll count.
-    pub fn take_preroll(&mut self) -> ([[f32; FRAME_SAMPLES_10MS]; 3], usize) {
-        let count = self.preroll_count.min(3);
+    /// Writes stored pre-roll frames in strict chronological order into `out[0..count]`
+    /// and clears the pre-roll buffer (zero heap allocations).
+    pub fn take_preroll_into(
+        &mut self,
+        out: &mut [[f32; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES],
+    ) -> usize {
+        let count = self.preroll_count.min(self.preroll_target_frames);
         self.preroll_count = 0;
-        let mut out = [[0.0f32; FRAME_SAMPLES_10MS]; 3];
-        let start = 3 - count;
-        out[..count].copy_from_slice(&self.preroll[start..(start + count)]);
-        (out, count)
+        if count == 0 {
+            return 0;
+        }
+        let start = (self.preroll_write + MAX_PREROLL_FRAMES - count) % MAX_PREROLL_FRAMES;
+        for (dst_idx, slot) in out.iter_mut().enumerate().take(count) {
+            let src_idx = (start + dst_idx) % MAX_PREROLL_FRAMES;
+            *slot = self.preroll[src_idx];
+        }
+        count
     }
+}
+
+#[inline]
+const fn preroll_ms_to_frames(preroll_ms: u32) -> usize {
+    if preroll_ms == 0 {
+        return 0;
+    }
+    let clamped_ms = if preroll_ms < 100 {
+        100
+    } else if preroll_ms > 150 {
+        150
+    } else {
+        preroll_ms
+    };
+    (clamped_ms / 10) as usize
 }
 
 #[cfg(test)]
@@ -133,9 +214,9 @@ mod tests {
 
     #[test]
     fn silence_never_opens_vad_gate() {
-        let mut vad = EarshotVad::new(0.5, 250);
+        let mut vad = SileroVadGate::new(0.45, 250, 120);
         let silence = [0.0f32; FRAME_SAMPLES_10MS];
-        for _ in 0..100 {
+        for _ in 0..120 {
             let d = vad.process_10ms(&silence);
             assert!(!d.gate_open);
             assert!(!d.is_terminator);
@@ -144,8 +225,7 @@ mod tests {
 
     #[test]
     fn broadband_impulsive_click_does_not_hold_long_speech() {
-        let mut vad = EarshotVad::new(0.5, 200);
-        // Simulate single keyboard tap impulse followed by silence
+        let mut vad = SileroVadGate::new(0.50, 200, 120);
         let mut click = [0.0f32; FRAME_SAMPLES_10MS];
         click[10] = 0.6;
         click[11] = -0.5;
@@ -158,6 +238,34 @@ mod tests {
                 open_count += 1;
             }
         }
-        assert!(open_count < 30);
+        assert!(open_count < 30, "unexpected long hold after impulse: {open_count}");
+    }
+
+    #[test]
+    fn preroll_ring_preserves_exact_100_to_150ms_chronological_order() {
+        let mut vad = SileroVadGate::new(0.50, 300, 120);
+        assert_eq!(vad.preroll_frames(), 12);
+
+        // Push 20 distinct quiet tagged frames so the ring wraps around past MAX_PREROLL_FRAMES
+        for tag in 1..=20u32 {
+            let mut f = [0.0f32; FRAME_SAMPLES_10MS];
+            f[0] = (tag as f32) * 1e-4;
+            let d = vad.process_10ms(&f);
+            assert!(!d.gate_open);
+        }
+
+        let mut out = [[0.0f32; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES];
+        let count = vad.take_preroll_into(&mut out);
+        assert_eq!(count, 12);
+        // Should contain the most recent 12 frames: tags 9..=20 in strict chronological order
+        for (i, slot) in out.iter().enumerate().take(count) {
+            let expected_tag = (9 + i) as f32 * 1e-4;
+            assert!(
+                (slot[0] - expected_tag).abs() < 1e-7,
+                "frame {i} out of order: got {}, expected {expected_tag}",
+                slot[0]
+            );
+        }
+        assert_eq!(vad.take_preroll_into(&mut out), 0);
     }
 }

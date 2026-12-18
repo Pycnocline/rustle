@@ -14,20 +14,22 @@ use mumble_core::cert::load_or_generate_identity;
 use mumble_core::{
     AclGroupView, AclRuleView, AclView, AppConfig, AudioDeviceInfo, AudioDeviceList,
     AudioDiagnosticsSnapshot, AudioSettings, BanView, ChannelView, ChatEntry, ChatImage,
-    ChatTargetMode, ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigTransmitMode, ConfigTxNsLevel,
+    ChatTargetMode, ConfigComfortAmbience, ConfigDeEsserMode, ConfigDeepFilterStrength,
+    ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigTransmitMode, ConfigTxRedundancyMode,
     ConnectionStatus, ContextActionView, CoreEngine, DecodedAvatar, NetworkSettings, PinnedCert,
-    PttKeyBind, RegisteredUserView, RichLink, RxNoiseSuppressionMode, SavedServer, ServerInfoView,
-    ServerPingView, ShortcutsConfig, TofuPrompt, TofuReason, TransportKind, UiLanguage, UiSettings,
-    UiSnapshot, UiTheme, UserRxPrefs, UserStatsView, UserView, WhisperConfig, WhisperTargetMode,
-    decode_avatar_rgba, decode_chat_image,
+    PttKeyBind, RegisteredUserView, RichLink, SavedServer, ServerInfoView, ServerPingView,
+    ShortcutsConfig, TofuPrompt, TofuReason, TransportKind, UiLanguage, UiSettings, UiSnapshot,
+    UiTheme, UserRxNsOverride, UserRxPrefs, UserStatsView, UserView, WhisperConfig,
+    WhisperTargetMode, decode_avatar_rgba, decode_chat_image,
 };
 use mumble_win::app_ui::{
-    ChatSendTarget, DiagBarMeta, MeterCache, UiHostHooks, bind_app_window,
-    build_context_menu_for_channel, build_context_menu_for_user, hotkey_idx_from_bind,
-    open_channel_modal, open_connect_modal, open_server_hub_modal, open_settings_modal,
-    open_tofu_modal, open_user_modal, parse_connect_inputs, read_new_acl_rule_from_ui,
-    read_settings_from_ui, stage_pending_chat_image, sync_acl_model, sync_diagnostics,
-    sync_settings_device_models, sync_structural, sync_user_modal_live, update_chat_target_ui,
+    ChatSendTarget, DiagBarMeta, MeterCache, UiHostHooks, apply_audio_preset_to_ui,
+    bind_app_window, build_context_menu_for_channel, build_context_menu_for_user,
+    hotkey_idx_from_bind, open_channel_modal, open_connect_modal, open_server_hub_modal,
+    open_settings_modal, open_tofu_modal, open_user_modal, parse_connect_inputs,
+    read_new_acl_rule_from_ui, read_settings_from_ui, stage_pending_chat_image, sync_acl_model,
+    sync_diagnostics, sync_settings_device_models, sync_structural, sync_user_modal_live,
+    update_chat_target_ui,
 };
 use mumble_win::ui_modals::SettingsModalChoices;
 use mumble_win::{AppWindow, ComboPopup, I18n, Theme, Tooltip};
@@ -467,6 +469,8 @@ fn build_rich_snapshot() -> UiSnapshot {
             lufs_frozen: false,
             in_comfort_window: true,
             ns_suspended: true,
+            ns_active: false,
+            spatial_pan: 0.0,
             prefs: UserRxPrefs::default(),
         },
     );
@@ -493,7 +497,7 @@ fn build_rich_snapshot() -> UiSnapshot {
                 label: "Squad Plan".to_owned(),
                 url: "https://mumble.info".to_owned(),
             }],
-            local_comment: Some("Boost +25%, light NS".to_owned()),
+            local_comment: Some("Boost +25%, Follow Global DeepFilter3".to_owned()),
             comment_hash: None,
             texture_hash: Some("alice-tex-hash-01".to_owned()),
             avatar: Some(alice_avatar),
@@ -505,11 +509,13 @@ fn build_rich_snapshot() -> UiSnapshot {
             lufs_frozen: false,
             in_comfort_window: true,
             ns_suspended: false,
+            ns_active: true,
+            spatial_pan: -0.22,
             prefs: UserRxPrefs {
                 volume: 1.25,
                 local_mute: false,
                 local_priority: true,
-                ns_mode: RxNoiseSuppressionMode::LightWebRtc,
+                ns_mode: UserRxNsOverride::FollowGlobal,
                 gated_lufs_enabled: true,
             },
         },
@@ -546,11 +552,13 @@ fn build_rich_snapshot() -> UiSnapshot {
             lufs_frozen: true,
             in_comfort_window: false,
             ns_suspended: true,
+            ns_active: true,
+            spatial_pan: 0.34,
             prefs: UserRxPrefs {
                 volume: 1.0,
                 local_mute: false,
                 local_priority: false,
-                ns_mode: RxNoiseSuppressionMode::HeavyDeepFilter,
+                ns_mode: UserRxNsOverride::ForceDeepFilter,
                 gated_lufs_enabled: true,
             },
         },
@@ -587,6 +595,8 @@ fn build_rich_snapshot() -> UiSnapshot {
             lufs_frozen: true,
             in_comfort_window: false,
             ns_suspended: true,
+            ns_active: false,
+            spatial_pan: 0.0,
             prefs: UserRxPrefs::default(),
         },
     );
@@ -1114,6 +1124,14 @@ fn slint_ui_interactive_and_visual_screenshots() {
     }
     {
         let app_w = app.as_weak();
+        app.on_apply_audio_preset(move |preset_id| {
+            let Some(app) = app_w.upgrade() else { return };
+            let zh = app.get_set_lang_zh();
+            apply_audio_preset_to_ui(&app, preset_id, zh);
+        });
+    }
+    {
+        let app_w = app.as_weak();
         let cap = Rc::clone(&captured_tofu);
         app.on_accept_tofu_once(move |_id| {
             *cap.borrow_mut() = Some(0);
@@ -1486,7 +1504,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "Escape key must close open modal immediately"
     );
 
-    // 4. Settings modal: screenshots 6b (Audio), 7 (DSP), 7b (Hotkeys & UI), 8 (Profile/Net Dark EN) + save roundtrip
+    // 4. Settings modal: 5-tab Left-Rail screenshots + Preset apply + save roundtrip
     app.invoke_apply_theme(false);
     app.invoke_apply_language(true);
     *settings_choices.borrow_mut() =
@@ -1497,11 +1515,16 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.set_set_tab(1);
     capture_and_save_png(&app, 1000, 680, "07_settings_dsp_light_zh.png");
     app.set_set_tab(2);
-    capture_and_save_png(&app, 1000, 680, "07b_settings_hotkeys_ui_light_zh.png");
+    capture_and_save_png(&app, 1000, 680, "07b_settings_rx_mix_light_zh.png");
     app.set_set_tab(3);
-    capture_and_save_png(&app, 1000, 680, "08_settings_avatar_light.png");
+    capture_and_save_png(&app, 1000, 680, "08_settings_hotkeys_ui_light_zh.png");
+    app.set_set_tab(4);
+    capture_and_save_png(&app, 1000, 680, "08b_settings_profile_light_zh.png");
 
     app.invoke_apply_theme(true);
+    app.set_set_tab(2);
+    capture_and_save_png(&app, 1000, 680, "07c_settings_rx_mix_dark_zh.png");
+
     app.invoke_apply_language(false);
     let mut meta_en_ok = DiagBarMeta::from_snapshot(&snap, true);
     meta_en_ok.zh = false;
@@ -1522,10 +1545,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
     );
     sync_diagnostics(&app, &snap.diagnostics, &meta_en_ok, &mut meter_cache);
     update_chat_target_ui(&app, &snap, ChatSendTarget::CurrentChannel, false);
-    app.set_set_tab(3);
+    app.set_set_tab(4);
     assert!(!app.get_cert_sha256().is_empty());
     assert_eq!(app.get_known_certs().row_count(), 2);
-    capture_and_save_png(&app, 1000, 680, "08_settings_profile_dark_en.png");
+    capture_and_save_png(&app, 1000, 680, "09_settings_profile_dark_en.png");
 
     app.invoke_apply_language(true);
     sync_structural(
@@ -1551,9 +1574,32 @@ fn slint_ui_interactive_and_visual_screenshots() {
     *settings_choices.borrow_mut() =
         open_settings_modal(&app, &cfg, &snap.devices, &snap, &cert_tmp_dir);
     assert_eq!(app.get_set_tx_ns_idx(), 2);
+    assert_eq!(app.get_set_rx_ns_idx(), 0);
+    assert_eq!(app.get_set_preroll_idx(), 1);
+    assert_eq!(app.get_set_tx_redundancy_idx(), 1);
+    assert!(app.get_set_neteq_timescale());
+    assert_eq!(app.get_set_deesser_idx(), 1);
+    assert!(app.get_set_dugan());
+    assert!(app.get_set_spectral_unmask());
+    assert_eq!(app.get_set_comfort_ambience_idx(), 1);
     assert!(app.get_set_rx_lufs());
     assert_eq!(app.get_set_opus_enhance_idx(), 1);
     assert!(app.get_set_opus_bwe());
+
+    // Preset #2 ("Noisy Room Max AI") updates coordinated TX/RX DeepFilter3, Pre-Roll, DRED, De-Esser & Ambience
+    app.invoke_apply_audio_preset(2);
+    assert_eq!(app.get_set_tx_ns_idx(), 3);
+    assert_eq!(app.get_set_rx_ns_idx(), 2);
+    assert_eq!(app.get_set_preroll_idx(), 2);
+    assert_eq!(app.get_set_tx_redundancy_idx(), 2);
+    assert_eq!(app.get_set_deesser_idx(), 2);
+    assert_eq!(app.get_set_comfort_ambience_idx(), 2);
+    assert!(!app.get_set_preset_notice().is_empty());
+
+    // Re-open resets preset notice and checks device preservation
+    *settings_choices.borrow_mut() =
+        open_settings_modal(&app, &cfg, &snap.devices, &snap, &cert_tmp_dir);
+    assert!(app.get_set_preset_notice().is_empty());
 
     // Preserving unsaved device dropdown selection during background device refresh
     {
@@ -1581,7 +1627,15 @@ fn slint_ui_interactive_and_visual_screenshots() {
     }
 
     app.set_set_tx_idx(0); // PushToTalk
-    app.set_set_tx_ns_idx(3); // Strong (21 dB)
+    app.set_set_preroll_idx(0); // 100 ms
+    app.set_set_tx_redundancy_idx(0); // Off
+    app.set_set_tx_ns_idx(3); // Strong (30 dB)
+    app.set_set_rx_ns_idx(4); // Max (Full AI)
+    app.set_set_neteq_timescale(false);
+    app.set_set_deesser_idx(0); // Off
+    app.set_set_dugan(false);
+    app.set_set_spectral_unmask(false);
+    app.set_set_comfort_ambience_idx(2); // RoomCozy
     app.set_set_rx_lufs(false);
     app.set_set_lufs_floor_idx(2); // -20 LUFS
     app.set_set_lufs_ceil_idx(1); // -14 LUFS
@@ -1607,7 +1661,15 @@ fn slint_ui_interactive_and_visual_screenshots() {
         .clone()
         .expect("settings submit recorded");
     assert_eq!(saved.0.transmit_mode, ConfigTransmitMode::PushToTalk);
-    assert_eq!(saved.0.tx_ns_level, ConfigTxNsLevel::Aggressive21dB);
+    assert_eq!(saved.0.vad_preroll_ms, 100);
+    assert_eq!(saved.0.tx_redundancy_mode, ConfigTxRedundancyMode::Off);
+    assert_eq!(saved.0.tx_ns_level, ConfigDeepFilterStrength::Strong30dB);
+    assert_eq!(saved.0.rx_denoise_strength, ConfigDeepFilterStrength::Max);
+    assert!(!saved.0.neteq_time_scale_enabled);
+    assert_eq!(saved.0.deesser_mode, ConfigDeEsserMode::Off);
+    assert!(!saved.0.dugan_automixer_enabled);
+    assert!(!saved.0.spectral_unmasking_enabled);
+    assert_eq!(saved.0.comfort_ambience, ConfigComfortAmbience::RoomCozy);
     assert!(saved.0.enable_ns);
     assert!(!saved.0.rx_auto_level_enabled);
     assert!((saved.0.auto_level_floor_lufs - (-20.0)).abs() < 0.01);
@@ -2239,9 +2301,9 @@ fn slint_ui_interactive_and_visual_screenshots() {
             .prefs
             .ns_mode;
         let alice_ns_expected = match alice_ns_before {
-            RxNoiseSuppressionMode::Off => RxNoiseSuppressionMode::LightWebRtc,
-            RxNoiseSuppressionMode::LightWebRtc => RxNoiseSuppressionMode::HeavyDeepFilter,
-            RxNoiseSuppressionMode::HeavyDeepFilter => RxNoiseSuppressionMode::Off,
+            UserRxNsOverride::FollowGlobal => UserRxNsOverride::ForceDeepFilter,
+            UserRxNsOverride::ForceDeepFilter => UserRxNsOverride::Off,
+            UserRxNsOverride::Off => UserRxNsOverride::FollowGlobal,
         };
         live_app.invoke_tree_row_context_requested(false, 11, 190.0, 155.0);
         assert!(live_app.get_ctx_menu_open());
@@ -2264,11 +2326,19 @@ fn slint_ui_interactive_and_visual_screenshots() {
         rt.refresh_from_core(&live_app);
         assert!(core.borrow().snapshot().chat_log.is_empty());
 
-        // 9d. Settings save persists v0.4.0 DSP, shortcuts, network & UI fields to config.toml
+        // 9d. Settings save persists v1.0.0 DSP, shortcuts, network & UI fields to config.toml
         live_app.invoke_open_settings();
         assert_eq!(live_app.get_active_modal().as_str(), "settings");
         live_app.set_set_tx_idx(0); // PushToTalk
+        live_app.set_set_preroll_idx(2); // 150 ms
+        live_app.set_set_tx_redundancy_idx(2); // Always On
         live_app.set_set_tx_ns_idx(1); // Light (12 dB)
+        live_app.set_set_rx_ns_idx(3); // Strong (30 dB)
+        live_app.set_set_neteq_timescale(false);
+        live_app.set_set_deesser_idx(2); // Strong
+        live_app.set_set_dugan(false);
+        live_app.set_set_spectral_unmask(false);
+        live_app.set_set_comfort_ambience_idx(0); // Off
         live_app.set_set_rx_lufs(false);
         live_app.set_set_lufs_floor_idx(2); // -20 LUFS
         live_app.set_set_lufs_ceil_idx(1); // -14 LUFS
@@ -2292,7 +2362,21 @@ fn slint_ui_interactive_and_visual_screenshots() {
         thread::sleep(Duration::from_millis(80));
         let persisted = AppConfig::load_from_dir(&e2e_dir);
         assert_eq!(persisted.audio.transmit_mode, ConfigTransmitMode::PushToTalk);
-        assert_eq!(persisted.audio.tx_ns_level, ConfigTxNsLevel::Light12dB);
+        assert_eq!(persisted.audio.vad_preroll_ms, 150);
+        assert_eq!(
+            persisted.audio.tx_redundancy_mode,
+            ConfigTxRedundancyMode::AlwaysOn
+        );
+        assert_eq!(persisted.audio.tx_ns_level, ConfigDeepFilterStrength::Light12dB);
+        assert_eq!(
+            persisted.audio.rx_denoise_strength,
+            ConfigDeepFilterStrength::Strong30dB
+        );
+        assert!(!persisted.audio.neteq_time_scale_enabled);
+        assert_eq!(persisted.audio.deesser_mode, ConfigDeEsserMode::Strong);
+        assert!(!persisted.audio.dugan_automixer_enabled);
+        assert!(!persisted.audio.spectral_unmasking_enabled);
+        assert_eq!(persisted.audio.comfort_ambience, ConfigComfortAmbience::Off);
         assert!(persisted.audio.enable_ns);
         assert!(!persisted.audio.rx_auto_level_enabled);
         assert!((persisted.audio.auto_level_floor_lufs - (-20.0)).abs() < 0.01);
