@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use flate2::read::ZlibDecoder;
 use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngEncoder;
+use image::codecs::png::{
+    CompressionType as PngCompressionType, FilterType as PngFilterType, PngEncoder,
+};
 use image::imageops::FilterType;
 use image::{DynamicImage, ExtendedColorType, GenericImageView, ImageEncoder, RgbaImage};
 
@@ -56,7 +58,7 @@ pub fn decode_avatar_rgba(bytes: &[u8], target_dim: u32) -> Option<DecodedAvatar
     }
 
     let bounded = if w > target_dim || h > target_dim {
-        img.resize(target_dim, target_dim, FilterType::Triangle)
+        img.resize(target_dim, target_dim, FilterType::CatmullRom)
     } else {
         img
     };
@@ -92,7 +94,7 @@ pub fn prepare_upload_avatar_png(path: &Path, max_bytes: usize) -> Result<Vec<u8
     let mut smallest_err = String::from("Failed to encode avatar image");
     for dim in [320u32, 256, 192, 160, 128, 96, 64, 48] {
         let resized = if w > dim || h > dim {
-            img.resize(dim, dim, FilterType::Triangle)
+            img.resize(dim, dim, FilterType::Lanczos3)
         } else {
             img.clone()
         };
@@ -315,6 +317,9 @@ fn b64_val(b: u8) -> Option<u8> {
 
 static NEXT_CHAT_IMAGE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Maximum decoded thumbnail dimension (2x HiDPI for the 260px logical chat preview box).
+pub const CHAT_THUMB_MAX_DIM: u32 = 520;
+
 /// Decoded aspect-preserving chat image bitmap safe for Slint display and saving to disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatImage {
@@ -352,7 +357,7 @@ fn normalize_mime_ext(hint: Option<&str>) -> String {
 
 /// Decodes PNG/JPEG/GIF/WebP/BMP chat media bytes while preserving aspect ratio (no square cropping).
 pub fn decode_chat_image(bytes: &[u8], max_dim: u32, mime_hint: Option<&str>) -> Option<ChatImage> {
-    const MAX_RAW_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_RAW_BYTES: usize = 36 * 1024 * 1024;
     if bytes.is_empty() || bytes.len() > MAX_RAW_BYTES || max_dim == 0 {
         return None;
     }
@@ -364,12 +369,12 @@ pub fn decode_chat_image(bytes: &[u8], max_dim: u32, mime_hint: Option<&str>) ->
 
     let img = image::load_from_memory(bytes).ok()?;
     let (orig_width, orig_height) = img.dimensions();
-    if orig_width == 0 || orig_height == 0 || orig_width > 4096 || orig_height > 4096 {
+    if orig_width == 0 || orig_height == 0 || orig_width > 8192 || orig_height > 8192 {
         return None;
     }
 
     let scaled = if orig_width > max_dim || orig_height > max_dim {
-        img.resize(max_dim, max_dim, FilterType::Triangle)
+        img.resize(max_dim, max_dim, FilterType::CatmullRom)
     } else {
         img
     };
@@ -402,8 +407,8 @@ pub fn decode_chat_image_full_rgba(img: &ChatImage) -> Option<(u32, u32, Vec<u8>
     {
         let (w, h) = decoded.dimensions();
         if w > 0 && h > 0 {
-            let bounded = if w > 2048 || h > 2048 {
-                decoded.resize(2048, 2048, FilterType::Triangle)
+            let bounded = if w > 2560 || h > 2560 {
+                decoded.resize(2560, 2560, FilterType::Lanczos3)
             } else {
                 decoded
             };
@@ -703,8 +708,8 @@ fn find_data_uri_end(html: &str, start: usize) -> usize {
 /// including Qt `QUrl::toEncoded()` percent-escaped base64 payloads used by official Mumble clients.
 pub fn extract_inline_chat_images(html: &str) -> Vec<std::sync::Arc<ChatImage>> {
     const MAX_IMAGES: usize = 4;
-    const MAX_ENCODED_BYTES: usize = 2_000_000;
-    const MAX_DECODED_BYTES: usize = 1_500_000;
+    const MAX_ENCODED_BYTES: usize = 7_500_000;
+    const MAX_DECODED_BYTES: usize = 5_600_000;
 
     let lower = html.to_ascii_lowercase();
     let mut images = Vec::new();
@@ -731,7 +736,7 @@ pub fn extract_inline_chat_images(html: &str) -> Vec<std::sync::Arc<ChatImage>> 
 
             if let Some(bytes) =
                 decode_base64_ascii(unescaped.as_ref(), MAX_ENCODED_BYTES, MAX_DECODED_BYTES)
-                && let Some(decoded) = decode_chat_image(&bytes, 260, mime_subtype)
+                && let Some(decoded) = decode_chat_image(&bytes, CHAT_THUMB_MAX_DIM, mime_subtype)
             {
                 images.push(std::sync::Arc::new(decoded));
             }
@@ -859,16 +864,85 @@ pub fn format_outgoing_text_html(plain: &str, allow_html: bool) -> String {
     out
 }
 
+fn max_payload_bytes_for_tag(max_tag_bytes: usize, mime: &str) -> usize {
+    let overhead = "<img src=\"data:image/".len() + mime.len() + ";base64,\"/>".len();
+    let avail = max_tag_bytes.saturating_sub(overhead);
+    (avail / 4) * 3
+}
+
+fn dedup_dims_le(orig_max: u32, tiers: &[u32]) -> Vec<u32> {
+    if orig_max == 0 || tiers.is_empty() {
+        return Vec::new();
+    }
+    let first = orig_max.min(tiers[0]);
+    let mut out = Vec::with_capacity(tiers.len());
+    out.push(first);
+    for &d in tiers {
+        if d < orig_max && out.last().copied() != Some(d) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+fn composite_rgba_on_white(img: &DynamicImage) -> image::RgbImage {
+    if !img.color().has_alpha() {
+        return img.to_rgb8();
+    }
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut dst = Vec::with_capacity((w as usize).saturating_mul(h as usize).saturating_mul(3));
+    for px in rgba.as_raw().as_chunks::<4>().0 {
+        let a = px[3] as u16;
+        let inv_a = 255 - a;
+        dst.push(((px[0] as u16 * a + 255 * inv_a + 127) / 255) as u8);
+        dst.push(((px[1] as u16 * a + 255 * inv_a + 127) / 255) as u8);
+        dst.push(((px[2] as u16 * a + 255 * inv_a + 127) / 255) as u8);
+    }
+    image::RgbImage::from_raw(w, h, dst).expect("RGB buffer matches image dimensions")
+}
+
+fn encode_png_bytes(
+    img: &DynamicImage,
+    has_real_alpha: bool,
+    compression: PngCompressionType,
+) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity(64 * 1024);
+    if has_real_alpha {
+        let rgba = img.to_rgba8();
+        let (rw, rh) = rgba.dimensions();
+        PngEncoder::new_with_quality(&mut buf, compression, PngFilterType::Adaptive)
+            .write_image(rgba.as_raw(), rw, rh, ExtendedColorType::Rgba8)
+            .ok()?;
+    } else {
+        let rgb = img.to_rgb8();
+        let (rw, rh) = rgb.dimensions();
+        PngEncoder::new_with_quality(&mut buf, compression, PngFilterType::Adaptive)
+            .write_image(rgb.as_raw(), rw, rh, ExtendedColorType::Rgb8)
+            .ok()?;
+    }
+    Some(buf)
+}
+
+fn encode_jpeg_bytes(rgb: &image::RgbImage, quality: u8) -> Option<Vec<u8>> {
+    let (rw, rh) = rgb.dimensions();
+    let mut buf = Vec::with_capacity(64 * 1024);
+    JpegEncoder::new_with_quality(&mut buf, quality)
+        .write_image(rgb.as_raw(), rw, rh, ExtendedColorType::Rgb8)
+        .ok()?;
+    Some(buf)
+}
+
 fn encode_single_chat_img_tag(
     raw_bytes: &[u8],
     max_tag_bytes: usize,
 ) -> Result<(String, std::sync::Arc<ChatImage>), String> {
-    const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_SOURCE_BYTES: usize = 36 * 1024 * 1024;
     if raw_bytes.is_empty() {
         return Err("Image payload is empty.".to_owned());
     }
     if raw_bytes.len() > MAX_SOURCE_BYTES {
-        return Err("Source image exceeds 16 MB limit.".to_owned());
+        return Err("Source image exceeds 36 MB limit.".to_owned());
     }
 
     let img = image::load_from_memory(raw_bytes)
@@ -885,9 +959,10 @@ fn encode_single_chat_img_tag(
         )
     };
 
-    if let Ok(fmt) = image::guess_format(raw_bytes)
-        && orig_w <= 1280
-        && orig_h <= 1280
+    let guessed_fmt = image::guess_format(raw_bytes).ok();
+    if let Some(fmt) = guessed_fmt
+        && orig_w <= 4096
+        && orig_h <= 4096
     {
         let mime = match fmt {
             image::ImageFormat::Png => Some(("png", "png")),
@@ -896,64 +971,184 @@ fn encode_single_chat_img_tag(
             image::ImageFormat::WebP => Some(("webp", "webp")),
             _ => None,
         };
-        if let Some((mime_str, ext_str)) = mime {
+        if let Some((mime_str, ext_str)) = mime
+            && raw_bytes.len() <= max_payload_bytes_for_tag(max_tag_bytes, mime_str)
+        {
             let candidate_tag = wrap_img(mime_str, raw_bytes);
             if candidate_tag.len() <= max_tag_bytes
-                && let Some(decoded) = decode_chat_image(raw_bytes, 260, Some(ext_str))
+                && let Some(decoded) = decode_chat_image(raw_bytes, CHAT_THUMB_MAX_DIM, Some(ext_str))
             {
                 return Ok((candidate_tag, std::sync::Arc::new(decoded)));
             }
         }
     }
 
-    if img.color().has_alpha() {
-        for dim in [800u32, 640, 480] {
-            let resized = if orig_w > dim || orig_h > dim {
-                img.resize(dim, dim, FilterType::Triangle)
-            } else {
-                img.clone()
-            };
-            let rgba = resized.to_rgba8();
-            let (rw, rh) = rgba.dimensions();
-            let mut buf = Vec::with_capacity(64 * 1024);
-            if PngEncoder::new(&mut buf)
-                .write_image(rgba.as_raw(), rw, rh, ExtendedColorType::Rgba8)
-                .is_ok()
-            {
-                let tag = wrap_img("png", &buf);
-                if tag.len() <= max_tag_bytes
-                    && let Some(decoded) = decode_chat_image(&buf, 260, Some("png"))
+    let is_png_source = matches!(guessed_fmt, Some(image::ImageFormat::Png));
+    let is_jpeg_source = matches!(guessed_fmt, Some(image::ImageFormat::Jpeg));
+    let has_real_alpha = img.color().has_alpha() && img.to_rgba8().pixels().any(|p| p[3] < 255);
+    let orig_max = orig_w.max(orig_h);
+
+    let png_budget = max_payload_bytes_for_tag(max_tag_bytes, "png");
+    let finalize_png = |buf: &[u8]| -> Option<(String, std::sync::Arc<ChatImage>)> {
+        let tag = wrap_img("png", buf);
+        if tag.len() <= max_tag_bytes {
+            decode_chat_image(buf, CHAT_THUMB_MAX_DIM, Some("png"))
+                .map(|decoded| (tag, std::sync::Arc::new(decoded)))
+        } else {
+            None
+        }
+    };
+
+    if has_real_alpha {
+        let mut prev_try: Option<(u32, usize)> =
+            is_png_source.then_some((orig_max, raw_bytes.len()));
+        for dim in dedup_dims_le(orig_max, &[2048, 1600, 1280, 960, 800, 640]) {
+            if let Some((prev_dim, prev_len)) = prev_try {
+                let est = ((prev_len as u128) * (dim as u128) * (dim as u128))
+                    / ((prev_dim as u128) * (prev_dim as u128));
+                if est > (png_budget as u128) * 14 / 10 {
+                    continue;
+                }
+            }
+            let resized_owned = (orig_w > dim || orig_h > dim)
+                .then(|| img.resize(dim, dim, FilterType::Lanczos3));
+            let src_ref = resized_owned.as_ref().unwrap_or(&img);
+            if is_png_source && dim == orig_max {
+                if raw_bytes.len() <= png_budget.saturating_mul(115) / 100
+                    && let Some(best_buf) =
+                        encode_png_bytes(src_ref, true, PngCompressionType::Best)
+                    && best_buf.len() <= png_budget
+                    && let Some(done) = finalize_png(&best_buf)
                 {
-                    return Ok((tag, std::sync::Arc::new(decoded)));
+                    return Ok(done);
+                }
+                continue;
+            }
+            if let Some(buf) = encode_png_bytes(src_ref, true, PngCompressionType::Default) {
+                let buf_len = buf.len();
+                if buf_len <= png_budget
+                    && let Some(done) = finalize_png(&buf)
+                {
+                    return Ok(done);
+                }
+                if buf_len <= png_budget.saturating_mul(115) / 100
+                    && let Some(best_buf) =
+                        encode_png_bytes(src_ref, true, PngCompressionType::Best)
+                    && best_buf.len() <= png_budget
+                    && let Some(done) = finalize_png(&best_buf)
+                {
+                    return Ok(done);
+                }
+                prev_try = Some((dim, buf_len));
+            }
+        }
+    } else if !is_jpeg_source {
+        let dim = orig_max.min(2560);
+        let skip_reencode = is_png_source
+            && dim == orig_max
+            && raw_bytes.len() > png_budget.saturating_mul(16) / 10;
+        if !skip_reencode {
+            let resized_owned = (orig_w > dim || orig_h > dim)
+                .then(|| img.resize(dim, dim, FilterType::Lanczos3));
+            let src_ref = resized_owned.as_ref().unwrap_or(&img);
+            if let Some(buf) = encode_png_bytes(src_ref, false, PngCompressionType::Default) {
+                let buf_len = buf.len();
+                if buf_len <= png_budget
+                    && let Some(done) = finalize_png(&buf)
+                {
+                    return Ok(done);
+                }
+                if buf_len <= png_budget.saturating_mul(115) / 100
+                    && let Some(best_buf) =
+                        encode_png_bytes(src_ref, false, PngCompressionType::Best)
+                    && best_buf.len() <= png_budget
+                    && let Some(done) = finalize_png(&best_buf)
+                {
+                    return Ok(done);
                 }
             }
         }
     }
 
-    for &(dim, quality) in &[
-        (1280u32, 82u8),
-        (1024, 78),
-        (800, 74),
-        (640, 68),
-        (480, 62),
-        (320, 55),
-        (240, 48),
-    ] {
-        let resized = if orig_w > dim || orig_h > dim {
-            img.resize(dim, dim, FilterType::Triangle)
+    let jpg_budget = max_payload_bytes_for_tag(max_tag_bytes, "jpeg");
+    const Q_MAX: u8 = 92;
+
+    for dim in dedup_dims_le(orig_max, &[2560, 1920, 1600, 1280, 1024, 800, 640, 480, 320, 240]) {
+        let q_floor: u8 = if dim >= 1600 {
+            76
+        } else if dim >= 1280 {
+            74
+        } else if dim >= 1024 {
+            72
+        } else if dim >= 640 {
+            66
         } else {
-            img.clone()
+            48
         };
-        let rgb = resized.to_rgb8();
-        let (rw, rh) = rgb.dimensions();
-        let mut buf = Vec::with_capacity(64 * 1024);
-        if JpegEncoder::new_with_quality(&mut buf, quality)
-            .write_image(rgb.as_raw(), rw, rh, ExtendedColorType::Rgb8)
-            .is_ok()
+
+        let resized_owned = (orig_w > dim || orig_h > dim)
+            .then(|| img.resize(dim, dim, FilterType::Lanczos3));
+        let src_ref = resized_owned.as_ref().unwrap_or(&img);
+        let rgb = composite_rgba_on_white(src_ref);
+
+        let best_buf = if jpg_budget > 190_000 {
+            if let Some(hi_buf) = encode_jpeg_bytes(&rgb, Q_MAX)
+                && hi_buf.len() <= jpg_budget
+            {
+                Some(hi_buf)
+            } else if let Some(lo_buf) = encode_jpeg_bytes(&rgb, q_floor)
+                && lo_buf.len() <= jpg_budget
+            {
+                let mut best = lo_buf;
+                let mut lo = q_floor;
+                let mut hi = Q_MAX - 1;
+                while hi - lo > 2 {
+                    let mid = lo + (hi - lo) / 2;
+                    if let Some(mid_buf) = encode_jpeg_bytes(&rgb, mid)
+                        && mid_buf.len() <= jpg_budget
+                    {
+                        best = mid_buf;
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                Some(best)
+            } else {
+                None
+            }
+        } else if let Some(lo_buf) = encode_jpeg_bytes(&rgb, q_floor)
+            && lo_buf.len() <= jpg_budget
         {
+            if let Some(hi_buf) = encode_jpeg_bytes(&rgb, Q_MAX)
+                && hi_buf.len() <= jpg_budget
+            {
+                Some(hi_buf)
+            } else {
+                let mut best = lo_buf;
+                let mut lo = q_floor;
+                let mut hi = Q_MAX - 1;
+                while hi - lo > 2 {
+                    let mid = lo + (hi - lo) / 2;
+                    if let Some(mid_buf) = encode_jpeg_bytes(&rgb, mid)
+                        && mid_buf.len() <= jpg_budget
+                    {
+                        best = mid_buf;
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                Some(best)
+            }
+        } else {
+            None
+        };
+
+        if let Some(buf) = best_buf {
             let tag = wrap_img("jpeg", &buf);
             if tag.len() <= max_tag_bytes
-                && let Some(decoded) = decode_chat_image(&buf, 260, Some("jpg"))
+                && let Some(decoded) = decode_chat_image(&buf, CHAT_THUMB_MAX_DIM, Some("jpg"))
             {
                 return Ok((tag, std::sync::Arc::new(decoded)));
             }
@@ -2043,5 +2238,184 @@ mod tests {
         assert!(md_blocks.iter().any(|b| b.kind == RichBlockKind::Link && b.url.as_deref() == Some("https://mumble.info")));
         assert!(md_blocks.iter().any(|b| b.kind == RichBlockKind::Rule));
         assert!(md_blocks.iter().any(|b| b.kind == RichBlockKind::Paragraph && b.text == "local note"));
+    }
+
+    fn rgba_to_32bit_bmp(img: &RgbaImage) -> Vec<u8> {
+        let (w, h) = img.dimensions();
+        let pixel_bytes = (w as usize) * (h as usize) * 4;
+        let mut dib = Vec::with_capacity(40 + pixel_bytes);
+        dib.extend_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER
+        dib.extend_from_slice(&(w as i32).to_le_bytes());
+        dib.extend_from_slice(&(-(h as i32)).to_le_bytes()); // top-down
+        dib.extend_from_slice(&1u16.to_le_bytes()); // planes
+        dib.extend_from_slice(&32u16.to_le_bytes()); // bpp
+        dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        dib.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+        dib.extend_from_slice(&[0u8; 16]);
+        for px in img.as_raw().as_chunks::<4>().0 {
+            dib.extend_from_slice(&[px[2], px[1], px[0], px[3]]); // BGRA
+        }
+        dib_to_bmp_bytes(&dib).expect("32-bit BMP builds")
+    }
+
+    fn make_ui_screenshot(w: u32, h: u32) -> RgbaImage {
+        RgbaImage::from_fn(w, h, |x, y| {
+            if y < 48 {
+                image::Rgba([242, 244, 248, 255])
+            } else if x < 360 {
+                let row = (y - 48) / 40;
+                if row % 2 == 0 && (y - 48) % 40 < 28 && x > 24 && x < 300 {
+                    image::Rgba([227, 238, 250, 255])
+                } else {
+                    image::Rgba([246, 247, 250, 255])
+                }
+            } else if y % 64 < 6 && x > 420 && x < 1400 {
+                image::Rgba([31, 36, 45, 255])
+            } else {
+                image::Rgba([255, 255, 255, 255])
+            }
+        })
+    }
+
+    fn make_photo_like_rgba(w: u32, h: u32, transparent_corner: bool) -> RgbaImage {
+        let mut seed: u32 = 0x1357_9BDF;
+        let mut next_noise = || -> i32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            ((seed & 0x07) as i32) - 3
+        };
+        RgbaImage::from_fn(w, h, |x, y| {
+            if transparent_corner && x < 120 && y < 120 {
+                return image::Rgba([0, 0, 0, 0]);
+            }
+            let fx = x as f32 / w.max(1) as f32;
+            let fy = y as f32 / h.max(1) as f32;
+            let wave = ((fx * 28.0).sin() * (fy * 19.0).cos() * 48.0) as i32;
+            let n = next_noise();
+            let r = (fx * 210.0 + 20.0 + wave as f32 + n as f32).clamp(0.0, 255.0) as u8;
+            let g = (fy * 190.0 + 30.0 - wave as f32 * 0.5 + n as f32).clamp(0.0, 255.0) as u8;
+            let b = ((1.0 - fx) * 180.0 + fy * 60.0 + n as f32).clamp(0.0, 255.0) as u8;
+            image::Rgba([r, g, b, 255])
+        })
+    }
+
+    #[test]
+    fn encode_chat_image_preserves_full_hd_opaque_rgba_screenshot_as_lossless_png() {
+        let img = make_ui_screenshot(1920, 1080);
+        let bmp = rgba_to_32bit_bmp(&img);
+        assert!(bmp.len() > 7 * 1024 * 1024);
+
+        let (html, decoded) = encode_chat_image_html(&bmp, "", true, 131_072)
+            .expect("1080p opaque screenshot encodes within 128 KiB");
+        assert!(html.len() <= 131_072, "html len {} exceeds limit", html.len());
+        assert!(
+            html.contains("data:image/png;base64,"),
+            "expected lossless PNG for crisp UI screenshot"
+        );
+        assert_eq!((decoded.orig_width, decoded.orig_height), (1920, 1080));
+        assert_eq!(decoded.width, CHAT_THUMB_MAX_DIM);
+    }
+
+    #[test]
+    fn encode_chat_image_passthrough_keeps_1080p_png_verbatim() {
+        let img = make_ui_screenshot(1920, 1080);
+        let mut png = Vec::new();
+        PngEncoder::new_with_quality(
+            &mut png,
+            PngCompressionType::Default,
+            PngFilterType::Adaptive,
+        )
+        .write_image(img.as_raw(), 1920, 1080, ExtendedColorType::Rgba8)
+        .unwrap();
+        assert!(png.len() < 90_000, "test png unexpectedly large: {}", png.len());
+
+        let (html, decoded) = encode_chat_image_html(&png, "", true, 131_072)
+            .expect("1080p PNG passes through verbatim");
+        assert!(html.len() <= 131_072);
+        assert_eq!(decoded.raw_bytes, png);
+        assert_eq!((decoded.orig_width, decoded.orig_height), (1920, 1080));
+    }
+
+    #[test]
+    fn encode_chat_image_adaptive_jpeg_preserves_high_res_and_quality() {
+        let img = make_photo_like_rgba(1920, 1080, false);
+        let mut png = Vec::new();
+        PngEncoder::new_with_quality(&mut png, PngCompressionType::Fast, PngFilterType::Sub)
+            .write_image(img.as_raw(), 1920, 1080, ExtendedColorType::Rgba8)
+            .unwrap();
+
+        let (html_128k, dec_128k) = encode_chat_image_html(&png, "", true, 131_072)
+            .expect("photo-like 1080p encodes within 128 KiB");
+        assert!(html_128k.len() <= 131_072);
+        assert!(html_128k.contains("data:image/jpeg;base64,"));
+        assert!(
+            dec_128k.orig_width >= 1024,
+            "expected >=1024px wide JPEG under 128 KiB, got {}x{} ({} B)",
+            dec_128k.orig_width,
+            dec_128k.orig_height,
+            dec_128k.raw_bytes.len()
+        );
+
+        let (html_unlim, dec_unlim) = encode_chat_image_html(&png, "", true, 0)
+            .expect("photo-like 1080p encodes on unlimited server");
+        assert!(html_unlim.len() <= 1_900_000);
+        assert!(html_unlim.contains("data:image/jpeg;base64,"));
+        assert_eq!((dec_unlim.orig_width, dec_unlim.orig_height), (1920, 1080));
+
+        let (html_512k, dec_512k) = encode_chat_image_html(&png, "", true, 524_288)
+            .expect("photo-like 1080p encodes within 512 KiB");
+        assert!(html_512k.len() <= 524_288);
+        assert!(html_512k.contains("data:image/jpeg;base64,"));
+        assert_eq!((dec_512k.orig_width, dec_512k.orig_height), (1920, 1080));
+    }
+
+    #[test]
+    fn encode_chat_image_transparent_jpeg_fallback_composites_over_white() {
+        let mut seed: u32 = 0xCAFE_BABE;
+        let mut next_byte = || -> u8 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed & 0xFF) as u8
+        };
+        let img = RgbaImage::from_fn(1200, 800, |x, y| {
+            if x < 120 && y < 120 {
+                image::Rgba([0, 0, 0, 0])
+            } else {
+                image::Rgba([next_byte(), next_byte(), next_byte(), 255])
+            }
+        });
+        let mut png = Vec::new();
+        PngEncoder::new_with_quality(&mut png, PngCompressionType::Fast, PngFilterType::Sub)
+            .write_image(img.as_raw(), 1200, 800, ExtendedColorType::Rgba8)
+            .unwrap();
+
+        let (html, decoded) = encode_chat_image_html(&png, "", true, 45_000)
+            .expect("transparent noisy image falls back to JPEG under tight budget");
+        assert!(html.len() <= 45_000);
+        assert!(html.contains("data:image/jpeg;base64,"));
+
+        let out_jpg = image::load_from_memory(&decoded.raw_bytes)
+            .expect("emitted JPEG decodes")
+            .to_rgb8();
+        let px = out_jpg.get_pixel(0, 0);
+        assert!(
+            px[0] >= 245 && px[1] >= 245 && px[2] >= 245,
+            "transparent corner should composite onto white, got {:?}",
+            px
+        );
+    }
+
+    #[test]
+    fn decode_chat_image_accepts_large_uncompressed_bmp_over_4mb() {
+        let img = RgbaImage::from_pixel(1600, 900, image::Rgba([30, 90, 180, 255]));
+        let bmp = rgba_to_32bit_bmp(&img);
+        assert!(bmp.len() > 5 * 1024 * 1024);
+
+        let decoded = decode_chat_image(&bmp, CHAT_THUMB_MAX_DIM, Some("bmp"))
+            .expect("5.76 MB BMP should decode cleanly");
+        assert_eq!((decoded.orig_width, decoded.orig_height), (1600, 900));
+        assert_eq!(decoded.width, CHAT_THUMB_MAX_DIM);
     }
 }

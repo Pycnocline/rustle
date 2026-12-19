@@ -1344,7 +1344,10 @@ pub fn build_chat_rows(
                     .entry(key)
                     .or_insert_with(|| chat_image_to_slint(img))
                     .clone();
-                let (w, h) = fit_chat_thumb_dims(img.width, img.height);
+                let (w, h) = fit_chat_thumb_dims(
+                    img.orig_width.max(img.width),
+                    img.orig_height.max(img.height),
+                );
                 let info = format_chat_image_info(img);
                 let extra = e.inline_images.len().saturating_sub(1) as i32;
                 (true, cached, w, h, info, extra)

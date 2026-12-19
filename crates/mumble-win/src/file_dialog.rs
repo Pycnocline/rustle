@@ -420,7 +420,7 @@ pub fn read_clipboard_media() -> Option<ClipboardMedia> {
     const CF_UNICODETEXT: u32 = 13;
     const CF_HDROP: u32 = 15;
     const CF_DIBV5: u32 = 17;
-    const MAX_CLIP_DIB_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_CLIP_DIB_BYTES: usize = 36 * 1024 * 1024;
 
     struct ClipboardGuard;
     impl Drop for ClipboardGuard {
