@@ -773,6 +773,31 @@ export component AppWindow inherits Window {
                     return accept;
                 }
             }
+            if (event.text == Key.Escape
+                && !ComboPopup.open
+                && root.bar-menu == ""
+                && !root.ctx-menu-open
+                && root.active-modal == ""
+                && !root.tree-search-open
+                && root.pending-chat-images.length > 0
+                && !chat-input-edit.has-preedit) {
+                Tooltip.hide();
+                root.clear-pending-chat-images();
+                return accept;
+            }
+            if (event.text == Key.Backspace
+                && !ComboPopup.open
+                && root.bar-menu == ""
+                && !root.ctx-menu-open
+                && root.active-modal == ""
+                && chat-input-edit.has-focus
+                && root.chat-draft == ""
+                && !chat-input-edit.has-preedit
+                && root.pending-chat-images.length > 0) {
+                Tooltip.hide();
+                root.remove-pending-chat-image(root.pending-chat-images.length - 1);
+                return accept;
+            }
             reject
         }
         key-pressed(event) => {
@@ -805,6 +830,10 @@ export component AppWindow inherits Window {
                 }
                 if (root.tree-search-open) {
                     root.close-tree-search();
+                    return accept;
+                }
+                if (root.pending-chat-images.length > 0) {
+                    root.clear-pending-chat-images();
                     return accept;
                 }
             }
@@ -2058,7 +2087,7 @@ export component AppWindow inherits Window {
                         }
 
                         if root.pending-chat-images.length > 0 : Rectangle {
-                            height: 58px;
+                            height: 62px;
                             background: Theme.surface-alt;
                             clip: true;
                             Rectangle { x: 0; y: 0; width: 100%; height: 1px; background: Theme.border; }
@@ -2072,11 +2101,11 @@ export component AppWindow inherits Window {
 
                                 for pimg[idx] in root.pending-chat-images : Rectangle {
                                     horizontal-stretch: 0;
-                                    width: 42px;
-                                    height: 42px;
+                                    width: 46px;
+                                    height: 46px;
                                     border-radius: Theme.radius-default;
                                     border-width: 1px;
-                                    border-color: Theme.border;
+                                    border-color: rm-img-ta.has-hover ? Theme.danger : Theme.border;
                                     background: Theme.surface-raised;
                                     clip: true;
 
@@ -2088,24 +2117,35 @@ export component AppWindow inherits Window {
                                     }
 
                                     Rectangle {
-                                        x: parent.width - 16px;
-                                        y: 2px;
-                                        width: 14px;
-                                        height: 14px;
-                                        border-radius: 7px;
-                                        background: rm-img-ta.has-hover ? Theme.danger : Theme.backdrop;
+                                        x: parent.width - 19px;
+                                        y: 1px;
+                                        width: 18px;
+                                        height: 18px;
+                                        border-radius: 9px;
+                                        background: rm-img-ta.has-hover ? #DC2626 : #1F242DD9;
+                                        border-width: 1px;
+                                        border-color: #FFFFFF66;
                                         VectorIcon {
                                             x: (parent.width - self.width) / 2;
                                             y: (parent.height - self.height) / 2;
                                             name: "close";
-                                            icon-size: 9px;
-                                            icon-color: Theme.on-danger;
+                                            icon-size: 10px;
+                                            icon-color: #FFFFFF;
                                         }
                                         rm-img-ta := TouchArea {
+                                            width: 100%;
+                                            height: 100%;
                                             mouse-cursor: pointer;
                                             changed has-hover => {
-                                                if (self.has-hover && pimg.label != "") {
-                                                    Tooltip.show(pimg.label, I18n.zh ? "点击移除" : "Click to remove", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                if (self.has-hover) {
+                                                    Tooltip.show(
+                                                        pimg.label != "" ? pimg.label : (I18n.zh ? "待发送图片" : "Pending image"),
+                                                        I18n.zh ? "点击移除此图片" : "Click to remove image",
+                                                        self.absolute-position.x,
+                                                        self.absolute-position.y,
+                                                        self.width,
+                                                        self.height
+                                                    );
                                                 } else {
                                                     Tooltip.hide();
                                                 }
@@ -2122,8 +2162,8 @@ export component AppWindow inherits Window {
                                     horizontal-stretch: 1;
                                     min-width: 0px;
                                     text: I18n.zh
-                                        ? "已附带 " + root.pending-chat-images.length + " 张图片（最多 4 张，按 Enter 发送）"
-                                        : root.pending-chat-images.length + " image(s) attached (max 4, Enter to send)";
+                                        ? "已附带 " + root.pending-chat-images.length + " 张图片（Enter 发送，Esc 取消）"
+                                        : root.pending-chat-images.length + " image(s) attached (Enter to send, Esc to cancel)";
                                     font-size: Theme.fs-label-sm;
                                     font-weight: 500;
                                     color: Theme.text-muted;
@@ -2131,15 +2171,18 @@ export component AppWindow inherits Window {
                                     overflow: elide;
                                 }
 
-                                if root.pending-chat-images.length > 1 : VerticalLayout {
+                                VerticalLayout {
                                     alignment: center;
                                     horizontal-stretch: 0;
-                                    IconBtn {
-                                        ghost: true;
+                                    AppButton {
                                         btn-height: 28px;
-                                        icon-size: 13px;
                                         icon-name: "close";
-                                        tooltip: I18n.zh ? "清空全部待发送图片" : "Remove all attached images";
+                                        text: root.pending-chat-images.length > 1
+                                            ? (I18n.zh ? "清空全部" : "Clear all")
+                                            : (I18n.zh ? "取消" : "Cancel");
+                                        tooltip: root.pending-chat-images.length > 1
+                                            ? (I18n.zh ? "取消发送全部图片 (Esc)" : "Cancel all attached images (Esc)")
+                                            : (I18n.zh ? "取消发送此图片 (Esc)" : "Cancel attached image (Esc)");
                                         clicked => { root.clear-pending-chat-images(); }
                                     }
                                 }
@@ -2228,6 +2271,7 @@ export component AppWindow inherits Window {
                                     min-width: 0px;
                                     input-height: 32px;
                                     font-size: Theme.fs-body-sm;
+                                    clearable: true;
                                     text <=> root.chat-draft;
                                     placeholder-text: root.chat-target-mode == 2
                                         ? (I18n.zh ? "输入私信（Enter 发送，支持拖放或 Ctrl+V 图片）…" : "Message " + root.chat-target-label + " (Enter, drop or Ctrl+V media)…")

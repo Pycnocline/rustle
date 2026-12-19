@@ -2316,7 +2316,58 @@ fn slint_ui_interactive_and_visual_screenshots() {
         assert_eq!(live_app.get_active_modal().as_str(), "");
         assert_eq!(live_app.get_iv_natural_w(), 0.0);
 
-        // Pending chat multi-image stage / remove / clear / SendRichMessage dispatch
+        // Pending chat multi-image stage / remove / clear / real click + Esc/Backspace + SendRichMessage dispatch
+        let click_at = |app: &AppWindow, x: f32, y: f32| {
+            let pos = slint::LogicalPosition::new(x, y);
+            let win = app.window();
+            win.dispatch_event(WindowEvent::PointerMoved { position: pos });
+            win.dispatch_event(WindowEvent::PointerPressed {
+                position: pos,
+                button: slint::platform::PointerEventButton::Left,
+            });
+            mock_elapsed_time(Duration::from_millis(40));
+            win.dispatch_event(WindowEvent::PointerReleased {
+                position: pos,
+                button: slint::platform::PointerEventButton::Left,
+            });
+            mock_elapsed_time(Duration::from_millis(40));
+        };
+        let prev_dark = live_app.global::<Theme>().get_dark();
+        let prev_zh = live_app.global::<I18n>().get_zh();
+        live_app.global::<Theme>().set_dark(false);
+        live_app.global::<I18n>().set_zh(true);
+        let max_pad_l = if live_app.get_window_maximized() { 0.0 } else { 1.0 };
+        let max_pad_r = if live_app.get_window_maximized() { 0.0 } else { 5.0 };
+        let max_pad_b = if live_app.get_window_maximized() { 0.0 } else { 1.0 };
+        let content_w: f32 = 1000.0 - (max_pad_l + max_pad_r);
+        let tree_w = (content_w * 5.0 / 12.0).clamp(260.0, 460.0);
+        let chat_x = max_pad_l + tree_w + 1.0;
+        let alert_h = if live_app.get_silent_mic_alert() { 30.0 } else { 0.0 };
+        let composer_top = 680.0 - max_pad_b - 68.0 - alert_h - 1.0 - 49.0;
+        let strip_top = composer_top - 62.0;
+
+        // 1) Single pasted image: Light mode screenshot + real click on right-side "取消" button
+        assert_eq!(
+            stage_pending_chat_images(
+                &live_app,
+                &mut rt.state.borrow_mut(),
+                std::slice::from_ref(&stage_png),
+            ),
+            1
+        );
+        assert_eq!(live_app.get_pending_chat_images().row_count(), 1);
+        capture_and_save_png(&live_app, 1000, 680, "19_pending_paste_light_zh.png");
+        let cancel_btn_x = (1000.0 - max_pad_r) - 16.0 - 34.0;
+        let cancel_btn_y = strip_top + 31.0;
+        click_at(&live_app, cancel_btn_x, cancel_btn_y);
+        assert_eq!(
+            live_app.get_pending_chat_images().row_count(),
+            0,
+            "real mouse click on single-image 取消 button must clear pending image"
+        );
+
+        // 2) Multiple pasted images: Dark mode screenshot + real click on first thumbnail 18x18 × badge
+        live_app.global::<Theme>().set_dark(true);
         assert_eq!(
             stage_pending_chat_images(
                 &live_app,
@@ -2326,10 +2377,63 @@ fn slint_ui_interactive_and_visual_screenshots() {
             2
         );
         assert_eq!(live_app.get_pending_chat_images().row_count(), 2);
-        live_app.invoke_remove_pending_chat_image(0);
-        assert_eq!(live_app.get_pending_chat_images().row_count(), 1);
-        live_app.invoke_clear_pending_chat_images();
-        assert_eq!(live_app.get_pending_chat_images().row_count(), 0);
+        capture_and_save_png(&live_app, 1000, 680, "19b_pending_paste_dark_zh.png");
+        let badge_x = chat_x + 16.0 + 46.0 - 10.0;
+        let badge_y = strip_top + 8.0 + 10.0;
+        click_at(&live_app, badge_x, badge_y);
+        assert_eq!(
+            live_app.get_pending_chat_images().row_count(),
+            1,
+            "real mouse click on thumbnail × badge must remove that image"
+        );
+
+        // 3) Backspace must NOT delete attachment while chat_draft is non-empty, and MUST delete when empty
+        live_app.invoke_focus_chat_input();
+        live_app.set_chat_draft("keep".into());
+        mock_elapsed_time(Duration::from_millis(16));
+        live_app.window().dispatch_event(WindowEvent::KeyPressed {
+            text: slint::platform::Key::Backspace.into(),
+        });
+        assert_eq!(
+            live_app.get_pending_chat_images().row_count(),
+            1,
+            "Backspace with non-empty chat draft must not remove pending attachment"
+        );
+        live_app.set_chat_draft("".into());
+        mock_elapsed_time(Duration::from_millis(16));
+        live_app.window().dispatch_event(WindowEvent::KeyPressed {
+            text: slint::platform::Key::Backspace.into(),
+        });
+        assert_eq!(
+            live_app.get_pending_chat_images().row_count(),
+            0,
+            "Backspace in empty focused chat input must remove last pending attachment"
+        );
+
+        // 4) Escape clears all pending attachments when no modal/menu/search is open
+        assert_eq!(
+            stage_pending_chat_images(
+                &live_app,
+                &mut rt.state.borrow_mut(),
+                &[stage_png.clone(), stage_png2.clone()],
+            ),
+            2
+        );
+        live_app.invoke_focus_chat_input();
+        mock_elapsed_time(Duration::from_millis(16));
+        live_app.window().dispatch_event(WindowEvent::KeyPressed {
+            text: slint::platform::Key::Escape.into(),
+        });
+        assert_eq!(
+            live_app.get_pending_chat_images().row_count(),
+            0,
+            "Escape key must clear all pending attachments"
+        );
+
+        // Restore previous theme/language before subsequent assertions
+        live_app.global::<Theme>().set_dark(prev_dark);
+        live_app.global::<I18n>().set_zh(prev_zh);
+
         assert_eq!(
             stage_pending_chat_images(
                 &live_app,

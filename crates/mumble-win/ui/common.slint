@@ -777,6 +777,7 @@ export component AppLineEdit inherits Rectangle {
     in property <length> input-height: 32px;
     in property <string> tooltip: "";
     out property <bool> has-focus: ti.has-focus;
+    out property <bool> has-preedit: ti.preedit-text != "";
 
     callback edited(string);
     callback accepted(string);

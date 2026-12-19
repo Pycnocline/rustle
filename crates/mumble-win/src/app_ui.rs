@@ -1130,9 +1130,7 @@ pub fn sync_pending_chat_images_ui(app: &AppWindow, pending: &[Arc<ChatImage>]) 
             label: SharedString::from(format!("{}×{}", img.orig_width, img.orig_height)),
         })
         .collect();
-    sync_model_rc(&app.get_pending_chat_images(), models, |m| {
-        app.set_pending_chat_images(m)
-    });
+    app.set_pending_chat_images(ModelRc::new(VecModel::from(models)));
 }
 
 pub fn stage_pending_chat_images(
