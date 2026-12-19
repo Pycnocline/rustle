@@ -794,6 +794,8 @@ pub struct AppConfig {
     pub per_user_prefs: HashMap<String, SavedUserPrefs>,
     #[serde(default)]
     pub local_comments: HashMap<String, String>,
+    #[serde(default)]
+    pub seen_comments: HashMap<String, String>,
 }
 
 impl Default for AppConfig {
@@ -811,6 +813,7 @@ impl Default for AppConfig {
             ui: UiSettings::default(),
             per_user_prefs: HashMap::new(),
             local_comments: HashMap::new(),
+            seen_comments: HashMap::new(),
         }
     }
 }
@@ -906,6 +909,19 @@ impl AppConfig {
 
     pub fn cert_key(host: &str, port: u16) -> String {
         format!("{}:{port}", host.trim().to_ascii_lowercase())
+    }
+
+    pub fn mark_comment_seen(&mut self, key: String, signature: String) {
+        if key.is_empty() || signature.is_empty() {
+            return;
+        }
+        if !self.seen_comments.contains_key(&key) && self.seen_comments.len() >= 512 {
+            let evict: Vec<String> = self.seen_comments.keys().take(128).cloned().collect();
+            for old_k in evict {
+                self.seen_comments.remove(&old_k);
+            }
+        }
+        self.seen_comments.insert(key, signature);
     }
 }
 
@@ -1196,5 +1212,21 @@ tx_ns_level = "Aggressive21dB"
             cfg_strong.audio.to_tx_config().denoise_strength,
             DeepFilterStrength::Strong30dB
         );
+    }
+
+    #[test]
+    fn seen_comments_roundtrip_and_cap() {
+        let mut cfg = AppConfig::default();
+        cfg.mark_comment_seen("ch:1".to_owned(), "sig-a".to_owned());
+        cfg.mark_comment_seen("u:alice".to_owned(), "sig-b".to_owned());
+        let toml_str = toml::to_string_pretty(&cfg).unwrap();
+        let decoded: AppConfig = toml::from_str(&toml_str).unwrap();
+        assert_eq!(decoded.seen_comments.get("ch:1").map(String::as_str), Some("sig-a"));
+        assert_eq!(decoded.seen_comments.get("u:alice").map(String::as_str), Some("sig-b"));
+
+        for i in 0..600 {
+            cfg.mark_comment_seen(format!("k:{i}"), format!("v:{i}"));
+        }
+        assert!(cfg.seen_comments.len() <= 512);
     }
 }

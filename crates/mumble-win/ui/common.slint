@@ -90,6 +90,23 @@ export struct RichImageModel {
     dims-label: string,
 }
 
+export struct RichBlockModel {
+    kind: int, // 0=heading, 1=quote, 2=code, 3=list, 4=para, 5=rule, 6=link, 7=image, 8=media
+    text: string,
+    url: string,
+    heading-level: int,
+    has-image: bool,
+    img: image,
+    img-w: int,
+    img-h: int,
+    image-index: int,
+}
+
+export struct PendingChatImageModel {
+    img: image,
+    label: string,
+}
+
 export struct TreeRowModel {
     is-channel: bool,
     id: int,
@@ -116,6 +133,7 @@ export struct TreeRowModel {
     suppressed: bool,
     recording: bool,
     has-comment: bool,
+    comment-unread: bool,
     is-self: bool,
     registered: bool,
     priority: bool,
@@ -1207,6 +1225,202 @@ export component FloatingTooltip inherits Rectangle {
             font-size: 11px;
             color: Theme.dark ? Theme.text-muted : Theme.border;
             wrap: word-wrap;
+        }
+    }
+}
+
+export global RichHover {
+    in-out property <bool> visible: false;
+    in-out property <string> key: "";
+    in-out property <string> title: "";
+    in-out property <string> subtitle: "";
+    in-out property <bool> loading: false;
+    in-out property <[RichBlockModel]> blocks: [];
+    in-out property <length> anchor-x: 0px;
+    in-out property <length> anchor-y: 0px;
+    in-out property <length> anchor-w: 0px;
+    in-out property <length> anchor-h: 0px;
+
+    public function hide() {
+        self.visible = false;
+        self.key = "";
+    }
+}
+
+export component RichHoverCard inherits Rectangle {
+    in property <length> host-width: 1000px;
+    in property <length> host-height: 680px;
+
+    property <length> card-w: min(380px, max(200px, root.host-width - 24px));
+    property <length> card-h: min(360px, max(56px, card-layout.preferred-height));
+    property <bool> fits-right: RichHover.anchor-x + RichHover.anchor-w + 12px + root.card-w <= root.host-width - 8px;
+    property <length> raw-x: root.fits-right
+        ? (RichHover.anchor-x + RichHover.anchor-w + 12px)
+        : (RichHover.anchor-x - root.card-w - 12px);
+    property <length> raw-y: RichHover.anchor-y - 8px;
+
+    x: clamp(root.raw-x, 8px, max(8px, root.host-width - root.card-w - 8px));
+    y: clamp(root.raw-y, 8px, max(8px, root.host-height - root.card-h - 8px));
+    width: root.card-w;
+    height: root.card-h;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: Theme.border-strong;
+    background: Theme.surface-raised;
+    clip: true;
+
+    card-layout := VerticalLayout {
+        padding: 12px;
+        spacing: 6px;
+        alignment: start;
+
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: RichHover.title;
+                font-size: Theme.fs-label-md;
+                font-weight: 600;
+                color: Theme.text;
+                overflow: elide;
+            }
+            if RichHover.subtitle != "" : Text {
+                horizontal-stretch: 0;
+                text: RichHover.subtitle;
+                font-size: Theme.fs-mono-sm;
+                color: Theme.text-muted;
+                overflow: elide;
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.border; }
+
+        if RichHover.loading : Text {
+            text: I18n.zh ? "正在加载详情…" : "Loading details…";
+            font-size: Theme.fs-body-sm;
+            color: Theme.text-muted;
+        }
+
+        for blk in RichHover.blocks : VerticalLayout {
+            spacing: 2px;
+
+            if blk.kind == 0 : Text {
+                text: blk.text;
+                font-size: blk.heading-level <= 2 ? Theme.fs-title-sm : Theme.fs-body-sm;
+                font-weight: 600;
+                color: Theme.text;
+                wrap: word-wrap;
+            }
+
+            if blk.kind == 1 : Rectangle {
+                border-radius: Theme.radius-sm;
+                background: Theme.surface-alt;
+                HorizontalLayout {
+                    spacing: 0px;
+                    Rectangle { width: 3px; background: Theme.accent; }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        padding-left: 8px;
+                        padding-right: 6px;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+                        Text {
+                            text: blk.text;
+                            font-size: Theme.fs-body-sm;
+                            color: Theme.text-muted;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+
+            if blk.kind == 2 : Rectangle {
+                border-radius: Theme.radius-sm;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: Theme.surface-chat;
+                VerticalLayout {
+                    padding: 6px;
+                    Text {
+                        text: blk.text;
+                        font-family: Theme.font-mono;
+                        font-size: 11px;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            if blk.kind == 3 : HorizontalLayout {
+                spacing: 6px;
+                Text {
+                    horizontal-stretch: 0;
+                    text: "•";
+                    font-size: Theme.fs-body-sm;
+                    font-weight: 600;
+                    color: Theme.text-muted;
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: blk.text;
+                    font-size: Theme.fs-body-sm;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                }
+            }
+
+            if blk.kind == 4 : Text {
+                text: blk.text;
+                font-size: Theme.fs-body-sm;
+                color: Theme.text;
+                wrap: word-wrap;
+            }
+
+            if blk.kind == 5 : Rectangle {
+                height: 1px;
+                background: Theme.border;
+            }
+
+            if blk.kind == 6 || blk.kind == 8 : HorizontalLayout {
+                spacing: 4px;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    VectorIcon {
+                        name: blk.kind == 8 ? "image" : "link";
+                        icon-size: 12px;
+                        icon-color: Theme.accent;
+                    }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: blk.text;
+                    font-size: Theme.fs-label-sm;
+                    color: Theme.accent;
+                    overflow: elide;
+                }
+            }
+
+            if blk.kind == 7 && blk.has-image : Rectangle {
+                property <float> scale-ratio: min(1.0, min(344.0 / max(1.0, blk.img-w), 150.0 / max(1.0, blk.img-h)));
+                width: max(36.0, blk.img-w * self.scale-ratio) * 1px;
+                height: max(28.0, blk.img-h * self.scale-ratio) * 1px;
+                border-radius: Theme.radius-sm;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: Theme.surface-chat;
+                clip: true;
+
+                Image {
+                    width: 100%;
+                    height: 100%;
+                    source: blk.img;
+                    image-fit: contain;
+                }
+            }
         }
     }
 }

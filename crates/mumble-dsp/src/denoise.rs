@@ -1,4 +1,4 @@
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, Weak};
 
 use deep_filter_rt::tract::{DfParams, DfTract, RuntimeParams};
 use ndarray::Array2;
@@ -44,22 +44,37 @@ impl DeepFilterStrength {
     }
 }
 
-static DF_TEMPLATE: OnceLock<Mutex<Result<DfTract, String>>> = OnceLock::new();
+static DF_TEMPLATE: Mutex<Option<Weak<Mutex<DfTract>>>> = Mutex::new(None);
 
-fn clone_shared_df_tract() -> Result<DfTract, String> {
-    let lock = DF_TEMPLATE.get_or_init(|| {
-        let r_params = RuntimeParams::default_with_ch(1)
-            .with_atten_lim(18.0)
-            .with_post_filter(0.02);
-        let df_params = DfParams::default();
-        let res = DfTract::new(df_params, &r_params).map_err(|e| format!("{e:#}"));
-        Mutex::new(res)
-    });
-    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    match &*guard {
-        Ok(tpl) => Ok(tpl.clone()),
-        Err(e) => Err(e.clone()),
+fn acquire_shared_df_tract() -> Result<(DfTract, Arc<Mutex<DfTract>>), String> {
+    if let Some(arc) = DF_TEMPLATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(Weak::upgrade)
+    {
+        let cloned = arc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        return Ok((cloned, arc));
     }
+
+    let r_params = RuntimeParams::default_with_ch(1)
+        .with_atten_lim(18.0)
+        .with_post_filter(0.02);
+    let df_params = DfParams::default();
+    let built = DfTract::new(df_params, &r_params).map_err(|e| format!("{e:#}"))?;
+    let built_arc = Arc::new(Mutex::new(built));
+
+    let chosen = {
+        let mut slot = DF_TEMPLATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slot.as_ref().and_then(Weak::upgrade) {
+            existing
+        } else {
+            *slot = Some(Arc::downgrade(&built_arc));
+            built_arc
+        }
+    };
+    let cloned = chosen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    Ok((cloned, chosen))
 }
 
 /// Zero-alloc 2nd-order Butterworth 80 Hz high-pass biquad @ 48 kHz.
@@ -116,6 +131,7 @@ impl Hpf80Hz {
 pub struct DeepFilterEngine {
     hpf: Option<Hpf80Hz>,
     df: DfTract,
+    _template_keepalive: Arc<Mutex<DfTract>>,
     strength: DeepFilterStrength,
     in_arr: Array2<f32>,
     out_arr: Array2<f32>,
@@ -124,7 +140,7 @@ pub struct DeepFilterEngine {
 
 impl DeepFilterEngine {
     pub fn new(strength: DeepFilterStrength, enable_hpf: bool) -> Result<Self, String> {
-        let mut df = clone_shared_df_tract()?;
+        let (mut df, keepalive) = acquire_shared_df_tract()?;
         let ch = df.ch;
         let hop = df.hop_size;
         df.set_atten_lim(strength.atten_lim_db());
@@ -132,6 +148,7 @@ impl DeepFilterEngine {
         Ok(Self {
             hpf: enable_hpf.then(Hpf80Hz::new),
             df,
+            _template_keepalive: keepalive,
             strength,
             in_arr: Array2::zeros((ch, hop)),
             out_arr: Array2::zeros((ch, hop)),
@@ -156,11 +173,14 @@ impl DeepFilterEngine {
     }
 
     pub fn reset(&mut self) {
-        if let Ok(mut fresh) = clone_shared_df_tract() {
-            fresh.set_atten_lim(self.strength.atten_lim_db());
-            fresh.set_pf_beta(self.strength.post_filter_beta());
-            self.df = fresh;
-        }
+        let mut fresh = self
+            ._template_keepalive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        fresh.set_atten_lim(self.strength.atten_lim_db());
+        fresh.set_pf_beta(self.strength.post_filter_beta());
+        self.df = fresh;
         if self.hpf.is_some() {
             self.hpf = Some(Hpf80Hz::new());
         }

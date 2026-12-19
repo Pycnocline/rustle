@@ -304,7 +304,7 @@ fn live_murmur_end_to_end_suite() {
     alice.send(CoreCommand::SendRichMessage {
         target: ChatMessageTarget::Channel(Some(room_a_id)),
         text: "chart preview".to_owned(),
-        image_bytes: Some(png_chat),
+        images: vec![png_chat],
     });
     alice.send(CoreCommand::SendDirectText {
         session: bob_sid,
@@ -524,7 +524,7 @@ fn live_murmur_end_to_end_suite() {
         "Alice sees optimistic wide own avatar on self user row",
         |s| {
             let av = s.users.get(&alice_sid)?.avatar.as_ref()?;
-            (av.width == 160 && av.height == 48).then_some(())
+            (av.width == 128 && (37..=39).contains(&av.height)).then_some(())
         },
     );
 
@@ -564,7 +564,7 @@ fn live_murmur_end_to_end_suite() {
             let has_wide_avatar = u
                 .avatar
                 .as_ref()
-                .is_some_and(|a| a.width == 160 && a.height == 48);
+                .is_some_and(|a| a.width == 128 && (37..=39).contains(&a.height));
             (has_wide_avatar && has_text && has_link && has_img).then_some(())
         },
     );

@@ -234,7 +234,7 @@ pub struct TxPipeline {
     df_engine: Option<Box<DeepFilterEngine>>,
     direct_agc: Option<Box<DirectAgc2>>,
     simple_hpf: SimpleHpf80Hz,
-    vad: SileroVadGate,
+    vad: Option<SileroVadGate>,
     encoder: VoiceEncoder,
     hpf_10ms: [f32; FRAME_SAMPLES_10MS],
     gained_10ms: [f32; FRAME_SAMPLES_10MS],
@@ -268,11 +268,13 @@ impl TxPipeline {
         };
         let direct_agc = config.enable_agc2.then(|| Box::new(DirectAgc2::new()));
 
-        let vad = SileroVadGate::new(
-            config.vad_threshold,
-            config.vad_hangover_ms,
-            config.vad_preroll_ms,
-        );
+        let vad = (config.transmit_mode == TransmitMode::Vad).then(|| {
+            SileroVadGate::new(
+                config.vad_threshold,
+                config.vad_hangover_ms,
+                config.vad_preroll_ms,
+            )
+        });
         let encoder = VoiceEncoder::new(config.bitrate_bps).map_err(|e| e.to_string())?;
 
         let mut pipe = Self {
@@ -320,13 +322,22 @@ impl TxPipeline {
     }
 
     #[inline]
-    pub const fn vad_last_prob(&self) -> f32 {
-        self.vad.last_prob()
+    pub fn vad_last_prob(&self) -> f32 {
+        self.vad.as_ref().map_or(0.0, SileroVadGate::last_prob)
     }
 
     #[cfg(test)]
     pub fn set_vad_prob_override(&mut self, prob: Option<f32>) {
-        self.vad.set_test_prob_override(prob);
+        if self.vad.is_none() {
+            self.vad = Some(SileroVadGate::new(
+                self.config.vad_threshold,
+                self.config.vad_hangover_ms,
+                self.config.vad_preroll_ms,
+            ));
+        }
+        if let Some(vad) = self.vad.as_mut() {
+            vad.set_test_prob_override(prob);
+        }
     }
 
     pub fn last_processed_10ms(&self) -> &[f32; FRAME_SAMPLES_10MS] {
@@ -350,8 +361,21 @@ impl TxPipeline {
         let red_changed = self.config.redundancy_mode != config.redundancy_mode;
         self.config = config;
 
-        if mode_changed {
-            self.vad.reset();
+        if config.transmit_mode == TransmitMode::Vad {
+            if let Some(vad) = self.vad.as_mut() {
+                if mode_changed {
+                    vad.reset();
+                }
+                vad.set_params(config.vad_threshold, config.vad_hangover_ms, config.vad_preroll_ms);
+            } else {
+                self.vad = Some(SileroVadGate::new(
+                    config.vad_threshold,
+                    config.vad_hangover_ms,
+                    config.vad_preroll_ms,
+                ));
+            }
+        } else {
+            self.vad = None;
         }
 
         if config.enable_aec3 {
@@ -384,9 +408,6 @@ impl TxPipeline {
         } else {
             self.direct_agc = None;
         }
-
-        self.vad
-            .set_params(config.vad_threshold, config.vad_hangover_ms, config.vad_preroll_ms);
         if bitrate_changed {
             self.encoder.set_bitrate(config.bitrate_bps);
         }
@@ -515,7 +536,9 @@ impl TxPipeline {
             self.pending_packets.clear();
             self.smoothed_ns_reduction_db = 0.0;
             self.processed_10ms.fill(0.0);
-            self.vad.reset();
+            if let Some(vad) = self.vad.as_mut() {
+                vad.reset();
+            }
             if let Some(diag) = diagnostics {
                 diag.set_tx_state(0.0, false, ptt_active, false);
                 diag.clear_tx_processed();
@@ -604,11 +627,18 @@ impl TxPipeline {
         // Stage 4: Neural Silero VAD v6.2 / PTT / Continuous gate
         let (should_tx, vad_prob, vad_open, vad_just_opened) = match self.config.transmit_mode {
             TransmitMode::Vad => {
+                let vad = self.vad.get_or_insert_with(|| {
+                    SileroVadGate::new(
+                        self.config.vad_threshold,
+                        self.config.vad_hangover_ms,
+                        self.config.vad_preroll_ms,
+                    )
+                });
                 if target > 0 {
-                    self.vad.reset();
+                    vad.reset();
                     (true, 1.0, true, false)
                 } else {
-                    let d = self.vad.process_10ms(&self.processed_10ms);
+                    let d = vad.process_10ms(&self.processed_10ms);
                     (d.gate_open, d.probability, d.gate_open, d.just_opened)
                 }
             }
@@ -659,7 +689,10 @@ impl TxPipeline {
             self.active_target = target;
             // On Silero VAD onset, flush the full 100-150 ms pre-roll FIFO in chronological 20 ms packets!
             if self.config.transmit_mode == TransmitMode::Vad && vad_just_opened {
-                let count = self.vad.take_preroll_into(&mut self.preroll_scratch);
+                let count = self
+                    .vad
+                    .as_mut()
+                    .map_or(0, |v| v.take_preroll_into(&mut self.preroll_scratch));
                 if count > 0 && self.accum_samples == 0 {
                     // Build sequential pairs across [pre[0..count], processed_10ms]
                     let total_frames = count + 1;

@@ -18,7 +18,11 @@ import {
     KnownCertModel,
     ModalBackdrop,
     ModalCloseBtn,
+    PendingChatImageModel,
     RegisteredUserModel,
+    RichBlockModel,
+    RichHover,
+    RichHoverCard,
     RichImageModel,
     RichLinkModel,
     Theme,
@@ -42,9 +46,12 @@ export {
     Palette,
     Theme,
     Tooltip,
+    RichHover,
     ComboPopup,
     RichLinkModel,
     RichImageModel,
+    RichBlockModel,
+    PendingChatImageModel,
     TreeRowModel,
     ChatRowModel,
     BookmarkRowModel,
@@ -112,6 +119,7 @@ export component AppWindow inherits Window {
         root.ctx-menu-open = false;
         root.bar-menu = "";
         Tooltip.hide();
+        RichHover.hide();
         ComboPopup.close();
         root.clear-input-focus();
     }
@@ -120,6 +128,7 @@ export component AppWindow inherits Window {
     in property <bool> tray-available: true;
     in property <bool> connected: false;
     in property <bool> connecting: false;
+    in property <bool> self-registered: false;
     in property <string> status-text: I18n.zh ? "未连接" : "Disconnected";
     in property <string> status-tooltip: "";
     in property <int> status-tone: 0; // 0=neutral, 1=ok, 2=warn, 3=danger
@@ -165,6 +174,8 @@ export component AppWindow inherits Window {
     callback quick-tx-mode(int);
     callback compact-mode-toggled(bool);
     callback hide-empty-toggled(bool);
+    callback quit-app();
+    callback open-self-stats();
 
     property <string> mono-font: "Consolas";
     property <length> content-w: max(0px, root.width - (root.window-maximized ? 0px : 6px));
@@ -180,6 +191,7 @@ export component AppWindow inherits Window {
 
     function open-bar-menu(id: string, mx: length, my: length) {
         Tooltip.hide();
+        RichHover.hide();
         ComboPopup.close();
         root.ctx-menu-open = false;
         if (root.bar-menu == id) {
@@ -214,37 +226,22 @@ export component AppWindow inherits Window {
             root.disconnect-clicked();
         } else if (id == "tray") {
             root.minimize-to-tray();
-        } else if (id == "avatar") {
-            root.pick-own-avatar();
-        } else if (id == "clear-avatar") {
-            root.clear-own-avatar();
+        } else if (id == "quit") {
+            root.quit-app();
+        } else if (id == "avatar-manage") {
+            root.open-settings-tab(4);
         } else if (id == "comment") {
             root.open-server-hub();
             root.sh-tab = 0;
         } else if (id == "register") {
             root.register-self();
-        } else if (id == "mute") {
-            root.toggle-mute();
-        } else if (id == "deaf") {
-            root.toggle-deaf();
-        } else if (id == "record") {
-            root.toggle-record();
-        } else if (id == "whisper") {
-            root.toggle-whisper();
-        } else if (id == "audio") {
+        } else if (id == "self-stats") {
+            root.open-self-stats();
+        } else if (id == "settings") {
             root.open-settings-tab(0);
-        } else if (id == "dsp") {
-            root.open-settings-tab(1);
-        } else if (id == "prefs" || id == "shortcuts") {
-            root.open-settings-tab(3);
-        } else if (id == "network") {
-            root.open-settings-tab(4);
         } else if (id == "compact") {
             root.compact-mode = !root.compact-mode;
             root.compact-mode-toggled(root.compact-mode);
-        } else if (id == "hide-empty") {
-            root.hide-empty-channels = !root.hide-empty-channels;
-            root.hide-empty-toggled(root.hide-empty-channels);
         } else if (id == "dark") {
             root.apply-theme(!Theme.dark);
             root.theme-toggled(Theme.dark);
@@ -255,8 +252,6 @@ export component AppWindow inherits Window {
             root.expand-all-channels();
         } else if (id == "collapse-all") {
             root.collapse-all-channels();
-        } else if (id == "homepage") {
-            root.chat-link-clicked("https://github.com/Pycnocline/mumble-lite");
         } else if (id == "update") {
             root.chat-link-clicked("https://github.com/Pycnocline/mumble-lite/releases");
         } else if (id == "about") {
@@ -284,32 +279,23 @@ export component AppWindow inherits Window {
         { id: "server-info", label: I18n.zh ? "服务器信息与管理…" : "Server info & tools…", icon: "server", separator-before: false, checked: false, danger: false, disabled: !root.connected },
         { id: "disconnect", label: I18n.zh ? "断开连接" : "Disconnect", icon: "close", separator-before: false, checked: false, danger: true, disabled: !(root.connected || root.connecting) },
         { id: "tray", label: I18n.zh ? "最小化到托盘" : "Minimize to tray", icon: "tray", separator-before: true, checked: false, danger: false, disabled: !root.tray-available },
+        { id: "quit", label: I18n.zh ? "退出 Mumble Lite" : "Quit Mumble Lite", icon: "close", separator-before: false, checked: false, danger: true, disabled: false },
     ];
     property <[ContextMenuItemModel]> menu-self: [
-        { id: "avatar", label: I18n.zh ? "设置头像…" : "Set avatar…", icon: "user", separator-before: false, checked: false, danger: false, disabled: false },
-        { id: "clear-avatar", label: I18n.zh ? "清除个人头像" : "Clear avatar", icon: "clear", separator-before: false, checked: false, danger: true, disabled: !root.has-own-avatar },
-        { id: "comment", label: I18n.zh ? "修改个人签名…" : "Edit comment…", icon: "note", separator-before: false, checked: false, danger: false, disabled: !root.connected },
-        { id: "register", label: I18n.zh ? "注册身份证书" : "Register on server", icon: "shield", separator-before: false, checked: false, danger: false, disabled: !root.connected },
-        { id: "mute", label: I18n.zh ? "静音麦克风" : "Mute microphone", icon: "mic-off", separator-before: true, checked: root.self-muted, danger: false, disabled: false },
-        { id: "deaf", label: I18n.zh ? "闭麦（停止收听）" : "Deafen", icon: "headset-off", separator-before: false, checked: root.self-deafened, danger: false, disabled: false },
-        { id: "record", label: I18n.zh ? "本地录音" : "Local recording", icon: "record", separator-before: false, checked: root.recording, danger: false, disabled: false },
-        { id: "whisper", label: I18n.zh ? "耳语发送路由" : "Whisper routing", icon: "whisper", separator-before: false, checked: root.whisper-active, danger: false, disabled: false },
+        { id: "comment", label: I18n.zh ? "编辑个人签名…" : "Edit comment…", icon: "note", separator-before: false, checked: false, danger: false, disabled: !root.connected },
+        { id: "avatar-manage", label: I18n.zh ? "管理头像与铭牌…" : "Avatar & nameplate…", icon: "user", separator-before: false, checked: false, danger: false, disabled: false },
+        { id: "register", label: root.self-registered ? (I18n.zh ? "已注册身份证书" : "Registered") : (I18n.zh ? "注册身份证书" : "Register on server"), icon: "shield", separator-before: false, checked: root.self-registered, danger: false, disabled: !root.connected || root.self-registered },
+        { id: "self-stats", label: I18n.zh ? "连接与通话统计…" : "Connection stats…", icon: "volume", separator-before: false, checked: false, danger: false, disabled: !root.connected },
     ];
     property <[ContextMenuItemModel]> menu-config: [
-        { id: "audio", label: I18n.zh ? "音频设备…" : "Audio devices…", icon: "headset", separator-before: false, checked: false, danger: false, disabled: false },
-        { id: "dsp", label: I18n.zh ? "降噪与音质…" : "Noise & DSP…", icon: "volume", separator-before: false, checked: false, danger: false, disabled: false },
-        { id: "prefs", label: I18n.zh ? "快捷键与偏好设置…" : "Hotkeys & preferences…", icon: "settings", separator-before: false, checked: false, danger: false, disabled: false },
-        { id: "network", label: I18n.zh ? "网络与证书…" : "Network & certificate…", icon: "shield", separator-before: false, checked: false, danger: false, disabled: false },
+        { id: "settings", label: I18n.zh ? "偏好设置…" : "Preferences…", icon: "settings", separator-before: false, checked: false, danger: false, disabled: false },
         { id: "compact", label: I18n.zh ? "紧凑模式（隐藏聊天）" : "Compact mode (hide chat)", icon: "minus", separator-before: true, checked: root.compact-mode, danger: false, disabled: false },
-        { id: "hide-empty", label: I18n.zh ? "隐藏空频道" : "Hide empty channels", icon: "filter", separator-before: false, checked: root.hide-empty-channels, danger: false, disabled: false },
-        { id: "dark", label: I18n.zh ? "深色模式" : "Dark mode", icon: "moon", separator-before: false, checked: Theme.dark, danger: false, disabled: false },
-        { id: "lang", label: I18n.zh ? "Switch to English" : "切换到中文", icon: "globe", separator-before: false, checked: false, danger: false, disabled: false },
-        { id: "expand-all", label: I18n.zh ? "展开全部频道" : "Expand all channels", icon: "expand-all", separator-before: true, checked: false, danger: false, disabled: false },
+        { id: "expand-all", label: I18n.zh ? "展开全部频道" : "Expand all channels", icon: "expand-all", separator-before: false, checked: false, danger: false, disabled: false },
         { id: "collapse-all", label: I18n.zh ? "收起全部频道" : "Collapse all channels", icon: "collapse-all", separator-before: false, checked: false, danger: false, disabled: false },
+        { id: "dark", label: I18n.zh ? "深色模式" : "Dark mode", icon: "moon", separator-before: true, checked: Theme.dark, danger: false, disabled: false },
+        { id: "lang", label: I18n.zh ? "Switch to English" : "切换到中文", icon: "globe", separator-before: false, checked: false, danger: false, disabled: false },
     ];
     property <[ContextMenuItemModel]> menu-help: [
-        { id: "shortcuts", label: I18n.zh ? "快捷键说明…" : "Shortcuts…", icon: "settings", separator-before: false, checked: false, danger: false, disabled: false },
-        { id: "homepage", label: I18n.zh ? "项目主页 (GitHub)" : "Project page (GitHub)", icon: "link", separator-before: false, checked: false, danger: false, disabled: false },
         { id: "update", label: I18n.zh ? "检查更新" : "Check for updates", icon: "download", separator-before: false, checked: false, danger: false, disabled: false },
         { id: "about", label: I18n.zh ? "关于 Mumble Lite" : "About Mumble Lite", icon: "headset", separator-before: true, checked: false, danger: false, disabled: false },
     ];
@@ -317,7 +303,6 @@ export component AppWindow inherits Window {
         { id: "tx-ptt", label: I18n.zh ? "按键说话（" + root.ptt-key-name + "）" : "Push-to-talk (" + root.ptt-key-name + ")", icon: "mic", separator-before: false, checked: root.tx-mode-idx == 0, danger: false, disabled: false },
         { id: "tx-vad", label: I18n.zh ? "自由麦（VAD）" : "Voice activity (VAD)", icon: "whisper", separator-before: false, checked: root.tx-mode-idx == 1, danger: false, disabled: false },
         { id: "tx-cont", label: I18n.zh ? "连续发送" : "Continuous", icon: "volume", separator-before: false, checked: root.tx-mode-idx == 2, danger: false, disabled: false },
-        { id: "audio", label: I18n.zh ? "音频设置…" : "Audio settings…", icon: "settings", separator-before: true, checked: false, danger: false, disabled: false },
     ];
     property <[ContextMenuItemModel]> menu-chat-target: [
         { id: "chat-channel", label: I18n.zh ? "发送到当前频道" : "Current channel", icon: "channel", separator-before: false, checked: root.chat-target-mode == 0, danger: false, disabled: false },
@@ -349,9 +334,9 @@ export component AppWindow inherits Window {
     in property <int> chat-target-mode: 0; // 0=channel, 1=tree, 2=dm
     in property <[ChatRowModel]> chat-rows: [];
     in-out property <string> chat-draft: "";
-    in-out property <bool> pending-chat-image-ready: false;
-    in-out property <image> pending-chat-image;
-    in-out property <string> pending-chat-image-label: "";
+    in property <[PendingChatImageModel]> pending-chat-images: [];
+    in property <bool> drop-overlay-active: false;
+    in property <string> drop-overlay-label: "";
 
     // ---- Detail Modal Props ----
     in property <string> detail-kind: "channel"; // "channel" | "user" | "server"
@@ -362,6 +347,7 @@ export component AppWindow inherits Window {
     in property <string> detail-local-note: "";
     in property <[RichLinkModel]> detail-links: [];
     in property <[RichImageModel]> detail-images: [];
+    in property <[RichBlockModel]> detail-blocks: [];
     in property <bool> detail-loading: false;
     in property <bool> detail-can-edit: false;
 
@@ -669,6 +655,7 @@ export component AppWindow inherits Window {
     callback tree-row-double-clicked(bool, int);
     callback tree-row-expand-toggled(int);
     callback tree-comment-clicked(bool, int);
+    callback tree-comment-hover(bool, int, bool, length, length, length, length);
     callback tree-row-context-requested(bool, int, length, length);
     callback expand-all-channels();
     callback collapse-all-channels();
@@ -689,10 +676,9 @@ export component AppWindow inherits Window {
     callback chat-sender-clicked(int);
     callback chat-link-clicked(string);
     callback send-chat(string);
-    callback pick-chat-image();
-    callback paste-chat-image-clicked();
     callback try-paste-chat-image() -> bool;
-    callback clear-pending-chat-image();
+    callback remove-pending-chat-image(int);
+    callback clear-pending-chat-images();
     callback chat-image-clicked(int);
     callback viewer-prev-image();
     callback viewer-next-image();
@@ -783,7 +769,7 @@ export component AppWindow inherits Window {
         height: 100%;
         capture-key-pressed(event) => {
             if (event.modifiers.control && (event.text == "v" || event.text == "V")) {
-                if (root.active-modal == "" && !root.compact-mode && chat-input-edit.has-focus && root.try-paste-chat-image()) {
+                if (root.active-modal == "" && !root.compact-mode && !tree-filter-input.has-focus && root.try-paste-chat-image()) {
                     return accept;
                 }
             }
@@ -799,6 +785,7 @@ export component AppWindow inherits Window {
             }
             if (event.text == Key.Escape) {
                 Tooltip.hide();
+                RichHover.hide();
                 if (ComboPopup.open) {
                     ComboPopup.close();
                     return accept;
@@ -1257,6 +1244,10 @@ export component AppWindow inherits Window {
                             vertical-stretch: 1;
                             horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                             content-width: self.visible-width;
+                            scrolled => {
+                                Tooltip.hide();
+                                RichHover.hide();
+                            }
 
                             VerticalLayout {
                                 x: 0px;
@@ -1266,7 +1257,7 @@ export component AppWindow inherits Window {
                                 alignment: start;
 
                                 for row in root.tree-rows : tr := Rectangle {
-                                    property <bool> is-root: row.is-channel && (row.is-root || row.depth == 0);
+                                    property <bool> is-root: row.is-channel && row.is-root;
                                     property <bool> is-active-ch: row.is-channel && (row.is-current-channel || row.is-active-channel);
                                     property <int> lvl: min(row.depth, 7);
                                     property <color> row-bg: tr.is-active-ch
@@ -1297,7 +1288,7 @@ export component AppWindow inherits Window {
                                         background: tr.row-bg;
                                         clip: true;
 
-                                        // Pre-rendered 320x72 faded avatar wash for user rows (0 gradient compute per frame)
+                                        // Pre-rendered 160x36 faded avatar wash for user rows (0 gradient compute per frame)
                                         if !row.is-channel && row.has-avatar-wash : Image {
                                             x: parent.width - self.width;
                                             y: 0px;
@@ -1331,15 +1322,18 @@ export component AppWindow inherits Window {
                                         }
                                         clicked => {
                                             Tooltip.hide();
+                                            RichHover.hide();
                                             root.tree-row-clicked(row.is-channel, row.id);
                                         }
                                         double-clicked => {
                                             Tooltip.hide();
+                                            RichHover.hide();
                                             root.tree-row-double-clicked(row.is-channel, row.id);
                                         }
                                         pointer-event(ev) => {
                                             if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
                                                 Tooltip.hide();
+                                                RichHover.hide();
                                                 root.tree-row-context-requested(
                                                     row.is-channel,
                                                     row.id,
@@ -1392,11 +1386,13 @@ export component AppWindow inherits Window {
                                                     mouse-cursor: pointer;
                                                     clicked => {
                                                         Tooltip.hide();
+                                                        RichHover.hide();
                                                         root.tree-row-expand-toggled(row.id);
                                                     }
                                                     pointer-event(ev) => {
                                                         if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
                                                             Tooltip.hide();
+                                                            RichHover.hide();
                                                             root.tree-row-context-requested(
                                                                 row.is-channel,
                                                                 row.id,
@@ -1409,7 +1405,7 @@ export component AppWindow inherits Window {
                                             }
                                         }
 
-                                        // User leading icon (green mic for speaking or live self, red mic-off/headset-off, whisper amber, user idle)
+                                        // User leading icon (unified for self & peers: idle=muted user, speaking=green mic, whisper=amber mic, muted/deaf=red, suppressed=amber mic-off)
                                         if !row.is-channel : VerticalLayout {
                                             alignment: center;
                                             horizontal-stretch: 0;
@@ -1428,13 +1424,13 @@ export component AppWindow inherits Window {
                                                         ? "headset-off"
                                                         : ((row.self-muted || row.server-muted || row.suppressed)
                                                             ? "mic-off"
-                                                            : (row.is-self || row.speaking || row.talking-mode > 0 ? "mic" : "user"));
+                                                            : (row.speaking || row.talking-mode > 0 ? "mic" : "user"));
                                                     icon-size: 16px;
                                                     icon-color: (row.self-deaf || row.server-deaf || row.self-muted || row.server-muted)
                                                         ? Theme.danger
                                                         : (row.talking-mode == 2
                                                             ? Theme.whisper
-                                                            : (row.speaking || row.talking-mode == 1 || (row.is-self && !row.suppressed)
+                                                            : (row.speaking || row.talking-mode == 1
                                                                 ? Theme.ok
                                                                 : (row.suppressed ? Theme.warn : Theme.text-muted)));
                                                 }
@@ -1487,19 +1483,27 @@ export component AppWindow inherits Window {
                                                         y: (parent.height - self.height) / 2;
                                                         name: "note";
                                                         icon-size: 14px;
-                                                        icon-color: root-note-ta.has-hover ? Theme.accent : Theme.warn;
+                                                        icon-color: root-note-ta.has-hover
+                                                            ? Theme.accent
+                                                            : (row.comment-unread ? Theme.warn : Theme.text-muted);
                                                     }
                                                     root-note-ta := TouchArea {
                                                         mouse-cursor: pointer;
                                                         changed has-hover => {
-                                                            if (self.has-hover) {
-                                                                Tooltip.show(I18n.zh ? "查看 Root 频道详情" : "View Root description", "", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
-                                                            } else {
-                                                                Tooltip.hide();
-                                                            }
+                                                            Tooltip.hide();
+                                                            root.tree-comment-hover(
+                                                                true,
+                                                                row.id,
+                                                                self.has-hover,
+                                                                self.absolute-position.x,
+                                                                self.absolute-position.y,
+                                                                self.width,
+                                                                self.height
+                                                            );
                                                         }
                                                         clicked => {
                                                             Tooltip.hide();
+                                                            RichHover.hide();
                                                             root.tree-comment-clicked(true, row.id);
                                                         }
                                                     }
@@ -1581,7 +1585,7 @@ export component AppWindow inherits Window {
                                                     }
                                                 }
 
-                                                // Clickable Channel Comment / Detail Badge
+                                                // Clickable / hoverable Channel Comment / Detail Badge
                                                 if row.has-comment : Rectangle {
                                                     width: 24px;
                                                     height: 24px;
@@ -1592,19 +1596,27 @@ export component AppWindow inherits Window {
                                                         y: (parent.height - self.height) / 2;
                                                         name: "note";
                                                         icon-size: 14px;
-                                                        icon-color: ch-note-ta.has-hover ? Theme.accent : Theme.warn;
+                                                        icon-color: ch-note-ta.has-hover
+                                                            ? Theme.accent
+                                                            : (row.comment-unread ? Theme.warn : Theme.text-muted);
                                                     }
                                                     ch-note-ta := TouchArea {
                                                         mouse-cursor: pointer;
                                                         changed has-hover => {
-                                                            if (self.has-hover) {
-                                                                Tooltip.show(I18n.zh ? "点击查看频道详情 / 描述" : "Click to inspect channel details", "", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
-                                                            } else {
-                                                                Tooltip.hide();
-                                                            }
+                                                            Tooltip.hide();
+                                                            root.tree-comment-hover(
+                                                                true,
+                                                                row.id,
+                                                                self.has-hover,
+                                                                self.absolute-position.x,
+                                                                self.absolute-position.y,
+                                                                self.width,
+                                                                self.height
+                                                            );
                                                         }
                                                         clicked => {
                                                             Tooltip.hide();
+                                                            RichHover.hide();
                                                             root.tree-comment-clicked(true, row.id);
                                                         }
                                                     }
@@ -1637,7 +1649,7 @@ export component AppWindow inherits Window {
                                             }
                                         }
 
-                                        if !row.is-channel && (row.priority || row.local-muted || row.ignore-messages || row.recording || row.has-comment || (row.suppressed && !row.self-muted && !row.server-muted)) : VerticalLayout {
+                                        if !row.is-channel && (row.priority || row.local-muted || row.ignore-messages || row.recording || row.has-comment) : VerticalLayout {
                                             alignment: center;
                                             horizontal-stretch: 0;
                                             HorizontalLayout {
@@ -1671,15 +1683,6 @@ export component AppWindow inherits Window {
                                                         icon-color: Theme.warn;
                                                     }
                                                 }
-                                                if row.suppressed && !row.self-muted && !row.server-muted : VerticalLayout {
-                                                    alignment: center;
-                                                    horizontal-stretch: 0;
-                                                    VectorIcon {
-                                                        name: "mic-off";
-                                                        icon-size: 13px;
-                                                        icon-color: Theme.warn;
-                                                    }
-                                                }
                                                 if row.recording : VerticalLayout {
                                                     alignment: center;
                                                     horizontal-stretch: 0;
@@ -1699,19 +1702,27 @@ export component AppWindow inherits Window {
                                                         y: (parent.height - self.height) / 2;
                                                         name: "note";
                                                         icon-size: 13px;
-                                                        icon-color: user-note-ta.has-hover ? Theme.accent : Theme.text-muted;
+                                                        icon-color: user-note-ta.has-hover
+                                                            ? Theme.accent
+                                                            : (row.comment-unread ? Theme.warn : Theme.text-muted);
                                                     }
                                                     user-note-ta := TouchArea {
                                                         mouse-cursor: pointer;
                                                         changed has-hover => {
-                                                            if (self.has-hover) {
-                                                                Tooltip.show(I18n.zh ? "点击查看成员签名详情" : "Click to inspect user comment", "", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
-                                                            } else {
-                                                                Tooltip.hide();
-                                                            }
+                                                            Tooltip.hide();
+                                                            root.tree-comment-hover(
+                                                                false,
+                                                                row.id,
+                                                                self.has-hover,
+                                                                self.absolute-position.x,
+                                                                self.absolute-position.y,
+                                                                self.width,
+                                                                self.height
+                                                            );
                                                         }
                                                         clicked => {
                                                             Tooltip.hide();
+                                                            RichHover.hide();
                                                             root.tree-comment-clicked(false, row.id);
                                                         }
                                                     }
@@ -1726,13 +1737,14 @@ export component AppWindow inherits Window {
                 }
 
                 // Vertical Pane Hairline Divider
-                Rectangle {
-                    width: root.compact-mode ? 0px : 1px;
+                if !root.compact-mode : Rectangle {
+                    width: 1px;
                     background: Theme.border;
                 }
 
                 // ---- RIGHT PANE: CHAT & EVENT LOG ----
                 Rectangle {
+                    visible: !root.compact-mode;
                     width: root.compact-mode ? 0px : max(0px, root.content-w - root.tree-w - 1px);
                     clip: true;
                     background: Theme.surface-canvas;
@@ -2045,8 +2057,8 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        if root.pending-chat-image-ready : Rectangle {
-                            height: 52px;
+                        if root.pending-chat-images.length > 0 : Rectangle {
+                            height: 58px;
                             background: Theme.surface-alt;
                             clip: true;
                             Rectangle { x: 0; y: 0; width: 100%; height: 1px; background: Theme.border; }
@@ -2056,36 +2068,70 @@ export component AppWindow inherits Window {
                                 padding-right: 16px;
                                 padding-top: 8px;
                                 padding-bottom: 8px;
-                                spacing: 10px;
+                                spacing: 8px;
 
-                                Rectangle {
-                                    width: 36px;
-                                    height: 36px;
+                                for pimg[idx] in root.pending-chat-images : Rectangle {
+                                    horizontal-stretch: 0;
+                                    width: 42px;
+                                    height: 42px;
                                     border-radius: Theme.radius-default;
                                     border-width: 1px;
                                     border-color: Theme.border;
                                     background: Theme.surface-raised;
                                     clip: true;
+
                                     Image {
                                         width: 100%;
                                         height: 100%;
-                                        source: root.pending-chat-image;
+                                        source: pimg.img;
                                         image-fit: contain;
+                                    }
+
+                                    Rectangle {
+                                        x: parent.width - 16px;
+                                        y: 2px;
+                                        width: 14px;
+                                        height: 14px;
+                                        border-radius: 7px;
+                                        background: rm-img-ta.has-hover ? Theme.danger : Theme.backdrop;
+                                        VectorIcon {
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            name: "close";
+                                            icon-size: 9px;
+                                            icon-color: Theme.on-danger;
+                                        }
+                                        rm-img-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            changed has-hover => {
+                                                if (self.has-hover && pimg.label != "") {
+                                                    Tooltip.show(pimg.label, I18n.zh ? "点击移除" : "Click to remove", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                } else {
+                                                    Tooltip.hide();
+                                                }
+                                            }
+                                            clicked => {
+                                                Tooltip.hide();
+                                                root.remove-pending-chat-image(idx);
+                                            }
+                                        }
                                     }
                                 }
 
                                 Text {
                                     horizontal-stretch: 1;
                                     min-width: 0px;
-                                    text: root.pending-chat-image-label;
-                                    font-size: Theme.fs-label-md;
+                                    text: I18n.zh
+                                        ? "已附带 " + root.pending-chat-images.length + " 张图片（最多 4 张，按 Enter 发送）"
+                                        : root.pending-chat-images.length + " image(s) attached (max 4, Enter to send)";
+                                    font-size: Theme.fs-label-sm;
                                     font-weight: 500;
-                                    color: Theme.text;
+                                    color: Theme.text-muted;
                                     vertical-alignment: center;
                                     overflow: elide;
                                 }
 
-                                VerticalLayout {
+                                if root.pending-chat-images.length > 1 : VerticalLayout {
                                     alignment: center;
                                     horizontal-stretch: 0;
                                     IconBtn {
@@ -2093,14 +2139,14 @@ export component AppWindow inherits Window {
                                         btn-height: 28px;
                                         icon-size: 13px;
                                         icon-name: "close";
-                                        tooltip: I18n.zh ? "移除待发送图片" : "Remove attached image";
-                                        clicked => { root.clear-pending-chat-image(); }
+                                        tooltip: I18n.zh ? "清空全部待发送图片" : "Remove all attached images";
+                                        clicked => { root.clear-pending-chat-images(); }
                                     }
                                 }
                             }
                         }
 
-                        // Compact Message Composer (Enter to send)
+                        // Compact Message Composer (Enter to send; drag/drop or Ctrl+V for multimedia)
                         Rectangle {
                             height: 49px;
                             background: Theme.surface-chat;
@@ -2177,32 +2223,6 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
-                                    IconBtn {
-                                        ghost: true;
-                                        btn-height: 32px;
-                                        icon-size: 16px;
-                                        icon-name: "image";
-                                        tooltip: I18n.zh ? "发送图片文件 (PNG/JPG/GIF/WebP/BMP)" : "Attach image file";
-                                        clicked => { root.pick-chat-image(); }
-                                    }
-                                }
-
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
-                                    IconBtn {
-                                        ghost: true;
-                                        btn-height: 32px;
-                                        icon-size: 16px;
-                                        icon-name: "clipboard";
-                                        tooltip: I18n.zh ? "粘贴剪贴板图片 / 截图 (聚焦输入框 Ctrl+V)" : "Paste image from clipboard";
-                                        clicked => { root.paste-chat-image-clicked(); }
-                                    }
-                                }
-
                                 chat-input-edit := AppLineEdit {
                                     horizontal-stretch: 1;
                                     min-width: 0px;
@@ -2210,16 +2230,49 @@ export component AppWindow inherits Window {
                                     font-size: Theme.fs-body-sm;
                                     text <=> root.chat-draft;
                                     placeholder-text: root.chat-target-mode == 2
-                                        ? (I18n.zh ? "输入发送给 " + root.chat-target-label + " 的私信（按 Enter 发送）…" : "Message " + root.chat-target-label + " (Enter to send)…")
+                                        ? (I18n.zh ? "输入私信（Enter 发送，支持拖放或 Ctrl+V 图片）…" : "Message " + root.chat-target-label + " (Enter, drop or Ctrl+V media)…")
                                         : (root.chat-target-mode == 1
-                                            ? (I18n.zh ? "输入发送到频道子树的消息（按 Enter 发送）…" : "Message channel subtree (Enter to send)…")
-                                            : (I18n.zh ? "输入发送到当前频道的消息（按 Enter 发送）…" : "Message the current channel (Enter to send)…"));
+                                            ? (I18n.zh ? "发送到频道子树（Enter 发送，支持拖放或 Ctrl+V 图片）…" : "Message subtree (Enter, drop or Ctrl+V media)…")
+                                            : (I18n.zh ? "输入消息（Enter 发送，支持拖放或 Ctrl+V 图片/文件）…" : "Message channel (Enter, drop or Ctrl+V media)…"));
                                     accepted(txt) => {
-                                        if (txt != "" || root.pending-chat-image-ready) {
+                                        if (txt != "" || root.pending-chat-images.length > 0) {
                                             root.send-chat(txt);
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+
+                    if root.drop-overlay-active : Rectangle {
+                        x: 8px;
+                        y: 8px;
+                        width: max(0px, parent.width - 16px);
+                        height: max(0px, parent.height - 16px);
+                        border-radius: Theme.radius-md;
+                        border-width: 2px;
+                        border-color: Theme.accent;
+                        background: Theme.accent-soft;
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                alignment: center;
+                                VectorIcon {
+                                    name: "image";
+                                    icon-size: 28px;
+                                    icon-color: Theme.accent-soft-text;
+                                }
+                            }
+                            Text {
+                                horizontal-alignment: center;
+                                text: root.drop-overlay-label != ""
+                                    ? root.drop-overlay-label
+                                    : (I18n.zh ? "松开以添加图片 / 链接 / 文本" : "Drop to attach image / link / text");
+                                font-size: Theme.fs-title-sm;
+                                font-weight: 600;
+                                color: Theme.accent-soft-text;
                             }
                         }
                     }
@@ -2562,7 +2615,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 clicked => {
-                                    root.open-bar-menu("txmode", self.absolute-position.x, self.absolute-position.y - root.menu-h(4, 1) - 6px);
+                                    root.open-bar-menu("txmode", self.absolute-position.x, self.absolute-position.y - root.menu-h(3, 0) - 6px);
                                 }
                             }
                         }
@@ -3015,6 +3068,7 @@ export component AppWindow inherits Window {
         detail-local-note: root.detail-local-note;
         detail-links: root.detail-links;
         detail-images: root.detail-images;
+        detail-blocks: root.detail-blocks;
         detail-loading: root.detail-loading;
         detail-can-edit: root.detail-can-edit;
         close-clicked => { root.close-modal(); }
@@ -3177,8 +3231,13 @@ export component AppWindow inherits Window {
     }
 
     // ============================================================
-    // 8. FLOATING TOOLTIP (0 Hz idle-cost)
+    // 8. RICH HOVER CARD & FLOATING TOOLTIP (0 Hz idle-cost)
     // ============================================================
+    if !root.ctx-menu-open && root.bar-menu == "" && !ComboPopup.open && root.active-modal == "" && RichHover.visible : RichHoverCard {
+        host-width: root.width;
+        host-height: root.height;
+    }
+
     if !root.ctx-menu-open && root.bar-menu == "" && !ComboPopup.open && Tooltip.text != "" : FloatingTooltip {
         host-width: root.width;
         host-height: root.height;

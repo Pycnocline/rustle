@@ -52,7 +52,7 @@ pub struct RichLink {
     pub url: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChannelView {
     pub id: u32,
     pub parent: Option<u32>,
@@ -61,7 +61,7 @@ pub struct ChannelView {
     pub temporary: bool,
     pub user_count: usize,
     pub description: Option<String>,
-    pub description_html: Option<String>,
+    pub description_html: Option<Arc<str>>,
     pub description_images: Vec<Arc<ChatImage>>,
     pub description_links: Vec<RichLink>,
     pub description_hash: Option<String>,
@@ -70,6 +70,33 @@ pub struct ChannelView {
     pub max_users: Option<u32>,
     pub links: Vec<u32>,
     pub permissions: Option<u32>,
+    pub is_enter_restricted: bool,
+    pub can_enter: bool,
+}
+
+impl Default for ChannelView {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            parent: None,
+            name: String::new(),
+            position: 0,
+            temporary: false,
+            user_count: 0,
+            description: None,
+            description_html: None,
+            description_images: Vec::new(),
+            description_links: Vec::new(),
+            description_hash: None,
+            is_listening: false,
+            listener_volume: 0.0,
+            max_users: None,
+            links: Vec::new(),
+            permissions: None,
+            is_enter_restricted: false,
+            can_enter: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -88,7 +115,7 @@ pub struct UserView {
     pub cert_hash: Option<String>,
     pub user_id: Option<u32>,
     pub comment: Option<String>,
-    pub comment_html: Option<String>,
+    pub comment_html: Option<Arc<str>>,
     pub comment_images: Vec<Arc<ChatImage>>,
     pub comment_links: Vec<RichLink>,
     pub local_comment: Option<String>,
@@ -440,7 +467,7 @@ pub enum CoreCommand {
     SendRichMessage {
         target: ChatMessageTarget,
         text: String,
-        image_bytes: Option<Vec<u8>>,
+        images: Vec<Vec<u8>>,
     },
     SetSelfMute(bool),
     SetSelfDeaf(bool),
@@ -495,6 +522,10 @@ pub enum CoreCommand {
     SetLocalUserComment {
         key: String,
         comment: String,
+    },
+    MarkCommentSeen {
+        key: String,
+        signature: String,
     },
     RegisterSelf,
     RegisterUser(u32),

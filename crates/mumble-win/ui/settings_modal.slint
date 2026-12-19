@@ -1289,9 +1289,9 @@ export component SettingsModal inherits Rectangle {
                                             alignment: center;
                                             horizontal-stretch: 0;
                                             VectorIcon {
-                                                name: "mic";
+                                                name: "user";
                                                 icon-size: 15px;
-                                                icon-color: Theme.ok;
+                                                icon-color: Theme.text-muted;
                                             }
                                         }
 
@@ -1299,7 +1299,7 @@ export component SettingsModal inherits Rectangle {
                                             horizontal-stretch: 1;
                                             min-width: 0px;
                                             text: root.set-has-own-avatar
-                                                ? (I18n.zh ? "频道名牌背景预览（320×72 淡出铭牌）" : "Channel nameplate preview (320×72 fade)")
+                                                ? (I18n.zh ? "频道名牌背景预览（160×36 淡出铭牌）" : "Channel nameplate preview (160×36 fade)")
                                                 : (I18n.zh ? "选择头像后将在此预览频道名牌背景效果" : "Choose an avatar to preview channel nameplate wash");
                                             font-size: Theme.fs-label-lg;
                                             font-weight: 600;

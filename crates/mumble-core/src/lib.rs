@@ -6,9 +6,10 @@ pub mod engine;
 pub mod model;
 
 pub use avatar::{
-    ChatImage, DecodedAvatar, ParsedMumbleUrl, decode_avatar_rgba, decode_chat_image,
-    decode_chat_image_full_rgba, dib_to_bmp_bytes, encode_chat_image_html,
-    extract_inline_chat_images, extract_rich_links, format_outgoing_text_html, parse_mumble_url,
+    ChatImage, DecodedAvatar, ParsedMumbleUrl, RichBlock, RichBlockKind, decode_avatar_rgba,
+    decode_chat_image, decode_chat_image_full_rgba, dib_to_bmp_bytes, encode_chat_image_html,
+    encode_chat_images_html, extract_inline_chat_images, extract_rich_links,
+    format_outgoing_text_html, parse_mumble_url, parse_rich_markdown_blocks,
     prepare_upload_avatar_png,
 };
 pub use cert::{

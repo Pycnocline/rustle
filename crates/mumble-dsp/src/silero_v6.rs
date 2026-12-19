@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, Weak};
 
 const CONTEXT_SAMPLES: usize = 64;
 const CHUNK_SAMPLES: usize = 512;
@@ -130,12 +130,17 @@ fn parse_16k_weights(bytes: &[u8]) -> Result<Silero16kWeights, String> {
 }
 
 fn shared_16k_weights() -> Arc<Silero16kWeights> {
-    static WEIGHTS: OnceLock<Arc<Silero16kWeights>> = OnceLock::new();
-    Arc::clone(WEIGHTS.get_or_init(|| {
-        let parsed = parse_16k_weights(include_bytes!("../assets/silero_vad_v6_16k.bin"))
-            .expect("embedded Silero VAD v6.2 16 kHz weights must be valid");
-        Arc::new(parsed)
-    }))
+    static WEIGHTS: Mutex<Option<Weak<Silero16kWeights>>> = Mutex::new(None);
+    let mut slot = WEIGHTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = slot.as_ref().and_then(Weak::upgrade) {
+        return existing;
+    }
+    let parsed = Arc::new(
+        parse_16k_weights(include_bytes!("../assets/silero_vad_v6_16k.bin"))
+            .expect("embedded Silero VAD v6.2 16 kHz weights must be valid"),
+    );
+    *slot = Some(Arc::downgrade(&parsed));
+    parsed
 }
 
 #[inline]

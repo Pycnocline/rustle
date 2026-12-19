@@ -28,12 +28,12 @@ use mumble_win::app_ui::{
     bind_app_window, build_context_menu_for_channel, build_context_menu_for_user,
     hotkey_idx_from_bind, open_channel_modal, open_connect_modal, open_server_hub_modal,
     open_settings_modal, open_tofu_modal, open_user_modal, parse_connect_inputs,
-    read_new_acl_rule_from_ui, read_settings_from_ui, stage_pending_chat_image, sync_acl_model,
+    read_new_acl_rule_from_ui, read_settings_from_ui, stage_pending_chat_images, sync_acl_model,
     sync_diagnostics, sync_settings_device_models, sync_structural, sync_user_modal_live,
     update_chat_target_ui,
 };
 use mumble_win::ui_modals::SettingsModalChoices;
-use mumble_win::{AppWindow, ComboPopup, I18n, Theme, Tooltip};
+use mumble_win::{AppWindow, ComboPopup, I18n, RichHover, Theme, Tooltip};
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, Model, PhysicalSize};
 
@@ -385,9 +385,9 @@ fn build_rich_snapshot() -> UiSnapshot {
             temporary: false,
             user_count: 3,
             description: Some("Main gaming squad lobby — voice + low-latency DSP active.".to_owned()),
-            description_html: Some(
-                "<p>Main gaming squad lobby — <b>voice + low-latency DSP active</b>. Docs: <a href=\"https://mumble.info/docs\">Mumble Docs</a></p>".to_owned(),
-            ),
+            description_html: Some(Arc::from(
+                "<h3>开黑频道说明</h3><blockquote>今晚 20:00 集合，记得开启 DeepFilterNet3。</blockquote><p>Main gaming squad lobby — <b>voice + low-latency DSP active</b>. Docs: <a href=\"https://mumble.info/docs\">Mumble Docs</a></p><pre>codec=opus-1.6.1 bitrate=40kbps</pre><img src=\"data:image/png;base64,iVBORw0KGgo=\"/>",
+            )),
             description_images: vec![Arc::clone(&chat_img_wide)],
             description_links: vec![RichLink {
                 label: "Mumble Docs".to_owned(),
@@ -399,6 +399,8 @@ fn build_rich_snapshot() -> UiSnapshot {
             max_users: Some(12),
             links: vec![2],
             permissions: Some(0xF0F),
+            is_enter_restricted: false,
+            can_enter: true,
         },
     );
     channels.insert(
@@ -420,6 +422,8 @@ fn build_rich_snapshot() -> UiSnapshot {
             max_users: Some(6),
             links: vec![1],
             permissions: Some(0xF0F),
+            is_enter_restricted: false,
+            can_enter: true,
         },
     );
     channels.insert(
@@ -455,7 +459,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             cert_hash: Some("aabbccddeeff0011223344556677889900112233".to_owned()),
             user_id: Some(1),
             comment: Some("Ready for raid".to_owned()),
-            comment_html: Some("<p>Ready for raid</p>".to_owned()),
+            comment_html: Some(Arc::from("<p>Ready for raid</p>")),
             comment_images: Vec::new(),
             comment_links: Vec::new(),
             local_comment: None,
@@ -492,7 +496,9 @@ fn build_rich_snapshot() -> UiSnapshot {
             cert_hash: Some("11223344556677889900aabbccddeeff00112233".to_owned()),
             user_id: Some(2),
             comment: Some("Raid leader — ping on channel 1".to_owned()),
-            comment_html: Some("<p>Raid leader — <a href=\"https://mumble.info\">Squad Plan</a></p>".to_owned()),
+            comment_html: Some(Arc::from(
+                "<p>Raid leader — <a href=\"https://mumble.info\">Squad Plan</a></p>",
+            )),
             comment_images: vec![Arc::clone(&chat_img_badge)],
             comment_links: vec![RichLink {
                 label: "Squad Plan".to_owned(),
@@ -1043,6 +1049,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
     let cfg = build_rich_config();
     let snap = build_rich_snapshot();
     let collapsed = HashSet::new();
+    let empty_seen: HashMap<String, String> = HashMap::new();
+    let empty_recent: HashSet<u32> = HashSet::new();
     let mut avatar_cache = HashMap::new();
     let mut last_chat_seq = 0u64;
     let mut last_chat_zh = true;
@@ -1063,6 +1071,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         true,
         true,
         false,
+        &empty_seen,
+        &empty_recent,
         &mut last_chat_seq,
         &mut last_chat_zh,
         &mut last_chat_dark,
@@ -1226,6 +1236,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         true,
         true,
         false,
+        &empty_seen,
+        &empty_recent,
         &mut last_chat_seq,
         &mut last_chat_zh,
         &mut last_chat_dark,
@@ -1255,6 +1267,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         true,
         true,
         false,
+        &empty_seen,
+        &empty_recent,
         &mut last_chat_seq,
         &mut last_chat_zh,
         &mut last_chat_dark,
@@ -1291,6 +1305,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         true,
         true,
         false,
+        &empty_seen,
+        &empty_recent,
         &mut last_chat_seq,
         &mut last_chat_zh,
         &mut last_chat_dark,
@@ -1312,6 +1328,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         true,
         true,
         true,
+        &empty_seen,
+        &empty_recent,
         &mut last_chat_seq,
         &mut last_chat_zh,
         &mut last_chat_dark,
@@ -1368,6 +1386,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         true,
         false,
         false,
+        &empty_seen,
+        &empty_recent,
         &mut last_chat_seq,
         &mut last_chat_zh,
         &mut last_chat_dark,
@@ -1392,6 +1412,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         true,
         true,
         true,
+        &empty_seen,
+        &empty_recent,
         &mut last_chat_seq,
         &mut last_chat_zh,
         &mut last_chat_dark,
@@ -1413,6 +1435,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         true,
         true,
         true,
+        &empty_seen,
+        &empty_recent,
         &mut last_chat_seq,
         &mut last_chat_zh,
         &mut last_chat_dark,
@@ -1441,6 +1465,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         true,
         true,
         true,
+        &empty_seen,
+        &empty_recent,
         &mut last_chat_seq,
         &mut last_chat_zh,
         &mut last_chat_dark,
@@ -1541,6 +1567,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         true,
         false,
         true,
+        &empty_seen,
+        &empty_recent,
         &mut last_chat_seq,
         &mut last_chat_zh,
         &mut last_chat_dark,
@@ -1564,6 +1592,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         true,
         true,
         true,
+        &empty_seen,
+        &empty_recent,
         &mut last_chat_seq,
         &mut last_chat_zh,
         &mut last_chat_dark,
@@ -1829,6 +1859,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         true,
         false,
         false,
+        &empty_seen,
+        &empty_recent,
         &mut last_chat_seq,
         &mut last_chat_zh,
         &mut last_chat_dark,
@@ -1870,7 +1902,9 @@ fn slint_ui_interactive_and_visual_screenshots() {
             true,
             false,
             false,
-            &mut last_chat_seq,
+            &empty_seen,
+        &empty_recent,
+        &mut last_chat_seq,
             &mut last_chat_zh,
             &mut last_chat_dark,
             &mut avatar_cache,
@@ -1883,6 +1917,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         let snap_cl = snap.clone();
         let collapsed_cl = collapsed.clone();
         let cache_cl = Rc::new(RefCell::new(HashMap::new()));
+        let empty_seen_cb: HashMap<String, String> = HashMap::new();
+        let empty_recent_cb: HashSet<u32> = HashSet::new();
         let mut cb_seq = 0u64;
         let app_w = app.as_weak();
         app.on_tree_row_clicked(move |is_channel, id| {
@@ -1897,6 +1933,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
                     true,
                     false,
                     false,
+                    &empty_seen_cb,
+                    &empty_recent_cb,
                     &mut cb_seq,
                     &mut false,
                     &mut false,
@@ -1948,7 +1986,9 @@ fn slint_ui_interactive_and_visual_screenshots() {
             true,
             true,
             false,
-            &mut last_chat_seq,
+            &empty_seen,
+        &empty_recent,
+        &mut last_chat_seq,
             &mut last_chat_zh,
             &mut last_chat_dark,
             &mut avatar_cache,
@@ -1980,7 +2020,9 @@ fn slint_ui_interactive_and_visual_screenshots() {
             true,
             true,
             false,
-            &mut last_chat_seq,
+            &empty_seen,
+        &empty_recent,
+        &mut last_chat_seq,
             &mut last_chat_zh,
             &mut last_chat_dark,
             &mut avatar_cache,
@@ -2147,19 +2189,23 @@ fn slint_ui_interactive_and_visual_screenshots() {
         live_app.invoke_close_modal();
         assert_eq!(live_app.get_active_modal().as_str(), "");
 
-        // 9b2. Offline chat draft & pending image preservation while disconnected
+        // 9b2. Offline chat draft & pending multi-image preservation while disconnected
         let (stage_png, _) = make_emblem_avatar([37, 99, 235], [16, 185, 129]);
-        assert!(stage_pending_chat_image(
-            &live_app,
-            &mut rt.state.borrow_mut(),
-            &stage_png,
-            true
-        ));
+        let (stage_png2, _) = make_emblem_avatar([245, 158, 11], [239, 68, 68]);
+        assert_eq!(
+            stage_pending_chat_images(
+                &live_app,
+                &mut rt.state.borrow_mut(),
+                &[stage_png.clone(), stage_png2.clone()],
+            ),
+            2
+        );
         live_app.set_chat_draft("离线草稿".into());
         live_app.invoke_send_chat("离线草稿".into());
-        assert!(
-            live_app.get_pending_chat_image_ready(),
-            "sending while disconnected must preserve staged image"
+        assert_eq!(
+            live_app.get_pending_chat_images().row_count(),
+            2,
+            "sending while disconnected must preserve staged images"
         );
         assert_eq!(
             live_app.get_chat_draft().as_str(),
@@ -2175,7 +2221,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
                 .any(|e| e.is_system && (e.text.contains("Not connected") || e.text.contains("未连接"))),
             "sending while disconnected must emit offline system notice"
         );
-        live_app.invoke_clear_pending_chat_image();
+        live_app.invoke_remove_pending_chat_image(0);
+        assert_eq!(live_app.get_pending_chat_images().row_count(), 1);
+        live_app.invoke_clear_pending_chat_images();
+        assert_eq!(live_app.get_pending_chat_images().row_count(), 0);
         live_app.set_chat_draft("".into());
 
         // 9c. Verify self-row own_avatar fallback when users[own].avatar is absent (320x80 banner)
@@ -2267,25 +2316,31 @@ fn slint_ui_interactive_and_visual_screenshots() {
         assert_eq!(live_app.get_active_modal().as_str(), "");
         assert_eq!(live_app.get_iv_natural_w(), 0.0);
 
-        // Pending chat image stage / clear / SendRichMessage dispatch while snapshot is Connected
-        assert!(stage_pending_chat_image(
-            &live_app,
-            &mut rt.state.borrow_mut(),
-            &stage_png,
-            true
-        ));
-        assert!(live_app.get_pending_chat_image_ready());
-        live_app.invoke_clear_pending_chat_image();
-        assert!(!live_app.get_pending_chat_image_ready());
-        assert!(stage_pending_chat_image(
-            &live_app,
-            &mut rt.state.borrow_mut(),
-            &stage_png,
-            true
-        ));
+        // Pending chat multi-image stage / remove / clear / SendRichMessage dispatch
+        assert_eq!(
+            stage_pending_chat_images(
+                &live_app,
+                &mut rt.state.borrow_mut(),
+                &[stage_png.clone(), stage_png2.clone()],
+            ),
+            2
+        );
+        assert_eq!(live_app.get_pending_chat_images().row_count(), 2);
+        live_app.invoke_remove_pending_chat_image(0);
+        assert_eq!(live_app.get_pending_chat_images().row_count(), 1);
+        live_app.invoke_clear_pending_chat_images();
+        assert_eq!(live_app.get_pending_chat_images().row_count(), 0);
+        assert_eq!(
+            stage_pending_chat_images(
+                &live_app,
+                &mut rt.state.borrow_mut(),
+                &[stage_png, stage_png2],
+            ),
+            2
+        );
         live_app.set_chat_draft("看这张图".into());
         live_app.invoke_send_chat("看这张图".into());
-        assert!(!live_app.get_pending_chat_image_ready());
+        assert_eq!(live_app.get_pending_chat_images().row_count(), 0);
         assert_eq!(live_app.get_chat_draft().as_str(), "");
         thread::sleep(Duration::from_millis(60));
         rt.refresh_from_core(&live_app);
@@ -2309,13 +2364,116 @@ fn slint_ui_interactive_and_visual_screenshots() {
         let full_tree_count = live_app.get_tree_rows().row_count();
         assert!(full_tree_count >= 7);
         live_app.invoke_collapse_all_channels();
-        let collapsed_count = live_app.get_tree_rows().row_count();
+        let collapsed_rows = live_app.get_tree_rows();
+        let collapsed_count = collapsed_rows.row_count();
         assert!(
             collapsed_count < full_tree_count,
             "collapse_all must reduce tree rows ({collapsed_count} < {full_tree_count})"
         );
+        for i in 0..collapsed_count {
+            let r = collapsed_rows.row_data(i).expect("collapsed row");
+            if r.is_channel && r.id == 2 {
+                panic!("collapsed parent channel 1 leaked descendant channel 2 at depth {}", r.depth);
+            }
+            if r.is_channel && r.depth == 0 {
+                assert_eq!(r.id, 0, "only Root (id=0) may sit at depth 0, got {}", r.id);
+            }
+        }
         live_app.invoke_expand_all_channels();
         assert_eq!(live_app.get_tree_rows().row_count(), full_tree_count);
+
+        // v1.0.3 checks: idle self icon state, empty channel hover tips, RichHover Markdown card + seen transition, top-bar menu dedup
+        {
+            let mut idle_snap = build_rich_snapshot();
+            if let Some(me) = idle_snap.users.get_mut(&10) {
+                me.is_speaking = false;
+                me.is_whispering = false;
+            }
+            core.borrow().seed_snapshot_for_test(idle_snap);
+            live_app.invoke_theme_toggled(false);
+            live_app.invoke_language_toggled(true);
+            rt.refresh_from_core(&live_app);
+
+            let rows = live_app.get_tree_rows();
+            let idle_self = (0..rows.row_count())
+                .filter_map(|i| rows.row_data(i))
+                .find(|r| !r.is_channel && r.id == 10)
+                .expect("idle self row");
+            assert!(idle_self.is_self && !idle_self.speaking && idle_self.talking_mode == 0);
+
+            let ch1 = (0..rows.row_count())
+                .filter_map(|i| rows.row_data(i))
+                .find(|r| r.is_channel && r.id == 1)
+                .expect("ch1 row");
+            assert!(ch1.hover_tip.is_empty(), "channel rows must not show hover_tip");
+            assert!(ch1.hover_subtip.is_empty(), "channel rows must not show hover_subtip");
+            assert!(ch1.has_comment && ch1.comment_unread, "unviewed ch1 note must be unread");
+
+            // Hover note icon on channel 1 -> RichHover card renders Markdown blocks + image
+            live_app.invoke_tree_comment_hover(true, 1, true, 360.0, 118.0, 18.0, 18.0);
+            let rh = live_app.global::<RichHover>();
+            assert!(rh.get_visible(), "RichHover must be visible on note icon hover");
+            let blks = rh.get_blocks();
+            let mut saw_heading = false;
+            let mut saw_quote = false;
+            let mut saw_code = false;
+            let mut saw_img = false;
+            let mut saw_link = false;
+            for bi in 0..blks.row_count() {
+                if let Some(b) = blks.row_data(bi) {
+                    match b.kind {
+                        0 => saw_heading = true,
+                        1 => saw_quote = true,
+                        2 => saw_code = true,
+                        6 => saw_link = true,
+                        7 if b.has_image => saw_img = true,
+                        _ => {}
+                    }
+                }
+            }
+            assert!(
+                saw_heading && saw_quote && saw_code && saw_img && saw_link,
+                "RichHover must render heading={saw_heading}, quote={saw_quote}, code={saw_code}, img={saw_img}, link={saw_link}"
+            );
+            capture_and_save_png(&live_app, 1000, 680, "02b_rich_hover_card_light_zh.png");
+
+            // Leaving note icon hides RichHover and persists MarkCommentSeen -> comment_unread flips false
+            live_app.invoke_tree_comment_hover(true, 1, false, 360.0, 118.0, 18.0, 18.0);
+            assert!(!live_app.global::<RichHover>().get_visible());
+            thread::sleep(Duration::from_millis(80));
+            rt.refresh_from_core(&live_app);
+            let rows_after = live_app.get_tree_rows();
+            let ch1_after = (0..rows_after.row_count())
+                .filter_map(|i| rows_after.row_data(i))
+                .find(|r| r.is_channel && r.id == 1)
+                .expect("ch1 row after seen");
+            assert!(ch1_after.has_comment && !ch1_after.comment_unread, "ch1 note must become read (gray) after viewing");
+
+            // Verify zero duplicate action IDs across top-bar menus in ui/app.slint
+            let app_slint = include_str!("../ui/app.slint");
+            let mut seen_ids = HashSet::new();
+            for menu_name in ["menu-server:", "menu-self:", "menu-config:", "menu-help:"] {
+                let start = app_slint.find(menu_name).expect("menu definition in app.slint");
+                let body = &app_slint[start..];
+                let end = body.find("];").expect("menu closing bracket");
+                for line in body[..end].lines() {
+                    if let Some(id_pos) = line.find("id: \"") {
+                        let rest = &line[id_pos + 5..];
+                        let q = rest.find('"').expect("closing quote for menu id");
+                        let id = &rest[..q];
+                        assert!(seen_ids.insert(id.to_owned()), "duplicate top-bar menu action id: {id}");
+                    }
+                }
+            }
+            assert!(!app_slint.contains("pick-chat-image"), "pick-chat-image button must be removed");
+            assert!(!app_slint.contains("paste-chat-image-clicked"), "paste-chat-image-clicked button must be removed");
+
+            // Restore dark/EN rich snapshot for remaining assertions
+            core.borrow().seed_snapshot_for_test(build_rich_snapshot());
+            live_app.invoke_theme_toggled(true);
+            live_app.invoke_language_toggled(false);
+            rt.refresh_from_core(&live_app);
+        }
 
         // Real pointer double-click on Alice (user row id = 11) must preserve TouchArea across Click #1
         // and switch chat target to DM mode (2) on Click #2, then Exit DM -> Channel (0).

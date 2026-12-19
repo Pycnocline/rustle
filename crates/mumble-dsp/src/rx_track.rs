@@ -434,6 +434,10 @@ impl RxUserTrack {
             if self.idle_frames >= Self::NS_IDLE_SUSPEND_FRAMES {
                 self.ns_suspended = true;
             }
+            if self.idle_frames >= 300 && self.df_engine.is_some() {
+                self.df_engine = None;
+                self.last_lsnr_db = None;
+            }
             self.lufs.mark_idle();
             self.is_speaking = false;
             self.smoothed_rms = 0.0;

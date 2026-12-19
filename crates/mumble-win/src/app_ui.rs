@@ -18,12 +18,17 @@ use slint::{
     SharedString, Timer, TimerMode, VecModel,
 };
 
-use crate::file_dialog::{pick_image_file, read_clipboard_image_bytes, save_image_file};
+use crate::file_dialog::{
+    MAX_CLIP_IMAGES, is_supported_image_ext, parse_dropped_shortcut_url, pick_image_file,
+    read_clipboard_media, save_image_file,
+};
 use crate::i18n::{
     format_connection_status, format_connection_tooltip, format_diag_line, format_diag_tooltip,
     format_silent_mic_reason, format_welcome_banner, is_zh, tr,
 };
-use crate::{AppWindow, ChatRowModel, ContextMenuItemModel, TreeRowModel};
+use crate::{
+    AppWindow, ChatRowModel, ContextMenuItemModel, PendingChatImageModel, RichHover, TreeRowModel,
+};
 
 pub fn sync_model_rc<T: Clone + PartialEq + 'static>(
     current: &ModelRc<T>,
@@ -59,17 +64,18 @@ pub use crate::ui_modals::{
     SPATIAL_MODE_CHOICES, SPATIAL_STRENGTH_CHOICES, SPATIAL_WIDTH_CHOICES, TX_DUCK_CHOICES,
     TX_MODE_LABELS, TX_NS_CHOICES, TX_REDUNDANCY_CHOICES, USER_NS_LABELS,
     USER_SPATIAL_SEAT_CHOICES, USER_VOL_CHOICES, VAD_CHOICES, apply_audio_preset_to_ui,
-    bind_from_hotkey_idx, chat_image_to_slint,
-    child_channel_ids, decoded_avatar_to_slint, fill_connect_fields_from_bookmark,
-    format_acl_rule_model, format_ban_duration, format_user_badges_summary, format_user_stats,
-    format_user_telemetry, hotkey_idx_from_bind, name_initial, open_channel_modal,
-    open_connect_modal, open_server_hub_modal, open_settings_modal, open_tofu_modal,
-    open_user_modal, ordered_channels, parse_ban_inputs, parse_channel_path, parse_connect_inputs,
+    bind_from_hotkey_idx, build_rich_block_models, chat_image_to_slint, child_channel_ids,
+    decoded_avatar_to_slint, fill_connect_fields_from_bookmark, format_acl_rule_model,
+    format_ban_duration, format_user_badges_summary, format_user_stats, format_user_telemetry,
+    hotkey_idx_from_bind, name_initial, open_channel_modal, open_connect_modal,
+    open_server_hub_modal, open_settings_modal, open_tofu_modal, open_user_modal,
+    ordered_channels, parse_ban_inputs, parse_channel_path, parse_connect_inputs,
     parse_tokens_csv, perm_mask_labels, read_new_acl_rule_from_ui, read_settings_from_ui,
     rich_images_to_model, rich_links_to_model, sync_acl_model, sync_ban_list_model,
-    sync_bookmarks_model, sync_channel_modal_live, sync_detail_modal, sync_known_certs_model,
-    sync_server_hub_models, sync_settings_device_models, sync_user_modal_live,
-    sync_user_stats_text,
+    sync_bookmarks_model, sync_channel_modal_live, sync_channel_modal_other_list,
+    sync_detail_modal, sync_known_certs_model, sync_server_hub_models,
+    sync_settings_channel_list, sync_settings_device_models, sync_user_modal_channel_list,
+    sync_user_modal_live, sync_user_stats_text,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,10 +188,14 @@ pub struct UiState {
     pub viewer_return_modal: String,
     pub avatar_cache: HashMap<String, slint::Image>,
     pub requested_textures: HashSet<u32>,
-    pub pending_chat_image: Option<Arc<ChatImage>>,
+    pub pending_chat_images: Vec<Arc<ChatImage>>,
     pub viewer_images: Vec<Arc<ChatImage>>,
     pub viewer_index: usize,
     pub viewer_title: String,
+    pub hover_note: Option<(bool, u32, String, String, bool)>, // (is_channel, id, key, sig, loaded)
+    pub recently_created_channels: HashSet<u32>,
+    pub prev_channel_ids: HashSet<u32>,
+    pub was_connected: bool,
 }
 
 impl Default for UiState {
@@ -219,10 +229,14 @@ impl Default for UiState {
             viewer_return_modal: String::new(),
             avatar_cache: HashMap::new(),
             requested_textures: HashSet::new(),
-            pending_chat_image: None,
+            pending_chat_images: Vec::new(),
             viewer_images: Vec::new(),
             viewer_index: 0,
             viewer_title: String::new(),
+            hover_note: None,
+            recently_created_channels: HashSet::new(),
+            prev_channel_ids: HashSet::new(),
+            was_connected: false,
         }
     }
 }
@@ -238,8 +252,8 @@ pub(crate) fn build_avatar_wash_slint(
     dark: bool,
     is_self: bool,
 ) -> slint::Image {
-    const DST_W: u32 = 320;
-    const DST_H: u32 = 72;
+    const DST_W: u32 = 160;
+    const DST_H: u32 = 36;
     if av.width == 0 || av.height == 0 || av.rgba.len() < (av.width * av.height * 4) as usize {
         return slint::Image::default();
     }
@@ -372,13 +386,6 @@ fn resolve_user_avatar_and_wash(
     } else {
         format!("own:{own_avatar_bytes_len}:{}x{}", av.width, av.height)
     };
-    let av_key = format!("av:{tex_id}");
-    active_keys.insert(av_key.clone());
-    let av_img = cache
-        .entry(av_key)
-        .or_insert_with(|| decoded_avatar_to_slint(av))
-        .clone();
-
     let wash_key = format!(
         "wash:{}:{}:{}:{}x{}",
         if dark { "d" } else { "l" },
@@ -388,11 +395,22 @@ fn resolve_user_avatar_and_wash(
         av.height
     );
     active_keys.insert(wash_key.clone());
+    if !cache.contains_key(&wash_key) && cache.len() >= 64 {
+        let evict: Vec<String> = cache
+            .keys()
+            .filter(|k| k.starts_with("wash:") && !active_keys.contains(*k))
+            .take(16)
+            .cloned()
+            .collect();
+        for k in evict {
+            cache.remove(&k);
+        }
+    }
     let wash_img = cache
         .entry(wash_key)
         .or_insert_with(|| build_avatar_wash_slint(av, dark, user.is_self))
         .clone();
-    (av_img, true, wash_img, true)
+    (slint::Image::default(), false, wash_img, true)
 }
 
 fn channel_badge_text(ch: &ChannelView, show_user_count: bool) -> String {
@@ -437,6 +455,166 @@ fn snapshot_own_channel_id(snap: &UiSnapshot) -> Option<u32> {
     })
 }
 
+fn fnv1a64_hex(s: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn channel_comment_key_sig(ch: &ChannelView) -> Option<(String, String)> {
+    let has_any = ch.description.is_some()
+        || ch.description_html.is_some()
+        || !ch.description_images.is_empty()
+        || !ch.description_links.is_empty()
+        || ch.description_hash.as_deref().is_some_and(|h| !h.is_empty());
+    if !has_any {
+        return None;
+    }
+    let sig = if let Some(h) = ch.description_hash.as_deref().filter(|s| !s.is_empty()) {
+        format!("h:{h}")
+    } else {
+        let body = ch
+            .description_html
+            .as_deref()
+            .or(ch.description.as_deref())
+            .unwrap_or_default();
+        format!(
+            "t:{}:{}:{}",
+            fnv1a64_hex(body),
+            ch.description_images.len(),
+            ch.description_links.len()
+        )
+    };
+    Some((format!("ch:{}", ch.id), sig))
+}
+
+fn user_comment_key_sig(u: &UserView) -> Option<(String, String)> {
+    let has_any = u.comment.is_some()
+        || u.comment_html.is_some()
+        || !u.comment_images.is_empty()
+        || !u.comment_links.is_empty()
+        || u.comment_hash.as_deref().is_some_and(|h| !h.is_empty())
+        || u.local_comment.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if !has_any {
+        return None;
+    }
+    let key = match u.user_id {
+        Some(uid) => format!("u:id:{uid}"),
+        None => format!("u:name:{}", u.name.trim().to_lowercase()),
+    };
+    let remote = if let Some(h) = u.comment_hash.as_deref().filter(|s| !s.is_empty()) {
+        format!("h:{h}")
+    } else if u.comment.is_some()
+        || u.comment_html.is_some()
+        || !u.comment_images.is_empty()
+        || !u.comment_links.is_empty()
+    {
+        let body = u
+            .comment_html
+            .as_deref()
+            .or(u.comment.as_deref())
+            .unwrap_or_default();
+        format!(
+            "t:{}:{}:{}",
+            fnv1a64_hex(body),
+            u.comment_images.len(),
+            u.comment_links.len()
+        )
+    } else {
+        "none".to_owned()
+    };
+    let local = u
+        .local_comment
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(fnv1a64_hex)
+        .unwrap_or_default();
+    let sig = if local.is_empty() {
+        remote
+    } else {
+        format!("{remote}|l:{local}")
+    };
+    Some((key, sig))
+}
+
+fn sync_rich_hover_from_snapshot(
+    app: &AppWindow,
+    snap: &UiSnapshot,
+    is_channel: bool,
+    id: u32,
+    zh: bool,
+    avatar_cache: &mut HashMap<String, slint::Image>,
+) -> Option<(String, String, bool)> {
+    let rh = app.global::<RichHover>();
+    if is_channel {
+        let ch = snap.channels.get(&id)?;
+        let (key, sig) = channel_comment_key_sig(ch)?;
+        let loading = ch.description_hash.is_some() && ch.description_html.is_none();
+        let subtitle = if let Some(max_u) = ch.max_users.filter(|&m| m > 0) {
+            format!("#{id} · {}/{} {}", ch.user_count, max_u, tr(zh, "成员", "users"))
+        } else {
+            format!("#{id} · {} {}", ch.user_count, tr(zh, "成员", "users"))
+        };
+        let raw_src = ch
+            .description_html
+            .as_deref()
+            .or(ch.description.as_deref())
+            .unwrap_or_default();
+        let blocks = if loading {
+            Vec::new()
+        } else {
+            build_rich_block_models(raw_src, None, &ch.description_images, avatar_cache)
+        };
+        rh.set_key(SharedString::from(key.as_str()));
+        rh.set_title(SharedString::from(ch.name.as_str()));
+        rh.set_subtitle(SharedString::from(subtitle));
+        rh.set_loading(loading);
+        sync_model_rc(&rh.get_blocks(), blocks, |m| rh.set_blocks(m));
+        Some((key, sig, !loading))
+    } else {
+        let u = snap.users.get(&id)?;
+        let (key, sig) = user_comment_key_sig(u)?;
+        let loading = u.comment_hash.is_some() && u.comment_html.is_none();
+        let ch_name = snap
+            .channels
+            .get(&u.channel_id)
+            .map(|c| c.name.as_str())
+            .unwrap_or("");
+        let subtitle = if u.is_self {
+            format!("{} · #{ch_name}", tr(zh, "我自己", "Self"))
+        } else if u.user_id.is_some() {
+            format!("{} · #{ch_name}", tr(zh, "已注册", "Registered"))
+        } else {
+            format!("#{ch_name}")
+        };
+        let raw_src = u
+            .comment_html
+            .as_deref()
+            .or(u.comment.as_deref())
+            .unwrap_or_default();
+        let blocks = if loading {
+            build_rich_block_models("", u.local_comment.as_deref(), &[], avatar_cache)
+        } else {
+            build_rich_block_models(
+                raw_src,
+                u.local_comment.as_deref(),
+                &u.comment_images,
+                avatar_cache,
+            )
+        };
+        rh.set_key(SharedString::from(key.as_str()));
+        rh.set_title(SharedString::from(u.name.as_str()));
+        rh.set_subtitle(SharedString::from(subtitle));
+        rh.set_loading(loading);
+        sync_model_rc(&rh.get_blocks(), blocks, |m| rh.set_blocks(m));
+        Some((key, sig, !loading))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_filtered_tree_rows(
     snap: &UiSnapshot,
@@ -447,6 +625,8 @@ pub fn build_filtered_tree_rows(
     hide_empty_channels: bool,
     zh: bool,
     dark: bool,
+    seen_comments: &HashMap<String, String>,
+    recently_created: &HashSet<u32>,
     avatar_cache: &mut HashMap<String, slint::Image>,
     active_keys: &mut HashSet<String>,
 ) -> Vec<TreeRowModel> {
@@ -504,6 +684,11 @@ pub fn build_filtered_tree_rows(
     if let Some(own_cid) = own_channel_id {
         mark_ancestors(own_cid, &mut keep_when_hiding);
     }
+    for &rcid in recently_created {
+        if snap.channels.contains_key(&rcid) {
+            mark_ancestors(rcid, &mut keep_when_hiding);
+        }
+    }
     match selected {
         Some((true, sel_cid)) => mark_ancestors(sel_cid, &mut keep_when_hiding),
         Some((false, sel_sid)) => {
@@ -523,6 +708,17 @@ pub fn build_filtered_tree_rows(
                 .is_some_and(|v| v.iter().any(|u| u.name.to_lowercase().contains(&needle)));
             if ch_matches || any_user_matches {
                 mark_ancestors(ch.id, &mut force_show_channel);
+            }
+        }
+    }
+
+    fn mark_subtree_seen(cid: u32, snap: &UiSnapshot, seen: &mut HashSet<u32>) {
+        let mut stack = vec![cid];
+        while let Some(cur) = stack.pop() {
+            for child in child_channel_ids(snap, cur) {
+                if seen.insert(child) {
+                    stack.push(child);
+                }
             }
         }
     }
@@ -548,6 +744,7 @@ pub fn build_filtered_tree_rows(
         show_user_count: bool,
         zh: bool,
         dark: bool,
+        seen_comments: &HashMap<String, String>,
         avatar_cache: &mut HashMap<String, slint::Image>,
         active_keys: &mut HashSet<String>,
         seen_ch: &mut HashSet<u32>,
@@ -560,17 +757,31 @@ pub fn build_filtered_tree_rows(
             return;
         };
         if filtering && !force_show.contains(&cid) {
+            mark_subtree_seen(cid, snap, seen_ch);
             return;
         }
         if hide_active && !keep_when_hiding.contains(&cid) {
+            mark_subtree_seen(cid, snap, seen_ch);
             return;
         }
 
         let children: Vec<u32> = child_channel_ids(snap, cid)
             .into_iter()
-            .filter(|child_id| !hide_active || keep_when_hiding.contains(child_id))
+            .filter(|child_id| {
+                (!hide_active || keep_when_hiding.contains(child_id))
+                    && (!filtering || force_show.contains(child_id))
+            })
             .collect();
-        let users_here = users_by_ch.get(&cid).map(Vec::as_slice).unwrap_or(&[]);
+        let ch_matches = !filtering || ch.name.to_lowercase().contains(needle);
+        let users_here: Vec<&UserView> = users_by_ch
+            .get(&cid)
+            .map(|v| {
+                v.iter()
+                    .copied()
+                    .filter(|u| !filtering || ch_matches || u.name.to_lowercase().contains(needle))
+                    .collect()
+            })
+            .unwrap_or_default();
         let has_children = !children.is_empty() || !users_here.is_empty();
         let is_collapsed = !filtering && collapsed.contains(&cid);
         let badges = channel_badge_text(ch, show_user_count);
@@ -578,44 +789,18 @@ pub fn build_filtered_tree_rows(
         let is_current_channel = own_channel_id == Some(cid);
         let is_linked_cur = linked_to_current.contains(&cid);
         let has_links = !ch.links.is_empty();
-        let has_lock = !is_root && ch.permissions.is_some_and(|p| (p & 0x04) == 0);
+        let has_lock = !is_root
+            && (ch.is_enter_restricted
+                || !ch.can_enter
+                || ch.permissions.is_some_and(|p| (p & 0x04) == 0));
         let is_group = !is_root && users_here.is_empty() && !children.is_empty() && !is_current_channel;
         let is_active_channel = is_current_channel;
 
-        let hover_tip = format!("# {}", ch.name);
-        let mut sub_parts = Vec::new();
-        if is_current_channel {
-            sub_parts.push(tr(zh, "当前所在频道", "Current Channel").to_owned());
-        }
-        if let Some(max_u) = ch.max_users.filter(|&m| m > 0) {
-            sub_parts.push(format!("{}/{}", ch.user_count, max_u));
-        } else if ch.user_count > 0 {
-            sub_parts.push(if zh {
-                format!("{} 人在线", ch.user_count)
-            } else {
-                format!("{} online", ch.user_count)
-            });
-        }
-        if ch.is_listening {
-            sub_parts.push(tr(zh, "旁听中", "Listening").to_owned());
-        }
-        if is_linked_cur {
-            sub_parts.push(tr(zh, "已链接当前频道", "Linked to current").to_owned());
-        } else if has_links {
-            sub_parts.push(tr(zh, "含频道链接", "Has channel links").to_owned());
-        }
-        if let Some(desc) = ch.description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            sub_parts.push(desc.to_owned());
-        }
-        sub_parts.push(
-            tr(
-                zh,
-                "双击进入 · 右键编辑/链接/旁听",
-                "Double-click join · Right-click menu",
-            )
-            .to_owned(),
-        );
-        let hover_subtip = sub_parts.join(" · ");
+        let ch_sig = channel_comment_key_sig(ch);
+        let has_comment = ch_sig.is_some();
+        let comment_unread = ch_sig.as_ref().is_some_and(|(k, s)| {
+            seen_comments.get(k).map(String::as_str) != Some(s.as_str())
+        });
 
         out.push(TreeRowModel {
             is_channel: true,
@@ -642,7 +827,8 @@ pub fn build_filtered_tree_rows(
             server_deaf: false,
             suppressed: false,
             recording: false,
-            has_comment: ch.description.is_some() || ch.description_hash.is_some(),
+            has_comment,
+            comment_unread,
             is_self: false,
             registered: false,
             priority: false,
@@ -655,22 +841,17 @@ pub fn build_filtered_tree_rows(
             has_avatar_wash: false,
             ignore_messages: false,
             in_comfort_window: false,
-            hover_tip: SharedString::from(hover_tip),
-            hover_subtip: SharedString::from(hover_subtip),
+            hover_tip: SharedString::default(),
+            hover_subtip: SharedString::default(),
             empty_subtree: !non_empty.contains(&cid),
         });
 
         if is_collapsed {
+            mark_subtree_seen(cid, snap, seen_ch);
             return;
         }
 
         for u in users_here {
-            if filtering
-                && !u.name.to_lowercase().contains(needle)
-                && !ch.name.to_lowercase().contains(needle)
-            {
-                continue;
-            }
             let (av_img, has_av, wash_img, has_wash) = resolve_user_avatar_and_wash(
                 u,
                 own_avatar,
@@ -717,9 +898,6 @@ pub fn build_filtered_tree_rows(
                 if u.recording {
                     u_sub.push(tr(zh, "录音中", "Recording").to_owned());
                 }
-                if let Some(cmt) = u.comment.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    u_sub.push(cmt.to_owned());
-                }
                 u_sub.push(
                     tr(
                         zh,
@@ -742,15 +920,6 @@ pub fn build_filtered_tree_rows(
                 if u.user_id.is_some() {
                     u_sub.push(tr(zh, "已注册", "Registered").to_owned());
                 }
-                if let Some(cmt) = u
-                    .comment
-                    .as_deref()
-                    .or(u.local_comment.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    u_sub.push(cmt.to_owned());
-                }
                 u_sub.push(
                     tr(
                         zh,
@@ -760,6 +929,12 @@ pub fn build_filtered_tree_rows(
                     .to_owned(),
                 );
             }
+
+            let u_sig = user_comment_key_sig(u);
+            let has_comment = u_sig.is_some();
+            let comment_unread = u_sig.as_ref().is_some_and(|(k, s)| {
+                seen_comments.get(k).map(String::as_str) != Some(s.as_str())
+            });
 
             out.push(TreeRowModel {
                 is_channel: false,
@@ -786,9 +961,8 @@ pub fn build_filtered_tree_rows(
                 server_deaf: u.server_deaf,
                 suppressed: u.suppressed,
                 recording: u.recording,
-                has_comment: u.comment.is_some()
-                    || u.comment_hash.is_some()
-                    || u.local_comment.is_some(),
+                has_comment,
+                comment_unread,
                 is_self: u.is_self,
                 registered: u.user_id.is_some(),
                 priority: u.prefs.local_priority || u.server_priority,
@@ -828,6 +1002,7 @@ pub fn build_filtered_tree_rows(
                 show_user_count,
                 zh,
                 dark,
+                seen_comments,
                 avatar_cache,
                 active_keys,
                 seen_ch,
@@ -862,6 +1037,7 @@ pub fn build_filtered_tree_rows(
             show_user_count,
             zh,
             dark,
+            seen_comments,
             avatar_cache,
             active_keys,
             &mut seen_ch,
@@ -874,7 +1050,14 @@ pub fn build_filtered_tree_rows(
         .copied()
         .filter(|id| !seen_ch.contains(id))
         .collect();
-    orphans.sort_unstable();
+    orphans.sort_by(|a, b| {
+        let ca = &snap.channels[a];
+        let cb = &snap.channels[b];
+        ca.position
+            .cmp(&cb.position)
+            .then_with(|| ca.name.to_lowercase().cmp(&cb.name.to_lowercase()))
+            .then_with(|| a.cmp(b))
+    });
     for oid in orphans {
         push_channel(
             snap,
@@ -896,6 +1079,7 @@ pub fn build_filtered_tree_rows(
             show_user_count,
             zh,
             dark,
+            seen_comments,
             avatar_cache,
             active_keys,
             &mut seen_ch,
@@ -938,34 +1122,146 @@ pub fn format_chat_image_info(img: &ChatImage) -> String {
     )
 }
 
-pub fn stage_pending_chat_image(
-    app: &AppWindow,
-    state: &mut UiState,
-    raw_bytes: &[u8],
-    zh: bool,
-) -> bool {
-    let Some(decoded) = decode_chat_image(raw_bytes, 720, None) else {
-        return false;
-    };
-    let info = format_chat_image_info(&decoded);
-    let preview = chat_image_to_slint(&decoded);
-    let label = if zh {
-        format!("已附加图片 · {info}")
-    } else {
-        format!("Attached image · {info}")
-    };
-    state.pending_chat_image = Some(Arc::new(decoded));
-    app.set_pending_chat_image(preview);
-    app.set_pending_chat_image_label(label.into());
-    app.set_pending_chat_image_ready(true);
-    true
+pub fn sync_pending_chat_images_ui(app: &AppWindow, pending: &[Arc<ChatImage>]) {
+    let models: Vec<PendingChatImageModel> = pending
+        .iter()
+        .map(|img| PendingChatImageModel {
+            img: chat_image_to_slint(img),
+            label: SharedString::from(format!("{}×{}", img.orig_width, img.orig_height)),
+        })
+        .collect();
+    sync_model_rc(&app.get_pending_chat_images(), models, |m| {
+        app.set_pending_chat_images(m)
+    });
 }
 
-pub fn clear_pending_chat_image_ui(app: &AppWindow, state: &mut UiState) {
-    state.pending_chat_image = None;
-    app.set_pending_chat_image_ready(false);
-    app.set_pending_chat_image(slint::Image::default());
-    app.set_pending_chat_image_label("".into());
+pub fn stage_pending_chat_images(
+    app: &AppWindow,
+    state: &mut UiState,
+    raw_list: &[Vec<u8>],
+) -> usize {
+    let mut added = 0usize;
+    for raw in raw_list {
+        if state.pending_chat_images.len() >= MAX_CLIP_IMAGES {
+            break;
+        }
+        if let Some(decoded) = decode_chat_image(raw, 480, None) {
+            state.pending_chat_images.push(Arc::new(decoded));
+            added += 1;
+        }
+    }
+    if added > 0 {
+        sync_pending_chat_images_ui(app, &state.pending_chat_images);
+    }
+    added
+}
+
+pub fn remove_pending_chat_image_at(app: &AppWindow, state: &mut UiState, idx: usize) {
+    if idx < state.pending_chat_images.len() {
+        state.pending_chat_images.remove(idx);
+        sync_pending_chat_images_ui(app, &state.pending_chat_images);
+    }
+}
+
+pub fn clear_pending_chat_images_ui(app: &AppWindow, state: &mut UiState) {
+    state.pending_chat_images.clear();
+    sync_pending_chat_images_ui(app, &[]);
+}
+
+fn append_draft_text(app: &AppWindow, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let cur = app.get_chat_draft().to_string();
+    let next = if cur.trim().is_empty() {
+        trimmed.to_owned()
+    } else if cur.ends_with(' ') || cur.ends_with('\n') {
+        format!("{cur}{trimmed}")
+    } else {
+        format!("{cur} {trimmed}")
+    };
+    app.set_chat_draft(next.into());
+}
+
+pub fn handle_dropped_file(
+    app: &AppWindow,
+    core: &Rc<RefCell<CoreEngine>>,
+    rt: &Rc<UiRuntime>,
+    path: &std::path::Path,
+) {
+    app.set_drop_overlay_active(false);
+    let zh = is_zh(core.borrow().config_copy().ui.language);
+    if let Some(url) = parse_dropped_shortcut_url(path) {
+        append_draft_text(app, &url);
+        app.invoke_focus_chat_input();
+        return;
+    }
+    if is_supported_image_ext(path) {
+        const MAX_DROP_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+        if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_DROP_IMAGE_BYTES) {
+            core.borrow().push_system_notice(tr(
+                zh,
+                "图片文件超过 16 MB 上限，无法加载。",
+                "Image file exceeds 16 MB limit.",
+            ));
+            return;
+        }
+        let already_full = rt.state.borrow().pending_chat_images.len() >= MAX_CLIP_IMAGES;
+        if already_full {
+            core.borrow().push_system_notice(tr(
+                zh,
+                "单条消息最多附加 4 张图片。",
+                "Maximum 4 images per message.",
+            ));
+            return;
+        }
+        match std::fs::read(path) {
+            Ok(raw) => {
+                if raw.len() as u64 > MAX_DROP_IMAGE_BYTES {
+                    core.borrow().push_system_notice(tr(
+                        zh,
+                        "图片文件超过 16 MB 上限，无法加载。",
+                        "Image file exceeds 16 MB limit.",
+                    ));
+                    return;
+                }
+                let added = {
+                    let mut st = rt.state.borrow_mut();
+                    stage_pending_chat_images(app, &mut st, &[raw])
+                };
+                if added > 0 {
+                    app.invoke_focus_chat_input();
+                } else {
+                    core.borrow().push_system_notice(tr(
+                        zh,
+                        "无法解码拖入的图片文件。",
+                        "Failed to decode dropped image file.",
+                    ));
+                }
+            }
+            Err(e) => {
+                core.borrow().push_system_notice(&format!(
+                    "{}: {e}",
+                    tr(zh, "读取拖入文件失败", "Failed to read dropped file")
+                ));
+            }
+        }
+        return;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if matches!(ext.as_deref(), Some("txt" | "md"))
+        && let Ok(meta) = std::fs::metadata(path)
+        && meta.len() > 0
+        && meta.len() <= 2048
+        && let Ok(text) = std::fs::read_to_string(path)
+    {
+        append_draft_text(app, &text);
+        app.invoke_focus_chat_input();
+    }
 }
 
 pub fn sync_image_viewer_ui(app: &AppWindow, state: &UiState, reset_zoom: bool) {
@@ -976,8 +1272,11 @@ pub fn sync_image_viewer_ui(app: &AppWindow, state: &UiState, reset_zoom: bool) 
         state.viewer_index.min(total - 1)
     };
     if let Some(img) = state.viewer_images.get(idx) {
-        if let Some((w, h, rgba)) = decode_chat_image_full_rgba(img) {
-            let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, w, h);
+        if let Some((w, h, rgba)) = decode_chat_image_full_rgba(img)
+            && rgba.len() == (w as usize).saturating_mul(h as usize).saturating_mul(4)
+        {
+            let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+            buf.make_mut_bytes().copy_from_slice(&rgba);
             app.set_iv_image(slint::Image::from_rgba8(buf));
             app.set_iv_natural_w(w as f32);
             app.set_iv_natural_h(h as f32);
@@ -1194,6 +1493,8 @@ pub fn sync_structural(
     show_user_count: bool,
     zh: bool,
     dark: bool,
+    seen_comments: &HashMap<String, String>,
+    recently_created: &HashSet<u32>,
     last_chat_seq: &mut u64,
     last_chat_zh: &mut bool,
     last_chat_dark: &mut bool,
@@ -1227,10 +1528,12 @@ pub fn sync_structural(
         && let Some(me) = snap.users.get(&sid)
     {
         app.set_self_initial(name_initial(&me.name));
+        app.set_self_registered(me.user_id.is_some());
         app.set_self_server_muted(me.server_mute);
         app.set_self_server_deafened(me.server_deaf);
         app.set_self_suppressed(me.suppressed);
     } else {
+        app.set_self_registered(false);
         app.set_self_server_muted(false);
         app.set_self_server_deafened(false);
         app.set_self_suppressed(false);
@@ -1277,16 +1580,19 @@ pub fn sync_structural(
         hide_empty,
         zh,
         dark,
+        seen_comments,
+        recently_created,
         avatar_cache,
         &mut active_tree_keys,
     );
     sync_model_rc(&app.get_tree_rows(), tree_rows, |m| app.set_tree_rows(m));
 
-    let keep_rich_imgs = !app.get_active_modal().is_empty();
+    let keep_rich_imgs =
+        !app.get_active_modal().is_empty() || app.global::<RichHover>().get_visible();
     avatar_cache.retain(|k, _| {
         active_tree_keys.contains(k)
             || k.starts_with("chatimg:")
-            || (keep_rich_imgs && (k.starts_with("richimg:") || k.starts_with("umwash:")))
+            || (keep_rich_imgs && (k.starts_with("richimg:") || k.starts_with("av:")))
     });
 
     let prev_chat_len = app.get_chat_rows().row_count();
@@ -1558,17 +1864,6 @@ pub fn build_context_menu_for_user(
             danger: false,
             disabled: false,
         });
-        if snap.own_avatar.is_some() {
-            items.push(ContextMenuItemModel {
-                id: SharedString::from(format!("u:self_clear_avatar:{sid}")),
-                label: SharedString::from(tr(zh, "清除个人头像", "Clear Avatar")),
-                icon: SharedString::from("clear"),
-                separator_before: false,
-                checked: false,
-                danger: false,
-                disabled: false,
-            });
-        }
         if user.is_some_and(|u| u.user_id.is_none()) {
             items.push(ContextMenuItemModel {
                 id: SharedString::from(format!("u:self_register:{sid}")),
@@ -1580,32 +1875,6 @@ pub fn build_context_menu_for_user(
                 disabled: false,
             });
         }
-        items.push(ContextMenuItemModel {
-            id: SharedString::from(format!("u:self_mute:{sid}")),
-            label: SharedString::from(if snap.self_mute {
-                tr(zh, "取消麦克风静音", "Unmute Self")
-            } else {
-                tr(zh, "静音麦克风", "Mute Self")
-            }),
-            icon: SharedString::from(if snap.self_mute { "mic-off" } else { "mic" }),
-            separator_before: true,
-            checked: snap.self_mute,
-            danger: false,
-            disabled: false,
-        });
-        items.push(ContextMenuItemModel {
-            id: SharedString::from(format!("u:self_deaf:{sid}")),
-            label: SharedString::from(if snap.self_deaf {
-                tr(zh, "取消闭麦", "Undeafen Self")
-            } else {
-                tr(zh, "闭麦（停收听）", "Deafen Self")
-            }),
-            icon: SharedString::from(if snap.self_deaf { "headset-off" } else { "headset" }),
-            separator_before: false,
-            checked: snap.self_deaf,
-            danger: false,
-            disabled: false,
-        });
         items.push(ContextMenuItemModel {
             id: SharedString::from(format!("u:stats:{sid}")),
             label: SharedString::from(tr(zh, "查看网络统计", "Session Stats")),
@@ -1900,11 +2169,67 @@ impl UiRuntime {
             }
         }
 
-        let (collapsed, selected, filter, chat_target, mut meta) = {
+        let connected_now = matches!(snap.status, mumble_core::ConnectionStatus::Connected { .. });
+        let (collapsed, selected, filter, chat_target, recently_created, mut meta) = {
             let mut st = self.state.borrow_mut();
+            if !connected_now {
+                if st.was_connected {
+                    st.collapsed_channels.clear();
+                    st.selected = None;
+                    st.requested_textures.clear();
+                    st.recently_created_channels.clear();
+                    st.prev_channel_ids.clear();
+                    st.hover_note = None;
+                    st.context_target = None;
+                    st.last_acl_snapshot = None;
+                    st.editing_acl = None;
+                    app.set_ctx_menu_open(false);
+                    app.global::<RichHover>().invoke_hide();
+                }
+                st.was_connected = false;
+            } else {
+                st.collapsed_channels
+                    .retain(|cid| snap.channels.contains_key(cid));
+                st.recently_created_channels
+                    .retain(|cid| snap.channels.contains_key(cid));
+                if let Some((is_ch, id)) = st.selected {
+                    let exists = if is_ch {
+                        snap.channels.contains_key(&id)
+                    } else {
+                        snap.users.contains_key(&id)
+                    };
+                    if !exists {
+                        st.selected = None;
+                    }
+                }
+                if st.was_connected && !st.prev_channel_ids.is_empty() {
+                    for (&cid, ch) in &snap.channels {
+                        if !st.prev_channel_ids.contains(&cid) && ch.user_count == 0 {
+                            st.recently_created_channels.insert(cid);
+                        }
+                    }
+                }
+                st.prev_channel_ids = snap.channels.keys().copied().collect();
+                st.was_connected = true;
+            }
+
+            if app.get_ctx_menu_open()
+                && let Some(tgt) = st.context_target
+            {
+                let stale_ctx = match tgt {
+                    ContextMenuTarget::Channel(cid) => !snap.channels.contains_key(&cid),
+                    ContextMenuTarget::User(sid) => !snap.users.contains_key(&sid),
+                    ContextMenuTarget::Bookmark(_) => false,
+                };
+                if stale_ctx {
+                    app.set_ctx_menu_open(false);
+                    st.context_target = None;
+                }
+            }
+
             st.meta = DiagBarMeta::from_snapshot(snap, active);
             st.meta.zh = zh;
-            let stale_target = !matches!(snap.status, mumble_core::ConnectionStatus::Connected { .. })
+            let stale_target = !connected_now
                 || match st.chat_target {
                     ChatSendTarget::CurrentChannel => false,
                     ChatSendTarget::ChannelTree(cid) => !snap.channels.contains_key(&cid),
@@ -1918,6 +2243,7 @@ impl UiRuntime {
                 st.selected,
                 st.tree_filter.clone(),
                 st.chat_target,
+                st.recently_created_channels.clone(),
                 st.meta.clone(),
             )
         };
@@ -1940,6 +2266,8 @@ impl UiRuntime {
                 cfg.ui.show_user_count,
                 zh,
                 dark,
+                &cfg.seen_comments,
+                &recently_created,
                 &mut last_seq,
                 &mut last_zh,
                 &mut last_dark,
@@ -1953,6 +2281,28 @@ impl UiRuntime {
             sync_diagnostics(app, &diag, &meta, cache);
         }
         update_chat_target_ui(app, snap, chat_target, zh);
+
+        // Live refresh active RichHover card if visible
+        let active_hover = {
+            let st = self.state.borrow();
+            st.hover_note
+                .as_ref()
+                .map(|(is_ch, id, _, _, _)| (*is_ch, *id))
+        };
+        if let Some((is_ch, hid)) = active_hover
+            && app.global::<RichHover>().get_visible()
+        {
+            let updated = {
+                let mut st = self.state.borrow_mut();
+                sync_rich_hover_from_snapshot(app, snap, is_ch, hid, zh, &mut st.avatar_cache)
+            };
+            if let Some((key, sig, loaded)) = updated {
+                self.state.borrow_mut().hover_note = Some((is_ch, hid, key, sig, loaded));
+            } else {
+                self.state.borrow_mut().hover_note = None;
+                app.global::<RichHover>().invoke_hide();
+            }
+        }
 
         let hotkey_suffix = |bind: Option<PttKeyBind>| -> String {
             bind.map(|b| format!(" ({})", crate::ui_modals::ptt_key_label(b)))
@@ -2033,34 +2383,50 @@ impl UiRuntime {
         } else if modal == "settings" {
             let _ = cfg_dir;
             sync_settings_device_models(app, &snap.devices, cfg, true);
+            let mut st = self.state.borrow_mut();
+            sync_settings_channel_list(app, snap, &mut st.settings_choices);
         } else if modal == "user-menu" {
             let sid = app.get_um_session() as u32;
             if let Some(u) = snap.users.get(&sid) {
-                let mut st = self.state.borrow_mut();
-                sync_user_modal_live(app, snap, u, dark, &mut st.avatar_cache);
+                {
+                    let mut st = self.state.borrow_mut();
+                    sync_user_modal_live(app, snap, u, dark, &mut st.avatar_cache);
+                    sync_user_modal_channel_list(app, snap, &mut st.move_channel_ids);
+                }
+                if u.comment_hash.is_some() && u.comment_html.is_none() {
+                    request_missing_user_comment(&self.core.borrow(), snap, sid);
+                }
             } else {
-                sync_user_stats_text(app, snap);
+                app.set_active_modal("".into());
             }
         } else if modal == "channel-menu" {
             let cid = app.get_cm_id() as u32;
             if let Some(ch) = snap.channels.get(&cid) {
-                let mut st = self.state.borrow_mut();
-                sync_channel_modal_live(app, snap, ch, &mut st.avatar_cache);
-            }
-            if let Some(acl) = snap.active_acl.as_ref().filter(|a| a.channel_id == cid) {
-                let need_sync = {
+                {
                     let mut st = self.state.borrow_mut();
-                    if st.last_acl_snapshot.as_ref() != Some(acl) {
-                        st.last_acl_snapshot = Some(acl.clone());
-                        st.editing_acl = Some(acl.clone());
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if need_sync {
-                    sync_acl_model(app, Some(acl));
+                    sync_channel_modal_live(app, snap, ch, &mut st.avatar_cache);
+                    sync_channel_modal_other_list(app, snap, cid, &mut st.link_other_ids);
                 }
+                if ch.description_hash.is_some() && ch.description_html.is_none() {
+                    request_missing_channel_desc(&self.core.borrow(), snap, cid);
+                }
+                if let Some(acl) = snap.active_acl.as_ref().filter(|a| a.channel_id == cid) {
+                    let need_sync = {
+                        let mut st = self.state.borrow_mut();
+                        if st.last_acl_snapshot.as_ref() != Some(acl) {
+                            st.last_acl_snapshot = Some(acl.clone());
+                            st.editing_acl = Some(acl.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if need_sync {
+                        sync_acl_model(app, Some(acl));
+                    }
+                }
+            } else {
+                app.set_active_modal("".into());
             }
         } else if modal == "server" || modal == "server-hub" {
             let editing_bans = {
@@ -2077,8 +2443,54 @@ impl UiRuntime {
         } else if modal == "detail" {
             let detail_tgt = self.state.borrow().detail_target.clone();
             if let Some((kind, id)) = detail_tgt {
-                let mut st = self.state.borrow_mut();
-                sync_detail_modal(app, snap, &kind, id, zh, &mut st.avatar_cache);
+                let exists = match kind.as_str() {
+                    "channel" => snap.channels.contains_key(&id),
+                    "user" => snap.users.contains_key(&id),
+                    _ => true,
+                };
+                if !exists {
+                    self.state.borrow_mut().detail_target = None;
+                    app.set_active_modal("".into());
+                } else {
+                    {
+                        let mut st = self.state.borrow_mut();
+                        sync_detail_modal(app, snap, &kind, id, zh, &mut st.avatar_cache);
+                    }
+                    let c = self.core.borrow();
+                    match kind.as_str() {
+                        "channel" => {
+                            if let Some(ch) = snap.channels.get(&id) {
+                                if ch.description_hash.is_some() && ch.description_html.is_none() {
+                                    request_missing_channel_desc(&c, snap, id);
+                                } else if let Some((k, s)) = channel_comment_key_sig(ch)
+                                    && cfg.seen_comments.get(&k).map(String::as_str)
+                                        != Some(s.as_str())
+                                {
+                                    c.send(CoreCommand::MarkCommentSeen {
+                                        key: k,
+                                        signature: s,
+                                    });
+                                }
+                            }
+                        }
+                        "user" => {
+                            if let Some(u) = snap.users.get(&id) {
+                                if u.comment_hash.is_some() && u.comment_html.is_none() {
+                                    request_missing_user_comment(&c, snap, id);
+                                } else if let Some((k, s)) = user_comment_key_sig(u)
+                                    && cfg.seen_comments.get(&k).map(String::as_str)
+                                        != Some(s.as_str())
+                                {
+                                    c.send(CoreCommand::MarkCommentSeen {
+                                        key: k,
+                                        signature: s,
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
 
@@ -2109,14 +2521,15 @@ impl UiRuntime {
                             && app.get_active_modal().as_str() == "user-menu"
                         {
                             let sid = app.get_um_session() as u32;
-                            let snap = c.snapshot();
-                            let global_rx_ns = snap.audio_settings.rx_denoise_strength
-                                != mumble_core::ConfigDeepFilterStrength::Off;
-                            snap.users.get(&sid).map(|u| {
-                                (
-                                    format_user_telemetry(u, global_rx_ns),
-                                    u.in_comfort_window,
-                                )
+                            c.with_snapshot(|snap| {
+                                let global_rx_ns = snap.audio_settings.rx_denoise_strength
+                                    != mumble_core::ConfigDeepFilterStrength::Off;
+                                snap.users.get(&sid).map(|u| {
+                                    (
+                                        format_user_telemetry(u, global_rx_ns),
+                                        u.in_comfort_window,
+                                    )
+                                })
                             })
                         } else {
                             None
@@ -2282,6 +2695,42 @@ pub fn bind_app_window(
         app.on_minimize_to_tray(move || {
             rt.stop_timers_and_preview();
             hide_cb();
+        });
+    }
+
+    {
+        let rt = Rc::clone(&runtime);
+        let quit_cb = Rc::clone(&hooks.on_quit);
+        app.on_quit_app(move || {
+            rt.stop_timers_and_preview();
+            quit_cb();
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_open_self_stats(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            let c = core.borrow();
+            let snap = c.snapshot();
+            let dark = c.with_config(|cfg| matches!(cfg.ui.theme, UiTheme::Dark));
+            if let Some(sid) = snap.own_session
+                && let Some(u) = snap.users.get(&sid)
+            {
+                let move_ids = {
+                    let mut st = rt.state.borrow_mut();
+                    open_user_modal(&app, &snap, u, dark, &mut st.avatar_cache)
+                };
+                rt.state.borrow_mut().move_channel_ids = move_ids;
+                app.set_um_tab(1);
+                request_missing_user_comment(&c, &snap, sid);
+                c.send(CoreCommand::RequestUserStats {
+                    session: sid,
+                    stats_only: false,
+                });
+            }
         });
     }
 
@@ -2522,23 +2971,113 @@ pub fn bind_app_window(
         app.on_tree_comment_clicked(move |is_channel, raw_id| {
             let id = raw_id as u32;
             let Some(app) = app_w.upgrade() else { return };
+            app.global::<RichHover>().invoke_hide();
             let c = core.borrow();
             let snap = c.snapshot();
-            let zh = is_zh(c.config_copy().ui.language);
+            let cfg = c.config_copy();
+            let zh = is_zh(cfg.ui.language);
             let kind = if is_channel {
-                request_missing_channel_desc(&c, &snap, id);
+                if let Some(ch) = snap.channels.get(&id) {
+                    if ch.description_hash.is_some() && ch.description_html.is_none() {
+                        request_missing_channel_desc(&c, &snap, id);
+                    } else if let Some((k, s)) = channel_comment_key_sig(ch)
+                        && cfg.seen_comments.get(&k).map(String::as_str) != Some(s.as_str())
+                    {
+                        c.send(CoreCommand::MarkCommentSeen {
+                            key: k,
+                            signature: s,
+                        });
+                    }
+                }
                 "channel"
             } else {
-                request_missing_user_comment(&c, &snap, id);
+                if let Some(u) = snap.users.get(&id) {
+                    if u.comment_hash.is_some() && u.comment_html.is_none() {
+                        request_missing_user_comment(&c, &snap, id);
+                    } else if let Some((k, s)) = user_comment_key_sig(u)
+                        && cfg.seen_comments.get(&k).map(String::as_str) != Some(s.as_str())
+                    {
+                        c.send(CoreCommand::MarkCommentSeen {
+                            key: k,
+                            signature: s,
+                        });
+                    }
+                }
                 "user"
             };
             {
                 let mut st = rt.state.borrow_mut();
+                st.hover_note = None;
                 st.detail_target = Some((kind.to_owned(), id));
                 sync_detail_modal(&app, &snap, kind, id, zh, &mut st.avatar_cache);
             }
             app.invoke_dismiss_overlays();
             app.set_active_modal("detail".into());
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_tree_comment_hover(move |is_channel, raw_id, entered, ax, ay, aw, ah| {
+            let id = raw_id.max(0) as u32;
+            let Some(app) = app_w.upgrade() else { return };
+            if !entered {
+                let prev = {
+                    let mut st = rt.state.borrow_mut();
+                    if st
+                        .hover_note
+                        .as_ref()
+                        .is_some_and(|(h_ch, h_id, ..)| *h_ch == is_channel && *h_id == id)
+                    {
+                        let p = st.hover_note.take();
+                        if app.get_active_modal().is_empty() {
+                            st.avatar_cache.retain(|k, _| !k.starts_with("richimg:"));
+                        }
+                        p
+                    } else {
+                        None
+                    }
+                };
+                if let Some((_, _, key, sig, loaded)) = prev {
+                    app.global::<RichHover>().invoke_hide();
+                    if loaded {
+                        let c = core.borrow();
+                        let already_seen = c.with_config(|cfg| {
+                            cfg.seen_comments.get(&key).map(String::as_str) == Some(sig.as_str())
+                        });
+                        if !already_seen {
+                            c.send(CoreCommand::MarkCommentSeen {
+                                key,
+                                signature: sig,
+                            });
+                        }
+                    }
+                }
+                return;
+            }
+            let c = core.borrow();
+            let snap = c.snapshot();
+            let zh = c.with_config(|cfg| is_zh(cfg.ui.language));
+            if is_channel {
+                request_missing_channel_desc(&c, &snap, id);
+            } else {
+                request_missing_user_comment(&c, &snap, id);
+            }
+            let res = {
+                let mut st = rt.state.borrow_mut();
+                sync_rich_hover_from_snapshot(&app, &snap, is_channel, id, zh, &mut st.avatar_cache)
+            };
+            if let Some((key, sig, loaded)) = res {
+                let rh = app.global::<RichHover>();
+                rh.set_anchor_x(ax);
+                rh.set_anchor_y(ay);
+                rh.set_anchor_w(aw);
+                rh.set_anchor_h(ah);
+                rh.set_visible(true);
+                rt.state.borrow_mut().hover_note = Some((is_channel, id, key, sig, loaded));
+            }
         });
     }
 
@@ -2701,6 +3240,8 @@ pub fn bind_app_window(
                         if let Some(ch) = snap.channels.get(&cid) {
                             let others = {
                                 let mut st = rt.state.borrow_mut();
+                                st.last_acl_snapshot = None;
+                                st.editing_acl = None;
                                 open_channel_modal(&app, &snap, ch, &mut st.avatar_cache)
                             };
                             rt.state.borrow_mut().link_other_ids = others;
@@ -2712,6 +3253,8 @@ pub fn bind_app_window(
                         if let Some(ch) = snap.channels.get(&cid) {
                             let others = {
                                 let mut st = rt.state.borrow_mut();
+                                st.last_acl_snapshot = None;
+                                st.editing_acl = None;
                                 open_channel_modal(&app, &snap, ch, &mut st.avatar_cache)
                             };
                             rt.state.borrow_mut().link_other_ids = others;
@@ -3073,7 +3616,7 @@ pub fn bind_app_window(
         let app_w = app.as_weak();
         app.on_send_chat(move |message| {
             let body = message.trim();
-            let has_pending = rt.state.borrow().pending_chat_image.is_some();
+            let has_pending = !rt.state.borrow().pending_chat_images.is_empty();
             if body.is_empty() && !has_pending {
                 return;
             }
@@ -3088,19 +3631,23 @@ pub fn bind_app_window(
                 ));
                 return;
             }
-            let pending_bytes = {
+            let pending_bytes: Vec<Vec<u8>> = {
                 let mut st = rt.state.borrow_mut();
-                let bytes = st.pending_chat_image.take().map(|img| img.raw_bytes.clone());
-                if bytes.is_some()
+                let bytes: Vec<Vec<u8>> = st
+                    .pending_chat_images
+                    .drain(..)
+                    .map(|img| img.raw_bytes.clone())
+                    .collect();
+                if !bytes.is_empty()
                     && let Some(app) = app_w.upgrade()
                 {
-                    clear_pending_chat_image_ui(&app, &mut st);
+                    sync_pending_chat_images_ui(&app, &[]);
                 }
                 bytes
             };
             let snap = c.snapshot();
             let target = rt.state.borrow().chat_target;
-            if let Some(image_bytes) = pending_bytes {
+            if !pending_bytes.is_empty() {
                 let cmd_target = match target {
                     ChatSendTarget::CurrentChannel => {
                         let cid = snap
@@ -3115,7 +3662,7 @@ pub fn bind_app_window(
                 c.send(CoreCommand::SendRichMessage {
                     target: cmd_target,
                     text: body.to_owned(),
-                    image_bytes: Some(image_bytes),
+                    images: pending_bytes,
                 });
             } else {
                 match target {
@@ -3150,109 +3697,58 @@ pub fn bind_app_window(
     }
 
     {
-        let core = Rc::clone(&core);
-        let rt = Rc::clone(&runtime);
-        let app_w = app.as_weak();
-        app.on_pick_chat_image(move || {
-            let zh = is_zh(core.borrow().config_copy().ui.language);
-            let title = tr(zh, "选择要发送的图片 (PNG / JPG / GIF / WebP)", "Select Image to Send");
-            if let Some(path) = pick_image_file(title) {
-                const MAX_PICK_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
-                let meta_len = std::fs::metadata(&path).map(|m| m.len()).ok();
-                if meta_len.is_some_and(|len| len > MAX_PICK_IMAGE_BYTES) {
-                    core.borrow().push_system_notice(tr(
-                        zh,
-                        "图片文件超过 16 MB 上限，无法加载。",
-                        "Image file exceeds 16 MB limit.",
-                    ));
-                    return;
-                }
-                match std::fs::read(&path) {
-                    Ok(raw) => {
-                        if raw.len() as u64 > MAX_PICK_IMAGE_BYTES {
-                            core.borrow().push_system_notice(tr(
-                                zh,
-                                "图片文件超过 16 MB 上限，无法加载。",
-                                "Image file exceeds 16 MB limit.",
-                            ));
-                            return;
-                        }
-                        if let Some(app) = app_w.upgrade() {
-                            let staged = {
-                                let mut st = rt.state.borrow_mut();
-                                stage_pending_chat_image(&app, &mut st, &raw, zh)
-                            };
-                            if staged {
-                                app.invoke_focus_chat_input();
-                            } else {
-                                core.borrow().push_system_notice(tr(
-                                    zh,
-                                    "无法解码所选图片文件。",
-                                    "Failed to decode selected image file.",
-                                ));
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        core.borrow().push_system_notice(&format!(
-                            "{}: {e}",
-                            tr(zh, "读取图片文件失败", "Failed to read image file")
-                        ));
-                    }
-                }
-            }
-        });
-    }
-
-    {
-        let core = Rc::clone(&core);
-        let rt = Rc::clone(&runtime);
-        let app_w = app.as_weak();
-        app.on_paste_chat_image_clicked(move || {
-            let zh = is_zh(core.borrow().config_copy().ui.language);
-            if let Some(raw) = read_clipboard_image_bytes()
-                && let Some(app) = app_w.upgrade()
-            {
-                let staged = {
-                    let mut st = rt.state.borrow_mut();
-                    stage_pending_chat_image(&app, &mut st, &raw, zh)
-                };
-                if staged {
-                    app.invoke_focus_chat_input();
-                }
-            }
-        });
-    }
-
-    {
-        let core = Rc::clone(&core);
         let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         app.on_try_paste_chat_image(move || {
-            let zh = is_zh(core.borrow().config_copy().ui.language);
-            if let Some(raw) = read_clipboard_image_bytes()
-                && let Some(app) = app_w.upgrade()
-            {
-                let staged = {
+            let Some(media) = read_clipboard_media() else {
+                return false;
+            };
+            let Some(app) = app_w.upgrade() else {
+                return false;
+            };
+            let mut consumed = false;
+            if !media.images.is_empty() {
+                let added = {
                     let mut st = rt.state.borrow_mut();
-                    stage_pending_chat_image(&app, &mut st, &raw, zh)
+                    stage_pending_chat_images(&app, &mut st, &media.images)
                 };
-                if staged {
-                    app.invoke_focus_chat_input();
-                    return true;
+                if added > 0 {
+                    consumed = true;
                 }
             }
-            false
+            if let Some(txt) = media.text
+                && !txt.trim().is_empty()
+            {
+                append_draft_text(&app, &txt);
+                consumed = true;
+            }
+            if consumed {
+                app.invoke_focus_chat_input();
+            }
+            consumed
         });
     }
 
     {
         let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
-        app.on_clear_pending_chat_image(move || {
+        app.on_remove_pending_chat_image(move |idx| {
+            if idx >= 0
+                && let Some(app) = app_w.upgrade()
+            {
+                let mut st = rt.state.borrow_mut();
+                remove_pending_chat_image_at(&app, &mut st, idx as usize);
+            }
+        });
+    }
+
+    {
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_clear_pending_chat_images(move || {
             if let Some(app) = app_w.upgrade() {
                 let mut st = rt.state.borrow_mut();
-                clear_pending_chat_image_ui(&app, &mut st);
+                clear_pending_chat_images_ui(&app, &mut st);
             }
         });
     }
@@ -3395,6 +3891,8 @@ pub fn bind_app_window(
                         let others = {
                             let mut st = rt.state.borrow_mut();
                             st.detail_target = None;
+                            st.last_acl_snapshot = None;
+                            st.editing_acl = None;
                             open_channel_modal(&app, &snap, ch, &mut st.avatar_cache)
                         };
                         rt.state.borrow_mut().link_other_ids = others;
@@ -4247,6 +4745,7 @@ pub fn bind_app_window(
 
     {
         let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         app.on_channel_create_mode_toggled(move |create_mode| {
             let Some(app) = app_w.upgrade() else { return };
@@ -4259,7 +4758,13 @@ pub fn bind_app_window(
                 app.set_cm_edit_temp(false);
             } else {
                 let cid = app.get_cm_id() as u32;
-                let snap = core.borrow().snapshot();
+                {
+                    let mut st = rt.state.borrow_mut();
+                    st.last_acl_snapshot = None;
+                    st.editing_acl = None;
+                }
+                let c = core.borrow();
+                let snap = c.snapshot();
                 if let Some(ch) = snap.channels.get(&cid) {
                     app.set_cm_edit_name(ch.name.clone().into());
                     app.set_cm_edit_desc(
@@ -4273,6 +4778,8 @@ pub fn bind_app_window(
                     app.set_cm_edit_max_users(ch.max_users.unwrap_or(0).to_string().into());
                     app.set_cm_edit_temp(false);
                 }
+                request_missing_channel_desc(&c, &snap, cid);
+                c.send(CoreCommand::QueryAcl(cid));
             }
         });
     }
@@ -4369,7 +4876,10 @@ pub fn bind_app_window(
                 });
             acl.channel_id = cid;
             acl.inherit_acls = app.get_cm_acl_inherit();
-            core.borrow().send(CoreCommand::SendAcl(acl));
+            rt.state.borrow_mut().last_acl_snapshot = None;
+            let c = core.borrow();
+            c.send(CoreCommand::SendAcl(acl));
+            c.send(CoreCommand::QueryAcl(cid));
         });
     }
 
@@ -4652,9 +5162,47 @@ pub fn bind_app_window(
                 };
                 if !ret.is_empty() {
                     app.set_active_modal(ret.into());
+                    rt.refresh_from_core(&app);
                 }
             } else if current == "detail" {
                 rt.state.borrow_mut().detail_target = None;
+            }
+            if app.get_active_modal().is_empty() {
+                app.set_um_avatar(slint::Image::default());
+                app.set_um_has_avatar(false);
+                app.set_um_avatar_wash(slint::Image::default());
+                app.set_um_has_avatar_wash(false);
+                sync_model_rc(&app.get_um_comment_images(), Vec::new(), |m| {
+                    app.set_um_comment_images(m)
+                });
+                sync_model_rc(&app.get_cm_desc_images(), Vec::new(), |m| {
+                    app.set_cm_desc_images(m)
+                });
+                sync_model_rc(&app.get_sh_welcome_images(), Vec::new(), |m| {
+                    app.set_sh_welcome_images(m)
+                });
+                sync_model_rc(&app.get_detail_images(), Vec::new(), |m| {
+                    app.set_detail_images(m)
+                });
+                sync_model_rc(&app.get_detail_blocks(), Vec::new(), |m| {
+                    app.set_detail_blocks(m)
+                });
+                sync_model_rc(&app.get_ban_entries(), Vec::new(), |m| {
+                    app.set_ban_entries(m)
+                });
+                sync_model_rc(&app.get_registered_users(), Vec::new(), |m| {
+                    app.set_registered_users(m)
+                });
+                sync_model_rc(&app.get_acl_rules(), Vec::new(), |m| {
+                    app.set_acl_rules(m)
+                });
+                app.set_iv_image(slint::Image::default());
+                if !app.global::<RichHover>().get_visible() {
+                    rt.state
+                        .borrow_mut()
+                        .avatar_cache
+                        .retain(|k, _| !k.starts_with("av:") && !k.starts_with("richimg:"));
+                }
             }
         });
     }
@@ -4703,6 +5251,8 @@ pub fn bind_app_window(
     }
 
     {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         app.window().on_winit_window_event(move |win, ev| {
             if let Some(app) = app_w.upgrade() {
@@ -4726,6 +5276,26 @@ pub fn bind_app_window(
                         if app.get_window_maximized() != max {
                             app.set_window_maximized(max);
                         }
+                    }
+                    winit::event::WindowEvent::HoveredFile(path) => {
+                        let zh = is_zh(core.borrow().config_copy().ui.language);
+                        let fname = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file");
+                        let label = if zh {
+                            format!("松开以添加到消息：{fname}")
+                        } else {
+                            format!("Drop to attach: {fname}")
+                        };
+                        app.set_drop_overlay_label(label.into());
+                        app.set_drop_overlay_active(true);
+                    }
+                    winit::event::WindowEvent::HoveredFileCancelled => {
+                        app.set_drop_overlay_active(false);
+                    }
+                    winit::event::WindowEvent::DroppedFile(path) => {
+                        handle_dropped_file(&app, &core, &rt, path);
                     }
                     _ => {}
                 }

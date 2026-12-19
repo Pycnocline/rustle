@@ -8,9 +8,10 @@ use mumble_core::{
     ChatImage, ConfigComfortAmbience, ConfigDeEsserMode, ConfigDeepFilterStrength,
     ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigSpatialSeatMode, ConfigSpatialStrength,
     ConfigTransmitMode, ConfigTxRedundancyMode, DecodedAvatar, NetworkSettings, PttKeyBind,
-    RichLink, SavedServer, ShortcutsConfig, TofuPrompt, TofuReason, UiLanguage, UiSettings,
-    UiSnapshot, UiTheme, UserRxNsOverride, UserSpatialSeatOverride, UserStatsView, UserView,
-    WhisperConfig, WhisperTargetMode, parse_mumble_url, strip_html_basic,
+    RichBlockKind, RichLink, SavedServer, ShortcutsConfig, TofuPrompt, TofuReason, UiLanguage,
+    UiSettings, UiSnapshot, UiTheme, UserRxNsOverride, UserSpatialSeatOverride, UserStatsView,
+    UserView, WhisperConfig, WhisperTargetMode, parse_mumble_url, parse_rich_markdown_blocks,
+    strip_html_basic,
 };
 use slint::{ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
@@ -18,7 +19,7 @@ use crate::app_ui::sync_model_rc;
 use crate::i18n::{format_ping_badge, is_zh, tr};
 use crate::{
     AclRuleModel, AppWindow, BanEntryModel, BookmarkRowModel, ContextActionRowModel, KnownCertModel,
-    RegisteredUserModel, RichImageModel, RichLinkModel,
+    RegisteredUserModel, RichBlockModel, RichImageModel, RichLinkModel,
 };
 
 pub const USER_VOL_CHOICES: &[(f32, &str)] = &[
@@ -239,28 +240,28 @@ pub fn name_initial(name: &str) -> SharedString {
     }
 }
 
-pub fn rich_links_to_model(links: &[RichLink]) -> ModelRc<RichLinkModel> {
-    if links.is_empty() {
-        return ModelRc::default();
-    }
-    let models: Vec<RichLinkModel> = links
+pub fn rich_links_vec(links: &[RichLink]) -> Vec<RichLinkModel> {
+    links
         .iter()
         .map(|l| RichLinkModel {
             label: SharedString::from(l.label.as_str()),
             url: SharedString::from(l.url.as_str()),
         })
-        .collect();
-    ModelRc::new(VecModel::from(models))
+        .collect()
 }
 
-pub fn rich_images_to_model(
-    images: &[Arc<ChatImage>],
-    avatar_cache: &mut HashMap<String, slint::Image>,
-) -> ModelRc<RichImageModel> {
-    if images.is_empty() {
+pub fn rich_links_to_model(links: &[RichLink]) -> ModelRc<RichLinkModel> {
+    if links.is_empty() {
         return ModelRc::default();
     }
-    let models: Vec<RichImageModel> = images
+    ModelRc::new(VecModel::from(rich_links_vec(links)))
+}
+
+pub fn rich_images_vec(
+    images: &[Arc<ChatImage>],
+    avatar_cache: &mut HashMap<String, slint::Image>,
+) -> Vec<RichImageModel> {
+    images
         .iter()
         .map(|img| {
             let key = format!("richimg:{}", img.id);
@@ -281,8 +282,74 @@ pub fn rich_images_to_model(
                 )),
             }
         })
-        .collect();
-    ModelRc::new(VecModel::from(models))
+        .collect()
+}
+
+pub fn rich_images_to_model(
+    images: &[Arc<ChatImage>],
+    avatar_cache: &mut HashMap<String, slint::Image>,
+) -> ModelRc<RichImageModel> {
+    if images.is_empty() {
+        return ModelRc::default();
+    }
+    ModelRc::new(VecModel::from(rich_images_vec(images, avatar_cache)))
+}
+
+pub fn build_rich_block_models(
+    html_or_plain: &str,
+    local_note: Option<&str>,
+    images: &[Arc<ChatImage>],
+    avatar_cache: &mut HashMap<String, slint::Image>,
+) -> Vec<RichBlockModel> {
+    parse_rich_markdown_blocks(html_or_plain, local_note, images.len())
+        .into_iter()
+        .map(|blk| {
+            let kind = match blk.kind {
+                RichBlockKind::Heading => 0,
+                RichBlockKind::Quote => 1,
+                RichBlockKind::Code => 2,
+                RichBlockKind::ListItem => 3,
+                RichBlockKind::Paragraph => 4,
+                RichBlockKind::Rule => 5,
+                RichBlockKind::Link => 6,
+                RichBlockKind::Image => 7,
+                RichBlockKind::MediaLink => 8,
+            };
+            if blk.kind == RichBlockKind::Image
+                && let Some(idx) = blk.image_index
+                && let Some(img) = images.get(idx)
+            {
+                let key = format!("richimg:{}", img.id);
+                let slint_img = avatar_cache
+                    .entry(key)
+                    .or_insert_with(|| chat_image_to_slint(img))
+                    .clone();
+                RichBlockModel {
+                    kind,
+                    text: SharedString::from(blk.text),
+                    url: SharedString::from(blk.url.unwrap_or_default()),
+                    heading_level: blk.heading_level as i32,
+                    has_image: true,
+                    img: slint_img,
+                    img_w: img.width as i32,
+                    img_h: img.height as i32,
+                    image_index: idx as i32,
+                }
+            } else {
+                RichBlockModel {
+                    kind,
+                    text: SharedString::from(blk.text),
+                    url: SharedString::from(blk.url.unwrap_or_default()),
+                    heading_level: blk.heading_level as i32,
+                    has_image: false,
+                    img: slint::Image::default(),
+                    img_w: 0,
+                    img_h: 0,
+                    image_index: -1,
+                }
+            }
+        })
+        .collect()
 }
 
 pub fn parse_tokens_csv(raw: &str) -> Vec<String> {
@@ -614,6 +681,31 @@ pub fn sync_known_certs_model(app: &AppWindow, cfg: &AppConfig) {
         })
         .collect();
     sync_model_rc(&app.get_known_certs(), models, |m| app.set_known_certs(m));
+}
+
+pub fn sync_settings_channel_list(
+    app: &AppWindow,
+    snap: &UiSnapshot,
+    choices: &mut SettingsModalChoices,
+) {
+    let cur_idx = app.get_set_wh_ch_idx().max(0) as usize;
+    let prev_ch_id = choices.whisper_channel_ids.get(cur_idx).copied().flatten();
+    let chans = ordered_channels(snap);
+    let whisper_channel_ids: Vec<Option<u32>> = chans.iter().map(|c| Some(c.id)).collect();
+    let ch_names: Vec<SharedString> = chans
+        .iter()
+        .map(|c| SharedString::from(format!("{} (#{})", c.name, c.id)))
+        .collect();
+    let next_idx = prev_ch_id
+        .and_then(|cid| chans.iter().position(|c| c.id == cid))
+        .unwrap_or(0);
+    let next_val = ch_names.get(next_idx).cloned().unwrap_or_default();
+    sync_model_rc(&app.get_whisper_channel_names(), ch_names, |m| {
+        app.set_whisper_channel_names(m)
+    });
+    app.set_set_wh_ch_idx(next_idx as i32);
+    app.set_set_wh_ch_val(next_val);
+    choices.whisper_channel_ids = whisper_channel_ids;
 }
 
 pub fn open_settings_modal(
@@ -1579,7 +1671,7 @@ pub fn sync_user_modal_live(
             .or_insert_with(|| decoded_avatar_to_slint(av))
             .clone();
         let wash_key = format!(
-            "umwash:{}:{}:{}:{}x{}",
+            "wash:{}:{}:{}:{}x{}",
             if dark { "d" } else { "l" },
             if user.is_self { "s" } else { "p" },
             tex_id,
@@ -1601,10 +1693,43 @@ pub fn sync_user_modal_live(
         app.set_um_has_avatar_wash(false);
     }
     app.set_um_comment(user.comment.clone().unwrap_or_default().into());
-    app.set_um_comment_links(rich_links_to_model(&user.comment_links));
-    app.set_um_comment_images(rich_images_to_model(&user.comment_images, avatar_cache));
+    sync_model_rc(
+        &app.get_um_comment_links(),
+        rich_links_vec(&user.comment_links),
+        |m| app.set_um_comment_links(m),
+    );
+    sync_model_rc(
+        &app.get_um_comment_images(),
+        rich_images_vec(&user.comment_images, avatar_cache),
+        |m| app.set_um_comment_images(m),
+    );
     app.set_um_comment_loading(user.comment_hash.is_some() && user.comment_html.is_none());
     sync_user_stats_text(app, snap);
+}
+
+pub fn sync_user_modal_channel_list(
+    app: &AppWindow,
+    snap: &UiSnapshot,
+    move_channel_ids: &mut Vec<u32>,
+) {
+    let cur_idx = app.get_um_move_ch_idx().max(0) as usize;
+    let prev_ch_id = move_channel_ids.get(cur_idx).copied();
+    let chans = ordered_channels(snap);
+    let move_ids: Vec<u32> = chans.iter().map(|c| c.id).collect();
+    let ch_names: Vec<SharedString> = chans
+        .iter()
+        .map(|c| SharedString::from(format!("{} (#{})", c.name, c.id)))
+        .collect();
+    let next_idx = prev_ch_id
+        .and_then(|cid| chans.iter().position(|c| c.id == cid))
+        .unwrap_or(0);
+    let next_val = ch_names.get(next_idx).cloned().unwrap_or_default();
+    sync_model_rc(&app.get_um_channel_names(), ch_names, |m| {
+        app.set_um_channel_names(m)
+    });
+    app.set_um_move_ch_idx(next_idx as i32);
+    app.set_um_move_ch_val(next_val);
+    *move_channel_ids = move_ids;
 }
 
 pub fn open_user_modal(
@@ -1710,14 +1835,25 @@ pub fn sync_channel_modal_live(
         .into(),
     );
     app.set_cm_description_ro(ch.description.clone().unwrap_or_default().into());
-    app.set_cm_desc_links(rich_links_to_model(&ch.description_links));
-    app.set_cm_desc_images(rich_images_to_model(&ch.description_images, avatar_cache));
+    sync_model_rc(
+        &app.get_cm_desc_links(),
+        rich_links_vec(&ch.description_links),
+        |m| app.set_cm_desc_links(m),
+    );
+    sync_model_rc(
+        &app.get_cm_desc_images(),
+        rich_images_vec(&ch.description_images, avatar_cache),
+        |m| app.set_cm_desc_images(m),
+    );
     app.set_cm_desc_loading(ch.description_hash.is_some() && ch.description_html.is_none());
-    if !app.get_cm_create_mode()
-        && !app.get_cm_edit_desc_dirty()
-        && let Some(html) = ch.description_html.as_deref()
-    {
-        app.set_cm_edit_desc(html.into());
+    if !app.get_cm_create_mode() && !app.get_cm_edit_desc_dirty() {
+        app.set_cm_edit_desc(
+            ch.description_html
+                .as_deref()
+                .or(ch.description.as_deref())
+                .unwrap_or_default()
+                .into(),
+        );
     }
 
     let link_names: Vec<String> = ch
@@ -1745,6 +1881,35 @@ pub fn sync_channel_modal_live(
         .unwrap_or(2);
     app.set_cm_listen_vol_idx(lv_idx as i32);
     app.set_cm_listen_vol_val(USER_VOL_CHOICES[lv_idx].1.into());
+}
+
+pub fn sync_channel_modal_other_list(
+    app: &AppWindow,
+    snap: &UiSnapshot,
+    current_ch_id: u32,
+    link_other_ids: &mut Vec<u32>,
+) {
+    let cur_idx = app.get_cm_link_target_idx().max(0) as usize;
+    let prev_target = link_other_ids.get(cur_idx).copied();
+    let others: Vec<&ChannelView> = ordered_channels(snap)
+        .into_iter()
+        .filter(|c| c.id != current_ch_id)
+        .collect();
+    let other_ids: Vec<u32> = others.iter().map(|c| c.id).collect();
+    let other_names: Vec<SharedString> = others
+        .iter()
+        .map(|c| SharedString::from(format!("{} (#{})", c.name, c.id)))
+        .collect();
+    let next_idx = prev_target
+        .and_then(|tid| others.iter().position(|c| c.id == tid))
+        .unwrap_or(0);
+    let next_val = other_names.get(next_idx).cloned().unwrap_or_default();
+    sync_model_rc(&app.get_cm_other_channel_names(), other_names, |m| {
+        app.set_cm_other_channel_names(m)
+    });
+    app.set_cm_link_target_idx(next_idx as i32);
+    app.set_cm_link_target_val(next_val);
+    *link_other_ids = other_ids;
 }
 
 pub fn open_channel_modal(
@@ -2129,8 +2294,26 @@ pub fn sync_detail_modal(
                 app.set_detail_subtitle(sub.into());
                 app.set_detail_text(u.comment.clone().unwrap_or_default().into());
                 app.set_detail_local_note(u.local_comment.clone().unwrap_or_default().into());
-                app.set_detail_links(rich_links_to_model(&u.comment_links));
-                app.set_detail_images(rich_images_to_model(&u.comment_images, avatar_cache));
+                let raw_src = u
+                    .comment_html
+                    .as_deref()
+                    .or(u.comment.as_deref())
+                    .unwrap_or_default();
+                let blocks =
+                    build_rich_block_models(raw_src, None, &u.comment_images, avatar_cache);
+                sync_model_rc(&app.get_detail_blocks(), blocks, |m| {
+                    app.set_detail_blocks(m)
+                });
+                sync_model_rc(
+                    &app.get_detail_links(),
+                    rich_links_vec(&u.comment_links),
+                    |m| app.set_detail_links(m),
+                );
+                sync_model_rc(
+                    &app.get_detail_images(),
+                    rich_images_vec(&u.comment_images, avatar_cache),
+                    |m| app.set_detail_images(m),
+                );
                 app.set_detail_loading(u.comment_hash.is_some() && u.comment_html.is_none());
                 app.set_detail_can_edit(u.is_self);
             } else {
@@ -2138,8 +2321,15 @@ pub fn sync_detail_modal(
                 app.set_detail_subtitle("".into());
                 app.set_detail_text("".into());
                 app.set_detail_local_note("".into());
-                app.set_detail_links(ModelRc::new(VecModel::default()));
-                app.set_detail_images(ModelRc::new(VecModel::default()));
+                sync_model_rc(&app.get_detail_blocks(), Vec::new(), |m| {
+                    app.set_detail_blocks(m)
+                });
+                sync_model_rc(&app.get_detail_links(), Vec::new(), |m| {
+                    app.set_detail_links(m)
+                });
+                sync_model_rc(&app.get_detail_images(), Vec::new(), |m| {
+                    app.set_detail_images(m)
+                });
                 app.set_detail_loading(false);
                 app.set_detail_can_edit(false);
             }
@@ -2152,20 +2342,37 @@ pub fn sync_detail_modal(
                 app.set_detail_subtitle(
                     si.release.as_deref().unwrap_or("Mumble Server").into(),
                 );
-                let plain = si
-                    .welcome_text
-                    .as_deref()
-                    .map(strip_html_basic)
-                    .unwrap_or_default();
+                let raw_welcome = si.welcome_text.as_deref().unwrap_or_default();
+                let plain = strip_html_basic(raw_welcome);
                 app.set_detail_text(plain.into());
-                app.set_detail_links(rich_links_to_model(&si.welcome_links));
-                app.set_detail_images(rich_images_to_model(&si.welcome_images, avatar_cache));
+                let blocks =
+                    build_rich_block_models(raw_welcome, None, &si.welcome_images, avatar_cache);
+                sync_model_rc(&app.get_detail_blocks(), blocks, |m| {
+                    app.set_detail_blocks(m)
+                });
+                sync_model_rc(
+                    &app.get_detail_links(),
+                    rich_links_vec(&si.welcome_links),
+                    |m| app.set_detail_links(m),
+                );
+                sync_model_rc(
+                    &app.get_detail_images(),
+                    rich_images_vec(&si.welcome_images, avatar_cache),
+                    |m| app.set_detail_images(m),
+                );
             } else {
                 app.set_detail_title(tr(zh, "服务器欢迎信息", "Server Details").into());
                 app.set_detail_subtitle("".into());
                 app.set_detail_text("".into());
-                app.set_detail_links(ModelRc::new(VecModel::default()));
-                app.set_detail_images(ModelRc::new(VecModel::default()));
+                sync_model_rc(&app.get_detail_blocks(), Vec::new(), |m| {
+                    app.set_detail_blocks(m)
+                });
+                sync_model_rc(&app.get_detail_links(), Vec::new(), |m| {
+                    app.set_detail_links(m)
+                });
+                sync_model_rc(&app.get_detail_images(), Vec::new(), |m| {
+                    app.set_detail_images(m)
+                });
             }
             app.set_detail_local_note("".into());
             app.set_detail_loading(false);
@@ -2190,8 +2397,26 @@ pub fn sync_detail_modal(
                 app.set_detail_subtitle(sub.into());
                 app.set_detail_text(ch.description.clone().unwrap_or_default().into());
                 app.set_detail_local_note("".into());
-                app.set_detail_links(rich_links_to_model(&ch.description_links));
-                app.set_detail_images(rich_images_to_model(&ch.description_images, avatar_cache));
+                let raw_src = ch
+                    .description_html
+                    .as_deref()
+                    .or(ch.description.as_deref())
+                    .unwrap_or_default();
+                let blocks =
+                    build_rich_block_models(raw_src, None, &ch.description_images, avatar_cache);
+                sync_model_rc(&app.get_detail_blocks(), blocks, |m| {
+                    app.set_detail_blocks(m)
+                });
+                sync_model_rc(
+                    &app.get_detail_links(),
+                    rich_links_vec(&ch.description_links),
+                    |m| app.set_detail_links(m),
+                );
+                sync_model_rc(
+                    &app.get_detail_images(),
+                    rich_images_vec(&ch.description_images, avatar_cache),
+                    |m| app.set_detail_images(m),
+                );
                 app.set_detail_loading(ch.description_hash.is_some() && ch.description_html.is_none());
                 app.set_detail_can_edit(true);
             } else {
@@ -2199,8 +2424,15 @@ pub fn sync_detail_modal(
                 app.set_detail_subtitle("".into());
                 app.set_detail_text("".into());
                 app.set_detail_local_note("".into());
-                app.set_detail_links(ModelRc::new(VecModel::default()));
-                app.set_detail_images(ModelRc::new(VecModel::default()));
+                sync_model_rc(&app.get_detail_blocks(), Vec::new(), |m| {
+                    app.set_detail_blocks(m)
+                });
+                sync_model_rc(&app.get_detail_links(), Vec::new(), |m| {
+                    app.set_detail_links(m)
+                });
+                sync_model_rc(&app.get_detail_images(), Vec::new(), |m| {
+                    app.set_detail_images(m)
+                });
                 app.set_detail_loading(false);
                 app.set_detail_can_edit(false);
             }
