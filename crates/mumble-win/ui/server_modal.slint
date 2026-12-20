@@ -65,12 +65,12 @@ export component ServerModal inherits Rectangle {
     ModalBackdrop { }
 
     Rectangle {
-        width: min(620px, host-width - 28px);
-        height: min(500px, host-height - 28px);
+        width: min(640px, host-width - 32px);
+        height: min(520px, host-height - 32px);
         x: (host-width - self.width) / 2;
         y: (host-height - self.height) / 2;
         border-radius: Theme.radius-md;
-        background: Theme.surface-raised;
+        background: Theme.surface-modal;
         border-width: 1px;
         border-color: Theme.border-strong;
         clip: true;
@@ -80,12 +80,12 @@ export component ServerModal inherits Rectangle {
 
             // Header
             Rectangle {
-                height: 44px;
+                height: 48px;
                 clip: true;
-                background: Theme.surface-alt;
+                background: Theme.surface-bar;
                 HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 10px;
+                    padding-left: 16px;
+                    padding-right: 12px;
                     spacing: 8px;
                     VerticalLayout {
                         alignment: center;
@@ -99,9 +99,9 @@ export component ServerModal inherits Rectangle {
                     Text {
                         horizontal-stretch: 1;
                         min-width: 0px;
-                        text: I18n.zh ? "服务器管理中心" : "Server Hub";
-                        font-size: 14px;
-                        font-weight: 700;
+                        text: I18n.zh ? "服务器" : "Server";
+                        font-size: Theme.fs-title-md;
+                        font-weight: 600;
                         color: Theme.text;
                         vertical-alignment: center;
                         overflow: elide;
@@ -115,14 +115,14 @@ export component ServerModal inherits Rectangle {
             }
             Rectangle { height: 1px; background: Theme.border; }
 
-            // Tabs
+            // Tab Strip
             Rectangle {
-                height: 40px;
+                height: 44px;
                 clip: true;
-                background: Theme.surface;
+                background: Theme.surface-rail;
                 HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 12px;
+                    padding-left: 16px;
+                    padding-right: 16px;
                     spacing: 6px;
                     alignment: start;
 
@@ -171,7 +171,7 @@ export component ServerModal inherits Rectangle {
                     }
                 }
             }
-            Rectangle { height: 1px; background: Theme.border-subtle; }
+            Rectangle { height: 1px; background: Theme.border; }
 
             sh-scroll := ScrollView {
                 vertical-stretch: 1;
@@ -180,27 +180,28 @@ export component ServerModal inherits Rectangle {
 
                 VerticalLayout {
                     x: 0px;
-                    width: max(60px, sh-scroll.visible-width - 14px);
-                    padding: 14px;
-                    spacing: 10px;
+                    width: max(120px, sh-scroll.visible-width - 4px);
+                    padding: 16px;
+                    spacing: 14px;
                     alignment: start;
 
                     // ---- TAB 0: SERVER INFO ----
                     if root.sh-tab == 0 : VerticalLayout {
-                        spacing: 9px;
+                        spacing: 12px;
 
-                        SectionLabel { text: I18n.zh ? "服务器详情与证书" : "SERVER DETAILS & CERTIFICATE"; }
+                        SectionLabel { text: I18n.zh ? "服务器详情" : "Server Details"; }
                         Rectangle {
-                            border-radius: Theme.radius-default;
+                            border-radius: Theme.radius-sm;
                             border-width: 1px;
                             border-color: Theme.border;
-                            background: Theme.surface-alt;
+                            background: Theme.surface-rail;
                             VerticalLayout {
                                 padding: 10px;
                                 Text {
                                     width: 100%;
                                     text: root.server-info-text;
-                                    font-size: Theme.fs-label-sm;
+                                    font-family: Theme.font-mono;
+                                    font-size: Theme.fs-mono-sm;
                                     color: Theme.text;
                                     wrap: char-wrap;
                                 }
@@ -208,89 +209,80 @@ export component ServerModal inherits Rectangle {
                         }
 
                         if root.sh-welcome-text != "" || root.sh-welcome-links.length > 0 || root.sh-welcome-images.length > 0 : VerticalLayout {
-                            spacing: 6px;
-                            SectionLabel { text: I18n.zh ? "服务器欢迎公告" : "SERVER WELCOME NOTICE"; }
-                            Rectangle {
-                                border-radius: Theme.radius-default;
-                                border-width: 1px;
-                                border-color: Theme.border;
-                                background: Theme.surface-alt;
-                                VerticalLayout {
-                                    padding: 10px;
-                                    spacing: 8px;
+                            spacing: 8px;
+                            Rectangle { height: 1px; background: Theme.border; }
+                            SectionLabel { text: I18n.zh ? "欢迎公告" : "Welcome Message"; }
 
-                                    if root.sh-welcome-text != "" : Text {
-                                        width: 100%;
-                                        text: root.sh-welcome-text;
-                                        font-size: Theme.fs-body-sm;
-                                        color: Theme.text;
-                                        wrap: word-wrap;
-                                    }
+                            if root.sh-welcome-text != "" : Text {
+                                width: 100%;
+                                text: root.sh-welcome-text;
+                                font-size: Theme.fs-body-sm;
+                                color: Theme.text;
+                                wrap: word-wrap;
+                            }
 
-                                    if root.sh-welcome-links.length > 0 : VerticalLayout {
-                                        spacing: 4px;
-                                        for lnk in root.sh-welcome-links : Rectangle {
-                                            height: 26px;
-                                            border-radius: Theme.radius-sm;
-                                            border-width: 1px;
-                                            border-color: swl-ta.has-hover ? Theme.accent-border : Theme.border;
-                                            background: swl-ta.has-hover ? Theme.surface-hover : Theme.surface-raised;
-                                            HorizontalLayout {
-                                                padding-left: 8px;
-                                                padding-right: 8px;
-                                                spacing: 5px;
-                                                VerticalLayout {
-                                                    alignment: center;
-                                                    horizontal-stretch: 0;
-                                                    VectorIcon { name: "link"; icon-size: 12px; icon-color: Theme.accent; }
-                                                }
-                                                Text {
-                                                    horizontal-stretch: 1;
-                                                    min-width: 0px;
-                                                    text: lnk.label == lnk.url ? lnk.url : (lnk.label + " · " + lnk.url);
-                                                    font-size: Theme.fs-label-sm;
-                                                    color: Theme.accent;
-                                                    vertical-alignment: center;
-                                                    overflow: elide;
-                                                }
-                                            }
-                                            swl-ta := TouchArea {
-                                                mouse-cursor: pointer;
-                                                clicked => { root.open-url(lnk.url); }
-                                            }
-                                        }
-                                    }
-
-                                    if root.sh-welcome-images.length > 0 : HorizontalLayout {
+                            if root.sh-welcome-links.length > 0 : VerticalLayout {
+                                spacing: 4px;
+                                for lnk in root.sh-welcome-links : Rectangle {
+                                    height: 30px;
+                                    border-radius: Theme.radius-sm;
+                                    border-width: 1px;
+                                    border-color: swl-ta.has-hover ? Theme.accent-border : Theme.border;
+                                    background: swl-ta.has-hover ? Theme.surface-hover : Theme.surface-modal;
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
                                         spacing: 6px;
-                                        alignment: start;
-                                        for im[idx] in root.sh-welcome-images : Rectangle {
-                                            property <float> r: min(1.0, min(140.0 / max(1.0, im.width-px), 90.0 / max(1.0, im.height-px)));
-                                            width: max(36.0, im.width-px * self.r) * 1px;
-                                            height: max(28.0, im.height-px * self.r) * 1px;
-                                            border-radius: Theme.radius-sm;
-                                            border-width: 1px;
-                                            border-color: swi-ta.has-hover ? Theme.accent : Theme.border;
-                                            background: Theme.surface-chat;
-                                            clip: true;
-                                            Image {
-                                                width: 100%;
-                                                height: 100%;
-                                                source: im.img;
-                                                image-fit: contain;
-                                            }
-                                            swi-ta := TouchArea {
-                                                mouse-cursor: pointer;
-                                                clicked => { root.open-welcome-image(idx); }
-                                            }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 0;
+                                            VectorIcon { name: "link"; icon-size: 12px; icon-color: Theme.accent; }
                                         }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: lnk.label == lnk.url ? lnk.url : (lnk.label + " · " + lnk.url);
+                                            font-size: Theme.fs-label-sm;
+                                            color: Theme.accent;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                    swl-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.open-url(lnk.url); }
+                                    }
+                                }
+                            }
+
+                            if root.sh-welcome-images.length > 0 : HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                for im[idx] in root.sh-welcome-images : Rectangle {
+                                    property <float> r: min(1.0, min(140.0 / max(1.0, im.width-px), 90.0 / max(1.0, im.height-px)));
+                                    width: max(36.0, im.width-px * self.r) * 1px;
+                                    height: max(28.0, im.height-px * self.r) * 1px;
+                                    border-radius: Theme.radius-sm;
+                                    border-width: 1px;
+                                    border-color: swi-ta.has-hover ? Theme.accent : Theme.border;
+                                    background: Theme.surface-rail;
+                                    clip: true;
+                                    Image {
+                                        width: 100%;
+                                        height: 100%;
+                                        source: im.img;
+                                        image-fit: contain;
+                                    }
+                                    swi-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.open-welcome-image(idx); }
                                     }
                                 }
                             }
                         }
 
-                        Rectangle { height: 1px; background: Theme.border-subtle; }
-                        SectionLabel { text: I18n.zh ? "我的账户与个人签名" : "SELF ACCOUNT ACTIONS"; }
+                        Rectangle { height: 1px; background: Theme.border; }
+                        SectionLabel { text: I18n.zh ? "我的账户" : "My Account"; }
                         HorizontalLayout {
                             spacing: 8px;
                             AppLineEdit {
@@ -298,33 +290,25 @@ export component ServerModal inherits Rectangle {
                                 min-width: 0px;
                                 text <=> root.sh-own-comment;
                                 clearable: true;
-                                placeholder-text: I18n.zh ? "设置公开的个人签名/备注" : "Own public comment on server";
+                                placeholder-text: I18n.zh ? "个人备注" : "Personal comment";
                             }
-                            VerticalLayout {
-                                alignment: center;
-                                horizontal-stretch: 0;
-                                AppButton {
-                                    text: I18n.zh ? "保存签名" : "Set Comment";
-                                    clicked => { root.save-own-comment(root.sh-own-comment); }
-                                }
+                            AppButton {
+                                text: I18n.zh ? "保存备注" : "Save";
+                                clicked => { root.save-own-comment(root.sh-own-comment); }
                             }
-                            VerticalLayout {
-                                alignment: center;
-                                horizontal-stretch: 0;
-                                AppButton {
-                                    text: I18n.zh ? "注册当前账号" : "Register Self";
-                                    primary: true;
-                                    clicked => { root.register-self(); }
-                                }
+                            AppButton {
+                                text: I18n.zh ? "注册账号" : "Register";
+                                primary: true;
+                                clicked => { root.register-self(); }
                             }
                         }
                     }
 
                     // ---- TAB 1: ACCESS TOKENS ----
                     if root.sh-tab == 1 : VerticalLayout {
-                        spacing: 9px;
+                        spacing: 12px;
 
-                        SectionLabel { text: I18n.zh ? "频道访问令牌 (ACCESS TOKENS)" : "ACTIVE CHANNEL ACCESS TOKENS"; }
+                        SectionLabel { text: I18n.zh ? "频道访问令牌" : "Access Tokens"; }
                         HorizontalLayout {
                             spacing: 8px;
                             AppLineEdit {
@@ -332,66 +316,64 @@ export component ServerModal inherits Rectangle {
                                 min-width: 0px;
                                 text <=> root.sh-new-token;
                                 clearable: true;
-                                placeholder-text: I18n.zh ? "输入频道或分组令牌..." : "Enter channel/group token...";
+                                placeholder-text: I18n.zh ? "输入令牌…" : "Enter token…";
                             }
-                            VerticalLayout {
-                                alignment: center;
-                                horizontal-stretch: 0;
-                                AppButton {
-                                    text: I18n.zh ? "+ 添加" : "+ Add";
-                                    clicked => {
-                                        if (root.sh-new-token != "") {
-                                            root.add-access-token(root.sh-new-token);
-                                            root.sh-new-token = "";
-                                        }
+                            AppButton {
+                                text: I18n.zh ? "添加" : "Add";
+                                clicked => {
+                                    if (root.sh-new-token != "") {
+                                        root.add-access-token(root.sh-new-token);
+                                        root.sh-new-token = "";
                                     }
                                 }
                             }
-                            VerticalLayout {
-                                alignment: center;
-                                horizontal-stretch: 0;
-                                AppButton {
-                                    text: I18n.zh ? "同步到服务器" : "Sync to Server";
-                                    primary: true;
-                                    clicked => { root.sync-access-tokens(); }
-                                }
+                            AppButton {
+                                text: I18n.zh ? "同步" : "Sync";
+                                primary: true;
+                                clicked => { root.sync-access-tokens(); }
                             }
                         }
 
                         if root.access-tokens.length == 0 : Text {
-                            text: I18n.zh ? "暂未配置任何访问令牌。" : "No access tokens configured.";
-                            font-size: 12px;
+                            text: I18n.zh ? "暂无访问令牌。" : "No access tokens configured.";
+                            font-size: Theme.fs-body-sm;
                             color: Theme.text-muted;
                         }
 
-                        for tok[idx] in root.access-tokens : Rectangle {
-                            height: 36px;
-                            clip: true;
-                            border-radius: 6px;
-                            border-width: 1px;
-                            border-color: Theme.border;
-                            background: Theme.surface-alt;
-                            HorizontalLayout {
-                                padding-left: 10px;
-                                padding-right: 6px;
-                                spacing: 8px;
-                                Text {
-                                    horizontal-stretch: 1;
-                                    min-width: 0px;
-                                    text: tok;
-                                    font-size: 12px;
-                                    color: Theme.text;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
-                                    AppButton {
-                                        btn-height: 24px;
-                                        danger: true;
-                                        text: I18n.zh ? "移除" : "Remove";
-                                        clicked => { root.remove-access-token(idx); }
+                        VerticalLayout {
+                            spacing: 0px;
+                            for tok[idx] in root.access-tokens : VerticalLayout {
+                                spacing: 0px;
+                                Rectangle { height: 1px; background: Theme.border-subtle; }
+                                Rectangle {
+                                    height: 40px;
+                                    clip: true;
+                                    background: transparent;
+                                    HorizontalLayout {
+                                        padding-left: 4px;
+                                        padding-right: 0px;
+                                        spacing: 8px;
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: tok;
+                                            font-family: Theme.font-mono;
+                                            font-size: Theme.fs-mono-sm;
+                                            color: Theme.text;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 0;
+                                            AppButton {
+                                                btn-height: 28px;
+                                                danger: true;
+                                                ghost: true;
+                                                text: I18n.zh ? "移除" : "Remove";
+                                                clicked => { root.remove-access-token(idx); }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -400,7 +382,7 @@ export component ServerModal inherits Rectangle {
 
                     // ---- TAB 2: BAN LIST (+ ADD BAN RULE) ----
                     if root.sh-tab == 2 : VerticalLayout {
-                        spacing: 9px;
+                        spacing: 12px;
 
                         HorizontalLayout {
                             spacing: 8px;
@@ -409,105 +391,102 @@ export component ServerModal inherits Rectangle {
                                 min-width: 0px;
                                 vertical-alignment: center;
                                 overflow: elide;
-                                text: I18n.zh ? "服务器封禁规则" : "SERVER BAN LIST";
+                                text: I18n.zh ? "封禁列表" : "Ban List";
                             }
-                            AppButton { text: I18n.zh ? "刷新" : "Refresh"; clicked => { root.refresh-ban-list(); } }
-                            AppButton { text: I18n.zh ? "保存到服务器" : "Save Ban List"; primary: true; clicked => { root.save-ban-list(); } }
+                            AppButton { ghost: true; text: I18n.zh ? "刷新" : "Refresh"; clicked => { root.refresh-ban-list(); } }
+                            AppButton { text: I18n.zh ? "保存" : "Save"; primary: true; clicked => { root.save-ban-list(); } }
                         }
 
-                        // Create new ban entry form (clean aligned rows)
-                        Rectangle {
-                            border-radius: 7px;
-                            border-width: 1px;
-                            border-color: Theme.border;
-                            background: Theme.surface-alt;
-                            VerticalLayout {
-                                padding: 9px;
-                                spacing: 7px;
-                                SectionLabel { text: I18n.zh ? "手动添加封禁规则" : "ADD BAN RULE"; }
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    AppLineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.sh-ban-addr; placeholder-text: I18n.zh ? "IP 地址 (如 192.168.1.50)" : "IP address (e.g. 1.2.3.4)"; }
-                                    AppLineEdit { width: 64px; text <=> root.sh-ban-mask; placeholder-text: "32"; }
-                                    AppLineEdit { width: 96px; text <=> root.sh-ban-mins; placeholder-text: I18n.zh ? "分钟(0=永久)" : "Min(0=perm)"; }
-                                }
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    AppLineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.sh-ban-name; placeholder-text: I18n.zh ? "用户名 (可选)" : "Name (optional)"; }
-                                    AppLineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.sh-ban-reason; placeholder-text: I18n.zh ? "封禁理由 (可选)" : "Reason (optional)"; }
-                                    AppButton {
-                                        width: 96px;
-                                        text: I18n.zh ? "+ 添加封禁" : "+ Add Ban";
-                                        clicked => {
-                                            root.add-ban-clicked(
-                                                root.sh-ban-name,
-                                                root.sh-ban-addr,
-                                                root.sh-ban-mask,
-                                                root.sh-ban-reason,
-                                                root.sh-ban-mins
-                                            );
-                                        }
+                        VerticalLayout {
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                AppLineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.sh-ban-addr; placeholder-text: I18n.zh ? "IP 地址，如 192.168.1.50" : "IP address, e.g. 1.2.3.4"; }
+                                AppLineEdit { width: 64px; text <=> root.sh-ban-mask; placeholder-text: "32"; }
+                                AppLineEdit { width: 108px; text <=> root.sh-ban-mins; placeholder-text: I18n.zh ? "分钟（0=永久）" : "Min (0=perm)"; }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                AppLineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.sh-ban-name; placeholder-text: I18n.zh ? "用户名（可选）" : "Name (optional)"; }
+                                AppLineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.sh-ban-reason; placeholder-text: I18n.zh ? "理由（可选）" : "Reason (optional)"; }
+                                AppButton {
+                                    width: 108px;
+                                    text: I18n.zh ? "添加封禁" : "Add Ban";
+                                    clicked => {
+                                        root.add-ban-clicked(
+                                            root.sh-ban-name,
+                                            root.sh-ban-addr,
+                                            root.sh-ban-mask,
+                                            root.sh-ban-reason,
+                                            root.sh-ban-mins
+                                        );
                                     }
                                 }
                             }
                         }
 
                         if root.sh-ban-error != "" : Rectangle {
-                            border-radius: 6px;
+                            border-radius: Theme.radius-sm;
                             border-width: 1px;
                             border-color: Theme.danger-border;
                             background: Theme.danger-soft;
                             HorizontalLayout {
-                                padding: 8px;
+                                padding: 10px;
                                 Text {
                                     width: 100%;
                                     text: root.sh-ban-error;
-                                    font-size: 11.5px;
-                                    font-weight: 600;
+                                    font-size: Theme.fs-label-md;
                                     color: Theme.danger-text;
                                     wrap: word-wrap;
                                 }
                             }
                         }
 
+                        Rectangle { height: 1px; background: Theme.border; }
+
                         if root.ban-entries.length == 0 : Text {
-                            text: I18n.zh ? "封禁列表为空或需要管理员权限获取。" : "Ban list is empty (or requires Ban permission).";
-                            font-size: 12px;
+                            text: I18n.zh ? "暂无封禁记录。" : "No ban entries (or permission required).";
+                            font-size: Theme.fs-body-sm;
                             color: Theme.text-muted;
                         }
 
-                        for b in root.ban-entries : Rectangle {
-                            clip: true;
-                            border-radius: 6px;
-                            border-width: 1px;
-                            border-color: Theme.border;
-                            background: Theme.surface-alt;
-                            HorizontalLayout {
-                                padding: 8px;
-                                spacing: 8px;
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    min-width: 0px;
-                                    spacing: 2px;
-                                    Text {
-                                        text: (b.name != "" ? b.name + " · " : "") + b.address + " (" + b.duration-text + ")";
-                                        font-size: 11.5px;
-                                        font-weight: 700;
-                                        color: Theme.text;
-                                        overflow: elide;
+                        VerticalLayout {
+                            spacing: 0px;
+                            for b in root.ban-entries : VerticalLayout {
+                                spacing: 0px;
+                                if b.index > 0 : Rectangle { height: 1px; background: Theme.border-subtle; }
+                                Rectangle {
+                                    clip: true;
+                                    background: transparent;
+                                    HorizontalLayout {
+                                        padding-top: 8px;
+                                        padding-bottom: 8px;
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            spacing: 2px;
+                                            Text {
+                                                text: (b.name != "" ? b.name + " · " : "") + b.address + " (" + b.duration-text + ")";
+                                                font-size: Theme.fs-body-sm;
+                                                font-weight: 600;
+                                                color: Theme.text;
+                                                overflow: elide;
+                                            }
+                                            if b.reason != "" : Text {
+                                                width: 100%;
+                                                text: (I18n.zh ? "理由：" : "Reason: ") + b.reason;
+                                                font-size: Theme.fs-label-sm;
+                                                color: Theme.text-muted;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 0;
+                                            AppButton { btn-height: 28px; danger: true; ghost: true; text: I18n.zh ? "解封" : "Unban"; clicked => { root.remove-ban-at(b.index); } }
+                                        }
                                     }
-                                    if b.reason != "" : Text {
-                                        width: 100%;
-                                        text: (I18n.zh ? "理由: " : "Reason: ") + b.reason;
-                                        font-size: 10.5px;
-                                        color: Theme.text-muted;
-                                        wrap: word-wrap;
-                                    }
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
-                                    AppButton { btn-height: 25px; danger: true; text: I18n.zh ? "解封" : "Unban"; clicked => { root.remove-ban-at(b.index); } }
                                 }
                             }
                         }
@@ -515,7 +494,7 @@ export component ServerModal inherits Rectangle {
 
                     // ---- TAB 3: REGISTERED USERS ----
                     if root.sh-tab == 3 : VerticalLayout {
-                        spacing: 9px;
+                        spacing: 12px;
 
                         HorizontalLayout {
                             spacing: 8px;
@@ -524,16 +503,16 @@ export component ServerModal inherits Rectangle {
                                 min-width: 0px;
                                 vertical-alignment: center;
                                 overflow: elide;
-                                text: I18n.zh ? "服务器注册用户列表" : "REGISTERED SERVER USERS";
+                                text: I18n.zh ? "注册用户" : "Registered Users";
                             }
-                            AppButton { text: I18n.zh ? "刷新列表" : "Refresh"; clicked => { root.refresh-registered-users(); } }
+                            AppButton { ghost: true; text: I18n.zh ? "刷新" : "Refresh"; clicked => { root.refresh-registered-users(); } }
                         }
 
                         if root.sh-reg-rename-idx >= 0 : HorizontalLayout {
                             spacing: 8px;
                             Text {
-                                text: (I18n.zh ? "重命名 #" : "Rename #") + root.sh-reg-rename-idx + ":";
-                                font-size: 12px;
+                                text: (I18n.zh ? "重命名 #" : "Rename #") + root.sh-reg-rename-idx;
+                                font-size: Theme.fs-label-md;
                                 color: Theme.text;
                                 vertical-alignment: center;
                             }
@@ -547,62 +526,70 @@ export component ServerModal inherits Rectangle {
                                 }
                             }
                             AppButton {
+                                ghost: true;
                                 text: I18n.zh ? "取消" : "Cancel";
                                 clicked => { root.sh-reg-rename-idx = -1; }
                             }
                         }
 
                         if root.registered-users.length == 0 : Text {
-                            text: I18n.zh ? "未查询到注册用户（或需要管理权限）。" : "No registered users loaded (may require server permission).";
-                            font-size: 12px;
+                            text: I18n.zh ? "暂无注册用户数据。" : "No registered users loaded.";
+                            font-size: Theme.fs-body-sm;
                             color: Theme.text-muted;
                         }
 
-                        for ru in root.registered-users : Rectangle {
-                            clip: true;
-                            border-radius: 6px;
-                            border-width: 1px;
-                            border-color: Theme.border;
-                            background: Theme.surface-alt;
-                            HorizontalLayout {
-                                padding: 8px;
-                                spacing: 8px;
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    min-width: 0px;
-                                    spacing: 2px;
-                                    Text {
-                                        text: "#" + ru.user-id + " · " + ru.name;
-                                        font-size: 11.5px;
-                                        font-weight: 700;
-                                        color: Theme.text;
-                                        overflow: elide;
-                                    }
-                                    if ru.last-seen != "" : Text {
-                                        text: (I18n.zh ? "最后在线: " : "Last seen: ") + ru.last-seen;
-                                        font-size: 10.5px;
-                                        color: Theme.text-muted;
-                                        overflow: elide;
-                                    }
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
+                        VerticalLayout {
+                            spacing: 0px;
+                            for ru[idx] in root.registered-users : VerticalLayout {
+                                spacing: 0px;
+                                if idx > 0 : Rectangle { height: 1px; background: Theme.border-subtle; }
+                                Rectangle {
+                                    clip: true;
+                                    background: transparent;
                                     HorizontalLayout {
-                                        spacing: 6px;
-                                        AppButton {
-                                            btn-height: 25px;
-                                            text: I18n.zh ? "改名" : "Rename";
-                                            clicked => {
-                                                root.sh-reg-rename-idx = ru.user-id;
-                                                root.sh-reg-rename-name = ru.name;
+                                        padding-top: 8px;
+                                        padding-bottom: 8px;
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            spacing: 2px;
+                                            Text {
+                                                text: "#" + ru.user-id + " · " + ru.name;
+                                                font-size: Theme.fs-body-sm;
+                                                font-weight: 600;
+                                                color: Theme.text;
+                                                overflow: elide;
+                                            }
+                                            if ru.last-seen != "" : Text {
+                                                text: (I18n.zh ? "最后在线：" : "Last seen: ") + ru.last-seen;
+                                                font-size: Theme.fs-label-sm;
+                                                color: Theme.text-muted;
+                                                overflow: elide;
                                             }
                                         }
-                                        AppButton {
-                                            btn-height: 25px;
-                                            danger: true;
-                                            text: I18n.zh ? "删除" : "Delete";
-                                            clicked => { root.delete-registered-user(ru.user-id); }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 0;
+                                            HorizontalLayout {
+                                                spacing: 4px;
+                                                AppButton {
+                                                    btn-height: 28px;
+                                                    ghost: true;
+                                                    text: I18n.zh ? "改名" : "Rename";
+                                                    clicked => {
+                                                        root.sh-reg-rename-idx = ru.user-id;
+                                                        root.sh-reg-rename-name = ru.name;
+                                                    }
+                                                }
+                                                AppButton {
+                                                    btn-height: 28px;
+                                                    danger: true;
+                                                    ghost: true;
+                                                    text: I18n.zh ? "删除" : "Delete";
+                                                    clicked => { root.delete-registered-user(ru.user-id); }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -612,51 +599,53 @@ export component ServerModal inherits Rectangle {
 
                     // ---- TAB 4: SERVER CONTEXT ACTIONS ----
                     if root.sh-tab == 4 : VerticalLayout {
-                        spacing: 9px;
+                        spacing: 12px;
 
-                        SectionLabel { text: I18n.zh ? "服务器插件扩展动作 (CONTEXT ACTIONS)" : "SERVER EXTENSION CONTEXT ACTIONS"; }
+                        SectionLabel { text: I18n.zh ? "扩展菜单" : "Server Actions"; }
                         if root.context-actions.length == 0 : Text {
-                            text: I18n.zh ? "当前服务器未下发扩展 ContextAction 菜单。" : "This server has not registered any custom ContextActions.";
-                            font-size: 12px;
+                            text: I18n.zh ? "服务器未提供扩展菜单。" : "No server actions available.";
+                            font-size: Theme.fs-body-sm;
                             color: Theme.text-muted;
                         }
-                        for act in root.context-actions : Rectangle {
-                            height: 44px;
-                            clip: true;
-                            border-radius: 6px;
-                            border-width: 1px;
-                            border-color: Theme.border;
-                            background: Theme.surface-alt;
-                            HorizontalLayout {
-                                padding-left: 10px;
-                                padding-right: 8px;
-                                spacing: 8px;
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    min-width: 0px;
-                                    alignment: center;
-                                    Text {
-                                        text: act.label;
-                                        font-size: 12px;
-                                        font-weight: 700;
-                                        color: Theme.text;
-                                        overflow: elide;
-                                    }
-                                    Text {
-                                        text: act.scope-text + " · " + act.action;
-                                        font-size: 10.5px;
-                                        color: Theme.text-muted;
-                                        overflow: elide;
-                                    }
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
-                                    AppButton {
-                                        btn-height: 26px;
-                                        text: I18n.zh ? "触发" : "Trigger";
-                                        primary: true;
-                                        clicked => { root.trigger-context-action(act.action); }
+                        VerticalLayout {
+                            spacing: 0px;
+                            for act[idx] in root.context-actions : VerticalLayout {
+                                spacing: 0px;
+                                if idx > 0 : Rectangle { height: 1px; background: Theme.border-subtle; }
+                                Rectangle {
+                                    height: 48px;
+                                    clip: true;
+                                    background: transparent;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            alignment: center;
+                                            Text {
+                                                text: act.label;
+                                                font-size: Theme.fs-body-sm;
+                                                font-weight: 600;
+                                                color: Theme.text;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: act.scope-text + " · " + act.action;
+                                                font-family: Theme.font-mono;
+                                                font-size: Theme.fs-mono-sm;
+                                                color: Theme.text-muted;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 0;
+                                            AppButton {
+                                                btn-height: 28px;
+                                                text: I18n.zh ? "执行" : "Run";
+                                                clicked => { root.trigger-context-action(act.action); }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -669,19 +658,18 @@ export component ServerModal inherits Rectangle {
 
             // Footer
             Rectangle {
-                height: 48px;
+                height: 56px;
                 clip: true;
-                background: Theme.surface-alt;
+                background: Theme.surface-bar;
                 HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 14px;
+                    padding-left: 16px;
+                    padding-right: 16px;
                     alignment: end;
                     VerticalLayout {
                         alignment: center;
                         horizontal-stretch: 0;
                         AppButton {
                             text: I18n.zh ? "关闭" : "Close";
-                            primary: true;
                             clicked => { Tooltip.hide(); root.close-clicked(); }
                         }
                     }

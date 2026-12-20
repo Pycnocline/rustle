@@ -99,6 +99,7 @@ pub fn start_null_streams(
             capture_rx,
             render_rx,
             playback_tx,
+            playback_ready: Arc::new(AtomicBool::new(true)),
         },
     )
 }

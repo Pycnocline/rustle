@@ -68,7 +68,7 @@ export component ContextMenu inherits Rectangle {
 
                     Text {
                         text: root.menu-title;
-                        font-size: 11px;
+                        font-size: Theme.fs-label-sm;
                         font-weight: 600;
                         color: Theme.text-muted;
                         overflow: elide;
@@ -91,9 +91,9 @@ export component ContextMenu inherits Rectangle {
                     Rectangle {
                         height: 30px;
                         clip: true;
-                        border-radius: 4px;
+                        border-radius: Theme.radius-sm;
                         background: row-ta.has-hover && !item.disabled
-                            ? (item.danger ? Theme.danger-soft : Theme.surface-alt)
+                            ? (item.danger ? Theme.danger-soft : Theme.surface-hover)
                             : transparent;
                         opacity: item.disabled ? 0.5 : 1.0;
 
@@ -122,7 +122,7 @@ export component ContextMenu inherits Rectangle {
                                 horizontal-stretch: 1;
                                 min-width: 0px;
                                 text: item.label;
-                                font-size: 13px;
+                                font-size: Theme.fs-label-md;
                                 font-weight: item.checked ? 600 : 400;
                                 vertical-alignment: center;
                                 overflow: elide;

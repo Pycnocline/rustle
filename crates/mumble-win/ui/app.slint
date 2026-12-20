@@ -12,6 +12,7 @@ import {
     ComboPopupOverlay,
     ContextActionRowModel,
     ContextMenuItemModel,
+    CueRowModel,
     FloatingTooltip,
     I18n,
     IconBtn,
@@ -56,6 +57,7 @@ export {
     ChatRowModel,
     BookmarkRowModel,
     ContextMenuItemModel,
+    CueRowModel,
     AclRuleModel,
     BanEntryModel,
     RegisteredUserModel,
@@ -96,7 +98,7 @@ component MenuTrigger inherits Rectangle {
 }
 
 export component AppWindow inherits Window {
-    title: I18n.zh ? "Rustle · 极简低占用语音" : "Rustle";
+    title: "Rustle";
     icon: @image-url("icons/rustle-app.png");
     no-frame: true;
     resize-border-width: root.window-maximized ? 0px : 6px;
@@ -163,7 +165,7 @@ export component AppWindow inherits Window {
     }
 
     // ---- Stitch Layout State ----
-    in property <string> app-version: "";
+    in property <string> app-version: "1.1.1";
     in property <int> tx-mode-idx: 1; // 0=PTT, 1=VAD, 2=Continuous
     in property <string> ptt-key-name: "Right Ctrl";
     in-out property <bool> compact-mode: false;     // hides chat pane
@@ -286,13 +288,13 @@ export component AppWindow inherits Window {
     ];
     property <[ContextMenuItemModel]> menu-self: [
         { id: "comment", label: I18n.zh ? "编辑个人签名…" : "Edit comment…", icon: "note", separator-before: false, checked: false, danger: false, disabled: !root.connected },
-        { id: "avatar-manage", label: I18n.zh ? "管理头像与铭牌…" : "Avatar & nameplate…", icon: "user", separator-before: false, checked: false, danger: false, disabled: false },
+        { id: "avatar-manage", label: I18n.zh ? "管理头像与名牌…" : "Avatar & nameplate…", icon: "user", separator-before: false, checked: false, danger: false, disabled: false },
         { id: "register", label: root.self-registered ? (I18n.zh ? "已注册身份证书" : "Registered") : (I18n.zh ? "注册身份证书" : "Register on server"), icon: "shield", separator-before: false, checked: root.self-registered, danger: false, disabled: !root.connected || root.self-registered },
         { id: "self-stats", label: I18n.zh ? "连接与通话统计…" : "Connection stats…", icon: "volume", separator-before: false, checked: false, danger: false, disabled: !root.connected },
     ];
     property <[ContextMenuItemModel]> menu-config: [
         { id: "settings", label: I18n.zh ? "偏好设置…" : "Preferences…", icon: "settings", separator-before: false, checked: false, danger: false, disabled: false },
-        { id: "compact", label: I18n.zh ? "紧凑模式（隐藏聊天）" : "Compact mode (hide chat)", icon: "minus", separator-before: true, checked: root.compact-mode, danger: false, disabled: false },
+        { id: "compact", label: I18n.zh ? "紧凑模式" : "Compact mode", icon: "minus", separator-before: true, checked: root.compact-mode, danger: false, disabled: false },
         { id: "expand-all", label: I18n.zh ? "展开全部频道" : "Expand all channels", icon: "expand-all", separator-before: false, checked: false, danger: false, disabled: false },
         { id: "collapse-all", label: I18n.zh ? "收起全部频道" : "Collapse all channels", icon: "collapse-all", separator-before: false, checked: false, danger: false, disabled: false },
         { id: "dark", label: I18n.zh ? "深色模式" : "Dark mode", icon: "moon", separator-before: true, checked: Theme.dark, danger: false, disabled: false },
@@ -304,14 +306,14 @@ export component AppWindow inherits Window {
     ];
     property <[ContextMenuItemModel]> menu-txmode: [
         { id: "tx-ptt", label: I18n.zh ? "按键说话（" + root.ptt-key-name + "）" : "Push-to-talk (" + root.ptt-key-name + ")", icon: "mic", separator-before: false, checked: root.tx-mode-idx == 0, danger: false, disabled: false },
-        { id: "tx-vad", label: I18n.zh ? "自由麦（VAD）" : "Voice activity (VAD)", icon: "whisper", separator-before: false, checked: root.tx-mode-idx == 1, danger: false, disabled: false },
+        { id: "tx-vad", label: I18n.zh ? "自由麦" : "Voice activity", icon: "whisper", separator-before: false, checked: root.tx-mode-idx == 1, danger: false, disabled: false },
         { id: "tx-cont", label: I18n.zh ? "连续发送" : "Continuous", icon: "volume", separator-before: false, checked: root.tx-mode-idx == 2, danger: false, disabled: false },
         { id: "tx-rebind", label: I18n.zh ? "改绑按键说话热键…" : "Rebind PTT key…", icon: "settings", separator-before: true, checked: false, danger: false, disabled: false },
     ];
     property <[ContextMenuItemModel]> menu-chat-target: [
         { id: "chat-channel", label: I18n.zh ? "发送到当前频道" : "Current channel", icon: "channel", separator-before: false, checked: root.chat-target-mode == 0, danger: false, disabled: false },
         { id: "chat-tree", label: I18n.zh ? "发送到频道子树" : "Channel subtree", icon: "expand-all", separator-before: false, checked: root.chat-target-mode == 1, danger: false, disabled: false },
-        { id: "chat-exit-dm", label: I18n.zh ? "退出私聊" : "Exit DM", icon: "user", separator-before: false, checked: root.chat-target-mode == 2, danger: false, disabled: root.chat-target-mode != 2 },
+        { id: "chat-exit-dm", label: I18n.zh ? "退出私信" : "Exit DM", icon: "user", separator-before: false, checked: root.chat-target-mode == 2, danger: false, disabled: root.chat-target-mode != 2 },
         { id: "chat-clear", label: I18n.zh ? "清空聊天记录" : "Clear chat history", icon: "clear", separator-before: true, checked: false, danger: true, disabled: false },
     ];
     property <[ContextMenuItemModel]> bar-menu-items:
@@ -567,41 +569,66 @@ export component AppWindow inherits Window {
     in-out property <string> set-lufs-ceil-val: "-16 LUFS";
     in-out property <int> set-lufs-boost-idx: 1;
     in-out property <string> set-lufs-boost-val: "+12 dB";
+    in property <[string]> set-lufs-speed-options: ["Slow", "Balanced", "Fast"];
     in-out property <int> set-lufs-speed-idx: 1;
     in-out property <string> set-lufs-speed-val: "Balanced";
-    in property <[string]> set-deesser-options: ["Off", "Gentle (5-8k)", "Strong (5-8k)"];
+    in property <[string]> set-deesser-options: ["Off", "Gentle", "Strong"];
     in-out property <int> set-deesser-idx: 1;
-    in-out property <string> set-deesser-val: "Gentle (5-8k)";
+    in-out property <string> set-deesser-val: "Gentle";
+    in property <[string]> set-tx-duck-options: ["Off", "-6 dB", "-10 dB", "-14 dB"];
     in-out property <int> set-tx-duck-idx: 0;
     in-out property <string> set-tx-duck-val: "Off";
     in-out property <int> set-limiter-ceil-idx: 0;
     in-out property <string> set-limiter-ceil-val: "-1 dBTP";
+    in property <[string]> set-eq-options: ["Flat", "Voice Clarity", "Warm"];
     in-out property <int> set-eq-idx: 0;
     in-out property <string> set-eq-val: "Flat";
-    in property <[string]> set-opus-enhance-options: ["Off (Classic)", "Deep PLC (Default)", "Deep PLC + LACE", "Deep PLC + NoLACE"];
+    in property <[string]> set-opus-enhance-options: ["Off", "Deep PLC", "Deep PLC + LACE", "Deep PLC + NoLACE"];
     in-out property <int> set-opus-enhance-idx: 1;
-    in-out property <string> set-opus-enhance-val: "Deep PLC (Default)";
+    in-out property <string> set-opus-enhance-val: "Deep PLC";
     in-out property <bool> set-opus-bwe: true;
     in-out property <bool> set-spatial: true;
-    in property <[string]> set-spatial-mode-options: ["Smart Round Table", "Fixed Channel Seats", "Center Externalize"];
+    in property <[string]> set-spatial-mode-options: ["Round Table", "Fixed Seats", "Center"];
     in-out property <int> set-spatial-mode-idx: 0;
-    in-out property <string> set-spatial-mode-val: "Smart Round Table";
-    in property <[string]> set-spatial-width-options: ["Compact (±25°)", "Natural (±40°)", "Wide (±55°)"];
+    in-out property <string> set-spatial-mode-val: "Round Table";
+    in property <[string]> set-spatial-width-options: ["±25°", "±40°", "±55°"];
     in-out property <int> set-spatial-width-idx: 1;
-    in-out property <string> set-spatial-width-val: "Natural (±40°)";
+    in-out property <string> set-spatial-width-val: "±40°";
     in property <[string]> set-spatial-strength-options: ["Subtle", "Balanced", "Deep"];
     in-out property <int> set-spatial-strength-idx: 1;
     in-out property <string> set-spatial-strength-val: "Balanced";
-    in property <[string]> set-spatial-cooldown-options: ["15 s", "45 s (Std)", "90 s", "Keep in Channel"];
+    in property <[string]> set-spatial-cooldown-options: ["15 s", "45 s", "90 s", "Keep"];
     in-out property <int> set-spatial-cooldown-idx: 1;
-    in-out property <string> set-spatial-cooldown-val: "45 s (Std)";
+    in-out property <string> set-spatial-cooldown-val: "45 s";
     in-out property <bool> set-dugan: true;
     in-out property <bool> set-spectral-unmask: true;
-    in property <[string]> set-comfort-ambience-options: ["Off", "Pink (-64 dBFS)", "Micro Room (ER)"];
+    in property <[string]> set-comfort-ambience-options: ["Off", "Pink Noise", "Room"];
     in-out property <int> set-comfort-ambience-idx: 1;
-    in-out property <string> set-comfort-ambience-val: "Pink (-64 dBFS)";
+    in-out property <string> set-comfort-ambience-val: "Pink Noise";
     in-out property <bool> set-ducking: true;
     in-out property <bool> set-cues: true;
+    in-out property <bool> set-cue-mute-deaf: true;
+    in-out property <bool> set-cue-ptt: true;
+    in-out property <bool> set-cue-connect: true;
+    in-out property <bool> set-cue-join-leave: true;
+    in-out property <bool> set-cue-text: true;
+    in-out property <bool> set-cue-recording: true;
+    in-out property <float> set-cue-vol-pct: 100.0;
+    in property <[CueRowModel]> set-cue-rows: [];
+    in property <string> set-cue-error: "";
+    in-out property <bool> set-tts-enabled: false;
+    in-out property <float> set-tts-vol-pct: 85.0;
+    in property <[string]> set-tts-rate-options: ["Slow", "Slightly Slow", "Normal", "Fast", "Very Fast"];
+    in-out property <int> set-tts-rate-idx: 2;
+    in-out property <string> set-tts-rate-val: "Normal";
+    in-out property <bool> set-tts-join-leave: true;
+    in-out property <bool> set-tts-connect: true;
+    in-out property <bool> set-tts-text: true;
+    in-out property <bool> set-tts-mute-deaf: false;
+    in-out property <bool> set-tts-channel: false;
+    in property <string> set-diag-line-1: "";
+    in property <string> set-diag-line-2: "";
+    in property <bool> set-diag-warn: false;
     in-out property <string> set-preset-notice: "";
     in property <[string]> shortcut-key-names: ["Disabled", "Left Alt", "F1", "F2", "F3", "F4", "B", "V", "Caps Lock", "Right Alt", "Right Ctrl", "Mouse 4", "Mouse 5"];
     in-out property <int> set-hk-mute-idx: 0;
@@ -614,6 +641,7 @@ export component AppWindow inherits Window {
     in-out property <string> set-hk-ptm-val: "Disabled";
     in-out property <int> set-hk-rec-idx: 0;
     in-out property <string> set-hk-rec-val: "Disabled";
+    in property <[string]> set-wh-mode-options: ["Channel Tree", "User Sessions"];
     in-out property <int> set-wh-mode-idx: 0;
     in-out property <string> set-wh-mode-val: "Channel Tree";
     in property <[string]> whisper-channel-names: [];
@@ -760,6 +788,10 @@ export component AppWindow inherits Window {
     callback toggle-mic-preview(bool);
     callback toggle-loopback-test(bool);
     callback test-cue-clicked();
+    callback preview-cue-clicked(int);
+    callback pick-custom-cue(int);
+    callback reset-custom-cue(int);
+    callback test-tts-clicked();
     callback pick-own-avatar();
     callback clear-own-avatar();
     callback regenerate-client-cert();
@@ -2290,10 +2322,10 @@ export component AppWindow inherits Window {
                                     clearable: true;
                                     text <=> root.chat-draft;
                                     placeholder-text: root.chat-target-mode == 2
-                                        ? (I18n.zh ? "输入私信（Enter 发送，支持拖放或 Ctrl+V 图片）…" : "Message " + root.chat-target-label + " (Enter, drop or Ctrl+V media)…")
+                                        ? (I18n.zh ? "发送私信（Enter 发送，支持粘贴/拖放图片）…" : "Message " + root.chat-target-label + " (Enter, paste/drop image)…")
                                         : (root.chat-target-mode == 1
-                                            ? (I18n.zh ? "发送到频道子树（Enter 发送，支持拖放或 Ctrl+V 图片）…" : "Message subtree (Enter, drop or Ctrl+V media)…")
-                                            : (I18n.zh ? "输入消息（Enter 发送，支持拖放或 Ctrl+V 图片/文件）…" : "Message channel (Enter, drop or Ctrl+V media)…"));
+                                            ? (I18n.zh ? "发送到频道子树（Enter 发送）…" : "Message subtree (Enter)…")
+                                            : (I18n.zh ? "发送消息（Enter 发送，支持粘贴/拖放图片）…" : "Message channel (Enter, paste/drop image)…"));
                                     accepted(txt) => {
                                         if (txt != "" || root.pending-chat-images.length > 0) {
                                             root.send-chat(txt);
@@ -3019,15 +3051,18 @@ export component AppWindow inherits Window {
         set-lufs-ceil-val <=> root.set-lufs-ceil-val;
         set-lufs-boost-idx <=> root.set-lufs-boost-idx;
         set-lufs-boost-val <=> root.set-lufs-boost-val;
+        set-lufs-speed-options: root.set-lufs-speed-options;
         set-lufs-speed-idx <=> root.set-lufs-speed-idx;
         set-lufs-speed-val <=> root.set-lufs-speed-val;
         set-deesser-options: root.set-deesser-options;
         set-deesser-idx <=> root.set-deesser-idx;
         set-deesser-val <=> root.set-deesser-val;
+        set-tx-duck-options: root.set-tx-duck-options;
         set-tx-duck-idx <=> root.set-tx-duck-idx;
         set-tx-duck-val <=> root.set-tx-duck-val;
         set-limiter-ceil-idx <=> root.set-limiter-ceil-idx;
         set-limiter-ceil-val <=> root.set-limiter-ceil-val;
+        set-eq-options: root.set-eq-options;
         set-eq-idx <=> root.set-eq-idx;
         set-eq-val <=> root.set-eq-val;
         set-opus-enhance-options: root.set-opus-enhance-options;
@@ -3054,6 +3089,28 @@ export component AppWindow inherits Window {
         set-comfort-ambience-val <=> root.set-comfort-ambience-val;
         set-ducking <=> root.set-ducking;
         set-cues <=> root.set-cues;
+        set-cue-mute-deaf <=> root.set-cue-mute-deaf;
+        set-cue-ptt <=> root.set-cue-ptt;
+        set-cue-connect <=> root.set-cue-connect;
+        set-cue-join-leave <=> root.set-cue-join-leave;
+        set-cue-text <=> root.set-cue-text;
+        set-cue-recording <=> root.set-cue-recording;
+        set-cue-vol-pct <=> root.set-cue-vol-pct;
+        set-cue-rows: root.set-cue-rows;
+        set-cue-error: root.set-cue-error;
+        set-tts-enabled <=> root.set-tts-enabled;
+        set-tts-vol-pct <=> root.set-tts-vol-pct;
+        set-tts-rate-options: root.set-tts-rate-options;
+        set-tts-rate-idx <=> root.set-tts-rate-idx;
+        set-tts-rate-val <=> root.set-tts-rate-val;
+        set-tts-join-leave <=> root.set-tts-join-leave;
+        set-tts-connect <=> root.set-tts-connect;
+        set-tts-text <=> root.set-tts-text;
+        set-tts-mute-deaf <=> root.set-tts-mute-deaf;
+        set-tts-channel <=> root.set-tts-channel;
+        set-diag-line-1: root.set-diag-line-1;
+        set-diag-line-2: root.set-diag-line-2;
+        set-diag-warn: root.set-diag-warn;
         set-preset-notice <=> root.set-preset-notice;
         shortcut-key-names: root.shortcut-key-names;
         set-hk-mute-idx <=> root.set-hk-mute-idx;
@@ -3066,6 +3123,7 @@ export component AppWindow inherits Window {
         set-hk-ptm-val <=> root.set-hk-ptm-val;
         set-hk-rec-idx <=> root.set-hk-rec-idx;
         set-hk-rec-val <=> root.set-hk-rec-val;
+        set-wh-mode-options: root.set-wh-mode-options;
         set-wh-mode-idx <=> root.set-wh-mode-idx;
         set-wh-mode-val <=> root.set-wh-mode-val;
         whisper-channel-names: root.whisper-channel-names;
@@ -3100,6 +3158,10 @@ export component AppWindow inherits Window {
         toggle-mic-preview(en) => { root.toggle-mic-preview(en); }
         toggle-loopback-test(en) => { root.toggle-loopback-test(en); }
         test-cue-clicked => { root.test-cue-clicked(); }
+        preview-cue-clicked(idx) => { root.preview-cue-clicked(idx); }
+        pick-custom-cue(idx) => { root.pick-custom-cue(idx); }
+        reset-custom-cue(idx) => { root.reset-custom-cue(idx); }
+        test-tts-clicked => { root.test-tts-clicked(); }
         pick-own-avatar => { root.pick-own-avatar(); }
         clear-own-avatar => { root.clear-own-avatar(); }
         regenerate-client-cert => { root.regenerate-client-cert(); }
@@ -3219,28 +3281,57 @@ export component AppWindow inherits Window {
         Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            width: min(380px, parent.width - 32px);
+            width: min(400px, parent.width - 32px);
             height: about-layout.preferred-height;
-            border-radius: Theme.radius-lg;
+            border-radius: Theme.radius-md;
             border-width: 1px;
             border-color: Theme.border;
-            background: Theme.surface-raised;
+            background: Theme.surface-modal;
+            clip: true;
 
             TouchArea { }
 
             about-layout := VerticalLayout {
-                padding: 20px;
-                spacing: 12px;
+                padding: 0px;
+                spacing: 0px;
+
+                Rectangle {
+                    height: 48px;
+                    background: Theme.surface-bar;
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 12px;
+                        spacing: 8px;
+                        Text {
+                            text: I18n.zh ? "关于 Rustle" : "About Rustle";
+                            font-size: Theme.fs-title-sm;
+                            font-weight: 600;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            ModalCloseBtn {
+                                tooltip: I18n.zh ? "关闭" : "Close";
+                                clicked => { root.close-modal(); }
+                            }
+                        }
+                    }
+                    Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: Theme.border; }
+                }
 
                 HorizontalLayout {
-                    spacing: 10px;
+                    padding: 16px;
+                    spacing: 12px;
                     VerticalLayout {
                         alignment: center;
                         horizontal-stretch: 0;
                         Image {
                             source: @image-url("icons/rustle-app.png");
-                            width: 32px;
-                            height: 32px;
+                            width: 40px;
+                            height: 40px;
                             image-fit: contain;
                         }
                     }
@@ -3248,50 +3339,58 @@ export component AppWindow inherits Window {
                         alignment: center;
                         horizontal-stretch: 1;
                         spacing: 2px;
-                        Text {
-                            text: "Rustle";
-                            font-size: Theme.fs-title-md;
-                            font-weight: 600;
-                            color: Theme.text;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Text {
+                                text: "Rustle";
+                                font-size: Theme.fs-title-md;
+                                font-weight: 600;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            if root.app-version != "" : Text {
+                                text: "v" + root.app-version;
+                                font-family: root.mono-font;
+                                font-size: Theme.fs-label-sm;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
                         }
                         Text {
-                            text: root.app-version != "" ? "v" + root.app-version : "";
-                            font-family: root.mono-font;
-                            font-size: Theme.fs-label-sm;
+                            text: I18n.zh ? "轻量级 Mumble 语音客户端。" : "Lightweight Mumble voice client.";
+                            font-size: Theme.fs-body-sm;
                             color: Theme.text-muted;
-                        }
-                    }
-                    VerticalLayout {
-                        alignment: start;
-                        horizontal-stretch: 0;
-                        ModalCloseBtn {
-                            tooltip: I18n.zh ? "关闭" : "Close";
-                            clicked => { root.close-modal(); }
+                            wrap: word-wrap;
                         }
                     }
                 }
 
-                Text {
-                    text: I18n.zh
-                        ? "极简、低占用的 Mumble 语音客户端：软件渲染（0 MB 显存）、空闲 0 Hz 重绘，搭载纯 Rust Opus 1.6.1（Deep PLC / OSCE / BWE / DRED）、TX/RX DeepFilterNet3、Silero VAD v6.2 预录、NetEQ WSOLA 与 700 Hz 头部绕射轻量化颅外化。"
-                        : "A minimal, low-footprint Mumble client: software rendering (0 MB VRAM), 0 Hz idle redraws, pure-Rust Opus 1.6.1 (Deep PLC / OSCE / BWE / DRED), TX/RX DeepFilterNet3, Silero VAD v6.2 pre-roll, NetEQ WSOLA & 700 Hz head-diffraction spatial externalization.";
-                    font-size: Theme.fs-body-sm;
-                    color: Theme.text-muted;
-                    wrap: word-wrap;
-                }
-
-                HorizontalLayout {
-                    alignment: end;
-                    spacing: 8px;
-                    AppButton {
-                        text: "GitHub";
-                        icon-name: "link";
-                        clicked => { root.chat-link-clicked("https://github.com/Pycnocline/mumble-lite"); }
-                    }
-                    AppButton {
-                        text: I18n.zh ? "确定" : "OK";
-                        primary: true;
-                        clicked => { root.close-modal(); }
+                Rectangle {
+                    height: 56px;
+                    background: Theme.surface-bar;
+                    Rectangle { y: 0px; width: 100%; height: 1px; background: Theme.border; }
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        alignment: end;
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            AppButton {
+                                text: "GitHub";
+                                icon-name: "link";
+                                ghost: true;
+                                clicked => { root.chat-link-clicked("https://github.com/Pycnocline/mumble-lite"); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            AppButton {
+                                text: I18n.zh ? "关闭" : "Close";
+                                clicked => { root.close-modal(); }
+                            }
+                        }
                     }
                 }
             }

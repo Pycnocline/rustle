@@ -19,7 +19,7 @@ use mumble_core::{
     ConfigTransmitMode, ConfigTxRedundancyMode, ConnectionStatus, ContextActionView, CoreEngine,
     DecodedAvatar, NetworkSettings, PinnedCert, PttKeyBind, RegisteredUserView, RichLink,
     SavedServer, ServerInfoView, ServerPingView, ShortcutsConfig, TofuPrompt, TofuReason,
-    TransportKind, UiLanguage, UiSettings, UiSnapshot, UiTheme, UserRxNsOverride, UserRxPrefs,
+    TransportKind, TtsSettings, UiLanguage, UiSettings, UiSnapshot, UiTheme, UserRxNsOverride, UserRxPrefs,
     UserSpatialSeatOverride, UserStatsView, UserView, WhisperConfig, WhisperTargetMode,
     decode_avatar_rgba, decode_chat_image,
 };
@@ -1012,7 +1012,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
             slint::platform::duration_until_next_timer_update()
         );
         assert!(
-            idle_app.get_diag_text().as_str().contains("0 Hz"),
+            idle_app.get_diag_text().as_str() == "待机"
+                || idle_app.get_diag_text().as_str() == "Standby",
             "unexpected idle diag_text: {}",
             idle_app.get_diag_text()
         );
@@ -1091,6 +1092,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
                 WhisperConfig,
                 NetworkSettings,
                 UiSettings,
+                TtsSettings,
             )>,
         >,
     >;
@@ -1313,6 +1315,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         &mut last_chat_dark,
         &mut avatar_cache,
     );
+    app.set_app_version("1.1.1".into());
     app.set_active_modal("about".into());
     capture_and_save_png(&app, 1000, 680, "01f_about_light_zh.png");
     app.set_active_modal("".into());
@@ -1550,6 +1553,12 @@ fn slint_ui_interactive_and_visual_screenshots() {
     capture_and_save_png(&app, 1000, 680, "08_settings_hotkeys_ui_light_zh.png");
     app.set_set_tab(4);
     capture_and_save_png(&app, 1000, 680, "08b_settings_profile_light_zh.png");
+    app.set_set_tab(5);
+    assert_eq!(app.get_set_cue_rows().row_count(), 13);
+    capture_and_save_png(&app, 1000, 680, "08c_settings_sounds_tts_light_zh.png");
+    app.set_set_tab(6);
+    assert!(!app.get_set_diag_line_1().is_empty());
+    capture_and_save_png(&app, 1000, 680, "08d_settings_troubleshoot_light_zh.png");
 
     app.invoke_apply_theme(true);
     app.set_set_tab(2);
@@ -1721,6 +1730,13 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.set_set_hk_mute_idx(hotkey_idx_from_bind(Some(PttKeyBind::RightCtrl)) as i32);
     app.set_set_hk_ptm_idx(hotkey_idx_from_bind(Some(PttKeyBind::KeyB)) as i32);
     app.set_set_hk_rec_idx(hotkey_idx_from_bind(Some(PttKeyBind::F4)) as i32);
+    app.set_set_cue_recording(false);
+    app.set_set_cue_vol_pct(75.0);
+    app.set_set_tts_enabled(true);
+    app.set_set_tts_vol_pct(60.0);
+    app.set_set_tts_rate_idx(3); // Fast (rate = 3)
+    app.set_set_tts_mute_deaf(true);
+    app.set_set_tts_channel(true);
     app.invoke_save_settings_clicked();
     assert_eq!(app.get_active_modal().as_str(), "");
 
@@ -1755,6 +1771,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert_eq!(saved.0.opus_enhance_mode, ConfigOpusEnhanceMode::NoLace);
     assert!(!saved.0.opus_osce_bwe);
     assert!(!saved.0.enable_hpf);
+    assert!(!saved.0.cue_recording);
+    assert!((saved.0.cue_volume - 0.75).abs() < 0.01);
     assert_eq!(saved.1.toggle_mute, Some(PttKeyBind::RightCtrl));
     assert_eq!(saved.1.push_to_mute, Some(PttKeyBind::KeyB));
     assert_eq!(saved.1.toggle_record, Some(PttKeyBind::F4));
@@ -1762,6 +1780,11 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert_eq!(saved.2.channel_id, Some(1));
     assert!(saved.3.force_tcp);
     assert!(!saved.4.minimize_to_tray);
+    assert!(saved.5.enabled);
+    assert_eq!(saved.5.volume, 60);
+    assert_eq!(saved.5.rate, 3);
+    assert!(saved.5.announce_mute_deaf);
+    assert!(saved.5.announce_channel_switch);
 
     // Verify LeftAlt shortcut index == 1 and roundtrips cleanly
     assert_eq!(hotkey_idx_from_bind(Some(PttKeyBind::LeftAlt)), 1);
@@ -1802,8 +1825,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert!((app.get_um_volume_pct() - 125.0).abs() < 0.1);
     assert_eq!(app.get_um_spatial_seat_idx(), 0);
     assert!(app.get_um_stats_summary().contains("UDP"));
-    assert!(app.get_um_telemetry().contains("DeepFilter3: active"));
-    assert!(app.get_um_telemetry().contains("Seat: L13°"));
+    assert!(app.get_um_telemetry().contains("降噪：运行中"));
+    assert!(app.get_um_telemetry().contains("位置：左 13°"));
     app.set_um_tab(0);
     capture_and_save_png(&app, 960, 620, "09_user_modal_light_zh.png");
     app.set_um_spatial_seat_idx(2); // Front Left
@@ -2741,7 +2764,26 @@ fn slint_ui_interactive_and_visual_screenshots() {
         live_app.invoke_close_modal();
         assert_eq!(live_app.get_active_modal().as_str(), "");
 
-        // 9f. Mute, Deafen, and Master Volume persist via CoreEngine snapshot & config.toml
+        // 9f. Rapid Mute/Deafen toggles stay synchronously in sync & persist via CoreEngine
+        live_app.invoke_toggle_mute();
+        assert!(live_app.get_self_muted() && !live_app.get_self_deafened());
+        live_app.invoke_toggle_mute();
+        assert!(!live_app.get_self_muted() && !live_app.get_self_deafened());
+        live_app.invoke_toggle_mute();
+        assert!(live_app.get_self_muted() && !live_app.get_self_deafened());
+        live_app.invoke_toggle_mute();
+        assert!(!live_app.get_self_muted() && !live_app.get_self_deafened());
+
+        live_app.invoke_toggle_deaf();
+        assert!(live_app.get_self_muted() && live_app.get_self_deafened());
+        live_app.invoke_toggle_deaf();
+        assert!(!live_app.get_self_muted() && !live_app.get_self_deafened());
+        live_app.invoke_toggle_deaf();
+        assert!(live_app.get_self_muted() && live_app.get_self_deafened());
+
+        live_app.invoke_toggle_mute();
+        assert!(!live_app.get_self_muted() && !live_app.get_self_deafened());
+
         live_app.invoke_toggle_mute();
         live_app.invoke_toggle_deaf();
         live_app.invoke_set_master_volume(1.45);

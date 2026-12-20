@@ -63,6 +63,62 @@ pub fn pick_image_file(title: &str) -> Option<PathBuf> {
     None
 }
 
+/// Opens a native OS file picker dialog filtered to WAV audio files for custom sound cues.
+#[cfg(windows)]
+pub fn pick_audio_file(title: &str) -> Option<PathBuf> {
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    use windows::core::PWSTR;
+
+    let mut title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let filter_w: Vec<u16> = "WAV Audio (*.wav)\0*.wav\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut file_buf = vec![0u16; 1024];
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: windows::core::PCWSTR(filter_w.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: windows::core::PCWSTR(title_w.as_mut_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+
+    let accepted = unsafe { GetOpenFileNameW(&mut ofn) }.as_bool();
+    let _ = (&mut title_w, &filter_w);
+    if !accepted {
+        return None;
+    }
+    let nul_pos = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    if nul_pos == 0 {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..nul_pos])))
+}
+
+#[cfg(not(windows))]
+pub fn pick_audio_file(title: &str) -> Option<PathBuf> {
+    if let Ok(out) = std::process::Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--title",
+            title,
+            "--file-filter=WAV Audio | *.wav *.WAV",
+        ])
+        .output()
+        && out.status.success()
+    {
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    None
+}
+
 /// Opens a native OS Save dialog for saving a received/viewed chat image to disk.
 #[cfg(windows)]
 pub fn save_image_file(title: &str, default_name: &str, ext: &str) -> Option<PathBuf> {

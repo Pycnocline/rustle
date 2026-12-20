@@ -107,9 +107,9 @@ export component ImageViewerModal inherits Rectangle {
 
             // Header
             Rectangle {
-                height: 46px;
+                height: 48px;
                 clip: true;
-                background: Theme.surface;
+                background: Theme.surface-bar;
                 HorizontalLayout {
                     padding-left: 16px;
                     padding-right: 12px;
@@ -129,7 +129,7 @@ export component ImageViewerModal inherits Rectangle {
                         horizontal-stretch: 1;
                         min-width: 0px;
                         text: root.viewer-title != "" ? root.viewer-title : (I18n.zh ? "图片预览" : "Image Viewer");
-                        font-size: Theme.fs-title-sm;
+                        font-size: Theme.fs-title-md;
                         font-weight: 600;
                         color: Theme.text;
                         vertical-alignment: center;
@@ -281,9 +281,9 @@ export component ImageViewerModal inherits Rectangle {
 
             // Footer
             Rectangle {
-                height: 48px;
+                height: 56px;
                 clip: true;
-                background: Theme.surface;
+                background: Theme.surface-bar;
                 HorizontalLayout {
                     padding-left: 16px;
                     padding-right: 16px;
@@ -294,7 +294,7 @@ export component ImageViewerModal inherits Rectangle {
                         min-width: 0px;
                         text: root.viewer-meta
                             + (root.viewer-total > 1 ? (" · " + (root.viewer-idx + 1) + " / " + root.viewer-total) : "")
-                            + (I18n.zh ? " · 滚轮缩放 / 拖拽移动 / 双击切换" : " · Wheel zoom / Drag pan / Dbl-click Fit");
+                            + (I18n.zh ? " · 滚轮缩放 / 拖拽 / 双击" : " · Scroll / Drag / Double-click");
                         font-size: Theme.fs-label-sm;
                         color: Theme.text-muted;
                         vertical-alignment: center;
@@ -326,7 +326,7 @@ export component ImageViewerModal inherits Rectangle {
                         horizontal-stretch: 0;
                         AppButton {
                             icon-name: "download";
-                            text: I18n.zh ? "保存图片…" : "Save Image…";
+                            text: I18n.zh ? "保存…" : "Save…";
                             primary: true;
                             clicked => { Tooltip.hide(); root.save-clicked(); }
                         }

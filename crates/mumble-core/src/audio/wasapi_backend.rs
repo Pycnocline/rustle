@@ -202,13 +202,15 @@ pub fn start_wasapi_streams(
         drop(ren_tx);
     }
 
+    let playback_ready = Arc::new(AtomicBool::new(false));
     {
         let shutdown_p = Arc::clone(&shutdown);
         let diag_p = Arc::clone(&diagnostics);
         let dev_id = cfg.output_device_id;
+        let ready_p = Arc::clone(&playback_ready);
         if let Ok(jh) = thread::Builder::new()
             .name("wasapi-playback".to_owned())
-            .spawn(move || playback_thread_main(dev_id, play_rx, diag_p, shutdown_p))
+            .spawn(move || playback_thread_main(dev_id, play_rx, diag_p, ready_p, shutdown_p))
         {
             threads.push(jh);
         }
@@ -220,6 +222,7 @@ pub fn start_wasapi_streams(
             capture_rx,
             render_rx,
             playback_tx,
+            playback_ready,
         },
     )
 }
@@ -553,27 +556,35 @@ fn playback_thread_main(
     device_id: Option<String>,
     mut cons: rtrb::Consumer<f32>,
     diagnostics: Arc<AtomicAudioDiagnostics>,
+    playback_ready: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 ) {
     let _com = ComMtaGuard::enter();
     let _mmcss = MmcssProAudioGuard::enter();
 
     while !shutdown.load(Ordering::Acquire) {
-        if let Err(err) =
-            run_playback_session(device_id.as_deref(), &mut cons, &diagnostics, &shutdown)
-        {
+        if let Err(err) = run_playback_session(
+            device_id.as_deref(),
+            &mut cons,
+            &diagnostics,
+            &playback_ready,
+            &shutdown,
+        ) {
+            playback_ready.store(false, Ordering::Release);
             tracing::warn!("WASAPI playback session ended: {err}");
             if !shutdown.load(Ordering::Acquire) {
                 thread::sleep(Duration::from_millis(250));
             }
         }
     }
+    playback_ready.store(false, Ordering::Release);
 }
 
 fn run_playback_session(
     device_id: Option<&str>,
     cons: &mut rtrb::Consumer<f32>,
     diagnostics: &AtomicAudioDiagnostics,
+    playback_ready: &AtomicBool,
     shutdown: &AtomicBool,
 ) -> Result<(), String> {
     let mut client = open_client_for_device(device_id, Direction::Render)?;
@@ -630,6 +641,7 @@ fn run_playback_session(
     client
         .start_stream()
         .map_err(|e| format!("playback start_stream failed: {e}"))?;
+    playback_ready.store(true, Ordering::Release);
 
     let mut result = Ok(());
     let mut last_stereo = [0.0f32; 2];

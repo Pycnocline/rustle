@@ -60,6 +60,8 @@ export global Icons {
     out property <image> zoom-in: @image-url("icons/zoom-in.svg");
     out property <image> zoom-out: @image-url("icons/zoom-out.svg");
     out property <image> zoom-reset: @image-url("icons/zoom-reset.svg");
+    out property <image> help: @image-url("icons/help.svg");
+    out property <image> bell: @image-url("icons/bell.svg");
 
     public pure function lookup(name: string, dark: bool) -> image {
         if (name == "rustle") { return root.rustle; }
@@ -109,6 +111,8 @@ export global Icons {
         if (name == "zoom-in") { return root.zoom-in; }
         if (name == "zoom-out") { return root.zoom-out; }
         if (name == "zoom-reset") { return root.zoom-reset; }
+        if (name == "help") { return root.help; }
+        if (name == "bell") { return root.bell; }
         return root.channel;
     }
 }

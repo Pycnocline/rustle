@@ -1,8 +1,8 @@
 1 ICON "rustle.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,1,0,0
-PRODUCTVERSION 1,1,0,0
+FILEVERSION 1,1,1,0
+PRODUCTVERSION 1,1,1,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -10,12 +10,12 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "FileDescription", "Rustle — Lightweight Mumble Voice Client"
-      VALUE "FileVersion", "1.1.0"
+      VALUE "FileDescription", "Rustle"
+      VALUE "FileVersion", "1.1.1"
       VALUE "InternalName", "rustle"
       VALUE "OriginalFilename", "rustle.exe"
       VALUE "ProductName", "Rustle"
-      VALUE "ProductVersion", "1.1.0"
+      VALUE "ProductVersion", "1.1.1"
     END
   END
   BLOCK "VarFileInfo"

@@ -5,6 +5,7 @@ pub mod config;
 pub mod engine;
 pub mod mem_trim;
 pub mod model;
+pub mod tts;
 
 pub use avatar::{
     ChatImage, DecodedAvatar, ParsedMumbleUrl, RichBlock, RichBlockKind, decode_avatar_rgba,
@@ -22,8 +23,8 @@ pub use config::{
     ConfigNsMode, ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigSpatialSeatMode,
     ConfigSpatialStrength, ConfigTransmitMode, ConfigTxNsLevel, ConfigTxRedundancyMode,
     ConfigUserNsOverride, ConfigUserSpatialSeat, NetworkSettings, PinnedCert, PttKeyBind,
-    SavedServer, SavedUserPrefs, ShortcutsConfig, UiLanguage, UiSettings, UiTheme, WhisperConfig,
-    WhisperTargetMode,
+    SavedServer, SavedUserPrefs, ShortcutsConfig, TtsSettings, UiLanguage, UiSettings, UiTheme,
+    WhisperConfig, WhisperTargetMode,
 };
 pub use engine::{CoreEngine, UiNotifyCallback};
 pub use mem_trim::{trim_process_memory, trim_process_memory_now};

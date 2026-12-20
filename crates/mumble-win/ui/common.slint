@@ -225,6 +225,14 @@ export struct KnownCertModel {
     issuer: string,
 }
 
+export struct CueRowModel {
+    index: int,
+    key: string,
+    label: string,
+    source-label: string,
+    is-custom: bool,
+}
+
 export component AvatarThumb inherits Rectangle {
     in property <image> avatar;
     in property <bool> has-avatar: false;
@@ -511,8 +519,9 @@ export component AppButton inherits Rectangle {
     in property <string> icon-name: "";
     in property <bool> primary: false;
     in property <bool> danger: false;
+    in property <bool> ghost: false;
     in property <bool> disabled: false;
-    in property <length> btn-height: 30px;
+    in property <length> btn-height: 32px;
     in property <string> tooltip: "";
     in property <string> tooltip-sub: "";
 
@@ -521,19 +530,20 @@ export component AppButton inherits Rectangle {
     property <color> fg:
         root.disabled ? Theme.text-subtle :
         (root.primary ? Theme.on-accent :
-        (root.danger ? (ta.has-hover ? Theme.danger-text : Theme.danger) : Theme.text));
+        (root.danger ? (ta.has-hover ? Theme.danger-text : Theme.danger) :
+        (root.ghost && !ta.has-hover ? Theme.text-muted : Theme.text)));
 
     horizontal-stretch: 0;
     height: root.btn-height;
-    border-radius: Theme.radius-default;
-    border-width: 1px;
+    border-radius: Theme.radius-sm;
+    border-width: root.ghost && !root.primary && !root.danger ? 0px : 1px;
     opacity: root.disabled ? 0.55 : 1.0;
 
     background:
-        root.disabled ? Theme.surface-alt :
+        root.disabled ? (root.ghost ? transparent : Theme.surface-alt) :
         (root.primary ? (ta.has-hover ? Theme.accent-hover : Theme.accent) :
-        (root.danger ? (ta.has-hover ? Theme.danger-soft : Theme.surface-raised) :
-        (ta.has-hover ? Theme.surface-hover : Theme.surface-raised)));
+        (root.danger ? (ta.has-hover ? Theme.danger-soft : (root.ghost ? transparent : Theme.surface-modal)) :
+        (ta.has-hover ? Theme.surface-hover : (root.ghost ? transparent : Theme.surface-modal))));
 
     border-color:
         root.disabled ? Theme.border :
@@ -541,8 +551,8 @@ export component AppButton inherits Rectangle {
         (root.danger ? (ta.has-hover ? Theme.danger : Theme.danger-border) : Theme.border));
 
     HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
+        padding-left: root.ghost ? 10px : 12px;
+        padding-right: root.ghost ? 10px : 12px;
         spacing: 6px;
         alignment: center;
 
@@ -593,14 +603,14 @@ export component AppCheckBox inherits Rectangle {
 
     callback toggled(bool);
 
-    height: 26px;
+    height: 28px;
     min-width: 0px;
     border-radius: Theme.radius-sm;
     opacity: root.disabled ? 0.55 : 1.0;
     background: ta.has-hover && !root.disabled ? Theme.surface-hover : transparent;
 
     HorizontalLayout {
-        padding-left: 4px;
+        padding-left: 0px;
         padding-right: 4px;
         spacing: 8px;
 
@@ -612,10 +622,10 @@ export component AppCheckBox inherits Rectangle {
                 height: 16px;
                 border-radius: Theme.radius-sm;
                 border-width: 1.5px;
-                background: root.checked ? Theme.accent : Theme.surface-raised;
+                background: root.checked ? Theme.accent : Theme.surface-modal;
                 border-color: root.checked
                     ? Theme.accent
-                    : (ta.has-hover && !root.disabled ? Theme.accent-border : Theme.border-strong);
+                    : (ta.has-hover && !root.disabled ? Theme.accent : Theme.checkbox-border);
 
                 if root.checked : VectorIcon {
                     x: (parent.width - self.width) / 2;
@@ -788,9 +798,9 @@ export component AppLineEdit inherits Rectangle {
 
     height: root.input-height;
     preferred-width: 120px;
-    border-radius: Theme.radius-default;
+    border-radius: Theme.radius-sm;
     border-width: ti.has-focus && root.enabled ? 1.5px : 1px;
-    background: root.enabled ? Theme.surface-raised : Theme.surface-alt;
+    background: root.enabled ? Theme.surface-modal : Theme.surface-alt;
     border-color: !root.enabled
         ? Theme.border-subtle
         : (ti.has-focus
@@ -820,8 +830,8 @@ export component AppLineEdit inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: root.clearable && root.text != "" && !root.read-only ? 6px : 10px;
+        padding-left: 8px;
+        padding-right: root.clearable && root.text != "" && !root.read-only ? 6px : 8px;
         spacing: 4px;
 
         Rectangle {
@@ -903,7 +913,7 @@ export component AppComboBox inherits Rectangle {
     in-out property <int> current-index: -1;
     in-out property <string> current-value: "";
     in property <bool> enabled: true;
-    in property <length> input-height: 30px;
+    in property <length> input-height: 32px;
     in property <string> tooltip: "";
 
     callback selected(string);
@@ -926,13 +936,13 @@ export component AppComboBox inherits Rectangle {
 
     height: root.input-height;
     preferred-width: 120px;
-    border-radius: Theme.radius-default;
+    border-radius: Theme.radius-sm;
     border-width: 1px;
     background: !root.enabled
         ? Theme.surface-alt
         : (ComboPopup.open && ComboPopup.active-id == root.combo-id
             ? Theme.surface-hover
-            : (ta.has-hover ? Theme.surface-hover : Theme.surface-raised));
+            : (ta.has-hover ? Theme.surface-hover : Theme.surface-modal));
     border-color: !root.enabled
         ? Theme.border-subtle
         : (ComboPopup.open && ComboPopup.active-id == root.combo-id
@@ -942,7 +952,7 @@ export component AppComboBox inherits Rectangle {
     clip: true;
 
     HorizontalLayout {
-        padding-left: 10px;
+        padding-left: 8px;
         padding-right: 8px;
         spacing: 6px;
 
@@ -950,7 +960,7 @@ export component AppComboBox inherits Rectangle {
             horizontal-stretch: 1;
             min-width: 0px;
             text: root.display-text;
-            font-size: Theme.fs-label-md;
+            font-size: Theme.fs-body-sm;
             color: root.enabled ? Theme.text : Theme.text-subtle;
             vertical-alignment: center;
             overflow: elide;
@@ -1100,10 +1110,9 @@ export component TabChip inherits Rectangle {
 
     horizontal-stretch: 0;
     height: 30px;
-    border-radius: Theme.radius-default;
-    border-width: 1px;
-    background: root.selected ? Theme.accent-soft : (ta.has-hover ? Theme.surface-hover : Theme.surface-raised);
-    border-color: root.selected ? Theme.accent-border : Theme.border;
+    border-radius: Theme.radius-sm;
+    border-width: 0px;
+    background: root.selected ? Theme.accent-soft : (ta.has-hover ? Theme.surface-hover : transparent);
 
     HorizontalLayout {
         padding-left: 12px;
@@ -1111,7 +1120,7 @@ export component TabChip inherits Rectangle {
         Text {
             text: root.text;
             font-size: Theme.fs-label-md;
-            font-weight: 600;
+            font-weight: root.selected ? 600 : 500;
             vertical-alignment: center;
             horizontal-alignment: center;
             overflow: elide;
@@ -1135,16 +1144,15 @@ export component ModalCloseBtn inherits Rectangle {
     width: 28px;
     height: 28px;
     border-radius: Theme.radius-sm;
-    border-width: 1px;
-    border-color: ta.has-hover ? Theme.danger-border : Theme.border;
-    background: ta.has-hover ? Theme.danger-soft : Theme.surface-alt;
+    border-width: 0px;
+    background: ta.has-hover ? Theme.surface-hover : transparent;
 
     VectorIcon {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         name: "close";
-        icon-size: 13px;
-        icon-color: ta.has-hover ? Theme.danger-text : Theme.text-muted;
+        icon-size: 16px;
+        icon-color: ta.has-hover ? Theme.text : Theme.text-muted;
     }
 
     ta := TouchArea {
@@ -1180,9 +1188,9 @@ export component ModalBackdrop inherits Rectangle {
 }
 
 export component SectionLabel inherits Text {
-    font-size: Theme.fs-label-sm;
+    font-size: Theme.fs-label-lg;
     font-weight: 600;
-    color: Theme.text-muted;
+    color: Theme.text;
     overflow: elide;
 }
 

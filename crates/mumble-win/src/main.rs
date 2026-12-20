@@ -207,37 +207,60 @@ impl AppController {
             }
         }
 
-        let (snap, cfg, audio_active, cfg_dir) = {
-            let c = self.core.borrow();
-            (
-                c.snapshot(),
-                c.config_copy(),
-                c.is_audio_active(),
-                c.config_dir().to_path_buf(),
-            )
-        };
-
         let live_opt = self.live.borrow().clone();
         if let Some(live) = live_opt {
-            live.runtime
-                .refresh_from_core_with(&live.app, &snap, &cfg, audio_active, &cfg_dir);
-        }
+            let cur_ver = self.core.borrow().snapshot_version();
+            if !live.runtime.is_synced_version(cur_ver) {
+                let (ver, snap, cfg, audio_active, cfg_dir) = {
+                    let c = self.core.borrow();
+                    let ver = c.snapshot_version();
+                    (
+                        ver,
+                        c.snapshot(),
+                        c.config_copy(),
+                        c.is_audio_active(),
+                        c.config_dir().to_path_buf(),
+                    )
+                };
+                live.runtime
+                    .refresh_from_core_with(&live.app, &snap, &cfg, audio_active, &cfg_dir);
+                live.runtime.mark_synced_version(ver);
 
-        #[cfg(windows)]
-        if let Some(ref tray) = *self.tray.borrow() {
-            let zh = is_zh(cfg.ui.language);
-            let (kind, mut tooltip) = Self::compute_tray_status(&snap, audio_active, zh);
-            if snap.recording_active {
-                tooltip.push_str(if zh { " (录音中)" } else { " (Recording)" });
-            }
-            if snap.whisper_active {
-                tooltip.push_str(if zh { " (耳语)" } else { " (Whispering)" });
-            }
-            tray.update_status(kind, snap.self_mute, snap.self_deaf, zh, &tooltip);
-        }
+                #[cfg(windows)]
+                if let Some(ref tray) = *self.tray.borrow() {
+                    let zh = is_zh(cfg.ui.language);
+                    let (kind, mut tooltip) = Self::compute_tray_status(&snap, audio_active, zh);
+                    if snap.recording_active {
+                        tooltip.push_str(if zh { " (录音中)" } else { " (Recording)" });
+                    }
+                    if snap.whisper_active {
+                        tooltip.push_str(if zh { " (耳语)" } else { " (Whispering)" });
+                    }
+                    tray.update_status(kind, snap.self_mute, snap.self_deaf, zh, &tooltip);
+                }
 
-        #[cfg(not(windows))]
-        let _ = audio_active;
+                #[cfg(not(windows))]
+                let _ = audio_active;
+            } else {
+                #[cfg(windows)]
+                if let Some(ref tray) = *self.tray.borrow() {
+                    let c = self.core.borrow();
+                    let audio_active = c.is_audio_active();
+                    let zh = c.with_config(|cfg| is_zh(cfg.ui.language));
+                    let (kind, self_mute, self_deaf, tooltip) = c.with_snapshot(|snap| {
+                        let (k, mut tip) = Self::compute_tray_status(snap, audio_active, zh);
+                        if snap.recording_active {
+                            tip.push_str(if zh { " (录音中)" } else { " (Recording)" });
+                        }
+                        if snap.whisper_active {
+                            tip.push_str(if zh { " (耳语)" } else { " (Whispering)" });
+                        }
+                        (k, snap.self_mute, snap.self_deaf, tip)
+                    });
+                    tray.update_status(kind, self_mute, self_deaf, zh, &tooltip);
+                }
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -254,9 +277,9 @@ impl AppController {
             (
                 TrayStatusKind::SilentAlert,
                 if zh {
-                    "Rustle — 检测到麦克风无声！"
+                    "Rustle · 检测到麦克风无声"
                 } else {
-                    "Rustle — Silent microphone detected!"
+                    "Rustle · Silent microphone detected"
                 }
                 .to_owned(),
             )
@@ -264,9 +287,9 @@ impl AppController {
             (
                 TrayStatusKind::Muted,
                 if zh {
-                    "Rustle — 已闭麦"
+                    "Rustle · 已拒听"
                 } else {
-                    "Rustle — Deafened"
+                    "Rustle · Deafened"
                 }
                 .to_owned(),
             )
@@ -274,9 +297,9 @@ impl AppController {
             (
                 TrayStatusKind::Muted,
                 if zh {
-                    "Rustle — 已静音"
+                    "Rustle · 已静音"
                 } else {
-                    "Rustle — Muted"
+                    "Rustle · Muted"
                 }
                 .to_owned(),
             )
@@ -285,40 +308,40 @@ impl AppController {
                 ConnectionStatus::Connected { host, port, .. } => (
                     TrayStatusKind::Connected,
                     if zh {
-                        format!("Rustle — 已连接 ({host}:{port})")
+                        format!("Rustle · 已连接 ({host}:{port})")
                     } else {
-                        format!("Rustle — Connected ({host}:{port})")
+                        format!("Rustle · Connected ({host}:{port})")
                     },
                 ),
                 ConnectionStatus::Connecting { host, port } => (
                     TrayStatusKind::Disconnected,
                     if snap.pending_tofu.is_some() {
                         if zh {
-                            format!("Rustle — 待验证证书 ({host}:{port})")
+                            format!("Rustle · 待验证证书 ({host}:{port})")
                         } else {
-                            format!("Rustle — Certificate Check ({host}:{port})")
+                            format!("Rustle · Certificate Check ({host}:{port})")
                         }
                     } else if zh {
-                        format!("Rustle — 连接中 ({host}:{port})")
+                        format!("Rustle · 连接中 ({host}:{port})")
                     } else {
-                        format!("Rustle — Connecting ({host}:{port})")
+                        format!("Rustle · Connecting ({host}:{port})")
                     },
                 ),
                 ConnectionStatus::Error(_) => (
                     TrayStatusKind::SilentAlert,
                     if zh {
-                        "Rustle — 连接异常"
+                        "Rustle · 连接异常"
                     } else {
-                        "Rustle — Connection Error"
+                        "Rustle · Connection Error"
                     }
                     .to_owned(),
                 ),
                 ConnectionStatus::Disconnected => (
                     TrayStatusKind::Disconnected,
                     if zh {
-                        "Rustle — 未连接"
+                        "Rustle · 未连接"
                     } else {
-                        "Rustle — Disconnected"
+                        "Rustle · Disconnected"
                     }
                     .to_owned(),
                 ),
@@ -336,23 +359,19 @@ impl AppController {
                 self.ensure_window_visible();
             }
             TrayAction::ToggleMute => {
-                let c = self.core.borrow();
-                let next = c.with_snapshot(|s| !s.self_mute);
-                c.send(CoreCommand::SetSelfMute(next));
+                {
+                    self.core.borrow().toggle_self_mute();
+                }
+                self.on_core_notify();
             }
             TrayAction::ToggleDeaf => {
-                let c = self.core.borrow();
-                let next = c.with_snapshot(|s| !s.self_deaf);
-                c.send(CoreCommand::SetSelfDeaf(next));
+                {
+                    self.core.borrow().toggle_self_deaf();
+                }
+                self.on_core_notify();
             }
             TrayAction::ToggleRecord => {
-                let c = self.core.borrow();
-                let active = c.with_snapshot(|s| s.recording_active);
-                c.send(if active {
-                    CoreCommand::StopRecording
-                } else {
-                    CoreCommand::StartRecording
-                });
+                self.core.borrow().send(CoreCommand::ToggleRecording);
             }
             TrayAction::PttChanged(down) => {
                 let c = self.core.borrow();

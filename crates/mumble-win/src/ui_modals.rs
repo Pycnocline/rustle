@@ -1,25 +1,26 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
 use mumble_core::cert::inspect_client_identity;
 use mumble_core::{
-    AclRuleView, AclView, AppConfig, AudioDeviceList, AudioSettings, BanView, ChannelView,
-    ChatImage, ConfigComfortAmbience, ConfigDeEsserMode, ConfigDeepFilterStrength,
-    ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigSpatialSeatMode, ConfigSpatialStrength,
-    ConfigTransmitMode, ConfigTxRedundancyMode, DecodedAvatar, NetworkSettings, PttKeyBind,
-    RichBlockKind, RichLink, SavedServer, ShortcutsConfig, TofuPrompt, TofuReason, UiLanguage,
-    UiSettings, UiSnapshot, UiTheme, UserRxNsOverride, UserSpatialSeatOverride, UserStatsView,
-    UserView, WhisperConfig, WhisperTargetMode, parse_mumble_url, parse_rich_markdown_blocks,
+    AclRuleView, AclView, AppConfig, AudioDeviceList, AudioDiagnosticsSnapshot, AudioSettings,
+    BanView, ChannelView, ChatImage, ConfigComfortAmbience, ConfigDeEsserMode,
+    ConfigDeepFilterStrength, ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigSpatialSeatMode,
+    ConfigSpatialStrength, ConfigTransmitMode, ConfigTxRedundancyMode, ConnectionStatus, CueKind,
+    DecodedAvatar, NetworkSettings, PttKeyBind, RichBlockKind, RichLink, SavedServer,
+    ShortcutsConfig, TofuPrompt, TofuReason, TransportKind, TtsSettings, UiLanguage, UiSettings,
+    UiSnapshot, UiTheme, UserRxNsOverride, UserSpatialSeatOverride, UserStatsView, UserView,
+    WhisperConfig, WhisperTargetMode, parse_mumble_url, parse_rich_markdown_blocks,
     strip_html_basic,
 };
-use slint::{ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
 use crate::app_ui::sync_model_rc;
 use crate::i18n::{format_ping_badge, is_zh, tr};
 use crate::{
-    AclRuleModel, AppWindow, BanEntryModel, BookmarkRowModel, ContextActionRowModel, KnownCertModel,
-    RegisteredUserModel, RichBlockModel, RichImageModel, RichLinkModel,
+    AclRuleModel, AppWindow, BanEntryModel, BookmarkRowModel, ContextActionRowModel, CueRowModel,
+    KnownCertModel, RegisteredUserModel, RichBlockModel, RichImageModel, RichLinkModel,
 };
 
 pub const USER_VOL_CHOICES: &[(f32, &str)] = &[
@@ -31,19 +32,22 @@ pub const USER_VOL_CHOICES: &[(f32, &str)] = &[
     (2.0, "200%"),
 ];
 
-pub const USER_NS_LABELS: &[&str] = &["Follow Global", "Off", "DeepFilterNet3 (AI)"];
+pub const USER_NS_LABELS: &[&str] = &["Follow Global", "Off", "AI Denoise"];
+const USER_NS_LABELS_ZH: &[&str] = &["跟随全局", "关", "AI 降噪"];
 
 pub const TX_NS_CHOICES: &[(ConfigDeepFilterStrength, &str)] = &[
     (ConfigDeepFilterStrength::Off, "Off"),
     (ConfigDeepFilterStrength::Light12dB, "Light (12 dB)"),
     (ConfigDeepFilterStrength::Balanced18dB, "Balanced (18 dB)"),
     (ConfigDeepFilterStrength::Strong30dB, "Strong (30 dB)"),
-    (ConfigDeepFilterStrength::Max, "Max (Full AI)"),
+    (ConfigDeepFilterStrength::Max, "Max"),
 ];
+const NS_ZH: &[&str] = &["关", "轻度 (12 dB)", "均衡 (18 dB)", "强力 (30 dB)", "最大"];
 
 pub const RX_NS_CHOICES: &[(ConfigDeepFilterStrength, &str)] = TX_NS_CHOICES;
 
-pub const TX_MODE_LABELS: &[&str] = &["Push-to-Talk", "Neural VAD", "Continuous"];
+pub const TX_MODE_LABELS: &[&str] = &["Push-to-Talk", "Voice Activity", "Continuous"];
+const TX_MODE_ZH: &[&str] = &["按键说话", "自由麦", "连续发送"];
 
 pub const PTT_KEY_CHOICES: &[(PttKeyBind, &str)] = &[
     (PttKeyBind::RightCtrl, "Right Ctrl"),
@@ -61,7 +65,7 @@ pub const PTT_KEY_CHOICES: &[(PttKeyBind, &str)] = &[
     (PttKeyBind::CustomVk(0xA2), "Left Ctrl"),
     (PttKeyBind::CustomVk(0xA0), "Left Shift"),
     (PttKeyBind::CustomVk(0x20), "Space"),
-    (PttKeyBind::CustomVk(0xC0), "` (Tilde)"),
+    (PttKeyBind::CustomVk(0xC0), "`"),
     (PttKeyBind::CustomVk(0x04), "Mouse 3"),
 ];
 
@@ -93,25 +97,29 @@ pub const VAD_CHOICES: &[(f32, &str)] = &[
     (0.45, "Balanced"),
     (0.65, "Strict"),
 ];
+const VAD_ZH: &[&str] = &["灵敏", "均衡", "严格"];
 
 pub const PREROLL_CHOICES: &[(u32, &str)] = &[
     (100, "100 ms"),
-    (120, "120 ms (Std)"),
+    (120, "120 ms"),
     (150, "150 ms"),
 ];
+const PREROLL_LABELS: &[&str] = &["100 ms", "120 ms", "150 ms"];
 
 pub const BITRATE_CHOICES: &[(i32, &str)] = &[
-    (24_000, "24 kbps (Voice)"),
-    (40_000, "40 kbps (Std)"),
-    (48_000, "48 kbps (Music)"),
-    (72_000, "72 kbps (High)"),
+    (24_000, "24 kbps"),
+    (40_000, "40 kbps"),
+    (48_000, "48 kbps"),
+    (72_000, "72 kbps"),
 ];
+const BITRATE_LABELS: &[&str] = &["24 kbps", "40 kbps", "48 kbps", "72 kbps"];
 
 pub const TX_REDUNDANCY_CHOICES: &[(ConfigTxRedundancyMode, &str)] = &[
     (ConfigTxRedundancyMode::Off, "Off"),
-    (ConfigTxRedundancyMode::AutoAdaptive, "Auto (FEC+DRED)"),
-    (ConfigTxRedundancyMode::AlwaysOn, "Always On (DRED)"),
+    (ConfigTxRedundancyMode::AutoAdaptive, "Auto"),
+    (ConfigTxRedundancyMode::AlwaysOn, "Always On"),
 ];
+const TX_REDUNDANCY_ZH: &[&str] = &["关", "自动", "始终开启"];
 
 pub const MIC_GAIN_CHOICES: &[(f32, &str)] = &[
     (-6.0, "-6 dB"),
@@ -146,12 +154,14 @@ pub const LUFS_SPEED_CHOICES: &[(u8, &str)] = &[
     (1, "Balanced"),
     (2, "Fast"),
 ];
+const LUFS_SPEED_ZH: &[&str] = &["慢", "均衡", "快"];
 
 pub const DEESSER_CHOICES: &[(ConfigDeEsserMode, &str)] = &[
     (ConfigDeEsserMode::Off, "Off"),
-    (ConfigDeEsserMode::Gentle, "Gentle (5-8k)"),
-    (ConfigDeEsserMode::Strong, "Strong (5-8k)"),
+    (ConfigDeEsserMode::Gentle, "Gentle"),
+    (ConfigDeEsserMode::Strong, "Strong"),
 ];
+const DEESSER_ZH: &[&str] = &["关", "轻柔", "强力"];
 
 pub const TX_DUCK_CHOICES: &[(f32, &str)] = &[
     (0.0, "Off"),
@@ -159,6 +169,7 @@ pub const TX_DUCK_CHOICES: &[(f32, &str)] = &[
     (10.0, "-10 dB"),
     (14.0, "-14 dB"),
 ];
+const TX_DUCK_ZH: &[&str] = &["关", "-6 dB", "-10 dB", "-14 dB"];
 
 pub const LIMITER_CEIL_CHOICES: &[(f32, &str)] = &[
     (-1.0, "-1 dBTP"),
@@ -169,55 +180,473 @@ pub const LIMITER_CEIL_CHOICES: &[(f32, &str)] = &[
 pub const RX_EQ_CHOICES: &[(ConfigRxEqPreset, &str)] = &[
     (ConfigRxEqPreset::Flat, "Flat"),
     (ConfigRxEqPreset::VoiceClarity, "Voice Clarity"),
-    (ConfigRxEqPreset::WarmSoft, "Warm Soft"),
+    (ConfigRxEqPreset::WarmSoft, "Warm"),
 ];
+const RX_EQ_ZH: &[&str] = &["平直", "人声清晰", "柔和温暖"];
 
 pub const OPUS_ENHANCE_CHOICES: &[(ConfigOpusEnhanceMode, &str)] = &[
-    (ConfigOpusEnhanceMode::Off, "Off (Classic)"),
-    (ConfigOpusEnhanceMode::DeepPlc, "Deep PLC (Default)"),
+    (ConfigOpusEnhanceMode::Off, "Off"),
+    (ConfigOpusEnhanceMode::DeepPlc, "Deep PLC"),
     (ConfigOpusEnhanceMode::Lace, "Deep PLC + LACE"),
     (ConfigOpusEnhanceMode::NoLace, "Deep PLC + NoLACE"),
 ];
+const OPUS_ENHANCE_ZH: &[&str] = &["关", "Deep PLC", "Deep PLC + LACE", "Deep PLC + NoLACE"];
 
 pub const COMFORT_CHOICES: &[(ConfigComfortAmbience, &str)] = &[
     (ConfigComfortAmbience::Off, "Off"),
-    (ConfigComfortAmbience::Subtle, "Pink (-64 dBFS)"),
-    (ConfigComfortAmbience::RoomCozy, "Micro Room (ER)"),
+    (ConfigComfortAmbience::Subtle, "Pink Noise"),
+    (ConfigComfortAmbience::RoomCozy, "Room"),
 ];
+const COMFORT_ZH: &[&str] = &["关", "粉噪", "微房间"];
 
 pub const SPATIAL_MODE_CHOICES: &[(ConfigSpatialSeatMode, &str)] = &[
-    (ConfigSpatialSeatMode::SmartRoundTable, "Smart Round Table"),
-    (ConfigSpatialSeatMode::ChannelFixed, "Fixed Channel Seats"),
-    (ConfigSpatialSeatMode::CenterOnly, "Center Externalize"),
+    (ConfigSpatialSeatMode::SmartRoundTable, "Round Table"),
+    (ConfigSpatialSeatMode::ChannelFixed, "Fixed Seats"),
+    (ConfigSpatialSeatMode::CenterOnly, "Center"),
 ];
+const SPATIAL_MODE_ZH: &[&str] = &["智能圆桌", "固定座位", "居中外化"];
 
 pub const SPATIAL_WIDTH_CHOICES: &[(f32, &str)] = &[
-    (25.0, "Compact (±25°)"),
-    (40.0, "Natural (±40°)"),
-    (55.0, "Wide (±55°)"),
+    (25.0, "±25°"),
+    (40.0, "±40°"),
+    (55.0, "±55°"),
 ];
+const SPATIAL_WIDTH_LABELS: &[&str] = &["±25°", "±40°", "±55°"];
 
 pub const SPATIAL_STRENGTH_CHOICES: &[(ConfigSpatialStrength, &str)] = &[
     (ConfigSpatialStrength::Subtle, "Subtle"),
     (ConfigSpatialStrength::Balanced, "Balanced"),
     (ConfigSpatialStrength::Deep, "Deep"),
 ];
+const SPATIAL_STRENGTH_ZH: &[&str] = &["轻柔", "均衡", "明显"];
 
 pub const SPATIAL_COOLDOWN_CHOICES: &[(u32, &str)] = &[
     (15, "15 s"),
-    (45, "45 s (Std)"),
+    (45, "45 s"),
     (90, "90 s"),
-    (0, "Keep in Channel"),
+    (0, "Keep"),
 ];
+const SPATIAL_COOLDOWN_ZH: &[&str] = &["15 秒", "45 秒", "90 秒", "同频道保留"];
 
 pub const USER_SPATIAL_SEAT_CHOICES: &[(UserSpatialSeatOverride, &str)] = &[
-    (UserSpatialSeatOverride::Auto, "Auto (Smart)"),
+    (UserSpatialSeatOverride::Auto, "Auto"),
     (UserSpatialSeatOverride::Center, "Center (0°)"),
     (UserSpatialSeatOverride::FrontLeft, "Front Left"),
     (UserSpatialSeatOverride::FrontRight, "Front Right"),
     (UserSpatialSeatOverride::OuterLeft, "Side Left"),
     (UserSpatialSeatOverride::OuterRight, "Side Right"),
 ];
+const USER_SPATIAL_SEAT_ZH: &[&str] = &["自动", "居中 (0°)", "左前", "右前", "左外侧", "右外侧"];
+
+pub const TTS_RATE_CHOICES: &[(i8, &str, &str)] = &[
+    (-3, "Slow", "较慢"),
+    (-1, "Slightly Slow", "稍慢"),
+    (1, "Normal", "标准"),
+    (3, "Fast", "较快"),
+    (5, "Very Fast", "很快"),
+];
+
+const WH_MODE_EN: &[&str] = &["Channel Tree", "User Sessions"];
+const WH_MODE_ZH: &[&str] = &["频道树", "指定成员"];
+
+pub fn cue_label(kind: CueKind, zh: bool) -> &'static str {
+    match kind {
+        CueKind::MuteOn => tr(zh, "麦克风静音", "Mute on"),
+        CueKind::MuteOff => tr(zh, "解除麦克风静音", "Mute off"),
+        CueKind::DeafOn => tr(zh, "开启拒听", "Deafen on"),
+        CueKind::DeafOff => tr(zh, "关闭拒听", "Deafen off"),
+        CueKind::PttOn => tr(zh, "按键说话按下", "PTT press"),
+        CueKind::PttOff => tr(zh, "按键说话松开", "PTT release"),
+        CueKind::Connected => tr(zh, "已连接服务器", "Connected"),
+        CueKind::Disconnected => tr(zh, "已断开服务器", "Disconnected"),
+        CueKind::UserJoin => tr(zh, "成员进入频道", "User joined"),
+        CueKind::UserLeave => tr(zh, "成员离开频道", "User left"),
+        CueKind::TextMessage => tr(zh, "收到消息", "Text message"),
+        CueKind::RecordingStart => tr(zh, "开始录音", "Recording started"),
+        CueKind::RecordingStop => tr(zh, "停止录音", "Recording stopped"),
+    }
+}
+
+pub fn build_cue_rows(custom_paths: &BTreeMap<String, String>, zh: bool) -> Vec<CueRowModel> {
+    CueKind::ALL
+        .iter()
+        .enumerate()
+        .map(|(idx, &kind)| {
+            let key = kind.config_key();
+            let path_opt = custom_paths
+                .get(key)
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty());
+            let (is_custom, source_label) = match path_opt {
+                Some(p) => {
+                    let fname = std::path::Path::new(p)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(p);
+                    (true, fname.to_owned())
+                }
+                None => (false, tr(zh, "内置", "Built-in").to_owned()),
+            };
+            CueRowModel {
+                index: idx as i32,
+                key: SharedString::from(key),
+                label: SharedString::from(cue_label(kind, zh)),
+                source_label: SharedString::from(source_label),
+                is_custom,
+            }
+        })
+        .collect()
+}
+
+pub fn sync_cue_rows(app: &AppWindow, custom_paths: &BTreeMap<String, String>, zh: bool) {
+    sync_model_rc(
+        &app.get_set_cue_rows(),
+        build_cue_rows(custom_paths, zh),
+        |m| app.set_set_cue_rows(m),
+    );
+}
+
+fn sync_choice_pair<T>(
+    current_opts: &ModelRc<SharedString>,
+    set_opts: impl FnOnce(ModelRc<SharedString>),
+    set_val: impl FnOnce(SharedString),
+    idx: i32,
+    en_choices: &[(T, &str)],
+    zh_labels: &[&str],
+    zh: bool,
+) {
+    let opts: Vec<SharedString> = if zh {
+        zh_labels.iter().map(|s| SharedString::from(*s)).collect()
+    } else {
+        en_choices
+            .iter()
+            .map(|(_, s)| SharedString::from(*s))
+            .collect()
+    };
+    let safe_i = (idx.max(0) as usize).min(opts.len().saturating_sub(1));
+    let val = opts.get(safe_i).cloned().unwrap_or_default();
+    sync_model_rc(current_opts, opts, set_opts);
+    set_val(val);
+}
+
+fn sync_label_pair(
+    current_opts: &ModelRc<SharedString>,
+    set_opts: impl FnOnce(ModelRc<SharedString>),
+    set_val: impl FnOnce(SharedString),
+    idx: i32,
+    en_labels: &[&str],
+    zh_labels: &[&str],
+    zh: bool,
+) {
+    let src = if zh { zh_labels } else { en_labels };
+    let opts: Vec<SharedString> = src.iter().map(|s| SharedString::from(*s)).collect();
+    let safe_i = (idx.max(0) as usize).min(opts.len().saturating_sub(1));
+    let val = opts.get(safe_i).cloned().unwrap_or_default();
+    sync_model_rc(current_opts, opts, set_opts);
+    set_val(val);
+}
+
+pub fn sync_settings_choice_labels(
+    app: &AppWindow,
+    choices: &SettingsModalChoices,
+    zh: bool,
+) {
+    sync_label_pair(
+        &app.get_set_tx_modes(),
+        |m| app.set_set_tx_modes(m),
+        |v| app.set_set_tx_val(v),
+        app.get_set_tx_idx(),
+        TX_MODE_LABELS,
+        TX_MODE_ZH,
+        zh,
+    );
+    sync_choice_pair(
+        &app.get_set_vad_options(),
+        |m| app.set_set_vad_options(m),
+        |v| app.set_set_vad_val(v),
+        app.get_set_vad_idx(),
+        VAD_CHOICES,
+        VAD_ZH,
+        zh,
+    );
+    sync_label_pair(
+        &app.get_set_preroll_options(),
+        |m| app.set_set_preroll_options(m),
+        |v| app.set_set_preroll_val(v),
+        app.get_set_preroll_idx(),
+        PREROLL_LABELS,
+        PREROLL_LABELS,
+        zh,
+    );
+    sync_label_pair(
+        &app.get_set_bitrate_options(),
+        |m| app.set_set_bitrate_options(m),
+        |v| app.set_set_bitrate_val(v),
+        app.get_set_bitrate_idx(),
+        BITRATE_LABELS,
+        BITRATE_LABELS,
+        zh,
+    );
+    sync_choice_pair(
+        &app.get_set_tx_redundancy_options(),
+        |m| app.set_set_tx_redundancy_options(m),
+        |v| app.set_set_tx_redundancy_val(v),
+        app.get_set_tx_redundancy_idx(),
+        TX_REDUNDANCY_CHOICES,
+        TX_REDUNDANCY_ZH,
+        zh,
+    );
+    sync_choice_pair(
+        &app.get_set_tx_ns_options(),
+        |m| app.set_set_tx_ns_options(m),
+        |v| app.set_set_tx_ns_val(v),
+        app.get_set_tx_ns_idx(),
+        TX_NS_CHOICES,
+        NS_ZH,
+        zh,
+    );
+    sync_choice_pair(
+        &app.get_set_rx_ns_options(),
+        |m| app.set_set_rx_ns_options(m),
+        |v| app.set_set_rx_ns_val(v),
+        app.get_set_rx_ns_idx(),
+        RX_NS_CHOICES,
+        NS_ZH,
+        zh,
+    );
+    sync_choice_pair(
+        &app.get_set_lufs_speed_options(),
+        |m| app.set_set_lufs_speed_options(m),
+        |v| app.set_set_lufs_speed_val(v),
+        app.get_set_lufs_speed_idx(),
+        LUFS_SPEED_CHOICES,
+        LUFS_SPEED_ZH,
+        zh,
+    );
+    sync_choice_pair(
+        &app.get_set_deesser_options(),
+        |m| app.set_set_deesser_options(m),
+        |v| app.set_set_deesser_val(v),
+        app.get_set_deesser_idx(),
+        DEESSER_CHOICES,
+        DEESSER_ZH,
+        zh,
+    );
+    sync_choice_pair(
+        &app.get_set_tx_duck_options(),
+        |m| app.set_set_tx_duck_options(m),
+        |v| app.set_set_tx_duck_val(v),
+        app.get_set_tx_duck_idx(),
+        TX_DUCK_CHOICES,
+        TX_DUCK_ZH,
+        zh,
+    );
+    sync_choice_pair(
+        &app.get_set_eq_options(),
+        |m| app.set_set_eq_options(m),
+        |v| app.set_set_eq_val(v),
+        app.get_set_eq_idx(),
+        RX_EQ_CHOICES,
+        RX_EQ_ZH,
+        zh,
+    );
+    sync_choice_pair(
+        &app.get_set_opus_enhance_options(),
+        |m| app.set_set_opus_enhance_options(m),
+        |v| app.set_set_opus_enhance_val(v),
+        app.get_set_opus_enhance_idx(),
+        OPUS_ENHANCE_CHOICES,
+        OPUS_ENHANCE_ZH,
+        zh,
+    );
+    sync_choice_pair(
+        &app.get_set_spatial_mode_options(),
+        |m| app.set_set_spatial_mode_options(m),
+        |v| app.set_set_spatial_mode_val(v),
+        app.get_set_spatial_mode_idx(),
+        SPATIAL_MODE_CHOICES,
+        SPATIAL_MODE_ZH,
+        zh,
+    );
+    sync_label_pair(
+        &app.get_set_spatial_width_options(),
+        |m| app.set_set_spatial_width_options(m),
+        |v| app.set_set_spatial_width_val(v),
+        app.get_set_spatial_width_idx(),
+        SPATIAL_WIDTH_LABELS,
+        SPATIAL_WIDTH_LABELS,
+        zh,
+    );
+    sync_choice_pair(
+        &app.get_set_spatial_strength_options(),
+        |m| app.set_set_spatial_strength_options(m),
+        |v| app.set_set_spatial_strength_val(v),
+        app.get_set_spatial_strength_idx(),
+        SPATIAL_STRENGTH_CHOICES,
+        SPATIAL_STRENGTH_ZH,
+        zh,
+    );
+    sync_choice_pair(
+        &app.get_set_spatial_cooldown_options(),
+        |m| app.set_set_spatial_cooldown_options(m),
+        |v| app.set_set_spatial_cooldown_val(v),
+        app.get_set_spatial_cooldown_idx(),
+        SPATIAL_COOLDOWN_CHOICES,
+        SPATIAL_COOLDOWN_ZH,
+        zh,
+    );
+    sync_choice_pair(
+        &app.get_set_comfort_ambience_options(),
+        |m| app.set_set_comfort_ambience_options(m),
+        |v| app.set_set_comfort_ambience_val(v),
+        app.get_set_comfort_ambience_idx(),
+        COMFORT_CHOICES,
+        COMFORT_ZH,
+        zh,
+    );
+    sync_label_pair(
+        &app.get_set_wh_mode_options(),
+        |m| app.set_set_wh_mode_options(m),
+        |v| app.set_set_wh_mode_val(v),
+        app.get_set_wh_mode_idx(),
+        WH_MODE_EN,
+        WH_MODE_ZH,
+        zh,
+    );
+    let tts_opts: Vec<SharedString> = TTS_RATE_CHOICES
+        .iter()
+        .map(|(_, en, cn)| SharedString::from(tr(zh, cn, en)))
+        .collect();
+    let tts_i = (app.get_set_tts_rate_idx().max(0) as usize).min(tts_opts.len().saturating_sub(1));
+    let tts_val = tts_opts.get(tts_i).cloned().unwrap_or_default();
+    sync_model_rc(&app.get_set_tts_rate_options(), tts_opts, |m| {
+        app.set_set_tts_rate_options(m)
+    });
+    app.set_set_tts_rate_val(tts_val);
+
+    let sc_names: Vec<SharedString> = choices
+        .shortcut_choices
+        .iter()
+        .map(|slot| match slot {
+            None => SharedString::from(tr(zh, "禁用", "Disabled")),
+            Some(bind) => SharedString::from(ptt_key_label(*bind)),
+        })
+        .collect();
+    sync_model_rc(&app.get_shortcut_key_names(), sc_names.clone(), |m| {
+        app.set_shortcut_key_names(m)
+    });
+    let sync_sc_val = |idx: i32, setter: &dyn Fn(SharedString)| {
+        let i = (idx.max(0) as usize).min(sc_names.len().saturating_sub(1));
+        if let Some(v) = sc_names.get(i) {
+            setter(v.clone());
+        }
+    };
+    sync_sc_val(app.get_set_hk_mute_idx(), &|v| app.set_set_hk_mute_val(v));
+    sync_sc_val(app.get_set_hk_deaf_idx(), &|v| app.set_set_hk_deaf_val(v));
+    sync_sc_val(app.get_set_hk_whisper_idx(), &|v| {
+        app.set_set_hk_whisper_val(v)
+    });
+    sync_sc_val(app.get_set_hk_ptm_idx(), &|v| app.set_set_hk_ptm_val(v));
+    sync_sc_val(app.get_set_hk_rec_idx(), &|v| app.set_set_hk_rec_val(v));
+}
+
+pub fn sync_troubleshooting_summary(
+    app: &AppWindow,
+    diag: &AudioDiagnosticsSnapshot,
+    audio_active: bool,
+    snap: &UiSnapshot,
+    zh: bool,
+) {
+    let conn = match &snap.status {
+        ConnectionStatus::Connected { .. } => {
+            let tr_str = match snap.transport {
+                TransportKind::Udp => "UDP",
+                TransportKind::TcpTunnel => "TCP",
+                TransportKind::None => "--",
+            };
+            let rtt = snap
+                .udp_rtt_ms
+                .map_or_else(|| "--".to_owned(), |ms| format!("{ms} ms"));
+            if zh {
+                format!("已连接（{tr_str} · {rtt}）")
+            } else {
+                format!("Connected ({tr_str} · {rtt})")
+            }
+        }
+        ConnectionStatus::Connecting { .. } => tr(zh, "连接中", "Connecting").to_owned(),
+        ConnectionStatus::Error(_) => tr(zh, "连接异常", "Connection error").to_owned(),
+        ConnectionStatus::Disconnected => tr(zh, "未连接", "Disconnected").to_owned(),
+    };
+    let line1 = if audio_active {
+        let cap_hz = diag.capture_sample_rate / 1000;
+        let play_hz = diag.playback_sample_rate / 1000;
+        if zh {
+            format!(
+                "采集：{cap_hz} kHz / {} 声道 · 播放：{play_hz} kHz / {} 声道 · {conn}",
+                diag.capture_channels, diag.playback_channels
+            )
+        } else {
+            format!(
+                "Capture: {cap_hz} kHz / {} ch · Playback: {play_hz} kHz / {} ch · {conn}",
+                diag.capture_channels, diag.playback_channels
+            )
+        }
+    } else if zh {
+        format!("音频待机（点击下方“试麦”或“回环试听”检测）· {conn}")
+    } else {
+        format!("Audio standby (use Mic Test or Loopback below) · {conn}")
+    };
+
+    let xruns = diag.capture_xruns + diag.playback_xruns;
+    let warn = diag.capture_silent_alert || matches!(snap.status, ConnectionStatus::Error(_));
+    let line2 = if diag.capture_silent_alert {
+        if zh {
+            format!(
+                "检测到连续 {} ms 麦克风无声，请检查系统权限或物理静音开关",
+                diag.capture_silent_ms
+            )
+        } else {
+            format!(
+                "Mic silent for {} ms — check OS privacy permission or hardware mute",
+                diag.capture_silent_ms
+            )
+        }
+    } else if audio_active {
+        if zh {
+            format!(
+                "输入 {:.0} dBFS · 欠载/溢出 {}/{} · 丢包 {:.1}%",
+                diag.input_rms_db, diag.playback_xruns, diag.capture_xruns, snap.packet_loss_pct
+            )
+        } else {
+            format!(
+                "Input {:.0} dBFS · XRuns {}/{} · Loss {:.1}%",
+                diag.input_rms_db, diag.playback_xruns, diag.capture_xruns, snap.packet_loss_pct
+            )
+        }
+    } else if xruns > 0 {
+        if zh {
+            format!("累计欠载/溢出 {}/{}", diag.playback_xruns, diag.capture_xruns)
+        } else {
+            format!("XRuns {}/{}", diag.playback_xruns, diag.capture_xruns)
+        }
+    } else if zh {
+        format!(
+            "输入设备 {} 个 · 输出设备 {} 个",
+            snap.devices.inputs.len(),
+            snap.devices.outputs.len()
+        )
+    } else {
+        format!(
+            "{} input(s) · {} output(s) detected",
+            snap.devices.inputs.len(),
+            snap.devices.outputs.len()
+        )
+    };
+
+    app.set_set_diag_line_1(line1.into());
+    app.set_set_diag_line_2(line2.into());
+    app.set_set_diag_warn(warn);
+}
 
 pub fn decoded_avatar_to_slint(av: &DecodedAvatar) -> slint::Image {
     if av.width == 0 || av.height == 0 || av.rgba.len() != (av.width * av.height * 4) as usize {
@@ -723,7 +1152,9 @@ pub fn sync_settings_device_models(
     cfg: &AppConfig,
     preserve_selection: bool,
 ) {
-    let mut in_names = vec![SharedString::from("System Default")];
+    let zh = app.global::<crate::I18n>().get_zh();
+    let default_lbl = tr(zh, "系统默认", "System Default");
+    let mut in_names = vec![SharedString::from(default_lbl)];
     for d in &devices.inputs {
         in_names.push(SharedString::from(d.name.as_str()));
     }
@@ -735,11 +1166,16 @@ pub fn sync_settings_device_models(
         .map(|i| i + 1)
         .unwrap_or(0);
     let in_idx = if preserve_selection {
+        let cur_idx = app.get_set_in_idx();
         let cur_val = app.get_set_in_val();
-        in_names
-            .iter()
-            .position(|n| n == &cur_val)
-            .unwrap_or(cfg_in_idx)
+        if cur_idx == 0 {
+            0
+        } else {
+            in_names
+                .iter()
+                .position(|n| n == &cur_val)
+                .unwrap_or(cfg_in_idx)
+        }
     } else {
         cfg_in_idx
     };
@@ -750,7 +1186,7 @@ pub fn sync_settings_device_models(
     app.set_set_in_idx(in_idx as i32);
     app.set_set_in_val(in_val);
 
-    let mut out_names = vec![SharedString::from("System Default")];
+    let mut out_names = vec![SharedString::from(default_lbl)];
     for d in &devices.outputs {
         out_names.push(SharedString::from(d.name.as_str()));
     }
@@ -762,11 +1198,16 @@ pub fn sync_settings_device_models(
         .map(|i| i + 1)
         .unwrap_or(0);
     let out_idx = if preserve_selection {
+        let cur_idx = app.get_set_out_idx();
         let cur_val = app.get_set_out_val();
-        out_names
-            .iter()
-            .position(|n| n == &cur_val)
-            .unwrap_or(cfg_out_idx)
+        if cur_idx == 0 {
+            0
+        } else {
+            out_names
+                .iter()
+                .position(|n| n == &cur_val)
+                .unwrap_or(cfg_out_idx)
+        }
     } else {
         cfg_out_idx
     };
@@ -832,9 +1273,11 @@ pub fn open_settings_modal(
     snap: &UiSnapshot,
     cfg_dir: &std::path::Path,
 ) -> SettingsModalChoices {
+    let zh = app.global::<crate::I18n>().get_zh();
     app.set_set_tab(0);
     app.set_cert_status("".into());
     app.set_set_avatar_error("".into());
+    app.set_set_cue_error("".into());
     app.set_settings_vol_dragging(false);
     app.set_set_ptt_capturing(false);
 
@@ -861,7 +1304,14 @@ pub fn open_settings_modal(
         SHORTCUT_KEY_CHOICES.iter().map(|(b, _)| *b).collect();
     let mut sc_names: Vec<SharedString> = SHORTCUT_KEY_CHOICES
         .iter()
-        .map(|(_, l)| SharedString::from(*l))
+        .enumerate()
+        .map(|(i, (_, l))| {
+            if i == 0 && zh {
+                SharedString::from("禁用")
+            } else {
+                SharedString::from(*l)
+            }
+        })
         .collect();
     for slot in [
         cfg.shortcuts.toggle_mute,
@@ -889,7 +1339,6 @@ pub fn open_settings_modal(
         ConfigTransmitMode::Continuous => 2,
     };
     app.set_set_tx_idx(tx_idx);
-    app.set_set_tx_val(TX_MODE_LABELS[tx_idx as usize].into());
 
     let ptt_idx = ptt_choices
         .iter()
@@ -899,9 +1348,8 @@ pub fn open_settings_modal(
     app.set_set_ptt_val(ptt_names[ptt_idx].clone());
 
     app.set_set_preset_notice("".into());
-    let (vad_idx, vad_val) = nearest_f32_choice(cfg.audio.vad_threshold, VAD_CHOICES, 1);
+    let (vad_idx, _) = nearest_f32_choice(cfg.audio.vad_threshold, VAD_CHOICES, 1);
     app.set_set_vad_idx(vad_idx);
-    app.set_set_vad_val(vad_val);
 
     let pr_idx = PREROLL_CHOICES
         .iter()
@@ -910,7 +1358,6 @@ pub fn open_settings_modal(
         .map(|(i, _)| i)
         .unwrap_or(1);
     app.set_set_preroll_idx(pr_idx as i32);
-    app.set_set_preroll_val(PREROLL_CHOICES[pr_idx].1.into());
 
     let br_idx = BITRATE_CHOICES
         .iter()
@@ -919,14 +1366,12 @@ pub fn open_settings_modal(
         .map(|(i, _)| i)
         .unwrap_or(1);
     app.set_set_bitrate_idx(br_idx as i32);
-    app.set_set_bitrate_val(BITRATE_CHOICES[br_idx].1.into());
 
     let tr_idx = TX_REDUNDANCY_CHOICES
         .iter()
         .position(|(m, _)| *m == cfg.audio.tx_redundancy_mode)
         .unwrap_or(1);
     app.set_set_tx_redundancy_idx(tr_idx as i32);
-    app.set_set_tx_redundancy_val(TX_REDUNDANCY_CHOICES[tr_idx].1.into());
 
     let (mg_idx, mg_val) = nearest_f32_choice(cfg.audio.mic_gain_db, MIC_GAIN_CHOICES, 1);
     app.set_set_mic_gain_idx(mg_idx);
@@ -945,14 +1390,12 @@ pub fn open_settings_modal(
         .position(|(lvl, _)| *lvl == effective_tx_ns)
         .unwrap_or(2);
     app.set_set_tx_ns_idx(ns_idx as i32);
-    app.set_set_tx_ns_val(TX_NS_CHOICES[ns_idx].1.into());
 
     let rns_idx = RX_NS_CHOICES
         .iter()
         .position(|(lvl, _)| *lvl == cfg.audio.rx_denoise_strength)
         .unwrap_or(0);
     app.set_set_rx_ns_idx(rns_idx as i32);
-    app.set_set_rx_ns_val(RX_NS_CHOICES[rns_idx].1.into());
     app.set_set_neteq_timescale(cfg.audio.neteq_time_scale_enabled);
 
     app.set_set_agc(cfg.audio.enable_agc2);
@@ -976,19 +1419,15 @@ pub fn open_settings_modal(
 
     let sp_idx = cfg.audio.auto_level_speed.min(2) as usize;
     app.set_set_lufs_speed_idx(sp_idx as i32);
-    app.set_set_lufs_speed_val(LUFS_SPEED_CHOICES[sp_idx].1.into());
 
     let ds_idx = DEESSER_CHOICES
         .iter()
         .position(|(m, _)| *m == cfg.audio.deesser_mode)
         .unwrap_or(1);
     app.set_set_deesser_idx(ds_idx as i32);
-    app.set_set_deesser_val(DEESSER_CHOICES[ds_idx].1.into());
 
-    let (td_idx, td_val) =
-        nearest_f32_choice(cfg.audio.tx_ducking_db.abs(), TX_DUCK_CHOICES, 0);
+    let (td_idx, _) = nearest_f32_choice(cfg.audio.tx_ducking_db.abs(), TX_DUCK_CHOICES, 0);
     app.set_set_tx_duck_idx(td_idx);
-    app.set_set_tx_duck_val(td_val);
 
     let (lc_idx, lc_val) =
         nearest_f32_choice(cfg.audio.limiter_ceiling_dbtp, LIMITER_CEIL_CHOICES, 0);
@@ -1000,38 +1439,21 @@ pub fn open_settings_modal(
         .position(|(p, _)| *p == cfg.audio.rx_eq_preset)
         .unwrap_or(0);
     app.set_set_eq_idx(eq_idx as i32);
-    app.set_set_eq_val(RX_EQ_CHOICES[eq_idx].1.into());
 
     let enhance_idx = OPUS_ENHANCE_CHOICES
         .iter()
         .position(|(m, _)| *m == cfg.audio.opus_enhance_mode)
         .unwrap_or(1);
     app.set_set_opus_enhance_idx(enhance_idx as i32);
-    app.set_set_opus_enhance_val(OPUS_ENHANCE_CHOICES[enhance_idx].1.into());
     app.set_set_opus_bwe(cfg.audio.opus_osce_bwe);
 
     app.set_set_spatial(cfg.audio.spatial_pan_enabled);
-    let sm_opts: Vec<SharedString> = SPATIAL_MODE_CHOICES
-        .iter()
-        .map(|(_, s)| SharedString::from(*s))
-        .collect();
-    sync_model_rc(&app.get_set_spatial_mode_options(), sm_opts, |m| {
-        app.set_set_spatial_mode_options(m)
-    });
     let sm_idx = SPATIAL_MODE_CHOICES
         .iter()
         .position(|(m, _)| *m == cfg.audio.spatial_seat_mode)
         .unwrap_or(0);
     app.set_set_spatial_mode_idx(sm_idx as i32);
-    app.set_set_spatial_mode_val(SPATIAL_MODE_CHOICES[sm_idx].1.into());
 
-    let sw_opts: Vec<SharedString> = SPATIAL_WIDTH_CHOICES
-        .iter()
-        .map(|(_, s)| SharedString::from(*s))
-        .collect();
-    sync_model_rc(&app.get_set_spatial_width_options(), sw_opts, |m| {
-        app.set_set_spatial_width_options(m)
-    });
     let sw_idx = SPATIAL_WIDTH_CHOICES
         .iter()
         .enumerate()
@@ -1043,35 +1465,18 @@ pub fn open_settings_modal(
         .map(|(i, _)| i)
         .unwrap_or(1);
     app.set_set_spatial_width_idx(sw_idx as i32);
-    app.set_set_spatial_width_val(SPATIAL_WIDTH_CHOICES[sw_idx].1.into());
 
-    let ss_opts: Vec<SharedString> = SPATIAL_STRENGTH_CHOICES
-        .iter()
-        .map(|(_, s)| SharedString::from(*s))
-        .collect();
-    sync_model_rc(&app.get_set_spatial_strength_options(), ss_opts, |m| {
-        app.set_set_spatial_strength_options(m)
-    });
     let ss_idx = SPATIAL_STRENGTH_CHOICES
         .iter()
         .position(|(s, _)| *s == cfg.audio.spatial_strength)
         .unwrap_or(1);
     app.set_set_spatial_strength_idx(ss_idx as i32);
-    app.set_set_spatial_strength_val(SPATIAL_STRENGTH_CHOICES[ss_idx].1.into());
 
-    let sc_opts: Vec<SharedString> = SPATIAL_COOLDOWN_CHOICES
-        .iter()
-        .map(|(_, s)| SharedString::from(*s))
-        .collect();
-    sync_model_rc(&app.get_set_spatial_cooldown_options(), sc_opts, |m| {
-        app.set_set_spatial_cooldown_options(m)
-    });
     let sc_idx = SPATIAL_COOLDOWN_CHOICES
         .iter()
         .position(|(secs, _)| *secs == cfg.audio.spatial_cooldown_secs)
         .unwrap_or(1);
     app.set_set_spatial_cooldown_idx(sc_idx as i32);
-    app.set_set_spatial_cooldown_val(SPATIAL_COOLDOWN_CHOICES[sc_idx].1.into());
 
     app.set_set_dugan(cfg.audio.dugan_automixer_enabled);
     app.set_set_spectral_unmask(cfg.audio.spectral_unmasking_enabled);
@@ -1080,10 +1485,34 @@ pub fn open_settings_modal(
         .position(|(m, _)| *m == cfg.audio.comfort_ambience)
         .unwrap_or(1);
     app.set_set_comfort_ambience_idx(ca_idx as i32);
-    app.set_set_comfort_ambience_val(COMFORT_CHOICES[ca_idx].1.into());
 
     app.set_set_ducking(cfg.audio.smart_ducking_db > 0.0);
+
+    // Tab 5: Sound Cues & TTS
     app.set_set_cues(cfg.audio.audio_cues_enabled);
+    app.set_set_cue_mute_deaf(cfg.audio.cue_mute_deaf);
+    app.set_set_cue_ptt(cfg.audio.cue_ptt_beep);
+    app.set_set_cue_connect(cfg.audio.cue_connect_disconnect);
+    app.set_set_cue_join_leave(cfg.audio.cue_user_join_leave);
+    app.set_set_cue_text(cfg.audio.cue_text_message);
+    app.set_set_cue_recording(cfg.audio.cue_recording);
+    app.set_set_cue_vol_pct((cfg.audio.cue_volume.clamp(0.0, 1.5) * 100.0).round());
+    sync_cue_rows(app, &cfg.audio.custom_cue_paths, zh);
+
+    app.set_set_tts_enabled(cfg.tts.enabled);
+    app.set_set_tts_vol_pct(f32::from(cfg.tts.volume.min(100)));
+    let tts_rate_idx = TTS_RATE_CHOICES
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, (r, _, _))| (i16::from(*r) - i16::from(cfg.tts.rate)).abs())
+        .map(|(i, _)| i)
+        .unwrap_or(2);
+    app.set_set_tts_rate_idx(tts_rate_idx as i32);
+    app.set_set_tts_join_leave(cfg.tts.announce_user_join_leave);
+    app.set_set_tts_connect(cfg.tts.announce_connect_disconnect);
+    app.set_set_tts_text(cfg.tts.announce_text_message);
+    app.set_set_tts_mute_deaf(cfg.tts.announce_mute_deaf);
+    app.set_set_tts_channel(cfg.tts.announce_channel_switch);
 
     // Shortcuts & Whisper
     let pick_sc = |bind: Option<PttKeyBind>| -> (i32, SharedString) {
@@ -1118,11 +1547,6 @@ pub fn open_settings_modal(
         WhisperTargetMode::Users => 1,
     };
     app.set_set_wh_mode_idx(wh_mode_idx);
-    app.set_set_wh_mode_val(if wh_mode_idx == 0 {
-        "Channel Tree".into()
-    } else {
-        "User Sessions".into()
-    });
 
     let chans = ordered_channels(snap);
     let whisper_channel_ids: Vec<Option<u32>> = chans.iter().map(|c| Some(c.id)).collect();
@@ -1157,14 +1581,18 @@ pub fn open_settings_modal(
     app.set_set_auto_connect_startup(cfg.network.auto_connect_first_bookmark);
     app.set_set_reconnect_secs(cfg.network.reconnect_delay_secs.to_string().into());
 
-    app.invoke_dismiss_overlays();
-    app.set_active_modal("settings".into());
-
-    SettingsModalChoices {
+    let choices = SettingsModalChoices {
         ptt_choices,
         shortcut_choices,
         whisper_channel_ids,
-    }
+    };
+    sync_settings_choice_labels(app, &choices, zh);
+    sync_troubleshooting_summary(app, &snap.diagnostics, false, snap, zh);
+
+    app.invoke_dismiss_overlays();
+    app.set_active_modal("settings".into());
+
+    choices
 }
 
 pub fn read_settings_from_ui(
@@ -1173,7 +1601,14 @@ pub fn read_settings_from_ui(
     devices: &AudioDeviceList,
     snap: &UiSnapshot,
     choices: &SettingsModalChoices,
-) -> (AudioSettings, ShortcutsConfig, WhisperConfig, NetworkSettings, UiSettings) {
+) -> (
+    AudioSettings,
+    ShortcutsConfig,
+    WhisperConfig,
+    NetworkSettings,
+    UiSettings,
+    TtsSettings,
+) {
     let mut audio = cfg.audio.clone();
 
     let in_idx = app.get_set_in_idx();
@@ -1335,6 +1770,27 @@ pub fn read_settings_from_ui(
         0.0
     };
     audio.audio_cues_enabled = app.get_set_cues();
+    audio.cue_mute_deaf = app.get_set_cue_mute_deaf();
+    audio.cue_ptt_beep = app.get_set_cue_ptt();
+    audio.cue_connect_disconnect = app.get_set_cue_connect();
+    audio.cue_user_join_leave = app.get_set_cue_join_leave();
+    audio.cue_text_message = app.get_set_cue_text();
+    audio.cue_recording = app.get_set_cue_recording();
+    audio.cue_volume = (app.get_set_cue_vol_pct() / 100.0).clamp(0.0, 1.5);
+
+    let tts_rate_i = app
+        .get_set_tts_rate_idx()
+        .clamp(0, (TTS_RATE_CHOICES.len() - 1) as i32) as usize;
+    let tts = TtsSettings {
+        enabled: app.get_set_tts_enabled(),
+        volume: app.get_set_tts_vol_pct().round().clamp(0.0, 100.0) as u8,
+        rate: TTS_RATE_CHOICES[tts_rate_i].0,
+        announce_user_join_leave: app.get_set_tts_join_leave(),
+        announce_connect_disconnect: app.get_set_tts_connect(),
+        announce_text_message: app.get_set_tts_text(),
+        announce_mute_deaf: app.get_set_tts_mute_deaf(),
+        announce_channel_switch: app.get_set_tts_channel(),
+    };
 
     let read_sc = |idx: i32| -> Option<PttKeyBind> {
         choices
@@ -1357,11 +1813,7 @@ pub fn read_settings_from_ui(
         .get(wh_ch_idx)
         .copied()
         .flatten()
-        .or_else(|| {
-            ordered_channels(snap)
-                .get(wh_ch_idx)
-                .map(|c| c.id)
-        })
+        .or_else(|| ordered_channels(snap).get(wh_ch_idx).map(|c| c.id))
         .or(cfg.whisper.channel_id);
     let target_sessions: Vec<u32> = app
         .get_set_wh_sessions()
@@ -1409,25 +1861,44 @@ pub fn read_settings_from_ui(
         UiLanguage::En
     };
 
-    (audio, shortcuts, whisper, network, ui)
+    (audio, shortcuts, whisper, network, ui, tts)
 }
 
 pub fn open_tofu_modal(app: &AppWindow, prompt: &TofuPrompt) {
+    let zh = app.global::<crate::I18n>().get_zh();
     let is_mismatch = matches!(prompt.reason, TofuReason::FingerprintMismatch { .. });
     let header = match &prompt.reason {
-        TofuReason::FirstConnect => format!(
-            "First connection to {}:{}. Verify certificate fingerprint before trusting.",
-            prompt.host, prompt.port
-        ),
-        TofuReason::FingerprintMismatch { expected_sha256, .. } => format!(
-            "WARNING: Certificate fingerprint changed for {}:{}!\nExpected SHA-256: {}",
-            prompt.host, prompt.port, expected_sha256
-        ),
+        TofuReason::FirstConnect => {
+            if zh {
+                format!(
+                    "首次连接到 {}:{}，请在信任前核对证书指纹。",
+                    prompt.host, prompt.port
+                )
+            } else {
+                format!(
+                    "First connection to {}:{}. Verify certificate fingerprint before trusting.",
+                    prompt.host, prompt.port
+                )
+            }
+        }
+        TofuReason::FingerprintMismatch { expected_sha256, .. } => {
+            if zh {
+                format!(
+                    "警告：{}:{} 的证书指纹已变化。\n原记录 SHA-256：{expected_sha256}",
+                    prompt.host, prompt.port
+                )
+            } else {
+                format!(
+                    "WARNING: Certificate fingerprint changed for {}:{}!\nExpected SHA-256: {expected_sha256}",
+                    prompt.host, prompt.port
+                )
+            }
+        }
     };
     let validity = if prompt.valid_from.is_empty() && prompt.valid_until.is_empty() {
-        "Unknown".to_owned()
+        tr(zh, "未知", "Unknown").to_owned()
     } else {
-        format!("{} .. {}", prompt.valid_from, prompt.valid_until)
+        format!("{} ~ {}", prompt.valid_from, prompt.valid_until)
     };
 
     app.set_tofu_prompt_id((prompt.id & 0x7FFF_FFFF) as i32);
@@ -1442,45 +1913,46 @@ pub fn open_tofu_modal(app: &AppWindow, prompt: &TofuPrompt) {
 }
 
 pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
+    let pick = |en: &'static str, cn: &'static str| tr(zh, cn, en);
     let set_vad = |i: usize| {
         app.set_set_vad_idx(i as i32);
-        app.set_set_vad_val(VAD_CHOICES[i].1.into());
+        app.set_set_vad_val(pick(VAD_CHOICES[i].1, VAD_ZH[i]).into());
     };
     let set_preroll = |i: usize| {
         app.set_set_preroll_idx(i as i32);
-        app.set_set_preroll_val(PREROLL_CHOICES[i].1.into());
+        app.set_set_preroll_val(PREROLL_LABELS[i].into());
     };
     let set_bitrate = |i: usize| {
         app.set_set_bitrate_idx(i as i32);
-        app.set_set_bitrate_val(BITRATE_CHOICES[i].1.into());
+        app.set_set_bitrate_val(BITRATE_LABELS[i].into());
     };
     let set_redundancy = |i: usize| {
         app.set_set_tx_redundancy_idx(i as i32);
-        app.set_set_tx_redundancy_val(TX_REDUNDANCY_CHOICES[i].1.into());
+        app.set_set_tx_redundancy_val(pick(TX_REDUNDANCY_CHOICES[i].1, TX_REDUNDANCY_ZH[i]).into());
     };
     let set_tx_ns = |i: usize| {
         app.set_set_tx_ns_idx(i as i32);
-        app.set_set_tx_ns_val(TX_NS_CHOICES[i].1.into());
+        app.set_set_tx_ns_val(pick(TX_NS_CHOICES[i].1, NS_ZH[i]).into());
     };
     let set_rx_ns = |i: usize| {
         app.set_set_rx_ns_idx(i as i32);
-        app.set_set_rx_ns_val(RX_NS_CHOICES[i].1.into());
+        app.set_set_rx_ns_val(pick(RX_NS_CHOICES[i].1, NS_ZH[i]).into());
     };
     let set_deesser = |i: usize| {
         app.set_set_deesser_idx(i as i32);
-        app.set_set_deesser_val(DEESSER_CHOICES[i].1.into());
+        app.set_set_deesser_val(pick(DEESSER_CHOICES[i].1, DEESSER_ZH[i]).into());
     };
     let set_opus_enh = |i: usize| {
         app.set_set_opus_enhance_idx(i as i32);
-        app.set_set_opus_enhance_val(OPUS_ENHANCE_CHOICES[i].1.into());
+        app.set_set_opus_enhance_val(pick(OPUS_ENHANCE_CHOICES[i].1, OPUS_ENHANCE_ZH[i]).into());
     };
     let set_comfort = |i: usize| {
         app.set_set_comfort_ambience_idx(i as i32);
-        app.set_set_comfort_ambience_val(COMFORT_CHOICES[i].1.into());
+        app.set_set_comfort_ambience_val(pick(COMFORT_CHOICES[i].1, COMFORT_ZH[i]).into());
     };
     let set_eq = |i: usize| {
         app.set_set_eq_idx(i as i32);
-        app.set_set_eq_val(RX_EQ_CHOICES[i].1.into());
+        app.set_set_eq_val(pick(RX_EQ_CHOICES[i].1, RX_EQ_ZH[i]).into());
     };
     let set_lim = |i: usize| {
         app.set_set_limiter_ceil_idx(i as i32);
@@ -1488,17 +1960,17 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
     };
     let set_tx_duck = |i: usize| {
         app.set_set_tx_duck_idx(i as i32);
-        app.set_set_tx_duck_val(TX_DUCK_CHOICES[i].1.into());
+        app.set_set_tx_duck_val(pick(TX_DUCK_CHOICES[i].1, TX_DUCK_ZH[i]).into());
     };
     let set_spatial_opts = |mode_i: usize, width_i: usize, strength_i: usize, cd_i: usize| {
         app.set_set_spatial_mode_idx(mode_i as i32);
-        app.set_set_spatial_mode_val(SPATIAL_MODE_CHOICES[mode_i].1.into());
+        app.set_set_spatial_mode_val(pick(SPATIAL_MODE_CHOICES[mode_i].1, SPATIAL_MODE_ZH[mode_i]).into());
         app.set_set_spatial_width_idx(width_i as i32);
-        app.set_set_spatial_width_val(SPATIAL_WIDTH_CHOICES[width_i].1.into());
+        app.set_set_spatial_width_val(SPATIAL_WIDTH_LABELS[width_i].into());
         app.set_set_spatial_strength_idx(strength_i as i32);
-        app.set_set_spatial_strength_val(SPATIAL_STRENGTH_CHOICES[strength_i].1.into());
+        app.set_set_spatial_strength_val(pick(SPATIAL_STRENGTH_CHOICES[strength_i].1, SPATIAL_STRENGTH_ZH[strength_i]).into());
         app.set_set_spatial_cooldown_idx(cd_i as i32);
-        app.set_set_spatial_cooldown_val(SPATIAL_COOLDOWN_CHOICES[cd_i].1.into());
+        app.set_set_spatial_cooldown_val(pick(SPATIAL_COOLDOWN_CHOICES[cd_i].1, SPATIAL_COOLDOWN_ZH[cd_i]).into());
     };
     let set_lufs = |fl: usize, cl: usize, mb: usize, sp: usize| {
         app.set_set_lufs_floor_idx(fl as i32);
@@ -1508,7 +1980,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
         app.set_set_lufs_boost_idx(mb as i32);
         app.set_set_lufs_boost_val(LUFS_BOOST_CHOICES[mb].1.into());
         app.set_set_lufs_speed_idx(sp as i32);
-        app.set_set_lufs_speed_val(LUFS_SPEED_CHOICES[sp].1.into());
+        app.set_set_lufs_speed_val(pick(LUFS_SPEED_CHOICES[sp].1, LUFS_SPEED_ZH[sp]).into());
     };
 
     let label = match preset_id {
@@ -1536,7 +2008,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             set_deesser(1);
             set_eq(1);
             set_lim(0);
-            tr(zh, "低延迟开黑", "Low-Latency Gaming")
+            tr(zh, "低延迟游戏", "Low Latency")
         }
         2 => {
             set_vad(2);
@@ -1562,7 +2034,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             set_deesser(2);
             set_eq(1);
             set_lim(1);
-            tr(zh, "嘈杂环境强降噪", "Noisy Room Max AI")
+            tr(zh, "强力降噪", "Strong Denoise")
         }
         3 => {
             set_vad(0);
@@ -1589,7 +2061,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             set_deesser(0);
             set_eq(0);
             set_lim(0);
-            tr(zh, "录音棚直通", "Studio Raw")
+            tr(zh, "原声直通", "Direct Audio")
         }
         _ => {
             set_vad(1);
@@ -1620,33 +2092,61 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
     };
 
     let notice = if zh {
-        format!("已应用「{label}」预设，点击下方“保存并生效”即可写入配置。")
+        format!("已填入“{label}”预设，点击“应用设置”生效。")
     } else {
-        format!("Applied \"{label}\" preset — click Save & Apply to persist.")
+        format!("\"{label}\" preset loaded — click Apply to save.")
     };
     app.set_set_preset_notice(notice.into());
 }
 
-pub fn format_user_telemetry(user: &UserView, global_rx_ns_enabled: bool) -> String {
+pub fn format_user_telemetry_i18n(
+    user: &UserView,
+    global_rx_ns_enabled: bool,
+    zh: bool,
+) -> String {
     let lufs_state = if user.prefs.gated_lufs_enabled {
-        if user.lufs_frozen {
+        if zh {
+            if user.lufs_frozen {
+                format!("响度 {:+.1} dB（静音保持）", user.lufs_gain_db)
+            } else {
+                format!("响度 {:+.1} dB（追踪中）", user.lufs_gain_db)
+            }
+        } else if user.lufs_frozen {
             format!("LUFS {:+.1} dB (silence hold)", user.lufs_gain_db)
         } else {
             format!("LUFS {:+.1} dB (active)", user.lufs_gain_db)
         }
     } else {
-        "LUFS auto-level off".to_owned()
+        tr(zh, "响度拉平关", "LUFS auto-level off").to_owned()
     };
 
-    let ns_override = match user.prefs.ns_mode {
-        UserRxNsOverride::FollowGlobal => "FollowGlobal",
-        UserRxNsOverride::Off => "Off",
-        UserRxNsOverride::ForceDeepFilter => "ForceDF3",
+    let ns_override = if zh {
+        match user.prefs.ns_mode {
+            UserRxNsOverride::FollowGlobal => "跟随全局",
+            UserRxNsOverride::Off => "关",
+            UserRxNsOverride::ForceDeepFilter => "强制开启",
+        }
+    } else {
+        match user.prefs.ns_mode {
+            UserRxNsOverride::FollowGlobal => "FollowGlobal",
+            UserRxNsOverride::Off => "Off",
+            UserRxNsOverride::ForceDeepFilter => "ForceDF3",
+        }
     };
     let effective_ns = matches!(user.prefs.ns_mode, UserRxNsOverride::ForceDeepFilter)
         || (matches!(user.prefs.ns_mode, UserRxNsOverride::FollowGlobal) && global_rx_ns_enabled)
         || user.ns_active;
-    let ns_state = if effective_ns {
+    let ns_state = if zh {
+        if effective_ns {
+            if user.ns_active && !user.ns_suspended {
+                format!("降噪：运行中（{ns_override}）")
+            } else {
+                format!("降噪：待机（{ns_override}）")
+            }
+        } else {
+            format!("降噪：关（{ns_override}）")
+        }
+    } else if effective_ns {
         if user.ns_active && !user.ns_suspended {
             format!("DeepFilter3: active [{ns_override}]")
         } else {
@@ -1657,7 +2157,15 @@ pub fn format_user_telemetry(user: &UserView, global_rx_ns_enabled: bool) -> Str
     };
 
     let deg = (user.spatial_pan * mumble_core::MAX_SPATIAL_ANGLE_DEG).round() as i32;
-    let base_seat = if deg.abs() < 2 {
+    let base_seat = if zh {
+        if deg.abs() < 2 {
+            "位置：居中 (0°)".to_owned()
+        } else if deg < 0 {
+            format!("位置：左 {}°", -deg)
+        } else {
+            format!("位置：右 {}°", deg)
+        }
+    } else if deg.abs() < 2 {
         "Seat: C (0°)".to_owned()
     } else if deg < 0 {
         format!("Seat: L{}°", -deg)
@@ -1665,93 +2173,161 @@ pub fn format_user_telemetry(user: &UserView, global_rx_ns_enabled: bool) -> Str
         format!("Seat: R{}°", deg)
     };
     let seat_state = if user.prefs.spatial_seat != UserSpatialSeatOverride::Auto {
-        let pin_label = USER_SPATIAL_SEAT_CHOICES
+        let seat_idx = USER_SPATIAL_SEAT_CHOICES
             .iter()
-            .find(|(s, _)| *s == user.prefs.spatial_seat)
-            .map_or("Custom", |(_, l)| *l);
-        format!("{base_seat} [Pin: {pin_label}]")
+            .position(|(s, _)| *s == user.prefs.spatial_seat)
+            .unwrap_or(0);
+        let pin_label = if zh {
+            USER_SPATIAL_SEAT_ZH[seat_idx]
+        } else {
+            USER_SPATIAL_SEAT_CHOICES[seat_idx].1
+        };
+        if zh {
+            format!("{base_seat}（固定：{pin_label}）")
+        } else {
+            format!("{base_seat} [Pin: {pin_label}]")
+        }
     } else {
         base_seat
     };
 
-    format!(
-        "Session {} | RMS {:.1} dBFS | {lufs_state} | {ns_state} | {seat_state}",
-        user.session, user.rms_db
-    )
+    if zh {
+        format!(
+            "会话 {} · 电平 {:.1} dBFS · {lufs_state} · {ns_state} · {seat_state}",
+            user.session, user.rms_db
+        )
+    } else {
+        format!(
+            "Session {} | RMS {:.1} dBFS | {lufs_state} | {ns_state} | {seat_state}",
+            user.session, user.rms_db
+        )
+    }
 }
 
-pub fn format_user_stats(stats: Option<&UserStatsView>, session: u32) -> String {
+pub fn format_user_telemetry(user: &UserView, global_rx_ns_enabled: bool) -> String {
+    format_user_telemetry_i18n(user, global_rx_ns_enabled, false)
+}
+
+pub fn format_user_stats_i18n(stats: Option<&UserStatsView>, session: u32, zh: bool) -> String {
     let Some(s) = stats.filter(|st| st.session == session) else {
-        return format!("Session #{session} — click Refresh Stats to query server telemetry.");
+        return if zh {
+            format!("会话 #{session} · 点击“刷新统计”查询连接数据。")
+        } else {
+            format!("Session #{session} — click Refresh Stats to query server telemetry.")
+        };
     };
     let mut lines = Vec::new();
-    lines.push(format!(
-        "Client: {} | OS: {} | Opus: {} | Strong Cert: {}",
-        s.version.as_deref().unwrap_or("Unknown"),
-        s.os.as_deref().unwrap_or("Unknown"),
-        if s.opus { "Yes" } else { "No" },
-        if s.strong_certificate { "Yes" } else { "No" }
-    ));
-    let ip_str = s.address.as_deref().unwrap_or("Hidden/Unknown");
+    let unknown = tr(zh, "未知", "Unknown");
+    let yes = tr(zh, "是", "Yes");
+    let no = tr(zh, "否", "No");
+    let udp_ping = s.udp_ping_ms.map_or("--".to_owned(), |v| format!("{v:.1}ms"));
+    let tcp_ping = s.tcp_ping_ms.map_or("--".to_owned(), |v| format!("{v:.1}ms"));
+    let ip_str = s
+        .address
+        .as_deref()
+        .unwrap_or(tr(zh, "隐藏", "Hidden/Unknown"));
     let bw_str = s
         .bandwidth_bps
         .map_or("N/A".to_owned(), |b| format!("{} kbps", b / 1000));
-    lines.push(format!(
-        "IP: {ip_str} | Online: {}s | Idle: {}s | BW: {bw_str}",
-        s.online_secs, s.idle_secs
-    ));
-    let udp_ping = s.udp_ping_ms.map_or("--".to_owned(), |v| format!("{v:.1}ms"));
-    let tcp_ping = s.tcp_ping_ms.map_or("--".to_owned(), |v| format!("{v:.1}ms"));
-    lines.push(format!(
-        "Packets UDP: {} (ping {udp_ping}) | TCP: {} (ping {tcp_ping})",
-        s.udp_packets, s.tcp_packets
-    ));
-    lines.push(format!(
-        "From Client -> Good {} / Late {} / Lost {} / Resync {}",
-        s.from_client_good, s.from_client_late, s.from_client_lost, s.from_client_resync
-    ));
-    lines.push(format!(
-        "From Server -> Good {} / Late {} / Lost {} / Resync {}",
-        s.from_server_good, s.from_server_late, s.from_server_lost, s.from_server_resync
-    ));
-    if let Some(first_cert) = s.cert_sha1_hex.first() {
-        lines.push(format!("Cert SHA-1: {first_cert}"));
+    if zh {
+        lines.push(format!(
+            "客户端：{} · 系统：{} · Opus：{} · 强证书：{}",
+            s.version.as_deref().unwrap_or(unknown),
+            s.os.as_deref().unwrap_or(unknown),
+            if s.opus { yes } else { no },
+            if s.strong_certificate { yes } else { no }
+        ));
+        lines.push(format!(
+            "IP：{ip_str} · 在线：{} 秒 · 空闲：{} 秒 · 带宽：{bw_str}",
+            s.online_secs, s.idle_secs
+        ));
+        lines.push(format!(
+            "UDP 包：{}（延迟 {udp_ping}）· TCP 包：{}（延迟 {tcp_ping}）",
+            s.udp_packets, s.tcp_packets
+        ));
+        lines.push(format!(
+            "上行：正常 {} / 延迟 {} / 丢失 {} / 重同步 {}",
+            s.from_client_good, s.from_client_late, s.from_client_lost, s.from_client_resync
+        ));
+        lines.push(format!(
+            "下行：正常 {} / 延迟 {} / 丢失 {} / 重同步 {}",
+            s.from_server_good, s.from_server_late, s.from_server_lost, s.from_server_resync
+        ));
+        if let Some(first_cert) = s.cert_sha1_hex.first() {
+            lines.push(format!("证书 SHA-1：{first_cert}"));
+        }
+    } else {
+        lines.push(format!(
+            "Client: {} | OS: {} | Opus: {} | Strong Cert: {}",
+            s.version.as_deref().unwrap_or(unknown),
+            s.os.as_deref().unwrap_or(unknown),
+            if s.opus { yes } else { no },
+            if s.strong_certificate { yes } else { no }
+        ));
+        lines.push(format!(
+            "IP: {ip_str} | Online: {}s | Idle: {}s | BW: {bw_str}",
+            s.online_secs, s.idle_secs
+        ));
+        lines.push(format!(
+            "Packets UDP: {} (ping {udp_ping}) | TCP: {} (ping {tcp_ping})",
+            s.udp_packets, s.tcp_packets
+        ));
+        lines.push(format!(
+            "From Client -> Good {} / Late {} / Lost {} / Resync {}",
+            s.from_client_good, s.from_client_late, s.from_client_lost, s.from_client_resync
+        ));
+        lines.push(format!(
+            "From Server -> Good {} / Late {} / Lost {} / Resync {}",
+            s.from_server_good, s.from_server_late, s.from_server_lost, s.from_server_resync
+        ));
+        if let Some(first_cert) = s.cert_sha1_hex.first() {
+            lines.push(format!("Cert SHA-1: {first_cert}"));
+        }
     }
     lines.join("\n")
 }
 
+pub fn format_user_stats(stats: Option<&UserStatsView>, session: u32) -> String {
+    format_user_stats_i18n(stats, session, false)
+}
+
 pub fn sync_user_stats_text(app: &AppWindow, snap: &UiSnapshot) {
+    let zh = app.global::<crate::I18n>().get_zh();
     let sid = app.get_um_session() as u32;
-    app.set_um_stats_summary(format_user_stats(snap.user_stats.as_ref(), sid).into());
+    app.set_um_stats_summary(format_user_stats_i18n(snap.user_stats.as_ref(), sid, zh).into());
+}
+
+pub fn format_user_badges_summary_i18n(user: &UserView, zh: bool) -> String {
+    let mut b = Vec::new();
+    if user.user_id.is_some() {
+        b.push(tr(zh, "已注册", "Reg"));
+    }
+    if user.prefs.local_priority || user.server_priority {
+        b.push(tr(zh, "优先", "Priority"));
+    }
+    if user.prefs.local_mute {
+        b.push(tr(zh, "本地静音", "LocalMute"));
+    }
+    if user.ignore_messages {
+        b.push(tr(zh, "屏蔽消息", "NoMsg"));
+    }
+    if user.server_mute {
+        b.push(tr(zh, "服务器静音", "SrvMute"));
+    }
+    if user.server_deaf {
+        b.push(tr(zh, "服务器拒听", "SrvDeaf"));
+    }
+    if user.suppressed {
+        b.push(tr(zh, "被压制", "Suppressed"));
+    }
+    if user.recording {
+        b.push(tr(zh, "录音中", "Rec"));
+    }
+    b.join(" · ")
 }
 
 pub fn format_user_badges_summary(user: &UserView) -> String {
-    let mut b = Vec::new();
-    if user.user_id.is_some() {
-        b.push("Reg");
-    }
-    if user.prefs.local_priority || user.server_priority {
-        b.push("Priority");
-    }
-    if user.prefs.local_mute {
-        b.push("LocalMute");
-    }
-    if user.ignore_messages {
-        b.push("NoMsg");
-    }
-    if user.server_mute {
-        b.push("SrvMute");
-    }
-    if user.server_deaf {
-        b.push("SrvDeaf");
-    }
-    if user.suppressed {
-        b.push("Suppressed");
-    }
-    if user.recording {
-        b.push("Rec");
-    }
-    b.join(" · ")
+    format_user_badges_summary_i18n(user, false)
 }
 
 pub fn sync_user_modal_live(
@@ -1761,10 +2337,11 @@ pub fn sync_user_modal_live(
     dark: bool,
     avatar_cache: &mut HashMap<String, slint::Image>,
 ) {
+    let zh = app.global::<crate::I18n>().get_zh();
     let global_rx_ns = snap.audio_settings.rx_denoise_strength != ConfigDeepFilterStrength::Off;
-    app.set_um_telemetry(format_user_telemetry(user, global_rx_ns).into());
+    app.set_um_telemetry(format_user_telemetry_i18n(user, global_rx_ns, zh).into());
     app.set_um_in_comfort_window(user.in_comfort_window);
-    app.set_um_badges(format_user_badges_summary(user).into());
+    app.set_um_badges(format_user_badges_summary_i18n(user, zh).into());
     app.set_um_registered(user.user_id.is_some());
     let av_opt = user
         .avatar
@@ -1857,6 +2434,7 @@ pub fn open_user_modal(
     dark: bool,
     avatar_cache: &mut HashMap<String, slint::Image>,
 ) -> Vec<u32> {
+    let zh = app.global::<crate::I18n>().get_zh();
     app.set_um_tab(0);
     app.set_um_session(user.session as i32);
     app.set_um_name(user.name.clone().into());
@@ -1869,10 +2447,8 @@ pub fn open_user_modal(
     app.set_um_volume_pct((user.prefs.volume * 100.0).clamp(0.0, 200.0));
     app.set_user_vol_dragging(false);
 
-    let ns_modes: Vec<SharedString> = USER_NS_LABELS
-        .iter()
-        .map(|s| SharedString::from(*s))
-        .collect();
+    let ns_src = if zh { USER_NS_LABELS_ZH } else { USER_NS_LABELS };
+    let ns_modes: Vec<SharedString> = ns_src.iter().map(|s| SharedString::from(*s)).collect();
     sync_model_rc(&app.get_um_ns_modes(), ns_modes, |m| app.set_um_ns_modes(m));
     let ns_idx = match user.prefs.ns_mode {
         UserRxNsOverride::FollowGlobal => 0,
@@ -1880,13 +2456,17 @@ pub fn open_user_modal(
         UserRxNsOverride::ForceDeepFilter => 2,
     };
     app.set_um_ns_idx(ns_idx as i32);
-    app.set_um_ns_val(USER_NS_LABELS[ns_idx].into());
+    app.set_um_ns_val(ns_src[ns_idx].into());
 
-    let seat_labels: Vec<SharedString> = USER_SPATIAL_SEAT_CHOICES
-        .iter()
-        .map(|(_, s)| SharedString::from(*s))
-        .collect();
-    sync_model_rc(&app.get_um_spatial_seats(), seat_labels, |m| {
+    let seat_labels: Vec<SharedString> = if zh {
+        USER_SPATIAL_SEAT_ZH.iter().map(|s| SharedString::from(*s)).collect()
+    } else {
+        USER_SPATIAL_SEAT_CHOICES
+            .iter()
+            .map(|(_, s)| SharedString::from(*s))
+            .collect()
+    };
+    sync_model_rc(&app.get_um_spatial_seats(), seat_labels.clone(), |m| {
         app.set_um_spatial_seats(m)
     });
     let seat_idx = USER_SPATIAL_SEAT_CHOICES
@@ -1894,7 +2474,7 @@ pub fn open_user_modal(
         .position(|(seat, _)| *seat == user.prefs.spatial_seat)
         .unwrap_or(0);
     app.set_um_spatial_seat_idx(seat_idx as i32);
-    app.set_um_spatial_seat_val(USER_SPATIAL_SEAT_CHOICES[seat_idx].1.into());
+    app.set_um_spatial_seat_val(seat_labels[seat_idx].clone());
 
     app.set_um_local_comment(user.local_comment.clone().unwrap_or_default().into());
     app.set_um_server_muted(user.server_mute);
@@ -1932,15 +2512,26 @@ pub fn sync_channel_modal_live(
     ch: &ChannelView,
     avatar_cache: &mut HashMap<String, slint::Image>,
 ) {
+    let zh = app.global::<crate::I18n>().get_zh();
     app.set_cm_name(ch.name.clone().into());
     let max_u = ch
         .max_users
         .filter(|&m| m > 0)
-        .map_or("Unlimited".to_owned(), |m| m.to_string());
+        .map_or_else(|| tr(zh, "不限", "Unlimited").to_owned(), |m| m.to_string());
     let perms_str = ch
         .permissions
-        .map_or("Unknown".to_owned(), |p| format!("0x{p:X}"));
-    app.set_cm_info_summary(
+        .map_or_else(|| tr(zh, "未知", "Unknown").to_owned(), |p| format!("0x{p:X}"));
+    let summary = if zh {
+        format!(
+            "ID: {} · 排序: {} · 人数: {}（上限 {}） · 临时: {} · 权限: {}",
+            ch.id,
+            ch.position,
+            ch.user_count,
+            max_u,
+            if ch.temporary { "是" } else { "否" },
+            perms_str
+        )
+    } else {
         format!(
             "Channel ID: {} | Position: {} | Users: {} (Max: {}) | Temp: {} | Perms: {}",
             ch.id,
@@ -1950,8 +2541,8 @@ pub fn sync_channel_modal_live(
             if ch.temporary { "Yes" } else { "No" },
             perms_str
         )
-        .into(),
-    );
+    };
+    app.set_cm_info_summary(summary.into());
     app.set_cm_description_ro(ch.description.clone().unwrap_or_default().into());
     sync_model_rc(
         &app.get_cm_desc_links(),
@@ -2078,33 +2669,33 @@ pub fn open_channel_modal(
     other_ids
 }
 
-pub fn perm_mask_labels(mask: u32) -> String {
-    const FLAGS: [(u32, &str); 13] = [
-        (0x00001, "Write"),
-        (0x00002, "Traverse"),
-        (0x00004, "Enter"),
-        (0x00008, "Speak"),
-        (0x00010, "MuteDeaf"),
-        (0x00020, "Move"),
-        (0x00040, "MakeCh"),
-        (0x00080, "Link"),
-        (0x00100, "Whisper"),
-        (0x00200, "Text"),
-        (0x00400, "TempCh"),
-        (0x00800, "Listen"),
-        (0x10000, "Kick"),
+pub fn perm_mask_labels_i18n(mask: u32, zh: bool) -> String {
+    const FLAGS: [(u32, &str, &str); 13] = [
+        (0x00001, "Write", "管理"),
+        (0x00002, "Traverse", "遍历"),
+        (0x00004, "Enter", "进入"),
+        (0x00008, "Speak", "发言"),
+        (0x00010, "MuteDeaf", "静音/拒听"),
+        (0x00020, "Move", "移动"),
+        (0x00040, "MakeCh", "建频道"),
+        (0x00080, "Link", "链接"),
+        (0x00100, "Whisper", "耳语"),
+        (0x00200, "Text", "文字"),
+        (0x00400, "TempCh", "临时频道"),
+        (0x00800, "Listen", "旁听"),
+        (0x10000, "Kick", "踢人"),
     ];
     let mut parts = Vec::new();
-    for (bit, name) in FLAGS {
+    for (bit, en, cn) in FLAGS {
         if (mask & bit) != 0 {
-            parts.push(name);
+            parts.push(tr(zh, cn, en));
         }
     }
     if (mask & 0x2_0000) != 0 {
-        parts.push("Ban");
+        parts.push(tr(zh, "封禁", "Ban"));
     }
     if (mask & 0x4_0000) != 0 {
-        parts.push("Reg");
+        parts.push(tr(zh, "注册", "Reg"));
     }
     if parts.is_empty() {
         format!("0x{mask:X}")
@@ -2113,42 +2704,65 @@ pub fn perm_mask_labels(mask: u32) -> String {
     }
 }
 
-pub fn format_acl_rule_model(index: usize, r: &AclRuleView) -> AclRuleModel {
+pub fn perm_mask_labels(mask: u32) -> String {
+    perm_mask_labels_i18n(mask, false)
+}
+
+pub fn format_acl_rule_model_i18n(index: usize, r: &AclRuleView, zh: bool) -> AclRuleModel {
     let target = match (&r.group, r.user_id) {
         (Some(g), _) => g.clone(),
-        (None, Some(uid)) => format!("User #{uid}"),
-        _ => "Everyone".to_owned(),
+        (None, Some(uid)) => {
+            if zh {
+                format!("成员 #{uid}")
+            } else {
+                format!("User #{uid}")
+            }
+        }
+        _ => tr(zh, "所有人", "Everyone").to_owned(),
     };
     let mut flags = Vec::new();
     if r.inherited {
-        flags.push("Inherited");
+        flags.push(tr(zh, "继承", "Inherited"));
     }
     if r.apply_here {
-        flags.push("Here");
+        flags.push(tr(zh, "当前", "Here"));
     }
     if r.apply_subs {
-        flags.push("Subs");
+        flags.push(tr(zh, "子频道", "Subs"));
     }
     let mut perm_parts = Vec::new();
     if r.grant != 0 {
-        perm_parts.push(format!("Allow: {}", perm_mask_labels(r.grant)));
+        perm_parts.push(format!(
+            "{}: {}",
+            tr(zh, "允许", "Allow"),
+            perm_mask_labels_i18n(r.grant, zh)
+        ));
     }
     if r.deny != 0 {
-        perm_parts.push(format!("Deny: {}", perm_mask_labels(r.deny)));
+        perm_parts.push(format!(
+            "{}: {}",
+            tr(zh, "拒绝", "Deny"),
+            perm_mask_labels_i18n(r.deny, zh)
+        ));
     }
     if perm_parts.is_empty() {
-        perm_parts.push("No permissions set".to_owned());
+        perm_parts.push(tr(zh, "未设置权限", "No permissions set").to_owned());
     }
     AclRuleModel {
         index: index as i32,
         target: SharedString::from(target),
-        flags: SharedString::from(flags.join(", ")),
-        perms: SharedString::from(perm_parts.join(" | ")),
+        flags: SharedString::from(flags.join(" · ")),
+        perms: SharedString::from(perm_parts.join(" · ")),
         inherited: r.inherited,
     }
 }
 
+pub fn format_acl_rule_model(index: usize, r: &AclRuleView) -> AclRuleModel {
+    format_acl_rule_model_i18n(index, r, false)
+}
+
 pub fn sync_acl_model(app: &AppWindow, acl: Option<&AclView>) {
+    let zh = app.global::<crate::I18n>().get_zh();
     if let Some(acl) = acl {
         app.set_cm_acl_loaded(true);
         app.set_cm_acl_inherit(acl.inherit_acls);
@@ -2156,7 +2770,7 @@ pub fn sync_acl_model(app: &AppWindow, acl: Option<&AclView>) {
             .acls
             .iter()
             .enumerate()
-            .map(|(i, r)| format_acl_rule_model(i, r))
+            .map(|(i, r)| format_acl_rule_model_i18n(i, r, zh))
             .collect();
         sync_model_rc(&app.get_acl_rules(), rules, |m| app.set_acl_rules(m));
     } else {
@@ -2220,17 +2834,28 @@ pub fn read_new_acl_rule_from_ui(app: &AppWindow, is_grant: bool) -> Option<AclR
     })
 }
 
-pub fn format_ban_duration(secs: u32) -> String {
+pub fn format_ban_duration_i18n(secs: u32, zh: bool) -> String {
     if secs == 0 {
-        "Permanent".to_owned()
+        tr(zh, "永久", "Permanent").to_owned()
     } else if secs >= 3600 {
-        format!("{}h", secs / 3600)
+        if zh {
+            format!("{} 小时", secs / 3600)
+        } else {
+            format!("{}h", secs / 3600)
+        }
+    } else if zh {
+        format!("{} 分钟", (secs / 60).max(1))
     } else {
         format!("{}m", (secs / 60).max(1))
     }
 }
 
+pub fn format_ban_duration(secs: u32) -> String {
+    format_ban_duration_i18n(secs, false)
+}
+
 pub fn sync_ban_list_model(app: &AppWindow, bans: &[BanView]) {
+    let zh = app.global::<crate::I18n>().get_zh();
     let models: Vec<BanEntryModel> = bans
         .iter()
         .enumerate()
@@ -2239,7 +2864,7 @@ pub fn sync_ban_list_model(app: &AppWindow, bans: &[BanView]) {
             name: SharedString::from(b.name.as_str()),
             address: SharedString::from(format!("{}/{}", b.address, b.mask)),
             reason: SharedString::from(b.reason.as_str()),
-            duration_text: SharedString::from(format_ban_duration(b.duration)),
+            duration_text: SharedString::from(format_ban_duration_i18n(b.duration, zh)),
         })
         .collect();
     sync_model_rc(&app.get_ban_entries(), models, |m| app.set_ban_entries(m));
@@ -2250,43 +2875,79 @@ pub fn sync_server_hub_models(
     snap: &UiSnapshot,
     avatar_cache: &mut HashMap<String, slint::Image>,
 ) {
+    let zh = app.global::<crate::I18n>().get_zh();
     let info_text = if let Some(si) = &snap.server_info {
         let mut lines = Vec::new();
-        lines.push(format!("Endpoint: {}:{}", si.host, si.port));
-        lines.push(format!(
-            "Version: {} ({})",
-            si.version.as_deref().unwrap_or("Unknown"),
-            si.release.as_deref().unwrap_or("Murmur")
-        ));
-        if let Some(os) = &si.os {
-            lines.push(format!("Server OS: {os}"));
-        }
-        lines.push(format!(
-            "Max Bandwidth: {} | Max Users: {} | HTML: {} | Recording Allowed: {}",
-            si.max_bandwidth_bps
-                .map_or("Unlimited".to_owned(), |b| format!("{} kbps", b / 1000)),
-            si.max_users.map_or("Unlimited".to_owned(), |m| m.to_string()),
-            if si.allow_html { "Yes" } else { "No" },
-            if si.recording_allowed { "Yes" } else { "No" }
-        ));
-        if let Some(issuer) = &si.cert_issuer {
-            lines.push(format!("Cert Issuer: {issuer}"));
-        }
-        if let Some(sha1) = &si.cert_sha1 {
-            lines.push(format!("Cert SHA-1: {sha1}"));
-        }
-        if let Some(sha256) = &si.cert_sha256 {
-            lines.push(format!("Cert SHA-256: {sha256}"));
-        }
-        if let Some(welcome) = &si.welcome_text {
-            let plain = strip_html_basic(welcome);
-            if !plain.is_empty() {
-                lines.push(format!("Welcome: {plain}"));
+        let max_bw = si
+            .max_bandwidth_bps
+            .map_or_else(|| tr(zh, "不限", "Unlimited").to_owned(), |b| format!("{} kbps", b / 1000));
+        let max_u = si
+            .max_users
+            .map_or_else(|| tr(zh, "不限", "Unlimited").to_owned(), |m| m.to_string());
+        if zh {
+            lines.push(format!("地址：{}:{}", si.host, si.port));
+            lines.push(format!(
+                "版本：{} ({})",
+                si.version.as_deref().unwrap_or("未知"),
+                si.release.as_deref().unwrap_or("Murmur")
+            ));
+            if let Some(os) = &si.os {
+                lines.push(format!("系统：{os}"));
+            }
+            lines.push(format!(
+                "上限带宽：{max_bw} · 人数上限：{max_u} · HTML：{} · 允许录音：{}",
+                if si.allow_html { "允许" } else { "禁止" },
+                if si.recording_allowed { "允许" } else { "禁止" }
+            ));
+            if let Some(issuer) = &si.cert_issuer {
+                lines.push(format!("证书签发者：{issuer}"));
+            }
+            if let Some(sha1) = &si.cert_sha1 {
+                lines.push(format!("证书 SHA-1：{sha1}"));
+            }
+            if let Some(sha256) = &si.cert_sha256 {
+                lines.push(format!("证书 SHA-256：{sha256}"));
+            }
+            if let Some(welcome) = &si.welcome_text {
+                let plain = strip_html_basic(welcome);
+                if !plain.is_empty() {
+                    lines.push(format!("欢迎消息：{plain}"));
+                }
+            }
+        } else {
+            lines.push(format!("Endpoint: {}:{}", si.host, si.port));
+            lines.push(format!(
+                "Version: {} ({})",
+                si.version.as_deref().unwrap_or("Unknown"),
+                si.release.as_deref().unwrap_or("Murmur")
+            ));
+            if let Some(os) = &si.os {
+                lines.push(format!("Server OS: {os}"));
+            }
+            lines.push(format!(
+                "Max Bandwidth: {max_bw} | Max Users: {max_u} | HTML: {} | Recording Allowed: {}",
+                if si.allow_html { "Yes" } else { "No" },
+                if si.recording_allowed { "Yes" } else { "No" }
+            ));
+            if let Some(issuer) = &si.cert_issuer {
+                lines.push(format!("Cert Issuer: {issuer}"));
+            }
+            if let Some(sha1) = &si.cert_sha1 {
+                lines.push(format!("Cert SHA-1: {sha1}"));
+            }
+            if let Some(sha256) = &si.cert_sha256 {
+                lines.push(format!("Cert SHA-256: {sha256}"));
+            }
+            if let Some(welcome) = &si.welcome_text {
+                let plain = strip_html_basic(welcome);
+                if !plain.is_empty() {
+                    lines.push(format!("Welcome: {plain}"));
+                }
             }
         }
         lines.join("\n")
     } else {
-        "Not connected to a server.".to_owned()
+        tr(zh, "未连接服务器。", "Not connected to a server.").to_owned()
     };
     app.set_server_info_text(info_text.into());
 
@@ -2333,16 +2994,16 @@ pub fn sync_server_hub_models(
         .map(|ca| {
             let mut scopes = Vec::new();
             if (ca.context & 0x01) != 0 {
-                scopes.push("Server");
+                scopes.push(tr(zh, "服务器", "Server"));
             }
             if (ca.context & 0x02) != 0 {
-                scopes.push("Channel");
+                scopes.push(tr(zh, "频道", "Channel"));
             }
             if (ca.context & 0x04) != 0 {
-                scopes.push("User");
+                scopes.push(tr(zh, "成员", "User"));
             }
             let scope_text = if scopes.is_empty() {
-                "Server".to_owned()
+                tr(zh, "服务器", "Server").to_owned()
             } else {
                 scopes.join("/")
             };

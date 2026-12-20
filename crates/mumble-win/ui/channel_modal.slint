@@ -87,12 +87,12 @@ export component ChannelModal inherits Rectangle {
     ModalBackdrop { }
 
     Rectangle {
-        width: min(580px, host-width - 28px);
-        height: min(500px, host-height - 28px);
+        width: min(600px, host-width - 32px);
+        height: min(520px, host-height - 32px);
         x: (host-width - self.width) / 2;
         y: (host-height - self.height) / 2;
         border-radius: Theme.radius-md;
-        background: Theme.surface-raised;
+        background: Theme.surface-modal;
         border-width: 1px;
         border-color: Theme.border-strong;
         clip: true;
@@ -102,12 +102,12 @@ export component ChannelModal inherits Rectangle {
 
             // Header
             Rectangle {
-                height: 44px;
+                height: 48px;
                 clip: true;
-                background: Theme.surface-alt;
+                background: Theme.surface-bar;
                 HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 10px;
+                    padding-left: 16px;
+                    padding-right: 12px;
                     spacing: 8px;
                     VerticalLayout {
                         alignment: center;
@@ -121,9 +121,9 @@ export component ChannelModal inherits Rectangle {
                     Text {
                         horizontal-stretch: 1;
                         min-width: 0px;
-                        text: (I18n.zh ? "频道: " : "Channel: ") + root.cm-name;
-                        font-size: 14px;
-                        font-weight: 700;
+                        text: root.cm-name != "" ? root.cm-name : (I18n.zh ? "频道" : "Channel");
+                        font-size: Theme.fs-title-md;
+                        font-weight: 600;
                         color: Theme.text;
                         vertical-alignment: center;
                         overflow: elide;
@@ -137,14 +137,14 @@ export component ChannelModal inherits Rectangle {
             }
             Rectangle { height: 1px; background: Theme.border; }
 
-            // Tab Bar
+            // Tab Strip
             Rectangle {
-                height: 40px;
+                height: 44px;
                 clip: true;
-                background: Theme.surface;
+                background: Theme.surface-rail;
                 HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 12px;
+                    padding-left: 16px;
+                    padding-right: 16px;
                     spacing: 6px;
                     alignment: start;
 
@@ -152,7 +152,7 @@ export component ChannelModal inherits Rectangle {
                         alignment: center;
                         horizontal-stretch: 0;
                         TabChip {
-                            text: I18n.zh ? "信息与收听" : "Info & Listen";
+                            text: I18n.zh ? "信息与旁听" : "Info & Listen";
                             selected: root.cm-tab == 0;
                             clicked => { root.cm-tab = 0; root.channel-tab-changed(0); }
                         }
@@ -170,14 +170,14 @@ export component ChannelModal inherits Rectangle {
                         alignment: center;
                         horizontal-stretch: 0;
                         TabChip {
-                            text: I18n.zh ? "权限控制 (ACL)" : "ACL Editor";
+                            text: I18n.zh ? "权限控制" : "Permissions";
                             selected: root.cm-tab == 2;
                             clicked => { root.cm-tab = 2; root.channel-tab-changed(2); }
                         }
                     }
                 }
             }
-            Rectangle { height: 1px; background: Theme.border-subtle; }
+            Rectangle { height: 1px; background: Theme.border; }
 
             cm-scroll := ScrollView {
                 vertical-stretch: 1;
@@ -186,123 +186,112 @@ export component ChannelModal inherits Rectangle {
 
                 VerticalLayout {
                     x: 0px;
-                    width: max(60px, cm-scroll.visible-width - 14px);
-                    padding: 14px;
-                    spacing: 10px;
+                    width: max(120px, cm-scroll.visible-width - 4px);
+                    padding: 16px;
+                    spacing: 14px;
                     alignment: start;
 
                     // ---- TAB 0: INFO & LISTEN ----
                     if root.cm-tab == 0 : VerticalLayout {
-                        spacing: 9px;
+                        spacing: 12px;
 
-                        SectionLabel { text: I18n.zh ? "频道详情" : "CHANNEL DETAILS"; }
+                        SectionLabel { text: I18n.zh ? "频道详情" : "Channel Details"; }
                         Text {
                             width: 100%;
                             text: root.cm-info-summary;
-                            font-size: 12px;
-                            color: Theme.text;
+                            font-size: Theme.fs-label-md;
+                            color: Theme.text-muted;
                             wrap: word-wrap;
                         }
                         if root.cm-links-text != "" : Text {
                             width: 100%;
-                            text: (I18n.zh ? "已连接频道: " : "Linked Channels: ") + root.cm-links-text;
-                            font-size: 11.5px;
-                            font-weight: 600;
+                            text: (I18n.zh ? "已链接频道：" : "Linked channels: ") + root.cm-links-text;
+                            font-size: Theme.fs-label-md;
+                            font-weight: 500;
                             color: Theme.accent;
                             wrap: word-wrap;
                         }
 
-                        Rectangle {
-                            border-radius: Theme.radius-default;
-                            border-width: 1px;
-                            border-color: Theme.border;
-                            background: Theme.surface-alt;
-                            VerticalLayout {
-                                padding: 10px;
-                                spacing: 8px;
+                        if root.cm-desc-loading : Text {
+                            width: 100%;
+                            text: I18n.zh ? "正在加载描述…" : "Loading description…";
+                            font-size: Theme.fs-label-sm;
+                            color: Theme.accent;
+                        }
 
-                                if root.cm-desc-loading : Text {
-                                    width: 100%;
-                                    text: I18n.zh ? "正在加载完整频道描述…" : "Loading channel description…";
-                                    font-size: Theme.fs-label-sm;
-                                    color: Theme.accent;
-                                }
+                        Text {
+                            width: 100%;
+                            text: root.cm-description-ro != ""
+                                ? root.cm-description-ro
+                                : ((root.cm-desc-links.length == 0 && root.cm-desc-images.length == 0)
+                                    ? (I18n.zh ? "暂无描述。" : "No description.")
+                                    : "");
+                            font-size: Theme.fs-body-sm;
+                            color: root.cm-description-ro != "" ? Theme.text : Theme.text-muted;
+                            wrap: word-wrap;
+                        }
 
-                                Text {
-                                    width: 100%;
-                                    text: root.cm-description-ro != ""
-                                        ? root.cm-description-ro
-                                        : ((root.cm-desc-links.length == 0 && root.cm-desc-images.length == 0)
-                                            ? (I18n.zh ? "(暂无频道描述)" : "(No description)")
-                                            : "");
-                                    font-size: Theme.fs-body-sm;
-                                    color: root.cm-description-ro != "" ? Theme.text : Theme.text-muted;
-                                    wrap: word-wrap;
-                                }
-
-                                if root.cm-desc-links.length > 0 : VerticalLayout {
-                                    spacing: 4px;
-                                    for lnk in root.cm-desc-links : Rectangle {
-                                        height: 26px;
-                                        border-radius: Theme.radius-sm;
-                                        border-width: 1px;
-                                        border-color: cl-ta.has-hover ? Theme.accent-border : Theme.border;
-                                        background: cl-ta.has-hover ? Theme.surface-hover : Theme.surface-raised;
-                                        HorizontalLayout {
-                                            padding-left: 8px;
-                                            padding-right: 8px;
-                                            spacing: 5px;
-                                            VerticalLayout {
-                                                alignment: center;
-                                                horizontal-stretch: 0;
-                                                VectorIcon { name: "link"; icon-size: 12px; icon-color: Theme.accent; }
-                                            }
-                                            Text {
-                                                horizontal-stretch: 1;
-                                                min-width: 0px;
-                                                text: lnk.label == lnk.url ? lnk.url : (lnk.label + " · " + lnk.url);
-                                                font-size: Theme.fs-label-sm;
-                                                color: Theme.accent;
-                                                vertical-alignment: center;
-                                                overflow: elide;
-                                            }
-                                        }
-                                        cl-ta := TouchArea {
-                                            mouse-cursor: pointer;
-                                            clicked => { root.open-url(lnk.url); }
-                                        }
-                                    }
-                                }
-
-                                if root.cm-desc-images.length > 0 : HorizontalLayout {
+                        if root.cm-desc-links.length > 0 : VerticalLayout {
+                            spacing: 4px;
+                            for lnk in root.cm-desc-links : Rectangle {
+                                height: 30px;
+                                border-radius: Theme.radius-sm;
+                                border-width: 1px;
+                                border-color: cl-ta.has-hover ? Theme.accent-border : Theme.border;
+                                background: cl-ta.has-hover ? Theme.surface-hover : Theme.surface-modal;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
                                     spacing: 6px;
-                                    alignment: start;
-                                    for im[idx] in root.cm-desc-images : Rectangle {
-                                        property <float> r: min(1.0, min(140.0 / max(1.0, im.width-px), 90.0 / max(1.0, im.height-px)));
-                                        width: max(36.0, im.width-px * self.r) * 1px;
-                                        height: max(28.0, im.height-px * self.r) * 1px;
-                                        border-radius: Theme.radius-sm;
-                                        border-width: 1px;
-                                        border-color: ci-ta.has-hover ? Theme.accent : Theme.border;
-                                        background: Theme.surface-chat;
-                                        clip: true;
-                                        Image {
-                                            width: 100%;
-                                            height: 100%;
-                                            source: im.img;
-                                            image-fit: contain;
-                                        }
-                                        ci-ta := TouchArea {
-                                            mouse-cursor: pointer;
-                                            clicked => { root.open-desc-image(idx); }
-                                        }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 0;
+                                        VectorIcon { name: "link"; icon-size: 12px; icon-color: Theme.accent; }
                                     }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        text: lnk.label == lnk.url ? lnk.url : (lnk.label + " · " + lnk.url);
+                                        font-size: Theme.fs-label-sm;
+                                        color: Theme.accent;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                                cl-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.open-url(lnk.url); }
+                                }
+                            }
+                        }
+
+                        if root.cm-desc-images.length > 0 : HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            for im[idx] in root.cm-desc-images : Rectangle {
+                                property <float> r: min(1.0, min(140.0 / max(1.0, im.width-px), 90.0 / max(1.0, im.height-px)));
+                                width: max(36.0, im.width-px * self.r) * 1px;
+                                height: max(28.0, im.height-px * self.r) * 1px;
+                                border-radius: Theme.radius-sm;
+                                border-width: 1px;
+                                border-color: ci-ta.has-hover ? Theme.accent : Theme.border;
+                                background: Theme.surface-rail;
+                                clip: true;
+                                Image {
+                                    width: 100%;
+                                    height: 100%;
+                                    source: im.img;
+                                    image-fit: contain;
+                                }
+                                ci-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.open-desc-image(idx); }
                                 }
                             }
                         }
 
                         HorizontalLayout {
-                            spacing: 6px;
+                            spacing: 8px;
                             alignment: start;
                             AppButton {
                                 text: I18n.zh ? "进入频道" : "Join";
@@ -310,7 +299,7 @@ export component ChannelModal inherits Rectangle {
                                 clicked => { root.join-channel-clicked(root.cm-id); }
                             }
                             AppButton {
-                                text: I18n.zh ? "发消息至子树" : "Msg Tree";
+                                text: I18n.zh ? "发消息至子树" : "Message Tree";
                                 clicked => { root.set-chat-tree(root.cm-id); }
                             }
                             AppButton {
@@ -319,13 +308,14 @@ export component ChannelModal inherits Rectangle {
                             }
                             if root.cm-id != 0 : AppButton {
                                 danger: true;
-                                text: I18n.zh ? "删除频道" : "Delete";
+                                ghost: true;
+                                text: I18n.zh ? "删除" : "Delete";
                                 clicked => { root.remove-channel-clicked(root.cm-id); }
                             }
                         }
 
-                        Rectangle { height: 1px; background: Theme.border-subtle; }
-                        SectionLabel { text: I18n.zh ? "多频道旁听 (Mumble 1.4+)" : "CHANNEL LISTENING (MUMBLE 1.4+)"; }
+                        Rectangle { height: 1px; background: Theme.border; }
+                        SectionLabel { text: I18n.zh ? "频道旁听" : "Channel Listening"; }
                         HorizontalLayout {
                             spacing: 10px;
                             VerticalLayout {
@@ -339,14 +329,14 @@ export component ChannelModal inherits Rectangle {
                                 }
                             }
                             Text {
-                                text: I18n.zh ? "旁听音量:" : "Vol:";
-                                font-size: Theme.fs-label-sm;
-                                color: Theme.text;
+                                text: I18n.zh ? "音量" : "Vol";
+                                font-size: Theme.fs-label-md;
+                                color: Theme.text-muted;
                                 vertical-alignment: center;
                             }
                             AppComboBox {
                                 combo-id: "cm-listen-vol";
-                                width: 110px;
+                                width: 108px;
                                 model: ["50%", "75%", "100%", "125%", "150%", "200%"];
                                 current-index <=> root.cm-listen-vol-idx;
                                 current-value <=> root.cm-listen-vol-val;
@@ -355,9 +345,9 @@ export component ChannelModal inherits Rectangle {
                         }
 
                         if root.cm-other-channel-names.length > 0 : VerticalLayout {
-                            spacing: 6px;
-                            Rectangle { height: 1px; background: Theme.border-subtle; }
-                            SectionLabel { text: I18n.zh ? "链接 / 取消链接频道" : "LINK / UNLINK CHANNELS"; }
+                            spacing: 8px;
+                            Rectangle { height: 1px; background: Theme.border; }
+                            SectionLabel { text: I18n.zh ? "链接频道" : "Link Channels"; }
                             HorizontalLayout {
                                 spacing: 8px;
                                 AppComboBox {
@@ -382,10 +372,10 @@ export component ChannelModal inherits Rectangle {
 
                     // ---- TAB 1: EDIT / CREATE ----
                     if root.cm-tab == 1 : VerticalLayout {
-                        spacing: 9px;
+                        spacing: 10px;
 
                         AppCheckBox {
-                            text: I18n.zh ? "新建子频道（不勾选则为编辑当前频道）" : "Create new subchannel (unchecked = edit current)";
+                            text: I18n.zh ? "新建子频道" : "Create new subchannel";
                             checked <=> root.cm-create-mode;
                             toggled(checked) => {
                                 root.channel-create-mode-toggled(checked);
@@ -393,12 +383,11 @@ export component ChannelModal inherits Rectangle {
                         }
 
                         HorizontalLayout {
-                            spacing: 8px;
+                            spacing: 10px;
                             Text {
-                                width: 92px;
-                                text: I18n.zh ? "频道名称:" : "Name:";
-                                font-size: Theme.fs-label-sm;
-                                font-weight: 600;
+                                width: 88px;
+                                text: I18n.zh ? "名称" : "Name";
+                                font-size: Theme.fs-label-md;
                                 color: Theme.text;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -407,12 +396,11 @@ export component ChannelModal inherits Rectangle {
                         }
 
                         HorizontalLayout {
-                            spacing: 8px;
+                            spacing: 10px;
                             Text {
-                                width: 92px;
-                                text: I18n.zh ? "频道描述:" : "Description:";
-                                font-size: Theme.fs-label-sm;
-                                font-weight: 600;
+                                width: 88px;
+                                text: I18n.zh ? "描述" : "Description";
+                                font-size: Theme.fs-label-md;
                                 color: Theme.text;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -427,29 +415,28 @@ export component ChannelModal inherits Rectangle {
                         }
 
                         HorizontalLayout {
-                            spacing: 8px;
+                            spacing: 10px;
                             Text {
-                                width: 92px;
-                                text: I18n.zh ? "排序权重:" : "Position:";
-                                font-size: 12px;
-                                font-weight: 600;
+                                width: 88px;
+                                text: I18n.zh ? "排序权重" : "Position";
+                                font-size: Theme.fs-label-md;
                                 color: Theme.text;
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
                             AppLineEdit { horizontal-stretch: 1; min-width: 48px; text <=> root.cm-edit-pos; }
                             Text {
-                                text: I18n.zh ? "最大人数 (0=不限):" : "Max Users (0=unlim):";
-                                font-size: 12px;
+                                text: I18n.zh ? "人数上限" : "Max Users";
+                                font-size: Theme.fs-label-md;
                                 color: Theme.text;
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
-                            AppLineEdit { width: 76px; text <=> root.cm-edit-max-users; }
+                            AppLineEdit { width: 84px; text <=> root.cm-edit-max-users; placeholder-text: "0"; }
                         }
 
                         if root.cm-create-mode : AppCheckBox {
-                            text: I18n.zh ? "创建为临时频道 (无人后自动销毁)" : "Create as temporary channel";
+                            text: I18n.zh ? "临时频道" : "Temporary channel";
                             checked <=> root.cm-edit-temp;
                         }
 
@@ -457,8 +444,8 @@ export component ChannelModal inherits Rectangle {
                             alignment: end;
                             AppButton {
                                 text: root.cm-create-mode
-                                    ? (I18n.zh ? "创建子频道" : "Create Subchannel")
-                                    : (I18n.zh ? "保存频道修改" : "Save Channel Changes");
+                                    ? (I18n.zh ? "创建" : "Create")
+                                    : (I18n.zh ? "保存修改" : "Save");
                                 primary: true;
                                 clicked => { root.submit-channel-edit(); }
                             }
@@ -467,7 +454,7 @@ export component ChannelModal inherits Rectangle {
 
                     // ---- TAB 2: ACL EDITOR ----
                     if root.cm-tab == 2 : VerticalLayout {
-                        spacing: 9px;
+                        spacing: 10px;
 
                         HorizontalLayout {
                             spacing: 8px;
@@ -476,73 +463,81 @@ export component ChannelModal inherits Rectangle {
                                 min-width: 0px;
                                 alignment: center;
                                 AppCheckBox {
-                                    text: I18n.zh ? "继承上级频道 ACL 规则" : "Inherit parent channel ACLs";
+                                    text: I18n.zh ? "继承上级权限规则" : "Inherit parent ACLs";
                                     checked <=> root.cm-acl-inherit;
                                 }
                             }
                             AppButton {
-                                text: I18n.zh ? "刷新 ACL" : "Refresh ACL";
+                                ghost: true;
+                                text: I18n.zh ? "刷新" : "Refresh";
                                 clicked => { root.refresh-acl(root.cm-id); }
                             }
                         }
 
                         if !root.cm-acl-loaded : Text {
                             width: 100%;
-                            text: I18n.zh ? "正在从服务器加载 ACL，或当前频道尚无 ACL 数据…" : "Loading ACL from server…";
-                            font-size: 11.5px;
+                            text: I18n.zh ? "正在加载权限规则…" : "Loading ACLs…";
+                            font-size: Theme.fs-body-sm;
                             color: Theme.text-muted;
                             wrap: word-wrap;
                         }
 
-                        for rule in root.acl-rules : Rectangle {
-                            border-radius: 6px;
-                            border-width: 1px;
-                            border-color: Theme.border;
-                            background: rule.inherited ? Theme.surface-alt : Theme.surface;
-                            HorizontalLayout {
-                                padding: 8px;
-                                spacing: 8px;
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    min-width: 0px;
-                                    spacing: 2px;
-                                    Text {
-                                        text: rule.target + (rule.flags != "" ? " [" + rule.flags + "]" : "");
-                                        font-size: 11.5px;
-                                        font-weight: 700;
-                                        color: rule.inherited ? Theme.text-muted : Theme.text;
-                                        overflow: elide;
-                                    }
-                                    Text {
-                                        width: 100%;
-                                        text: rule.perms;
-                                        font-size: 10.5px;
-                                        color: Theme.text-muted;
-                                        wrap: word-wrap;
-                                    }
-                                }
-                                if !rule.inherited : VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
-                                    AppButton {
-                                        btn-height: 25px;
-                                        danger: true;
-                                        text: I18n.zh ? "移除" : "Remove";
-                                        clicked => { root.remove-acl-rule(rule.index); }
+                        VerticalLayout {
+                            spacing: 0px;
+                            for rule[idx] in root.acl-rules : VerticalLayout {
+                                spacing: 0px;
+                                if idx > 0 : Rectangle { height: 1px; background: Theme.border-subtle; }
+                                Rectangle {
+                                    background: transparent;
+                                    HorizontalLayout {
+                                        padding-top: 8px;
+                                        padding-bottom: 8px;
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            spacing: 2px;
+                                            Text {
+                                                text: rule.target + (rule.flags != "" ? " [" + rule.flags + "]" : "");
+                                                font-size: Theme.fs-body-sm;
+                                                font-weight: 600;
+                                                color: rule.inherited ? Theme.text-muted : Theme.text;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                width: 100%;
+                                                text: rule.perms;
+                                                font-family: Theme.font-mono;
+                                                font-size: Theme.fs-mono-sm;
+                                                color: Theme.text-muted;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                        if !rule.inherited : VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 0;
+                                            AppButton {
+                                                btn-height: 28px;
+                                                danger: true;
+                                                ghost: true;
+                                                text: I18n.zh ? "移除" : "Remove";
+                                                clicked => { root.remove-acl-rule(rule.index); }
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
 
-                        Rectangle { height: 1px; background: Theme.border-subtle; }
-                        SectionLabel { text: I18n.zh ? "新增 ACL 授权 / 拒绝规则" : "ADD ACL RULE"; }
+                        Rectangle { height: 1px; background: Theme.border; }
+                        SectionLabel { text: I18n.zh ? "新增规则" : "Add Rule"; }
 
                         HorizontalLayout {
                             spacing: 8px;
                             Text {
-                                width: 56px;
-                                text: I18n.zh ? "对象:" : "Target:";
-                                font-size: 12px;
+                                width: 48px;
+                                text: I18n.zh ? "对象" : "Target";
+                                font-size: Theme.fs-label-md;
                                 color: Theme.text;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -551,7 +546,7 @@ export component ChannelModal inherits Rectangle {
                                 horizontal-stretch: 1;
                                 min-width: 0px;
                                 text <=> root.acl-new-target;
-                                placeholder-text: "@all / @auth / admin / #user_id";
+                                placeholder-text: "@all / @auth / admin / #id";
                             }
                             VerticalLayout {
                                 alignment: center;
@@ -569,16 +564,16 @@ export component ChannelModal inherits Rectangle {
                             spacing-horizontal: 10px;
                             spacing-vertical: 4px;
                             Row {
-                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: "Enter"; checked <=> root.acl-perm-enter; }
-                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: "Speak"; checked <=> root.acl-perm-speak; }
-                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: "Mute/Deaf"; checked <=> root.acl-perm-mute; }
-                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: "Move"; checked <=> root.acl-perm-move; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "进入" : "Enter"; checked <=> root.acl-perm-enter; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "发言" : "Speak"; checked <=> root.acl-perm-speak; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "禁言拒听" : "Mute/Deaf"; checked <=> root.acl-perm-mute; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "移动" : "Move"; checked <=> root.acl-perm-move; }
                             }
                             Row {
-                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: "MakeCh"; checked <=> root.acl-perm-make-ch; }
-                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: "Text"; checked <=> root.acl-perm-text; }
-                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: "Listen"; checked <=> root.acl-perm-listen; }
-                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: "Write(Admin)"; checked <=> root.acl-perm-write; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "建频道" : "Make Ch"; checked <=> root.acl-perm-make-ch; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "文字" : "Text"; checked <=> root.acl-perm-text; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "旁听" : "Listen"; checked <=> root.acl-perm-listen; }
+                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "管理" : "Write"; checked <=> root.acl-perm-write; }
                             }
                         }
 
@@ -588,16 +583,16 @@ export component ChannelModal inherits Rectangle {
                             AppButton {
                                 danger: true;
                                 disabled: !root.cm-acl-loaded;
-                                text: I18n.zh ? "+ 拒绝 (Deny)" : "+ Deny";
+                                text: I18n.zh ? "添加拒绝" : "Add Deny";
                                 clicked => { root.add-acl-rule(false); }
                             }
                             AppButton {
                                 disabled: !root.cm-acl-loaded;
-                                text: I18n.zh ? "+ 允许 (Allow)" : "+ Allow";
+                                text: I18n.zh ? "添加允许" : "Add Allow";
                                 clicked => { root.add-acl-rule(true); }
                             }
                             AppButton {
-                                text: I18n.zh ? "提交 ACL 到服务器" : "Save ACL to Server";
+                                text: I18n.zh ? "保存权限" : "Save ACL";
                                 primary: true;
                                 disabled: !root.cm-acl-loaded;
                                 clicked => { root.save-acl-clicked(); }
@@ -611,19 +606,18 @@ export component ChannelModal inherits Rectangle {
 
             // Footer
             Rectangle {
-                height: 48px;
+                height: 56px;
                 clip: true;
-                background: Theme.surface-alt;
+                background: Theme.surface-bar;
                 HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 14px;
+                    padding-left: 16px;
+                    padding-right: 16px;
                     alignment: end;
                     VerticalLayout {
                         alignment: center;
                         horizontal-stretch: 0;
                         AppButton {
                             text: I18n.zh ? "关闭" : "Close";
-                            primary: true;
                             clicked => { Tooltip.hide(); root.close-clicked(); }
                         }
                     }

@@ -32,7 +32,7 @@ pub fn format_connection_status(
             (tr(zh, "未连接", "Disconnected").to_owned(), 0, false, false)
         }
         ConnectionStatus::Connecting { .. } => {
-            (tr(zh, "正在连接...", "Connecting...").to_owned(), 2, false, true)
+            (tr(zh, "连接中…", "Connecting…").to_owned(), 2, false, true)
         }
         ConnectionStatus::Connected { server_name, .. } => {
             let ping = udp_rtt_ms
@@ -133,12 +133,7 @@ pub fn format_diag_line(
     rx_tracks: usize,
 ) -> String {
     if !active {
-        return tr(
-            zh,
-            "待机 · 0 MB 显存 · 0 Hz",
-            "Standby · 0 MB VRAM · 0 Hz",
-        )
-        .to_owned();
+        return tr(zh, "待机", "Standby").to_owned();
     }
     let aec = if aec_enabled {
         format!("AEC:{:.0}dB", diag.aec_erle_db)
@@ -177,8 +172,8 @@ pub fn format_diag_tooltip(
     if !active {
         return tr(
             zh,
-            "音频引擎待机：0 MB GPU 显存，0 Hz 空闲界面刷新率；连接服务器或开启试麦后自动唤醒",
-            "Audio engine standby: 0 MB GPU VRAM, 0 Hz idle UI timer; wakes automatically on connect or mic preview",
+            "音频待机，连接服务器或试麦后启动",
+            "Audio standby; starts on connect or mic test",
         )
         .to_owned();
     }

@@ -121,9 +121,9 @@ impl WinTray {
             deaf: false,
             zh: initial_zh,
             tooltip: if initial_zh {
-                "Rustle — 未连接".to_owned()
+                "Rustle · 未连接".to_owned()
             } else {
-                "Rustle — Disconnected".to_owned()
+                "Rustle · Disconnected".to_owned()
             },
             hotkeys,
         }));
@@ -578,7 +578,7 @@ fn show_tray_menu(tray_hwnd: HWND, st: &TrayWndData) {
             menu,
             MF_STRING | if deaf { MF_CHECKED } else { MF_UNCHECKED },
             IDM_DEAF,
-            if zh { w!("关闭声音（拒听）") } else { w!("Deafen Audio") },
+            if zh { w!("拒听") } else { w!("Deafen") },
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(

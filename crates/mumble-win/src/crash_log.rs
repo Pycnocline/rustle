@@ -78,7 +78,7 @@ fn show_windows_fatal_box(msg: &str) {
 
     let text = HSTRING::from(msg);
     unsafe {
-        let _ = MessageBoxW(None, &text, w!("Rustle — Crash Report"), MB_OK | MB_ICONERROR);
+        let _ = MessageBoxW(None, &text, w!("Rustle"), MB_OK | MB_ICONERROR);
     }
 }
 

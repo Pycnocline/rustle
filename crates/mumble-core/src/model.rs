@@ -5,7 +5,7 @@ use mumble_dsp::{AudioDiagnosticsSnapshot, CueKind, RxNoiseSuppressionMode, User
 
 use crate::avatar::{ChatImage, DecodedAvatar};
 use crate::cert::{TofuDecision, TofuPrompt};
-use crate::config::{AudioSettings, NetworkSettings, ShortcutsConfig, WhisperConfig};
+use crate::config::{AudioSettings, NetworkSettings, ShortcutsConfig, TtsSettings, WhisperConfig};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextActionView {
@@ -471,6 +471,8 @@ pub enum CoreCommand {
     },
     SetSelfMute(bool),
     SetSelfDeaf(bool),
+    ToggleSelfMute,
+    ToggleSelfDeaf,
     SetMasterVolume(f32),
     SetUserVolume {
         session: u32,
@@ -591,11 +593,23 @@ pub enum CoreCommand {
     UpdateShortcutsConfig(ShortcutsConfig),
     UpdateWhisperConfig(WhisperConfig),
     UpdateNetworkConfig(NetworkSettings),
+    UpdateTtsSettings(TtsSettings),
     SetAudioPreview(bool),
     SetLoopbackTest(bool),
     StartRecording,
     StopRecording,
+    ToggleRecording,
     PlayCue(CueKind),
+    PreviewCue {
+        kind: CueKind,
+        custom_path: Option<String>,
+        volume: f32,
+    },
+    PreviewTts {
+        text: String,
+        volume: u8,
+        rate: i8,
+    },
     PingServers(Vec<(String, u16)>),
     DeleteKnownCert(String),
     ClearKnownCerts,

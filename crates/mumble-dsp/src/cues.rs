@@ -37,19 +37,314 @@ impl CueKind {
         Self::RecordingStart,
         Self::RecordingStop,
     ];
+
+    pub const fn config_key(&self) -> &'static str {
+        match self {
+            Self::MuteOn => "mute_on",
+            Self::MuteOff => "mute_off",
+            Self::DeafOn => "deaf_on",
+            Self::DeafOff => "deaf_off",
+            Self::PttOn => "ptt_on",
+            Self::PttOff => "ptt_off",
+            Self::Connected => "connected",
+            Self::Disconnected => "disconnected",
+            Self::UserJoin => "user_join",
+            Self::UserLeave => "user_leave",
+            Self::TextMessage => "text_message",
+            Self::RecordingStart => "recording_start",
+            Self::RecordingStop => "recording_stop",
+        }
+    }
+
+    pub fn from_config_key(key: &str) -> Option<Self> {
+        match key {
+            "mute_on" => Some(Self::MuteOn),
+            "mute_off" => Some(Self::MuteOff),
+            "deaf_on" => Some(Self::DeafOn),
+            "deaf_off" => Some(Self::DeafOff),
+            "ptt_on" => Some(Self::PttOn),
+            "ptt_off" => Some(Self::PttOff),
+            "connected" => Some(Self::Connected),
+            "disconnected" => Some(Self::Disconnected),
+            "user_join" => Some(Self::UserJoin),
+            "user_leave" => Some(Self::UserLeave),
+            "text_message" => Some(Self::TextMessage),
+            "recording_start" => Some(Self::RecordingStart),
+            "recording_stop" => Some(Self::RecordingStop),
+            _ => None,
+        }
+    }
+
+    pub const fn from_index(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(Self::MuteOn),
+            1 => Some(Self::MuteOff),
+            2 => Some(Self::DeafOn),
+            3 => Some(Self::DeafOff),
+            4 => Some(Self::PttOn),
+            5 => Some(Self::PttOff),
+            6 => Some(Self::Connected),
+            7 => Some(Self::Disconnected),
+            8 => Some(Self::UserJoin),
+            9 => Some(Self::UserLeave),
+            10 => Some(Self::TextMessage),
+            11 => Some(Self::RecordingStart),
+            12 => Some(Self::RecordingStop),
+            _ => None,
+        }
+    }
 }
+
+pub fn render_builtin_cue(kind: CueKind) -> Vec<f32> {
+    match kind {
+        CueKind::MuteOn => render_mute_on(),
+        CueKind::MuteOff => render_mute_off(),
+        CueKind::DeafOn => render_deaf_on(),
+        CueKind::DeafOff => render_deaf_off(),
+        CueKind::PttOn => render_ptt_on(),
+        CueKind::PttOff => render_ptt_off(),
+        CueKind::Connected => render_connected(),
+        CueKind::Disconnected => render_disconnected(),
+        CueKind::UserJoin => render_user_join(),
+        CueKind::UserLeave => render_user_leave(),
+        CueKind::TextMessage => render_text_message(),
+        CueKind::RecordingStart => render_recording_start(),
+        CueKind::RecordingStop => render_recording_stop(),
+    }
+}
+
+const MAX_CUE_WAV_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CUE_SAMPLES_48K: usize = (INTERNAL_SAMPLE_RATE as usize) * 5;
+
+/// Decodes a RIFF/WAVE file from disk into bounded mono 48 kHz f32 PCM (max 5 s).
+pub fn decode_wav_cue_48k(path: &std::path::Path) -> Result<Vec<f32>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Failed to inspect WAV file: {e}"))?;
+    if !meta.is_file() {
+        return Err("Selected path is not a regular file".to_owned());
+    }
+    if meta.len() > MAX_CUE_WAV_FILE_BYTES {
+        return Err("WAV file exceeds 16 MiB limit".to_owned());
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("Failed to read WAV file: {e}"))?;
+    decode_wav_cue_48k_bytes(&bytes)
+}
+
+/// Decodes RIFF/WAVE bytes (PCM 8/16/24/32-bit or IEEE float 32-bit, 1–8 ch, 8–192 kHz)
+/// into mono 48 kHz f32 samples capped at 5 seconds with soft limiting and tail fade-out.
+pub fn decode_wav_cue_48k_bytes(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("Invalid WAV header (expected RIFF/WAVE)".to_owned());
+    }
+
+    let mut pos = 12usize;
+    let mut format_tag: Option<u16> = None;
+    let mut channels: u16 = 0;
+    let mut sample_rate: u32 = 0;
+    let mut bits_per_sample: u16 = 0;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let payload_start = pos + 8;
+        let payload_end = payload_start
+            .checked_add(chunk_size)
+            .ok_or_else(|| "WAV chunk size overflow".to_owned())?;
+        if payload_end > bytes.len() {
+            if chunk_id == b"data" && payload_start < bytes.len() {
+                data_slice = Some(&bytes[payload_start..]);
+                break;
+            }
+            return Err("Truncated WAV chunk".to_owned());
+        }
+        let payload = &bytes[payload_start..payload_end];
+        if chunk_id == b"fmt " {
+            if payload.len() < 16 {
+                return Err("Truncated WAV fmt chunk".to_owned());
+            }
+            let raw_tag = u16::from_le_bytes([payload[0], payload[1]]);
+            channels = u16::from_le_bytes([payload[2], payload[3]]);
+            sample_rate = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+            bits_per_sample = u16::from_le_bytes([payload[14], payload[15]]);
+            // Handle WAVE_FORMAT_EXTENSIBLE (0xFFFE) subformat GUID first 2 bytes.
+            format_tag = Some(if raw_tag == 0xFFFE && payload.len() >= 26 {
+                u16::from_le_bytes([payload[24], payload[25]])
+            } else {
+                raw_tag
+            });
+        } else if chunk_id == b"data" {
+            data_slice = Some(payload);
+        }
+        pos = payload_end.saturating_add(chunk_size & 1);
+    }
+
+    let tag = format_tag.ok_or_else(|| "Missing WAV fmt chunk".to_owned())?;
+    let data = data_slice.ok_or_else(|| "Missing WAV data chunk".to_owned())?;
+    if !(1..=8).contains(&channels) {
+        return Err(format!("Unsupported channel count: {channels}"));
+    }
+    if !(8_000..=192_000).contains(&sample_rate) {
+        return Err(format!("Unsupported sample rate: {sample_rate} Hz"));
+    }
+
+    let bytes_per_sample = match (tag, bits_per_sample) {
+        (1, 8) => 1usize,
+        (1, 16) => 2,
+        (1, 24) => 3,
+        (1, 32) => 4,
+        (3, 32) => 4,
+        _ => {
+            return Err(format!(
+                "Unsupported WAV format (tag={tag}, bits={bits_per_sample})"
+            ));
+        }
+    };
+
+    let ch = channels as usize;
+    let frame_bytes = ch * bytes_per_sample;
+    let total_frames = data.len() / frame_bytes;
+    if total_frames == 0 {
+        return Err("WAV audio data is empty".to_owned());
+    }
+
+    // Read only enough source frames to fill 5 s at 48 kHz (+ small filter margin).
+    let max_src_frames = ((MAX_CUE_SAMPLES_48K as u64) * (sample_rate as u64))
+        .div_ceil(INTERNAL_SAMPLE_RATE as u64) as usize
+        + 64;
+    let read_frames = total_frames.min(max_src_frames);
+    let mut mono = Vec::with_capacity(read_frames);
+    let inv_ch = 1.0 / (ch as f32);
+
+    for f in 0..read_frames {
+        let base = f * frame_bytes;
+        let mut acc = 0.0f32;
+        for c in 0..ch {
+            let off = base + c * bytes_per_sample;
+            let sample = match (tag, bits_per_sample) {
+                (1, 8) => (data[off] as f32 - 128.0) / 128.0,
+                (1, 16) => i16::from_le_bytes([data[off], data[off + 1]]) as f32 / 32768.0,
+                (1, 24) => {
+                    let raw = (data[off] as i32)
+                        | ((data[off + 1] as i32) << 8)
+                        | ((data[off + 2] as i32) << 16);
+                    let signed = if (raw & 0x0080_0000) != 0 {
+                        raw | !0x00FF_FFFF
+                    } else {
+                        raw
+                    };
+                    signed as f32 / 8_388_608.0
+                }
+                (1, 32) => {
+                    i32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+                        as f32
+                        / 2_147_483_648.0
+                }
+                (3, 32) => {
+                    let v = f32::from_le_bytes([
+                        data[off],
+                        data[off + 1],
+                        data[off + 2],
+                        data[off + 3],
+                    ]);
+                    if v.is_finite() { v } else { 0.0 }
+                }
+                _ => 0.0,
+            };
+            acc += sample;
+        }
+        mono.push(acc * inv_ch);
+    }
+
+    let mut out = if sample_rate == INTERNAL_SAMPLE_RATE {
+        mono
+    } else {
+        let mut resampler =
+            crate::resampler::StreamingResampler::new(sample_rate, INTERNAL_SAMPLE_RATE, 1, 2048);
+        let est_cap = (((mono.len() as u64) * (INTERNAL_SAMPLE_RATE as u64))
+            / (sample_rate as u64)
+            + 64)
+            .min(MAX_CUE_SAMPLES_48K as u64) as usize;
+        let mut resampled = Vec::with_capacity(est_cap);
+        let mut scratch = [0.0f32; 2048];
+        for chunk in mono.chunks(1024) {
+            resampler.push_interleaved(chunk);
+            loop {
+                let n = resampler.pop_available(&mut scratch);
+                if n == 0 {
+                    break;
+                }
+                resampled.extend_from_slice(&scratch[..n]);
+                if resampled.len() >= MAX_CUE_SAMPLES_48K {
+                    break;
+                }
+            }
+            if resampled.len() >= MAX_CUE_SAMPLES_48K {
+                break;
+            }
+        }
+        resampled
+    };
+
+    if out.is_empty() {
+        return Err("Decoded WAV cue is empty".to_owned());
+    }
+    if out.len() > MAX_CUE_SAMPLES_48K {
+        out.truncate(MAX_CUE_SAMPLES_48K);
+    }
+
+    // Apply gentle 5 ms tail fade-out so clipped files never click.
+    let fade_len = ((INTERNAL_SAMPLE_RATE as usize) * 5 / 1000).min(out.len());
+    let start = out.len() - fade_len;
+    for i in 0..fade_len {
+        let g = 1.0 - (i as f32) / (fade_len.max(1) as f32);
+        out[start + i] *= g;
+    }
+
+    let mut limited = soft_limit(out);
+    limited.shrink_to_fit();
+    Ok(limited)
+}
+
+pub const fn builtin_cue_duration_ms(kind: CueKind) -> u64 {
+    match kind {
+        CueKind::MuteOn => 125,
+        CueKind::MuteOff => 130,
+        CueKind::DeafOn => 185,
+        CueKind::DeafOff => 190,
+        CueKind::PttOn => 28,
+        CueKind::PttOff => 32,
+        CueKind::Connected => 360,
+        CueKind::Disconnected => 360,
+        CueKind::UserJoin => 170,
+        CueKind::UserLeave => 175,
+        CueKind::TextMessage => 76,
+        CueKind::RecordingStart => 210,
+        CueKind::RecordingStop => 215,
+    }
+}
+
+const CUE_PAIR_FADE_SAMPLES: u16 = 144; // 3 ms @ 48 kHz
 
 #[derive(Clone, Copy)]
 struct ActiveCueSlot {
     kind: usize,
     offset: usize,
     gain: f32,
+    fade_out_total: u16,
+    fade_out_rem: u16,
 }
 
 /// Lock-free, zero-RT-allocation synthesized PCM UI cue generator at 48 kHz mono/stereo.
 pub struct CuePlayer {
     clips: [Vec<f32>; CueKind::COUNT],
-    slots: [Option<ActiveCueSlot>; 4],
+    slots: [Option<ActiveCueSlot>; 6],
+    oneshot_clip: Vec<f32>,
+    oneshot_slot: Option<(usize, f32)>,
 }
 
 impl Default for CuePlayer {
@@ -76,7 +371,34 @@ impl CuePlayer {
                 render_recording_start(),
                 render_recording_stop(),
             ],
-            slots: [None; 4],
+            slots: [None; 6],
+            oneshot_clip: Vec::new(),
+            oneshot_slot: None,
+        }
+    }
+
+    pub fn set_custom_clip(&mut self, kind: CueKind, samples_48k: Option<Vec<f32>>) {
+        let idx = kind as usize;
+        for slot in &mut self.slots {
+            if matches!(slot, Some(s) if s.kind == idx) {
+                *slot = None;
+            }
+        }
+        let mut next = samples_48k.unwrap_or_else(|| render_builtin_cue(kind));
+        next.shrink_to_fit();
+        self.clips[idx] = next;
+    }
+
+    pub fn clip_duration_ms(&self, kind: CueKind) -> u64 {
+        ((self.clips[kind as usize].len() as u64) * 1000) / (INTERNAL_SAMPLE_RATE as u64)
+    }
+
+    const fn paired_cancel_group(kind: CueKind) -> Option<u8> {
+        match kind {
+            CueKind::MuteOn | CueKind::MuteOff | CueKind::DeafOn | CueKind::DeafOff => Some(1),
+            CueKind::PttOn | CueKind::PttOff => Some(2),
+            CueKind::RecordingStart | CueKind::RecordingStop => Some(3),
+            _ => None,
         }
     }
 
@@ -85,13 +407,37 @@ impl CuePlayer {
         if gain <= 1e-4 {
             return;
         }
+        let target_idx = kind as usize;
+        let target_group = Self::paired_cancel_group(kind);
+        if target_group.is_some() {
+            for slot_opt in &mut self.slots {
+                if let Some(active) = slot_opt.as_mut() {
+                    let same_group = CueKind::from_index(active.kind)
+                        .and_then(Self::paired_cancel_group)
+                        == target_group;
+                    if same_group && active.fade_out_rem == 0 {
+                        active.fade_out_total = CUE_PAIR_FADE_SAMPLES;
+                        active.fade_out_rem = CUE_PAIR_FADE_SAMPLES;
+                    }
+                }
+            }
+        }
         let slot = ActiveCueSlot {
-            kind: kind as usize,
+            kind: target_idx,
             offset: 0,
             gain,
+            fade_out_total: 0,
+            fade_out_rem: 0,
         };
         if let Some(free) = self.slots.iter_mut().find(|s| s.is_none()) {
             *free = Some(slot);
+        } else if let Some(fading) = self
+            .slots
+            .iter_mut()
+            .filter(|s| s.is_some_and(|c| c.fade_out_rem > 0))
+            .min_by_key(|s| s.map_or(u16::MAX, |c| c.fade_out_rem))
+        {
+            *fading = Some(slot);
         } else if let Some(oldest) = self
             .slots
             .iter_mut()
@@ -102,12 +448,24 @@ impl CuePlayer {
         }
     }
 
+    pub fn trigger_oneshot(&mut self, samples_48k: Vec<f32>, volume: f32) {
+        let gain = volume.clamp(0.0, 1.5);
+        if gain <= 1e-4 || samples_48k.is_empty() {
+            return;
+        }
+        self.oneshot_clip = samples_48k;
+        self.oneshot_slot = Some((0, gain));
+    }
+
     pub fn is_active(&self) -> bool {
-        self.slots.iter().any(|s| s.is_some())
+        self.oneshot_slot.is_some() || self.slots.iter().any(|s| s.is_some())
     }
 
     pub fn clear(&mut self) {
-        self.slots = [None; 4];
+        self.slots = [None; 6];
+        self.oneshot_slot = None;
+        self.oneshot_clip.clear();
+        self.oneshot_clip.shrink_to_fit();
     }
 
     pub fn mix_into_stereo_10ms(&mut self, out_stereo: &mut [f32; FRAME_SAMPLES_20MS]) {
@@ -121,18 +479,55 @@ impl CuePlayer {
             let clip = &self.clips[slot.kind];
             let avail = clip.len().saturating_sub(slot.offset);
             let n = avail.min(FRAME_SAMPLES_10MS);
+            let mut finished = false;
             for i in 0..n {
-                let s = clip[slot.offset + i] * slot.gain;
+                let mut s = clip[slot.offset + i] * slot.gain;
+                if slot.fade_out_rem > 0 {
+                    let fade = slot.fade_out_rem as f32 / slot.fade_out_total.max(1) as f32;
+                    s *= fade;
+                    slot.fade_out_rem -= 1;
+                    if slot.fade_out_rem == 0 {
+                        let l = (out_stereo[i * 2] + s).clamp(-0.98, 0.98);
+                        let r = (out_stereo[i * 2 + 1] + s).clamp(-0.98, 0.98);
+                        out_stereo[i * 2] = l;
+                        out_stereo[i * 2 + 1] = r;
+                        finished = true;
+                        break;
+                    }
+                }
                 let l = (out_stereo[i * 2] + s).clamp(-0.98, 0.98);
                 let r = (out_stereo[i * 2 + 1] + s).clamp(-0.98, 0.98);
                 out_stereo[i * 2] = l;
                 out_stereo[i * 2 + 1] = r;
             }
-            slot.offset += n;
-            if slot.offset >= clip.len() {
+            if finished {
                 *slot_opt = None;
             } else {
-                *slot_opt = Some(slot);
+                slot.offset += n;
+                if slot.offset >= clip.len() {
+                    *slot_opt = None;
+                } else {
+                    *slot_opt = Some(slot);
+                }
+            }
+        }
+        if let Some((mut offset, gain)) = self.oneshot_slot {
+            let avail = self.oneshot_clip.len().saturating_sub(offset);
+            let n = avail.min(FRAME_SAMPLES_10MS);
+            for i in 0..n {
+                let s = self.oneshot_clip[offset + i] * gain;
+                let l = (out_stereo[i * 2] + s).clamp(-0.98, 0.98);
+                let r = (out_stereo[i * 2 + 1] + s).clamp(-0.98, 0.98);
+                out_stereo[i * 2] = l;
+                out_stereo[i * 2 + 1] = r;
+            }
+            offset += n;
+            if offset >= self.oneshot_clip.len() {
+                self.oneshot_slot = None;
+                self.oneshot_clip.clear();
+                self.oneshot_clip.shrink_to_fit();
+            } else {
+                self.oneshot_slot = Some((offset, gain));
             }
         }
     }
@@ -1005,5 +1400,137 @@ mod tests {
         let mut buf = [0.0f32; FRAME_SAMPLES_20MS];
         player.mix_into_stereo_10ms(&mut buf);
         assert!(buf.iter().all(|&s| s == 0.0));
+    }
+
+    fn make_wav_pcm16_mono(sr: u32, samples: &[i16]) -> Vec<u8> {
+        let data_bytes = (samples.len() * 2) as u32;
+        let mut out = Vec::with_capacity(44 + data_bytes as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&1u16.to_le_bytes()); // mono
+        out.extend_from_slice(&sr.to_le_bytes());
+        out.extend_from_slice(&(sr * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    fn make_wav_f32_stereo(sr: u32, frames: usize) -> Vec<u8> {
+        let data_bytes = (frames * 8) as u32;
+        let mut out = Vec::with_capacity(56 + data_bytes as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(48 + data_bytes).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        // Insert an unknown JUNK chunk to ensure chunk skipping works.
+        out.extend_from_slice(b"JUNK");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&[0u8; 4]);
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        out.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        out.extend_from_slice(&sr.to_le_bytes());
+        out.extend_from_slice(&(sr * 8).to_le_bytes());
+        out.extend_from_slice(&8u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let v = (2.0 * PI * 440.0 * (i as f32) / (sr as f32)).sin() * 0.4;
+            out.extend_from_slice(&v.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn wav_decoder_handles_pcm16_float_stereo_resample_and_rejects_bad_headers() {
+        let src: Vec<i16> = (0..4800)
+            .map(|i| ((2.0 * PI * 500.0 * (i as f32) / 48_000.0).sin() * 12000.0) as i16)
+            .collect();
+        let wav16 = make_wav_pcm16_mono(48_000, &src);
+        let pcm = decode_wav_cue_48k_bytes(&wav16).expect("decode 48k pcm16");
+        assert_eq!(pcm.len(), 4800);
+        assert!(pcm.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+
+        let wav_f32 = make_wav_f32_stereo(44_100, 4410);
+        let resampled = decode_wav_cue_48k_bytes(&wav_f32).expect("decode 44.1k f32 stereo");
+        assert!(resampled.len() > 4000 && resampled.len() < 5200);
+        assert!(resampled.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+
+        assert!(decode_wav_cue_48k_bytes(b"NOT_A_WAV").is_err());
+        assert!(decode_wav_cue_48k_bytes(&make_wav_pcm16_mono(48_000, &[])).is_err());
+    }
+
+    #[test]
+    fn custom_clip_replace_reset_and_oneshot_work() {
+        let mut player = CuePlayer::new();
+        let orig_ms = player.clip_duration_ms(CueKind::TextMessage);
+        player.set_custom_clip(CueKind::TextMessage, Some(vec![0.25; 9600]));
+        assert_eq!(player.clip_duration_ms(CueKind::TextMessage), 200);
+        player.set_custom_clip(CueKind::TextMessage, None);
+        assert_eq!(player.clip_duration_ms(CueKind::TextMessage), orig_ms);
+
+        player.trigger_oneshot(vec![0.3; 960], 0.5);
+        assert!(player.is_active());
+        let mut buf = [0.0f32; FRAME_SAMPLES_20MS];
+        player.mix_into_stereo_10ms(&mut buf);
+        assert!(buf[0].abs() > 0.1);
+        assert!(player.is_active());
+        player.mix_into_stereo_10ms(&mut buf);
+        assert!(!player.is_active());
+    }
+
+    #[test]
+    fn paired_cues_fade_out_while_event_cues_layer_and_durations_match() {
+        let mut player = CuePlayer::new();
+        for idx in 0..CueKind::COUNT {
+            let kind = CueKind::from_index(idx).unwrap();
+            assert_eq!(
+                builtin_cue_duration_ms(kind),
+                player.clip_duration_ms(kind),
+                "duration mismatch for {kind:?}"
+            );
+        }
+
+        player.trigger(CueKind::MuteOn, 1.0);
+        player.trigger(CueKind::MuteOff, 1.0);
+        let mut buf = [0.0f32; FRAME_SAMPLES_20MS];
+        player.mix_into_stereo_10ms(&mut buf);
+        let active_kinds: Vec<usize> = player.slots.iter().flatten().map(|s| s.kind).collect();
+        assert_eq!(active_kinds, vec![CueKind::MuteOff as usize]);
+
+        player.trigger(CueKind::DeafOn, 1.0);
+        player.mix_into_stereo_10ms(&mut buf);
+        let active_kinds: Vec<usize> = player.slots.iter().flatten().map(|s| s.kind).collect();
+        assert_eq!(active_kinds, vec![CueKind::DeafOn as usize]);
+
+        player.trigger(CueKind::PttOn, 1.0);
+        player.trigger(CueKind::PttOff, 1.0);
+        player.trigger(CueKind::RecordingStart, 1.0);
+        player.trigger(CueKind::RecordingStop, 1.0);
+        player.trigger(CueKind::UserJoin, 1.0);
+        player.trigger(CueKind::UserJoin, 1.0);
+        player.mix_into_stereo_10ms(&mut buf);
+        let active_kinds: Vec<usize> = player.slots.iter().flatten().map(|s| s.kind).collect();
+        assert_eq!(active_kinds.len(), 5);
+        assert!(active_kinds.contains(&(CueKind::DeafOn as usize)));
+        assert!(active_kinds.contains(&(CueKind::PttOff as usize)));
+        assert!(active_kinds.contains(&(CueKind::RecordingStop as usize)));
+        assert_eq!(
+            active_kinds
+                .iter()
+                .filter(|&&k| k == CueKind::UserJoin as usize)
+                .count(),
+            2
+        );
     }
 }

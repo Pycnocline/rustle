@@ -16,6 +16,7 @@ pub struct AudioStreamChannels {
     pub capture_rx: rtrb::Consumer<f32>,
     pub render_rx: rtrb::Consumer<f32>,
     pub playback_tx: rtrb::Producer<f32>,
+    pub playback_ready: Arc<AtomicBool>,
 }
 
 /// Lifecycle owner for the background audio I/O threads.

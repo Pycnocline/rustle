@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -19,8 +19,8 @@ use slint::{
 };
 
 use crate::file_dialog::{
-    MAX_CLIP_IMAGES, is_supported_image_ext, parse_dropped_shortcut_url, pick_image_file,
-    read_clipboard_media, save_image_file,
+    MAX_CLIP_IMAGES, is_supported_image_ext, parse_dropped_shortcut_url, pick_audio_file,
+    pick_image_file, read_clipboard_media, save_image_file,
 };
 use crate::i18n::{
     format_connection_status, format_connection_tooltip, format_diag_line, format_diag_tooltip,
@@ -61,20 +61,21 @@ pub use crate::ui_modals::{
     BITRATE_CHOICES, COMFORT_CHOICES, DEESSER_CHOICES, LIMITER_CEIL_CHOICES, LUFS_BOOST_CHOICES,
     LUFS_CEIL_CHOICES, LUFS_FLOOR_CHOICES, LUFS_SPEED_CHOICES, MIC_GAIN_CHOICES, PREROLL_CHOICES,
     RX_EQ_CHOICES, RX_NS_CHOICES, SHORTCUT_KEY_CHOICES, SPATIAL_COOLDOWN_CHOICES,
-    SPATIAL_MODE_CHOICES, SPATIAL_STRENGTH_CHOICES, SPATIAL_WIDTH_CHOICES, TX_DUCK_CHOICES,
-    TX_MODE_LABELS, TX_NS_CHOICES, TX_REDUNDANCY_CHOICES, USER_NS_LABELS,
+    SPATIAL_MODE_CHOICES, SPATIAL_STRENGTH_CHOICES, SPATIAL_WIDTH_CHOICES, TTS_RATE_CHOICES,
+    TX_DUCK_CHOICES, TX_MODE_LABELS, TX_NS_CHOICES, TX_REDUNDANCY_CHOICES, USER_NS_LABELS,
     USER_SPATIAL_SEAT_CHOICES, USER_VOL_CHOICES, VAD_CHOICES, apply_audio_preset_to_ui,
     bind_from_hotkey_idx, build_rich_block_models, chat_image_to_slint, child_channel_ids,
     decoded_avatar_to_slint, fill_connect_fields_from_bookmark, format_acl_rule_model,
-    format_ban_duration, format_user_badges_summary, format_user_stats, format_user_telemetry,
-    hotkey_idx_from_bind, name_initial, open_channel_modal, open_connect_modal,
-    open_server_hub_modal, open_settings_modal, open_tofu_modal, open_user_modal,
-    ordered_channels, parse_ban_inputs, parse_channel_path, parse_connect_inputs,
-    parse_tokens_csv, perm_mask_labels, read_new_acl_rule_from_ui, read_settings_from_ui,
-    rich_images_to_model, rich_links_to_model, sync_acl_model, sync_ban_list_model,
-    sync_bookmarks_model, sync_channel_modal_live, sync_channel_modal_other_list,
-    sync_detail_modal, sync_known_certs_model, sync_server_hub_models,
-    sync_settings_channel_list, sync_settings_device_models, sync_user_modal_channel_list,
+    format_ban_duration, format_user_badges_summary, format_user_badges_summary_i18n,
+    format_user_stats, format_user_telemetry, format_user_telemetry_i18n, hotkey_idx_from_bind,
+    name_initial, open_channel_modal, open_connect_modal, open_server_hub_modal,
+    open_settings_modal, open_tofu_modal, open_user_modal, ordered_channels, parse_ban_inputs,
+    parse_channel_path, parse_connect_inputs, parse_tokens_csv, perm_mask_labels,
+    read_new_acl_rule_from_ui, read_settings_from_ui, rich_images_to_model, rich_links_to_model,
+    sync_acl_model, sync_ban_list_model, sync_bookmarks_model, sync_channel_modal_live,
+    sync_channel_modal_other_list, sync_cue_rows, sync_detail_modal, sync_known_certs_model,
+    sync_server_hub_models, sync_settings_channel_list, sync_settings_choice_labels,
+    sync_settings_device_models, sync_troubleshooting_summary, sync_user_modal_channel_list,
     sync_user_modal_live, sync_user_stats_text,
 };
 
@@ -202,6 +203,7 @@ pub struct UiState {
     pub last_chat_zh: bool,
     pub last_chat_dark: bool,
     pub settings_choices: crate::ui_modals::SettingsModalChoices,
+    pub pending_custom_cues: BTreeMap<String, String>,
     pub settings_snapshot_before_open: Option<(UiTheme, UiLanguage, f32)>,
     pub mic_preview: bool,
     pub loopback_test: bool,
@@ -243,6 +245,7 @@ impl Default for UiState {
             last_chat_zh: true,
             last_chat_dark: false,
             settings_choices: crate::ui_modals::SettingsModalChoices::default(),
+            pending_custom_cues: BTreeMap::new(),
             settings_snapshot_before_open: None,
             mic_preview: false,
             loopback_test: false,
@@ -267,6 +270,7 @@ pub struct UiRuntime {
     pub core: Rc<RefCell<CoreEngine>>,
     pub state: Rc<RefCell<UiState>>,
     pub diag_timer: Rc<Timer>,
+    pub last_synced_version: std::cell::Cell<u64>,
 }
 
 pub(crate) fn build_avatar_wash_slint(
@@ -904,7 +908,7 @@ pub fn build_filtered_tree_rows(
             if u.prefs.local_mute {
                 title_tags.push(tr(zh, "已本地静音", "Local Muted"));
             } else if u.self_deaf || u.server_deaf {
-                title_tags.push(tr(zh, "已闭麦", "Deafened"));
+                title_tags.push(tr(zh, "已拒听", "Deafened"));
             } else if u.self_mute || u.server_mute {
                 title_tags.push(tr(zh, "已静音", "Muted"));
             }
@@ -982,7 +986,7 @@ pub fn build_filtered_tree_rows(
                 registered: u.user_id.is_some(),
                 priority: u.prefs.local_priority || u.server_priority,
                 local_muted: u.prefs.local_mute,
-                badges: SharedString::from(format_user_badges_summary(u)),
+                badges: SharedString::from(format_user_badges_summary_i18n(u, zh)),
                 initial: name_initial(&u.name),
                 avatar: av_img,
                 has_avatar: has_av,
@@ -1204,7 +1208,7 @@ pub fn handle_dropped_file(
     path: &std::path::Path,
 ) {
     app.set_drop_overlay_active(false);
-    let zh = is_zh(core.borrow().config_copy().ui.language);
+    let zh = core.borrow().is_zh();
     if let Some(url) = parse_dropped_shortcut_url(path) {
         append_draft_text(app, &url);
         app.invoke_focus_chat_input();
@@ -2153,6 +2157,14 @@ fn build_context_menu_for_bookmark(
 }
 
 impl UiRuntime {
+    pub fn is_synced_version(&self, ver: u64) -> bool {
+        self.last_synced_version.get() == ver
+    }
+
+    pub fn mark_synced_version(&self, ver: u64) {
+        self.last_synced_version.set(ver);
+    }
+
     pub fn apply_captured_ptt_key(&self, app: &AppWindow, captured: Option<PttKeyBind>) {
         if let Some(bind) = captured {
             let mut st = self.state.borrow_mut();
@@ -2163,9 +2175,11 @@ impl UiRuntime {
     }
 
     pub fn refresh_from_core(&self, app: &AppWindow) {
-        let (snap, cfg, active, cfg_dir) = {
+        let (ver, snap, cfg, active, cfg_dir) = {
             let c = self.core.borrow();
+            let ver = c.snapshot_version();
             (
+                ver,
                 c.snapshot(),
                 c.config_copy(),
                 c.is_audio_active(),
@@ -2173,6 +2187,7 @@ impl UiRuntime {
             )
         };
         self.refresh_from_core_with(app, &snap, &cfg, active, &cfg_dir);
+        self.mark_synced_version(ver);
     }
 
     pub fn refresh_from_core_with(
@@ -2402,9 +2417,9 @@ impl UiRuntime {
         .to_owned()
             + &hotkey_suffix(cfg.shortcuts.toggle_mute);
         let deaf_tip = if snap.self_deaf {
-            tr(zh, "取消闭麦", "Undeafen Audio")
+            tr(zh, "取消拒听", "Undeafen")
         } else {
-            tr(zh, "闭麦（停麦停收听）", "Deafen (Mute Mic & Audio)")
+            tr(zh, "拒听（关闭麦克风和声音）", "Deafen (Mute Mic & Audio)")
         }
         .to_owned()
             + &hotkey_suffix(cfg.shortcuts.toggle_deaf);
@@ -2469,6 +2484,9 @@ impl UiRuntime {
         } else if modal == "settings" {
             let _ = cfg_dir;
             sync_settings_device_models(app, &snap.devices, cfg, true);
+            if app.get_set_tab() == 6 {
+                sync_troubleshooting_summary(app, &snap.diagnostics, active, snap, zh);
+            }
             let mut st = self.state.borrow_mut();
             sync_settings_channel_list(app, snap, &mut st.settings_choices);
         } else if modal == "user-menu" {
@@ -2588,8 +2606,10 @@ impl UiRuntime {
             let st = self.state.borrow();
             (st.meta.self_mute || st.meta.self_deaf, st.mic_preview)
         };
-        let user_modal = app.get_active_modal().as_str() == "user-menu";
-        let need_timer = audio_active && (!muted || mic_preview || user_modal);
+        let modal = app.get_active_modal();
+        let user_modal = modal.as_str() == "user-menu";
+        let diag_tab = modal.as_str() == "settings" && app.get_set_tab() == 6;
+        let need_timer = audio_active && (!muted || mic_preview || user_modal || diag_tab);
 
         if need_timer && !self.diag_timer.running() {
             let core_tick = Rc::clone(&self.core);
@@ -2606,7 +2626,10 @@ impl UiRuntime {
                         return;
                     };
                     tick_n = tick_n.wrapping_add(1);
-                    let in_user_modal = app.get_active_modal().as_str() == "user-menu";
+                    let cur_modal = app.get_active_modal();
+                    let in_user_modal = cur_modal.as_str() == "user-menu";
+                    let in_diag_tab = cur_modal.as_str() == "settings" && app.get_set_tab() == 6;
+                    let zh = app.global::<crate::I18n>().get_zh();
                     let (active, diag, user_tele) = {
                         let c = core_tick.borrow();
                         let active = c.is_audio_active();
@@ -2618,7 +2641,7 @@ impl UiRuntime {
                                     != mumble_core::ConfigDeepFilterStrength::Off;
                                 snap.users.get(&sid).map(|u| {
                                     (
-                                        format_user_telemetry(u, global_rx_ns),
+                                        format_user_telemetry_i18n(u, global_rx_ns, zh),
                                         u.in_comfort_window,
                                     )
                                 })
@@ -2626,6 +2649,11 @@ impl UiRuntime {
                         } else {
                             None
                         };
+                        if tick_n.is_multiple_of(3) && in_diag_tab {
+                            c.with_snapshot(|snap| {
+                                sync_troubleshooting_summary(&app, &diag, active, snap, zh);
+                            });
+                        }
                         (active, diag, user_tele)
                     };
                     if let Some((tele_str, in_window)) = user_tele {
@@ -2638,7 +2666,7 @@ impl UiRuntime {
                         let meta = st.meta.clone();
                         sync_diagnostics(&app, &diag, &meta, &mut st.meter_cache);
                         let is_muted = meta.self_mute || meta.self_deaf;
-                        active && (!is_muted || st.mic_preview || in_user_modal)
+                        active && (!is_muted || st.mic_preview || in_user_modal || in_diag_tab)
                     };
                     if !keep_running {
                         timer_tick.stop();
@@ -2686,6 +2714,7 @@ pub fn bind_app_window(
         core: Rc::clone(&core),
         state: Rc::new(RefCell::new(UiState::default())),
         diag_timer: Rc::new(Timer::default()),
+        last_synced_version: std::cell::Cell::new(u64::MAX),
     });
 
     app.set_tray_available(hooks.tray_available);
@@ -2739,8 +2768,16 @@ pub fn bind_app_window(
             let cfg = c.config_copy();
             let snap = c.snapshot();
             let choices = open_settings_modal(&app, &cfg, &snap.devices, &snap, c.config_dir());
+            sync_troubleshooting_summary(
+                &app,
+                &c.diagnostics_snapshot(),
+                c.is_audio_active(),
+                &snap,
+                is_zh(cfg.ui.language),
+            );
             let mut st = rt.state.borrow_mut();
             st.settings_choices = choices;
+            st.pending_custom_cues = cfg.audio.custom_cue_paths.clone();
             st.settings_snapshot_before_open =
                 Some((cfg.ui.theme, cfg.ui.language, cfg.audio.master_volume));
         });
@@ -2859,6 +2896,25 @@ pub fn bind_app_window(
                 cfg.ui.language = if zh { UiLanguage::Zh } else { UiLanguage::En };
             });
             if let Some(app) = app_w.upgrade() {
+                if app.get_active_modal().as_str() == "settings" {
+                    let (cfg, snap, diag, active) = {
+                        let c = core.borrow();
+                        (
+                            c.config_copy(),
+                            c.snapshot(),
+                            c.diagnostics_snapshot(),
+                            c.is_audio_active(),
+                        )
+                    };
+                    let (choices, custom_cues) = {
+                        let st = rt.state.borrow();
+                        (st.settings_choices.clone(), st.pending_custom_cues.clone())
+                    };
+                    sync_settings_choice_labels(&app, &choices, zh);
+                    sync_settings_device_models(&app, &snap.devices, &cfg, true);
+                    sync_cue_rows(&app, &custom_cues, zh);
+                    sync_troubleshooting_summary(&app, &diag, active, &snap, zh);
+                }
                 rt.refresh_from_core(&app);
             }
         });
@@ -2895,30 +2951,34 @@ pub fn bind_app_window(
     // ---- Audio Quick Controls (Bottom Dock) ----
     {
         let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
         app.on_toggle_mute(move || {
-            let c = core.borrow();
-            let next = !c.snapshot().self_mute;
-            c.send(CoreCommand::SetSelfMute(next));
+            let (muted, deaf) = core.borrow().toggle_self_mute();
+            if let Some(app) = app_w.upgrade() {
+                app.set_self_muted(muted);
+                app.set_self_deafened(deaf);
+                rt.refresh_from_core(&app);
+            }
         });
     }
     {
         let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
         app.on_toggle_deaf(move || {
-            let c = core.borrow();
-            let next = !c.snapshot().self_deaf;
-            c.send(CoreCommand::SetSelfDeaf(next));
+            let (muted, deaf) = core.borrow().toggle_self_deaf();
+            if let Some(app) = app_w.upgrade() {
+                app.set_self_muted(muted);
+                app.set_self_deafened(deaf);
+                rt.refresh_from_core(&app);
+            }
         });
     }
     {
         let core = Rc::clone(&core);
         app.on_toggle_record(move || {
-            let c = core.borrow();
-            let active = c.snapshot().recording_active;
-            c.send(if active {
-                CoreCommand::StopRecording
-            } else {
-                CoreCommand::StartRecording
-            });
+            core.borrow().send(CoreCommand::ToggleRecording);
         });
     }
     {
@@ -2928,8 +2988,11 @@ pub fn bind_app_window(
         app.on_toggle_whisper(move || {
             let c = core.borrow();
             let flag = c.whisper_flag();
-            let prev = flag.load(std::sync::atomic::Ordering::Relaxed);
-            flag.store(!prev, std::sync::atomic::Ordering::Relaxed);
+            let _ = flag.try_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |v| Some(!v),
+            );
             c.notify_whisper_changed();
             drop(c);
             if let Some(app) = app_w.upgrade() {
@@ -3229,7 +3292,7 @@ pub fn bind_app_window(
             let Some(app) = app_w.upgrade() else { return };
             let c = core.borrow();
             let snap = c.snapshot();
-            let zh = is_zh(c.config_copy().ui.language);
+            let zh = c.is_zh();
             let (title, items) = if is_channel {
                 rt.state.borrow_mut().context_target = Some(ContextMenuTarget::Channel(id));
                 build_context_menu_for_channel(&snap, id, zh)
@@ -3510,9 +3573,17 @@ pub fn bind_app_window(
                             &snap,
                             c.config_dir(),
                         );
+                        sync_troubleshooting_summary(
+                            &app,
+                            &c.diagnostics_snapshot(),
+                            c.is_audio_active(),
+                            &snap,
+                            is_zh(cfg.ui.language),
+                        );
                         {
                             let mut st = rt.state.borrow_mut();
                             st.settings_choices = choices;
+                            st.pending_custom_cues = cfg.audio.custom_cue_paths.clone();
                             st.settings_snapshot_before_open =
                                 Some((cfg.ui.theme, cfg.ui.language, cfg.audio.master_volume));
                         }
@@ -3525,10 +3596,18 @@ pub fn bind_app_window(
                         c.send(CoreCommand::RegisterSelf);
                     }
                     "self_mute" => {
-                        c.send(CoreCommand::SetSelfMute(!snap.self_mute));
+                        let (m, d) = c.toggle_self_mute();
+                        drop(c);
+                        app.set_self_muted(m);
+                        app.set_self_deafened(d);
+                        rt.refresh_from_core(&app);
                     }
                     "self_deaf" => {
-                        c.send(CoreCommand::SetSelfDeaf(!snap.self_deaf));
+                        let (m, d) = c.toggle_self_deaf();
+                        drop(c);
+                        app.set_self_muted(m);
+                        app.set_self_deafened(d);
+                        rt.refresh_from_core(&app);
                     }
                     _ => {}
                 }
@@ -3601,7 +3680,7 @@ pub fn bind_app_window(
             let Some(app) = app_w.upgrade() else { return };
             let c = core.borrow();
             let snap = c.snapshot();
-            let zh = is_zh(c.config_copy().ui.language);
+            let zh = c.is_zh();
             let target = if mode == 1 {
                 let cid = match rt.state.borrow().selected {
                     Some((true, id)) => id,
@@ -3628,7 +3707,7 @@ pub fn bind_app_window(
             rt.state.borrow_mut().chat_target = ChatSendTarget::CurrentChannel;
             let c = core.borrow();
             let snap = c.snapshot();
-            let zh = is_zh(c.config_copy().ui.language);
+            let zh = c.is_zh();
             update_chat_target_ui(&app, &snap, ChatSendTarget::CurrentChannel, zh);
         });
     }
@@ -3653,7 +3732,7 @@ pub fn bind_app_window(
             let c = core.borrow();
             let snap = c.snapshot();
             if snap.users.contains_key(&sid) {
-                let zh = is_zh(c.config_copy().ui.language);
+                let zh = c.is_zh();
                 let target = ChatSendTarget::DirectUser(sid);
                 rt.state.borrow_mut().chat_target = target;
                 update_chat_target_ui(&app, &snap, target, zh);
@@ -3922,7 +4001,7 @@ pub fn bind_app_window(
                 st.viewer_images.get(st.viewer_index).cloned()
             };
             let Some(img) = img_opt else { return };
-            let zh = is_zh(core.borrow().config_copy().ui.language);
+            let zh = core.borrow().is_zh();
             let title = tr(zh, "保存聊天图片", "Save Chat Image");
             let ext = if img.ext.is_empty() {
                 "png"
@@ -3930,7 +4009,7 @@ pub fn bind_app_window(
                 img.ext.as_str()
             };
             let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-            let default_name = format!("mumble-image-{stamp}.{ext}");
+            let default_name = format!("rustle-image-{stamp}.{ext}");
             if let Some(path) = save_image_file(title, &default_name, ext) {
                 let _ = std::fs::write(&path, &img.raw_bytes);
             }
@@ -4272,8 +4351,9 @@ pub fn bind_app_window(
                 (c.config_copy(), c.snapshot())
             };
             let choices = rt.state.borrow().settings_choices.clone();
-            let (new_audio, new_shortcuts, new_whisper, new_network, new_ui) =
+            let (mut new_audio, new_shortcuts, new_whisper, new_network, new_ui, new_tts) =
                 read_settings_from_ui(&app, &cfg, &snap.devices, &snap, &choices);
+            new_audio.custom_cue_paths = rt.state.borrow().pending_custom_cues.clone();
 
             {
                 let c = core.borrow();
@@ -4281,6 +4361,7 @@ pub fn bind_app_window(
                     cfg_mut.ui = new_ui;
                 });
                 c.update_audio_config(new_audio.clone());
+                c.send(CoreCommand::UpdateTtsSettings(new_tts));
                 c.send(CoreCommand::UpdateShortcutsConfig(new_shortcuts));
                 c.send(CoreCommand::UpdateWhisperConfig(new_whisper));
                 c.send(CoreCommand::UpdateNetworkConfig(new_network));
@@ -4292,6 +4373,7 @@ pub fn bind_app_window(
                 let l = st.loopback_test;
                 st.mic_preview = false;
                 st.loopback_test = false;
+                st.pending_custom_cues.clear();
                 st.settings_snapshot_before_open = None;
                 st.meta.transmit_mode = new_audio.transmit_mode;
                 st.meta.ptt_key = new_audio.ptt_key;
@@ -4403,10 +4485,22 @@ pub fn bind_app_window(
         let app_w = app.as_weak();
         app.on_toggle_mic_preview(move |enabled| {
             rt.state.borrow_mut().mic_preview = enabled;
-            core.borrow().send(CoreCommand::SetAudioPreview(enabled));
+            let (diag, active, snap) = {
+                let c = core.borrow();
+                c.send(CoreCommand::SetAudioPreview(enabled));
+                (
+                    c.diagnostics_snapshot(),
+                    enabled || c.is_audio_active(),
+                    c.snapshot(),
+                )
+            };
             if let Some(app) = app_w.upgrade() {
                 app.set_set_mic_preview(enabled);
-                rt.sync_diag_timer(&app, enabled || core.borrow().is_audio_active());
+                if app.get_active_modal().as_str() == "settings" && app.get_set_tab() == 6 {
+                    let zh = app.global::<crate::I18n>().get_zh();
+                    sync_troubleshooting_summary(&app, &diag, active, &snap, zh);
+                }
+                rt.sync_diag_timer(&app, active);
             }
         });
     }
@@ -4417,18 +4511,149 @@ pub fn bind_app_window(
         let app_w = app.as_weak();
         app.on_toggle_loopback_test(move |enabled| {
             rt.state.borrow_mut().loopback_test = enabled;
-            core.borrow().send(CoreCommand::SetLoopbackTest(enabled));
+            let (diag, active, snap) = {
+                let c = core.borrow();
+                c.send(CoreCommand::SetLoopbackTest(enabled));
+                (
+                    c.diagnostics_snapshot(),
+                    enabled || c.is_audio_active(),
+                    c.snapshot(),
+                )
+            };
             if let Some(app) = app_w.upgrade() {
                 app.set_set_loopback_test(enabled);
-                rt.sync_diag_timer(&app, enabled || core.borrow().is_audio_active());
+                if app.get_active_modal().as_str() == "settings" && app.get_set_tab() == 6 {
+                    let zh = app.global::<crate::I18n>().get_zh();
+                    sync_troubleshooting_summary(&app, &diag, active, &snap, zh);
+                }
+                rt.sync_diag_timer(&app, active);
             }
         });
     }
 
     {
         let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
         app.on_test_cue_clicked(move || {
-            core.borrow().send(CoreCommand::PlayCue(CueKind::Connected));
+            let Some(app) = app_w.upgrade() else { return };
+            let custom_path = rt
+                .state
+                .borrow()
+                .pending_custom_cues
+                .get(CueKind::Connected.config_key())
+                .cloned();
+            let volume = (app.get_set_cue_vol_pct() / 100.0).clamp(0.0, 1.5);
+            core.borrow().send(CoreCommand::PreviewCue {
+                kind: CueKind::Connected,
+                custom_path,
+                volume,
+            });
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_preview_cue_clicked(move |idx| {
+            let Some(app) = app_w.upgrade() else { return };
+            let Some(kind) = CueKind::from_index(idx.max(0) as usize) else {
+                return;
+            };
+            let custom_path = rt
+                .state
+                .borrow()
+                .pending_custom_cues
+                .get(kind.config_key())
+                .cloned();
+            let volume = (app.get_set_cue_vol_pct() / 100.0).clamp(0.0, 1.5);
+            core.borrow().send(CoreCommand::PreviewCue {
+                kind,
+                custom_path,
+                volume,
+            });
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_pick_custom_cue(move |idx| {
+            let Some(app) = app_w.upgrade() else { return };
+            let Some(kind) = CueKind::from_index(idx.max(0) as usize) else {
+                return;
+            };
+            let zh = app.global::<crate::I18n>().get_zh();
+            let title = tr(zh, "选择提示音文件 (WAV)", "Choose Cue Sound (WAV)");
+            if let Some(path) = pick_audio_file(title) {
+                match mumble_dsp::decode_wav_cue_48k(&path) {
+                    Ok(_) => {
+                        let path_str = path.display().to_string();
+                        let snapshot_paths = {
+                            let mut st = rt.state.borrow_mut();
+                            st.pending_custom_cues
+                                .insert(kind.config_key().to_owned(), path_str.clone());
+                            st.pending_custom_cues.clone()
+                        };
+                        app.set_set_cue_error("".into());
+                        sync_cue_rows(&app, &snapshot_paths, zh);
+                        let volume = (app.get_set_cue_vol_pct() / 100.0).clamp(0.0, 1.5);
+                        core.borrow().send(CoreCommand::PreviewCue {
+                            kind,
+                            custom_path: Some(path_str),
+                            volume,
+                        });
+                    }
+                    Err(e) => {
+                        let msg = if zh {
+                            format!("无法读取音频：{e}")
+                        } else {
+                            format!("Invalid WAV file: {e}")
+                        };
+                        app.set_set_cue_error(msg.into());
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_reset_custom_cue(move |idx| {
+            let Some(app) = app_w.upgrade() else { return };
+            let Some(kind) = CueKind::from_index(idx.max(0) as usize) else {
+                return;
+            };
+            let zh = app.global::<crate::I18n>().get_zh();
+            let snapshot_paths = {
+                let mut st = rt.state.borrow_mut();
+                st.pending_custom_cues.remove(kind.config_key());
+                st.pending_custom_cues.clone()
+            };
+            app.set_set_cue_error("".into());
+            sync_cue_rows(&app, &snapshot_paths, zh);
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let app_w = app.as_weak();
+        app.on_test_tts_clicked(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            let zh = app.global::<crate::I18n>().get_zh();
+            let volume = app.get_set_tts_vol_pct().round().clamp(0.0, 100.0) as u8;
+            let rate_i = app
+                .get_set_tts_rate_idx()
+                .clamp(0, (TTS_RATE_CHOICES.len() - 1) as i32) as usize;
+            let rate = TTS_RATE_CHOICES[rate_i].0;
+            core.borrow().send(CoreCommand::PreviewTts {
+                text: mumble_core::tts::format_tts_sample(zh),
+                volume,
+                rate,
+            });
         });
     }
 
@@ -4437,8 +4662,8 @@ pub fn bind_app_window(
         let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         app.on_pick_own_avatar(move || {
-            let zh = is_zh(core.borrow().config_copy().ui.language);
-            let title = tr(zh, "选择个人头像图片 (PNG / JPEG)", "Choose Profile Avatar");
+            let zh = core.borrow().is_zh();
+            let title = tr(zh, "选择头像图片", "Choose Avatar");
             if let Some(path) = pick_image_file(title) {
                 match prepare_upload_avatar_png(&path, 128 * 1024) {
                     Ok(png) => {
@@ -4478,15 +4703,25 @@ pub fn bind_app_window(
         let app_w = app.as_weak();
         app.on_regenerate_client_cert(move || {
             let Some(app) = app_w.upgrade() else { return };
+            let zh = app.global::<crate::I18n>().get_zh();
             let cfg_dir = core.borrow().config_dir().to_path_buf();
             match regenerate_client_identity(&cfg_dir) {
                 Ok(summary) => {
                     app.set_cert_path(summary.cert_path.into());
                     app.set_cert_sha1(summary.sha1_hex.into());
                     app.set_cert_sha256(summary.sha256_hex.into());
-                    app.set_cert_status("Generated new P-256 client certificate.".into());
+                    app.set_cert_status(
+                        tr(zh, "已重新生成身份证书。", "Generated new client certificate.").into(),
+                    );
                 }
-                Err(e) => app.set_cert_status(format!("Regenerate failed: {e}").into()),
+                Err(e) => {
+                    let msg = if zh {
+                        format!("生成失败：{e}")
+                    } else {
+                        format!("Failed: {e}")
+                    };
+                    app.set_cert_status(msg.into());
+                }
             }
         });
     }
@@ -4669,7 +4904,7 @@ pub fn bind_app_window(
             let Some(app) = app_w.upgrade() else { return };
             let c = core.borrow();
             let snap = c.snapshot();
-            let zh = is_zh(c.config_copy().ui.language);
+            let zh = c.is_zh();
             let target = ChatSendTarget::DirectUser(session as u32);
             rt.state.borrow_mut().chat_target = target;
             update_chat_target_ui(&app, &snap, target, zh);
@@ -4801,7 +5036,7 @@ pub fn bind_app_window(
             rt.state.borrow_mut().chat_target = target;
             let c = core.borrow();
             let snap = c.snapshot();
-            let zh = is_zh(c.config_copy().ui.language);
+            let zh = c.is_zh();
             update_chat_target_ui(&app, &snap, target, zh);
             app.set_active_modal("".into());
         });
@@ -5255,6 +5490,7 @@ pub fn bind_app_window(
                     let l = st.loopback_test;
                     st.mic_preview = false;
                     st.loopback_test = false;
+                    st.pending_custom_cues.clear();
                     (p, l, st.settings_snapshot_before_open.take())
                 };
                 if was_preview {
@@ -5437,7 +5673,7 @@ pub fn bind_app_window(
                         }
                     }
                     winit::event::WindowEvent::HoveredFile(path) => {
-                        let zh = is_zh(core.borrow().config_copy().ui.language);
+                        let zh = core.borrow().is_zh();
                         let fname = path
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -5471,7 +5707,7 @@ pub fn bind_app_window(
         let tray_avail = hooks.tray_available;
         let perform_close = Rc::new(move || {
             rt.stop_timers_and_preview();
-            let minimize = core.borrow().config_copy().ui.minimize_to_tray;
+            let minimize = core.borrow().with_config(|cfg| cfg.ui.minimize_to_tray);
             if minimize && tray_avail {
                 hide_cb();
             } else {

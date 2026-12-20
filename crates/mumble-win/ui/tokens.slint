@@ -13,16 +13,20 @@ export global Theme {
     out property <color> surface-chat: root.dark ? #101418 : #FFFFFF;        // main window frame & chat pane
     out property <color> surface-canvas: root.dark ? #101418 : #FFFFFF;      // alias for chat canvas
     out property <color> surface-alt: root.dark ? #161A1F : #F2F4F8;         // notice card & low containers
-    out property <color> surface-raised: root.dark ? #1B2026 : #FFFFFF;      // dropdown menus, modals, popovers
+    out property <color> surface-raised: root.dark ? #1B2026 : #FFFFFF;      // dropdown menus, popovers
+    out property <color> surface-bar: root.dark ? #161A1F : #ECEFF4;         // Stitch modal header/footer bar
+    out property <color> surface-rail: root.dark ? #13171C : #F2F4F8;        // Stitch modal left rail & tab strip
+    out property <color> surface-modal: root.dark ? #101418 : #FFFFFF;       // Stitch modal body canvas
     out property <color> surface-dock-btn: root.dark ? #21262D : #FFFFFF;    // idle dock buttons & volume capsule
-    out property <color> surface-hover: root.dark ? #1B2026 : #E5E9F0;       // hover background
-    out property <color> surface-selected: root.dark ? #21262D : #DCE1EA;    // pressed / selected neutral
+    out property <color> surface-hover: root.dark ? #21262D : #E5E9F0;       // hover background (distinct in dark)
+    out property <color> surface-selected: root.dark ? #272D33 : #DCE1EA;    // pressed / selected neutral
     out property <color> backdrop: root.dark ? #000000B4 : #00000066;
 
     // Borders & hairlines (1px)
     out property <color> border: root.dark ? #272D33 : #E2E6EE;              // primary pane/bar hairline
     out property <color> border-subtle: root.dark ? #272D33 : #E2E6EE;
     out property <color> border-strong: root.dark ? #434850 : #E2E6EE;
+    out property <color> checkbox-border: root.dark ? #5A626D : #B8C1CE;     // crisp unchecked box border
     out property <color> outline: root.dark ? #70767E : #767B83;
 
     // Typography hierarchy

@@ -26,7 +26,7 @@ fn main() {
             "windres"
         };
         let status = std::process::Command::new(windres)
-            .args(["-I", "assets", "-O", "coff", "-i", "assets/rustle.rc", "-o"])
+            .args(["-c", "65001", "-I", "assets", "-O", "coff", "-i", "assets/rustle.rc", "-o"])
             .arg(&res_obj)
             .status()
             .expect("failed to invoke windres for assets/rustle.rc");

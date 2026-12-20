@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -547,6 +547,12 @@ pub struct AudioSettings {
     pub cue_user_join_leave: bool,
     #[serde(default = "default_true")]
     pub cue_text_message: bool,
+    #[serde(default = "default_true")]
+    pub cue_recording: bool,
+    #[serde(default = "default_one")]
+    pub cue_volume: f32,
+    #[serde(default)]
+    pub custom_cue_paths: BTreeMap<String, String>,
 }
 
 impl Default for AudioSettings {
@@ -599,6 +605,9 @@ impl Default for AudioSettings {
             cue_connect_disconnect: true,
             cue_user_join_leave: true,
             cue_text_message: true,
+            cue_recording: true,
+            cue_volume: 1.0,
+            custom_cue_paths: BTreeMap::new(),
         }
     }
 }
@@ -818,6 +827,49 @@ impl Default for UiSettings {
     }
 }
 
+fn default_tts_volume() -> u8 {
+    85
+}
+
+fn default_tts_rate() -> i8 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TtsSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_tts_volume")]
+    pub volume: u8,
+    #[serde(default = "default_tts_rate")]
+    pub rate: i8,
+    #[serde(default = "default_true")]
+    pub announce_user_join_leave: bool,
+    #[serde(default = "default_true")]
+    pub announce_connect_disconnect: bool,
+    #[serde(default = "default_true")]
+    pub announce_text_message: bool,
+    #[serde(default)]
+    pub announce_mute_deaf: bool,
+    #[serde(default)]
+    pub announce_channel_switch: bool,
+}
+
+impl Default for TtsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            volume: default_tts_volume(),
+            rate: default_tts_rate(),
+            announce_user_join_leave: true,
+            announce_connect_disconnect: true,
+            announce_text_message: true,
+            announce_mute_deaf: false,
+            announce_channel_switch: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -841,6 +893,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub ui: UiSettings,
     #[serde(default)]
+    pub tts: TtsSettings,
+    #[serde(default)]
     pub per_user_prefs: HashMap<String, SavedUserPrefs>,
     #[serde(default)]
     pub local_comments: HashMap<String, String>,
@@ -861,6 +915,7 @@ impl Default for AppConfig {
             whisper: WhisperConfig::default(),
             network: NetworkSettings::default(),
             ui: UiSettings::default(),
+            tts: TtsSettings::default(),
             per_user_prefs: HashMap::new(),
             local_comments: HashMap::new(),
             seen_comments: HashMap::new(),
@@ -1308,5 +1363,44 @@ tx_ns_level = "Aggressive21dB"
         let s = toml::to_string_pretty(&cfg).unwrap();
         let parsed: AppConfig = toml::from_str(&s).unwrap();
         assert_eq!(parsed.audio.ptt_key, PttKeyBind::CustomVk(0x47));
+    }
+
+    #[test]
+    fn tts_and_custom_cues_roundtrip_and_legacy_defaults() {
+        let legacy: AppConfig = toml::from_str(r#"last_host = "127.0.0.1""#).unwrap();
+        assert!(legacy.audio.cue_recording);
+        assert!((legacy.audio.cue_volume - 1.0).abs() < 1e-6);
+        assert!(legacy.audio.custom_cue_paths.is_empty());
+        assert!(!legacy.tts.enabled);
+        assert_eq!(legacy.tts.volume, 85);
+        assert_eq!(legacy.tts.rate, 1);
+        assert!(legacy.tts.announce_user_join_leave);
+        assert!(legacy.tts.announce_connect_disconnect);
+        assert!(legacy.tts.announce_text_message);
+        assert!(!legacy.tts.announce_mute_deaf);
+        assert!(!legacy.tts.announce_channel_switch);
+
+        let mut cfg = AppConfig::default();
+        cfg.audio.cue_recording = false;
+        cfg.audio.cue_volume = 0.65;
+        cfg.audio
+            .custom_cue_paths
+            .insert("mute_on".to_owned(), "C:\\cues\\mute.wav".to_owned());
+        cfg.tts.enabled = true;
+        cfg.tts.volume = 70;
+        cfg.tts.rate = 3;
+        cfg.tts.announce_user_join_leave = false;
+        cfg.tts.announce_mute_deaf = true;
+        cfg.tts.announce_channel_switch = true;
+
+        let s = toml::to_string_pretty(&cfg).unwrap();
+        let decoded: AppConfig = toml::from_str(&s).unwrap();
+        assert!(!decoded.audio.cue_recording);
+        assert!((decoded.audio.cue_volume - 0.65).abs() < 1e-5);
+        assert_eq!(
+            decoded.audio.custom_cue_paths.get("mute_on").map(String::as_str),
+            Some("C:\\cues\\mute.wav")
+        );
+        assert_eq!(decoded.tts, cfg.tts);
     }
 }

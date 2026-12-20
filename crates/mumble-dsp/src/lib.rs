@@ -37,7 +37,10 @@ pub use codec::{
     opus_supports_neural_decoder,
 };
 pub use comfort_noise::{ComfortAmbience, ComfortAmbienceMode};
-pub use cues::{CueKind, CuePlayer};
+pub use cues::{
+    CueKind, CuePlayer, builtin_cue_duration_ms, decode_wav_cue_48k, decode_wav_cue_48k_bytes,
+    render_builtin_cue,
+};
 pub use deesser::{DeEsserMode, VocalDeEsser};
 pub use denoise::{DeepFilterEngine, DeepFilterStrength};
 pub use diagnostics::{AtomicAudioDiagnostics, AudioDiagnosticsSnapshot, linear_to_dbfs};

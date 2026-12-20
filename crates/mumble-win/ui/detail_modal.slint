@@ -44,11 +44,11 @@ export component DetailModal inherits Rectangle {
 
     Rectangle {
         width: min(560px, host-width - 32px);
-        height: min(490px, host-height - 32px);
+        height: min(500px, host-height - 32px);
         x: (host-width - self.width) / 2;
         y: (host-height - self.height) / 2;
         border-radius: Theme.radius-md;
-        background: Theme.surface-raised;
+        background: Theme.surface-modal;
         border-width: 1px;
         border-color: Theme.border-strong;
         clip: true;
@@ -61,7 +61,7 @@ export component DetailModal inherits Rectangle {
             // Header
             Rectangle {
                 height: 48px;
-                background: Theme.surface;
+                background: Theme.surface-bar;
                 HorizontalLayout {
                     padding-left: 16px;
                     padding-right: 12px;
@@ -89,7 +89,7 @@ export component DetailModal inherits Rectangle {
                             text: root.detail-title != ""
                                 ? root.detail-title
                                 : (I18n.zh ? "详情" : "Details");
-                            font-size: Theme.fs-title-sm;
+                            font-size: Theme.fs-title-md;
                             font-weight: 600;
                             color: Theme.text;
                             overflow: elide;
@@ -125,206 +125,182 @@ export component DetailModal inherits Rectangle {
                     spacing: 12px;
                     alignment: start;
 
-                    if root.detail-loading : Rectangle {
-                        border-radius: Theme.radius-default;
-                        border-width: 1px;
-                        border-color: Theme.accent-border;
-                        background: Theme.accent-soft;
-                        VerticalLayout {
-                            padding: 10px;
-                            Text {
-                                text: I18n.zh ? "正在向服务器请求完整富文本详情…" : "Fetching rich content from server…";
-                                font-size: Theme.fs-body-sm;
-                                color: Theme.accent-soft-text;
-                                wrap: word-wrap;
-                            }
-                        }
+                    if root.detail-loading : Text {
+                        text: I18n.zh ? "正在加载详情…" : "Loading details…";
+                        font-size: Theme.fs-body-sm;
+                        color: Theme.accent;
+                        wrap: word-wrap;
                     }
 
-                    if root.detail-blocks.length > 0 : Rectangle {
-                        border-radius: Theme.radius-default;
-                        border-width: 1px;
-                        border-color: Theme.border;
-                        background: Theme.surface-alt;
-                        VerticalLayout {
-                            padding: 12px;
-                            spacing: 8px;
+                    if root.detail-blocks.length > 0 : VerticalLayout {
+                        spacing: 8px;
 
-                            for blk in root.detail-blocks : VerticalLayout {
-                                spacing: 2px;
+                        for blk in root.detail-blocks : VerticalLayout {
+                            spacing: 2px;
 
-                                if blk.kind == 0 : Text {
-                                    width: 100%;
-                                    text: blk.text;
-                                    font-size: blk.heading-level <= 2 ? Theme.fs-title-md : Theme.fs-title-sm;
-                                    font-weight: 600;
-                                    color: Theme.text;
-                                    wrap: word-wrap;
-                                }
+                            if blk.kind == 0 : Text {
+                                width: 100%;
+                                text: blk.text;
+                                font-size: blk.heading-level <= 2 ? Theme.fs-title-md : Theme.fs-title-sm;
+                                font-weight: 600;
+                                color: Theme.text;
+                                wrap: word-wrap;
+                            }
 
-                                if blk.kind == 1 : Rectangle {
-                                    border-radius: Theme.radius-sm;
-                                    background: Theme.surface-chat;
-                                    HorizontalLayout {
-                                        spacing: 0px;
-                                        Rectangle { width: 3px; background: Theme.accent; }
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            padding: 8px;
-                                            Text {
-                                                width: 100%;
-                                                text: blk.text;
-                                                font-size: Theme.fs-body-sm;
-                                                color: Theme.text-muted;
-                                                wrap: word-wrap;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if blk.kind == 2 : Rectangle {
-                                    border-radius: Theme.radius-sm;
-                                    border-width: 1px;
-                                    border-color: Theme.border;
-                                    background: Theme.surface-chat;
+                            if blk.kind == 1 : Rectangle {
+                                border-radius: Theme.radius-sm;
+                                background: Theme.surface-rail;
+                                HorizontalLayout {
+                                    spacing: 0px;
+                                    Rectangle { width: 3px; background: Theme.accent; }
                                     VerticalLayout {
+                                        horizontal-stretch: 1;
                                         padding: 8px;
                                         Text {
                                             width: 100%;
                                             text: blk.text;
-                                            font-family: Theme.font-mono;
-                                            font-size: Theme.fs-mono-sm;
-                                            color: Theme.text;
+                                            font-size: Theme.fs-body-sm;
+                                            color: Theme.text-muted;
                                             wrap: word-wrap;
                                         }
                                     }
                                 }
+                            }
 
-                                if blk.kind == 3 : HorizontalLayout {
-                                    spacing: 6px;
+                            if blk.kind == 2 : Rectangle {
+                                border-radius: Theme.radius-sm;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                background: Theme.surface-rail;
+                                VerticalLayout {
+                                    padding: 8px;
                                     Text {
-                                        horizontal-stretch: 0;
-                                        text: "•";
-                                        font-size: Theme.fs-body-sm;
-                                        font-weight: 600;
-                                        color: Theme.text-muted;
-                                    }
-                                    Text {
-                                        horizontal-stretch: 1;
-                                        min-width: 0px;
+                                        width: 100%;
                                         text: blk.text;
-                                        font-size: Theme.fs-body-sm;
+                                        font-family: Theme.font-mono;
+                                        font-size: Theme.fs-mono-sm;
                                         color: Theme.text;
                                         wrap: word-wrap;
                                     }
                                 }
+                            }
 
-                                if blk.kind == 4 : Text {
-                                    width: 100%;
+                            if blk.kind == 3 : HorizontalLayout {
+                                spacing: 6px;
+                                Text {
+                                    horizontal-stretch: 0;
+                                    text: "•";
+                                    font-size: Theme.fs-body-sm;
+                                    font-weight: 600;
+                                    color: Theme.text-muted;
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
                                     text: blk.text;
                                     font-size: Theme.fs-body-sm;
                                     color: Theme.text;
                                     wrap: word-wrap;
                                 }
+                            }
 
-                                if blk.kind == 5 : Rectangle {
-                                    height: 1px;
-                                    background: Theme.border;
-                                }
+                            if blk.kind == 4 : Text {
+                                width: 100%;
+                                text: blk.text;
+                                font-size: Theme.fs-body-sm;
+                                color: Theme.text;
+                                wrap: word-wrap;
+                            }
 
-                                if blk.kind == 6 || blk.kind == 8 : Rectangle {
-                                    height: 30px;
-                                    border-radius: Theme.radius-sm;
-                                    border-width: 1px;
-                                    border-color: blk-lnk-ta.has-hover ? Theme.accent-border : Theme.border;
-                                    background: blk-lnk-ta.has-hover ? Theme.surface-hover : Theme.surface-raised;
+                            if blk.kind == 5 : Rectangle {
+                                height: 1px;
+                                background: Theme.border;
+                            }
 
-                                    HorizontalLayout {
-                                        padding-left: 10px;
-                                        padding-right: 10px;
-                                        spacing: 6px;
-                                        VerticalLayout {
-                                            alignment: center;
-                                            horizontal-stretch: 0;
-                                            VectorIcon {
-                                                name: blk.kind == 8 ? "image" : "link";
-                                                icon-size: 13px;
-                                                icon-color: Theme.accent;
-                                            }
-                                        }
-                                        Text {
-                                            horizontal-stretch: 1;
-                                            min-width: 0px;
-                                            text: blk.text == blk.url ? blk.url : (blk.text + " · " + blk.url);
-                                            font-size: Theme.fs-label-md;
-                                            color: Theme.accent;
-                                            vertical-alignment: center;
-                                            overflow: elide;
-                                        }
-                                    }
+                            if blk.kind == 6 || blk.kind == 8 : Rectangle {
+                                height: 32px;
+                                border-radius: Theme.radius-sm;
+                                border-width: 1px;
+                                border-color: blk-lnk-ta.has-hover ? Theme.accent-border : Theme.border;
+                                background: blk-lnk-ta.has-hover ? Theme.surface-hover : Theme.surface-modal;
 
-                                    blk-lnk-ta := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.open-url(blk.url); }
-                                    }
-                                }
-
-                                if blk.kind == 7 && blk.has-image : Rectangle {
-                                    border-radius: Theme.radius-default;
-                                    border-width: 1px;
-                                    border-color: blk-img-ta.has-hover ? Theme.accent-border : Theme.border;
-                                    background: Theme.surface-raised;
-                                    clip: true;
-
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 6px;
                                     VerticalLayout {
-                                        padding: 6px;
-                                        spacing: 4px;
-                                        Rectangle {
-                                            property <float> scale-ratio: min(1.0, min(460.0 / max(1.0, blk.img-w), 240.0 / max(1.0, blk.img-h)));
-                                            width: max(48.0, blk.img-w * self.scale-ratio) * 1px;
-                                            height: max(36.0, blk.img-h * self.scale-ratio) * 1px;
-                                            border-radius: Theme.radius-sm;
-                                            background: Theme.surface-chat;
-                                            clip: true;
-                                            Image {
-                                                width: 100%;
-                                                height: 100%;
-                                                source: blk.img;
-                                                image-fit: contain;
-                                            }
-                                        }
-                                        if blk.text != "" : Text {
-                                            text: blk.text + (I18n.zh ? " · 点击缩放查看" : " · Click to zoom");
-                                            font-size: Theme.fs-label-sm;
-                                            color: Theme.text-muted;
-                                            overflow: elide;
+                                        alignment: center;
+                                        horizontal-stretch: 0;
+                                        VectorIcon {
+                                            name: blk.kind == 8 ? "image" : "link";
+                                            icon-size: 13px;
+                                            icon-color: Theme.accent;
                                         }
                                     }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        text: blk.text == blk.url ? blk.url : (blk.text + " · " + blk.url);
+                                        font-size: Theme.fs-label-md;
+                                        color: Theme.accent;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
 
-                                    blk-img-ta := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.open-image(blk.image-index); }
+                                blk-lnk-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.open-url(blk.url); }
+                                }
+                            }
+
+                            if blk.kind == 7 && blk.has-image : Rectangle {
+                                border-radius: Theme.radius-sm;
+                                border-width: 1px;
+                                border-color: blk-img-ta.has-hover ? Theme.accent-border : Theme.border;
+                                background: Theme.surface-rail;
+                                clip: true;
+
+                                VerticalLayout {
+                                    padding: 6px;
+                                    spacing: 4px;
+                                    Rectangle {
+                                        property <float> max-w: max(120.0, (body-scroll.visible-width - 48px) / 1px);
+                                        property <float> scale-ratio: min(1.0, min(self.max-w / max(1.0, blk.img-w), 240.0 / max(1.0, blk.img-h)));
+                                        width: max(48.0, blk.img-w * self.scale-ratio) * 1px;
+                                        height: max(36.0, blk.img-h * self.scale-ratio) * 1px;
+                                        border-radius: Theme.radius-sm;
+                                        background: Theme.surface-modal;
+                                        clip: true;
+                                        Image {
+                                            width: 100%;
+                                            height: 100%;
+                                            source: blk.img;
+                                            image-fit: contain;
+                                        }
                                     }
+                                    if blk.text != "" : Text {
+                                        text: blk.text + (I18n.zh ? " · 点击查看" : " · Click to zoom");
+                                        font-size: Theme.fs-label-sm;
+                                        color: Theme.text-muted;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                blk-img-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.open-image(blk.image-index); }
                                 }
                             }
                         }
                     }
 
-                    if root.detail-blocks.length == 0 && root.detail-text != "" : Rectangle {
-                        border-radius: Theme.radius-default;
-                        border-width: 1px;
-                        border-color: Theme.border;
-                        background: Theme.surface-alt;
-                        VerticalLayout {
-                            padding: 12px;
-                            Text {
-                                width: 100%;
-                                text: root.detail-text;
-                                font-size: Theme.fs-body-sm;
-                                color: Theme.text;
-                                wrap: word-wrap;
-                            }
-                        }
+                    if root.detail-blocks.length == 0 && root.detail-text != "" : Text {
+                        width: 100%;
+                        text: root.detail-text;
+                        font-size: Theme.fs-body-sm;
+                        color: Theme.text;
+                        wrap: word-wrap;
                     }
 
                     if !root.detail-loading
@@ -333,7 +309,7 @@ export component DetailModal inherits Rectangle {
                         && root.detail-local-note == ""
                         && root.detail-links.length == 0
                         && root.detail-images.length == 0 : Text {
-                        text: I18n.zh ? "暂无说明或简介内容。" : "No description or comment available.";
+                        text: I18n.zh ? "暂无内容。" : "No description available.";
                         font-size: Theme.fs-body-sm;
                         color: Theme.text-muted;
                     }
@@ -341,14 +317,14 @@ export component DetailModal inherits Rectangle {
                     if root.detail-blocks.length == 0 && root.detail-links.length > 0 : VerticalLayout {
                         spacing: 6px;
                         SectionLabel {
-                            text: I18n.zh ? "相关链接" : "LINKS";
+                            text: I18n.zh ? "链接" : "Links";
                         }
                         for lnk in root.detail-links : Rectangle {
-                            height: 30px;
+                            height: 32px;
                             border-radius: Theme.radius-sm;
                             border-width: 1px;
                             border-color: lnk-ta.has-hover ? Theme.accent-border : Theme.border;
-                            background: lnk-ta.has-hover ? Theme.surface-hover : Theme.surface-alt;
+                            background: lnk-ta.has-hover ? Theme.surface-hover : Theme.surface-modal;
 
                             HorizontalLayout {
                                 padding-left: 10px;
@@ -386,25 +362,26 @@ export component DetailModal inherits Rectangle {
                     if root.detail-blocks.length == 0 && root.detail-images.length > 0 : VerticalLayout {
                         spacing: 8px;
                         SectionLabel {
-                            text: I18n.zh ? "内嵌图片（点击查看大图 / 缩放）" : "EMBEDDED IMAGES (CLICK TO ZOOM)";
+                            text: I18n.zh ? "图片" : "Images";
                         }
                         for im[idx] in root.detail-images : Rectangle {
-                            border-radius: Theme.radius-default;
+                            border-radius: Theme.radius-sm;
                             border-width: 1px;
                             border-color: img-ta.has-hover ? Theme.accent-border : Theme.border;
-                            background: Theme.surface-alt;
+                            background: Theme.surface-rail;
                             clip: true;
 
                             VerticalLayout {
-                                padding: 8px;
-                                spacing: 6px;
+                                padding: 6px;
+                                spacing: 4px;
 
                                 Rectangle {
-                                    property <float> scale-ratio: min(1.0, min(460.0 / max(1.0, im.width-px), 220.0 / max(1.0, im.height-px)));
+                                    property <float> max-w: max(120.0, (body-scroll.visible-width - 48px) / 1px);
+                                    property <float> scale-ratio: min(1.0, min(self.max-w / max(1.0, im.width-px), 220.0 / max(1.0, im.height-px)));
                                     width: max(48.0, im.width-px * self.scale-ratio) * 1px;
                                     height: max(36.0, im.height-px * self.scale-ratio) * 1px;
                                     border-radius: Theme.radius-sm;
-                                    background: Theme.surface-chat;
+                                    background: Theme.surface-modal;
                                     clip: true;
 
                                     Image {
@@ -416,7 +393,7 @@ export component DetailModal inherits Rectangle {
                                 }
 
                                 if im.dims-label != "" : Text {
-                                    text: im.dims-label + (I18n.zh ? " · 点击缩放查看" : " · Click to zoom");
+                                    text: im.dims-label + (I18n.zh ? " · 点击查看" : " · Click to zoom");
                                     font-size: Theme.fs-label-sm;
                                     color: Theme.text-muted;
                                     overflow: elide;
@@ -432,24 +409,16 @@ export component DetailModal inherits Rectangle {
 
                     if root.detail-kind == "user" && root.detail-local-note != "" : VerticalLayout {
                         spacing: 6px;
+                        Rectangle { height: 1px; background: Theme.border; }
                         SectionLabel {
-                            text: I18n.zh ? "本地备注" : "LOCAL NOTE";
+                            text: I18n.zh ? "本地备注" : "Local Note";
                         }
-                        Rectangle {
-                            border-radius: Theme.radius-default;
-                            border-width: 1px;
-                            border-color: Theme.border;
-                            background: Theme.surface-alt;
-                            VerticalLayout {
-                                padding: 10px;
-                                Text {
-                                    width: 100%;
-                                    text: root.detail-local-note;
-                                    font-size: Theme.fs-body-sm;
-                                    color: Theme.text;
-                                    wrap: word-wrap;
-                                }
-                            }
+                        Text {
+                            width: 100%;
+                            text: root.detail-local-note;
+                            font-size: Theme.fs-body-sm;
+                            color: Theme.text;
+                            wrap: word-wrap;
                         }
                     }
                 }
@@ -459,8 +428,8 @@ export component DetailModal inherits Rectangle {
 
             // Footer
             Rectangle {
-                height: 48px;
-                background: Theme.surface;
+                height: 56px;
+                background: Theme.surface-bar;
                 HorizontalLayout {
                     padding-left: 16px;
                     padding-right: 16px;
@@ -471,7 +440,7 @@ export component DetailModal inherits Rectangle {
                         alignment: center;
                         horizontal-stretch: 0;
                         AppButton {
-                            text: I18n.zh ? "编辑…" : "Edit…";
+                            text: I18n.zh ? "编辑" : "Edit";
                             clicked => {
                                 Tooltip.hide();
                                 root.edit-clicked(root.detail-kind, root.detail-id);
@@ -484,7 +453,6 @@ export component DetailModal inherits Rectangle {
                         horizontal-stretch: 0;
                         AppButton {
                             text: I18n.zh ? "关闭" : "Close";
-                            primary: true;
                             clicked => { Tooltip.hide(); root.close-clicked(); }
                         }
                     }

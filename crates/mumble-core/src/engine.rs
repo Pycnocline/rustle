@@ -32,7 +32,7 @@ use crate::cert::{
     TofuCheckResult, TofuDecision, TofuPrompt, check_tofu, load_or_generate_identity,
     pinned_from_cert, sha256_digest,
 };
-use crate::config::{AppConfig, AudioSettings, SavedServer, SavedUserPrefs, UiLanguage};
+use crate::config::{AppConfig, AudioSettings, SavedServer, SavedUserPrefs, TtsSettings, UiLanguage};
 use crate::model::{
     ChannelView, ChatEntry, ChatMessageTarget, ConnectionStatus, ContextActionScope,
     ContextActionView, CoreCommand, RichLink, ServerInfoView, TransportKind, UiSnapshot, UserView,
@@ -258,8 +258,11 @@ enum MixerMessage {
     SyncChannelRoster(Vec<u32>),
     ResetUserLufs(u32),
     UpdateConfig(MixerConfig),
-    SwapPlayback(Option<rtrb::Producer<f32>>),
+    SwapPlayback(Option<(rtrb::Producer<f32>, Arc<AtomicBool>)>),
     PlayCue(mumble_dsp::CueKind),
+    SetCueVolume(f32),
+    SetCustomCue(mumble_dsp::CueKind, Option<Vec<f32>>),
+    PlayCueOneshot(Vec<f32>, f32),
     StartRecording(Box<mumble_dsp::WavRecorder>),
     StopRecording,
     LoopbackPacket {
@@ -316,6 +319,59 @@ fn effective_tx_config(audio: &AudioSettings, max_bandwidth_bps: Option<u32>) ->
     cfg
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct SelfVoiceState {
+    self_muted: bool,
+    self_deaf: bool,
+    muted_before_deaf: bool,
+    generation: u64,
+}
+
+impl SelfVoiceState {
+    fn set_mute(&mut self, mute: bool) -> (bool, bool, u64) {
+        self.self_muted = mute;
+        if !mute && self.self_deaf {
+            self.self_deaf = false;
+            self.muted_before_deaf = false;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        (self.self_muted, self.self_deaf, self.generation)
+    }
+
+    fn toggle_mute(&mut self) -> (bool, bool, u64) {
+        self.set_mute(!self.self_muted)
+    }
+
+    fn set_deaf(&mut self, deaf: bool) -> (bool, bool, u64) {
+        if deaf {
+            if !self.self_deaf {
+                self.muted_before_deaf = self.self_muted;
+            }
+            self.self_deaf = true;
+            self.self_muted = true;
+        } else {
+            self.self_deaf = false;
+            self.self_muted = self.muted_before_deaf;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        (self.self_muted, self.self_deaf, self.generation)
+    }
+
+    fn toggle_deaf(&mut self) -> (bool, bool, u64) {
+        self.set_deaf(!self.self_deaf)
+    }
+}
+
+enum EngineCmd {
+    Public(CoreCommand),
+    SyncSelfVoice {
+        self_muted: bool,
+        self_deaf: bool,
+        is_deaf_action: bool,
+        generation: u64,
+    },
+}
+
 /// UI-independent headless Mumble client core:
 /// manages Tokio control/voice transport, TX DSP thread, RX SpatialMixer thread, and lazy WASAPI audio.
 pub struct CoreEngine {
@@ -329,7 +385,11 @@ pub struct CoreEngine {
     push_to_mute: Arc<AtomicBool>,
     audio_active: Arc<AtomicBool>,
     effective_deaf: Arc<AtomicBool>,
-    cmd_tx: tokio_mpsc::UnboundedSender<CoreCommand>,
+    server_rx_deaf: Arc<AtomicBool>,
+    recording_flag: Arc<AtomicBool>,
+    self_voice: Arc<Mutex<SelfVoiceState>>,
+    wake_gate: CaptureWakeGate,
+    cmd_tx: tokio_mpsc::UnboundedSender<EngineCmd>,
     mixer_tx: Sender<MixerMessage>,
     tx_thread: Option<thread::Thread>,
     ui_notify: UiNotifyCallback,
@@ -359,7 +419,7 @@ impl CoreEngine {
                 sender: "System".to_owned(),
                 sender_session: None,
                 is_self: false,
-                text: "Rustle ready. Click Connect to join a server.".to_owned(),
+                text: "Ready. Open Server -> Connect to join a server.".to_owned(),
                 is_system: true,
                 target_mode: crate::model::ChatTargetMode::System,
                 target_label: "System".to_owned(),
@@ -383,6 +443,7 @@ impl CoreEngine {
         let server_max_bw = Arc::new(AtomicU32::new(0));
         let audio_active = Arc::new(AtomicBool::new(false));
         let effective_deaf = Arc::new(AtomicBool::new(false));
+        let self_voice = Arc::new(Mutex::new(SelfVoiceState::default()));
         let loopback_active = Arc::new(AtomicBool::new(false));
         let tx_loss_hint = Arc::new(AtomicI32::new(0));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -401,7 +462,7 @@ impl CoreEngine {
             mic_preview: Arc::new(AtomicBool::new(false)),
         };
 
-        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel::<CoreCommand>();
+        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel::<EngineCmd>();
         let (tx_opus_tx, tx_opus_rx) = tokio_mpsc::channel::<TxEncodedPacket>(64);
         let (mixer_tx, mixer_rx) = unbounded::<MixerMessage>();
         let (tx_cfg_tx, tx_cfg_rx) = unbounded::<(TxConfig, bool)>();
@@ -467,6 +528,7 @@ impl CoreEngine {
             let notify = Arc::clone(&ui_notify);
             let shut = Arc::clone(&shutdown);
             let mixer_cfg = mixer_cfg_from(&initial_audio, false);
+            let initial_cue_vol = initial_audio.cue_volume;
             if let Ok(jh) = thread::Builder::new()
                 .name("mumble-rx-mixer".to_owned())
                 .spawn(move || {
@@ -479,6 +541,7 @@ impl CoreEngine {
                         snap_ver,
                         notify,
                         mixer_cfg,
+                        initial_cue_vol,
                         shut,
                     )
                 })
@@ -503,11 +566,12 @@ impl CoreEngine {
             let rec_flag = Arc::clone(&recording_flag);
             let max_bw = Arc::clone(&server_max_bw);
             let loss_hint = Arc::clone(&tx_loss_hint);
-            let gate_net = wake_gate;
+            let gate_net = wake_gate.clone();
             let notify = Arc::clone(&ui_notify);
             let shut = Arc::clone(&shutdown);
             let mixer_tx_net = mixer_tx.clone();
             let tx_wake_net = tx_thread.clone();
+            let self_voice_net = Arc::clone(&self_voice);
             if let Ok(jh) = thread::Builder::new()
                 .name("mumble-net".to_owned())
                 .spawn(move || {
@@ -524,6 +588,7 @@ impl CoreEngine {
                         diag,
                         audio_act,
                         eff_deaf,
+                        self_voice_net,
                         loop_act,
                         whisper_net,
                         srv_block,
@@ -558,6 +623,10 @@ impl CoreEngine {
             push_to_mute,
             audio_active,
             effective_deaf,
+            server_rx_deaf,
+            recording_flag,
+            self_voice,
+            wake_gate,
             cmd_tx,
             mixer_tx,
             tx_thread,
@@ -567,8 +636,84 @@ impl CoreEngine {
         }
     }
 
+    fn apply_self_voice(
+        &self,
+        is_deaf_action: bool,
+        f: impl FnOnce(&mut SelfVoiceState) -> (bool, bool, u64),
+    ) -> (bool, bool) {
+        {
+            let mut st = self.self_voice.lock().unwrap_or_else(|e| e.into_inner());
+            let (m, d, generation) = f(&mut st);
+            self.wake_gate.self_muted.store(m, Ordering::Release);
+            let eff_deaf = d || self.server_rx_deaf.load(Ordering::Acquire);
+            self.effective_deaf.store(eff_deaf, Ordering::Release);
+            let _ = self.cmd_tx.send(EngineCmd::SyncSelfVoice {
+                self_muted: m,
+                self_deaf: d,
+                is_deaf_action,
+                generation,
+            });
+        }
+        if let Some(t) = &self.tx_thread {
+            t.unpark();
+        }
+        let (cur_m, cur_d) = {
+            let mut s = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
+            let st = self.self_voice.lock().unwrap_or_else(|e| e.into_inner());
+            let (m, d) = (st.self_muted, st.self_deaf);
+            drop(st);
+            s.self_mute = m;
+            s.self_deaf = d;
+            if let Some(sid) = s.own_session
+                && let Some(me) = s.users.get_mut(&sid)
+            {
+                me.self_mute = m;
+                me.self_deaf = d;
+                if m {
+                    me.is_speaking = false;
+                    me.is_whispering = false;
+                }
+            }
+            (m, d)
+        };
+        notify_structural(&self.snapshot_version, &self.ui_notify);
+        (cur_m, cur_d)
+    }
+
+    pub fn toggle_self_mute(&self) -> (bool, bool) {
+        self.apply_self_voice(false, SelfVoiceState::toggle_mute)
+    }
+
+    pub fn toggle_self_deaf(&self) -> (bool, bool) {
+        self.apply_self_voice(true, SelfVoiceState::toggle_deaf)
+    }
+
+    pub fn set_self_mute(&self, mute: bool) -> (bool, bool) {
+        self.apply_self_voice(false, |st| st.set_mute(mute))
+    }
+
+    pub fn set_self_deaf(&self, deaf: bool) -> (bool, bool) {
+        self.apply_self_voice(true, |st| st.set_deaf(deaf))
+    }
+
     pub fn send(&self, cmd: CoreCommand) {
-        let _ = self.cmd_tx.send(cmd);
+        match cmd {
+            CoreCommand::SetSelfMute(mute) => {
+                self.set_self_mute(mute);
+            }
+            CoreCommand::SetSelfDeaf(deaf) => {
+                self.set_self_deaf(deaf);
+            }
+            CoreCommand::ToggleSelfMute => {
+                self.toggle_self_mute();
+            }
+            CoreCommand::ToggleSelfDeaf => {
+                self.toggle_self_deaf();
+            }
+            other => {
+                let _ = self.cmd_tx.send(EngineCmd::Public(other));
+            }
+        }
     }
 
     pub fn snapshot(&self) -> UiSnapshot {
@@ -660,9 +805,21 @@ impl CoreEngine {
 
     #[doc(hidden)]
     pub fn seed_snapshot_for_test(&self, snap: UiSnapshot) {
+        let (m, d, rec) = (snap.self_mute, snap.self_deaf, snap.recording_active);
         if let Ok(mut g) = self.snapshot.write() {
             *g = snap;
+            let mut st = self.self_voice.lock().unwrap_or_else(|e| e.into_inner());
+            st.self_muted = m;
+            st.self_deaf = d;
+            st.muted_before_deaf = m && !d;
+            st.generation = st.generation.wrapping_add(1);
         }
+        self.wake_gate.self_muted.store(m, Ordering::Release);
+        self.effective_deaf.store(
+            d || self.server_rx_deaf.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        self.recording_flag.store(rec, Ordering::Release);
         notify_structural(&self.snapshot_version, &self.ui_notify);
     }
 
@@ -697,7 +854,7 @@ impl CoreEngine {
     }
 
     pub fn notify_ui(&self) {
-        (self.ui_notify)();
+        notify_structural(&self.snapshot_version, &self.ui_notify);
     }
 
     pub fn push_system_notice(&self, msg: &str) {
@@ -707,7 +864,7 @@ impl CoreEngine {
 
     pub fn shutdown(&mut self) {
         if !self.shutdown.swap(true, Ordering::AcqRel) {
-            let _ = self.cmd_tx.send(CoreCommand::Shutdown);
+            let _ = self.cmd_tx.send(EngineCmd::Public(CoreCommand::Shutdown));
             let _ = self.mixer_tx.send(MixerMessage::Shutdown);
             if let Some(t) = &self.tx_thread {
                 t.unpark();
@@ -752,7 +909,6 @@ fn tx_dsp_thread_main(
     let mut pipeline: Option<TxPipeline> = None;
 
     let mut streams: Option<(rtrb::Consumer<f32>, rtrb::Consumer<f32>)> = None;
-    let mut self_muted = false;
     let mut last_loss_hint = tx_loss_hint.load(Ordering::Relaxed);
     let mut cap_rate = diagnostics.capture_sample_rate();
     let mut ren_rate = diagnostics.render_sample_rate();
@@ -784,10 +940,8 @@ fn tx_dsp_thread_main(
             ren_resampler.reset();
         }
 
-        while let Ok((new_cfg, muted)) = cfg_rx.try_recv() {
+        while let Ok((new_cfg, _muted)) = cfg_rx.try_recv() {
             tx_cfg = new_cfg;
-            self_muted = muted;
-            wake_gate.self_muted.store(muted, Ordering::Release);
             wake_gate.ptt_mode.store(
                 new_cfg.transmit_mode == TransmitMode::PushToTalk,
                 Ordering::Release,
@@ -862,7 +1016,7 @@ fn tx_dsp_thread_main(
         let whisper_down = whisper_active.load(Ordering::Relaxed);
         let ptt_down = ptt_active.load(Ordering::Relaxed) || whisper_down;
         let ptt_idle = tx_cfg.transmit_mode == TransmitMode::PushToTalk && !ptt_down;
-        let effective_muted = self_muted
+        let effective_muted = wake_gate.self_muted.load(Ordering::Acquire)
             || push_to_mute.load(Ordering::Relaxed)
             || server_tx_blocked.load(Ordering::Relaxed);
         let loopback_now = loopback_active.load(Ordering::Relaxed);
@@ -946,7 +1100,7 @@ fn tx_dsp_thread_main(
                 processed_any = true;
                 let whisper_now = whisper_active.load(Ordering::Relaxed);
                 let ptt = ptt_active.load(Ordering::Relaxed) || whisper_now;
-                let muted_now = self_muted
+                let muted_now = wake_gate.self_muted.load(Ordering::Acquire)
                     || push_to_mute.load(Ordering::Relaxed)
                     || server_tx_blocked.load(Ordering::Relaxed);
                 let ptt_is_idle = tx_cfg.transmit_mode == TransmitMode::PushToTalk && !ptt;
@@ -1015,7 +1169,7 @@ fn tx_dsp_thread_main(
 
         let whisper_now = whisper_active.load(Ordering::Relaxed);
         let ptt_now = ptt_active.load(Ordering::Relaxed) || whisper_now;
-        let muted_now = self_muted
+        let muted_now = wake_gate.self_muted.load(Ordering::Acquire)
             || push_to_mute.load(Ordering::Relaxed)
             || server_tx_blocked.load(Ordering::Relaxed);
         let speaking_now = !muted_now
@@ -1059,8 +1213,13 @@ fn apply_mixer_message(
     msg: MixerMessage,
     mixer: &mut SpatialMixer,
     playback_tx: &mut Option<rtrb::Producer<f32>>,
+    playback_ready: &mut Option<Arc<AtomicBool>>,
+    playback_wait_since: &mut Option<Instant>,
+    cue_stall_since: &mut Option<Instant>,
+    tail_flush_frames: &mut u8,
     out_resampler: &mut StreamingResampler,
     cue_player: &mut mumble_dsp::CuePlayer,
+    cue_volume: &mut f32,
     recorder: &mut Option<mumble_dsp::WavRecorder>,
     recording_flag: &Arc<AtomicBool>,
     snapshot: &Arc<RwLock<UiSnapshot>>,
@@ -1091,9 +1250,20 @@ fn apply_mixer_message(
         MixerMessage::SyncChannelRoster(sessions) => mixer.set_channel_roster(&sessions),
         MixerMessage::ResetUserLufs(sid) => mixer.reset_user_lufs(sid),
         MixerMessage::UpdateConfig(cfg) => mixer.update_config(cfg),
+        MixerMessage::SetCueVolume(vol) => {
+            *cue_volume = vol.clamp(0.0, 1.5);
+        }
+        MixerMessage::SetCustomCue(kind, samples) => {
+            cue_player.set_custom_clip(kind, samples);
+        }
         MixerMessage::PlayCue(kind) => {
-            if playback_tx.is_some() {
-                cue_player.trigger(kind, 1.0);
+            if playback_tx.is_some() && *cue_volume > 0.001 {
+                cue_player.trigger(kind, *cue_volume);
+            }
+        }
+        MixerMessage::PlayCueOneshot(samples, vol) => {
+            if playback_tx.is_some() && vol > 0.001 {
+                cue_player.trigger_oneshot(samples, vol.clamp(0.0, 1.5));
             }
         }
         MixerMessage::StartRecording(rec) => {
@@ -1111,16 +1281,14 @@ fn apply_mixer_message(
             } else {
                 None
             };
-            let mut cleared = false;
-            if let Ok(mut s) = snapshot.write()
-                && s.recording_active
-                && (stopped_path.is_none() || s.recording_path == stopped_path)
-            {
-                s.recording_active = false;
-                cleared = true;
-            }
-            if cleared {
-                recording_flag.store(false, Ordering::Release);
+            if let Some(ref stopped) = stopped_path {
+                if let Ok(mut s) = snapshot.write()
+                    && s.recording_active
+                    && s.recording_path.as_deref() == Some(stopped.as_str())
+                {
+                    s.recording_active = false;
+                    recording_flag.store(false, Ordering::Release);
+                }
                 push_system_log(snapshot, "Recording saved.");
                 notify_structural(snapshot_version, ui_notify);
             }
@@ -1130,10 +1298,20 @@ fn apply_mixer_message(
         }
         MixerMessage::StopLoopback => mixer.remove_user(mumble_dsp::LOOPBACK_SESSION_ID),
         MixerMessage::SwapPlayback(next) => {
-            if next.is_none() {
-                cue_player.clear();
+            match next {
+                Some((tx, ready)) => {
+                    *playback_tx = Some(tx);
+                    *playback_ready = Some(ready);
+                }
+                None => {
+                    cue_player.clear();
+                    *playback_tx = None;
+                    *playback_ready = None;
+                }
             }
-            *playback_tx = next;
+            *playback_wait_since = None;
+            *cue_stall_since = None;
+            *tail_flush_frames = 0;
             out_resampler.reset();
         }
         MixerMessage::Shutdown => {
@@ -1156,13 +1334,19 @@ fn rx_mixer_thread_main(
     snapshot_version: Arc<AtomicU64>,
     ui_notify: UiNotifyCallback,
     initial_cfg: MixerConfig,
+    initial_cue_volume: f32,
     shutdown: Arc<AtomicBool>,
 ) {
     let mut mixer = SpatialMixer::new(initial_cfg);
     let mut playback_tx: Option<rtrb::Producer<f32>> = None;
+    let mut playback_ready: Option<Arc<AtomicBool>> = None;
+    let mut playback_wait_since: Option<Instant> = None;
+    let mut cue_stall_since: Option<Instant> = None;
+    let mut tail_flush_frames: u8 = 0;
     let mut play_rate = diagnostics.playback_sample_rate();
     let mut out_resampler = StreamingResampler::new(INTERNAL_SAMPLE_RATE, play_rate, 2, 4_096);
     let mut cue_player = mumble_dsp::CuePlayer::new();
+    let mut cue_volume = initial_cue_volume.clamp(0.0, 1.5);
     let mut recorder: Option<mumble_dsp::WavRecorder> = None;
 
     let mut stereo_48k = [0.0f32; FRAME_SAMPLES_20MS];
@@ -1176,8 +1360,8 @@ fn rx_mixer_thread_main(
     let mut next_tick = Instant::now();
 
     while !shutdown.load(Ordering::Acquire) {
-        let playback_need_work = playback_tx.is_some()
-            && (mixer.has_pending_work() || cue_player.is_active());
+        let has_audio_work = mixer.has_pending_work() || cue_player.is_active();
+        let playback_need_work = playback_tx.is_some() && (has_audio_work || tail_flush_frames > 0);
         if !playback_need_work && recorder.is_none() {
             let stale = rec_tx_cons.slots();
             if stale > 0
@@ -1200,8 +1384,13 @@ fn rx_mixer_thread_main(
                         msg,
                         &mut mixer,
                         &mut playback_tx,
+                        &mut playback_ready,
+                        &mut playback_wait_since,
+                        &mut cue_stall_since,
+                        &mut tail_flush_frames,
                         &mut out_resampler,
                         &mut cue_player,
+                        &mut cue_volume,
                         &mut recorder,
                         &recording_flag,
                         &snapshot,
@@ -1228,8 +1417,13 @@ fn rx_mixer_thread_main(
                 msg,
                 &mut mixer,
                 &mut playback_tx,
+                &mut playback_ready,
+                &mut playback_wait_since,
+                &mut cue_stall_since,
+                &mut tail_flush_frames,
                 &mut out_resampler,
                 &mut cue_player,
+                &mut cue_volume,
                 &mut recorder,
                 &recording_flag,
                 &snapshot,
@@ -1240,18 +1434,59 @@ fn rx_mixer_thread_main(
             }
         }
 
-        let cur_play_rate = diagnostics.playback_sample_rate();
-        if cur_play_rate != play_rate && cur_play_rate >= 8_000 {
-            play_rate = cur_play_rate;
-            out_resampler = StreamingResampler::new(INTERNAL_SAMPLE_RATE, play_rate, 2, 16_384);
-        }
-
-        let playback_need_work = playback_tx.is_some()
-            && (mixer.has_pending_work() || cue_player.is_active());
+        let has_audio_work = mixer.has_pending_work() || cue_player.is_active();
+        let playback_need_work = playback_tx.is_some() && (has_audio_work || tail_flush_frames > 0);
         if !playback_need_work && recorder.is_none() {
             was_idle = true;
             hi_res_timer = None;
             continue;
+        }
+
+        // Wait until WASAPI playback thread finishes COM/device init and publishes its real sample rate
+        // before mixing sample 0 of any cue or voice stream (prevents cold-start cue truncation).
+        if playback_tx.as_ref().is_some_and(|p| !p.is_abandoned())
+            && playback_ready
+                .as_ref()
+                .is_some_and(|r| !r.load(Ordering::Acquire))
+            && has_audio_work
+            && playback_wait_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                < Duration::from_millis(800)
+        {
+            match msg_rx.recv_timeout(Duration::from_millis(5)) {
+                Ok(msg) => {
+                    if !apply_mixer_message(
+                        msg,
+                        &mut mixer,
+                        &mut playback_tx,
+                        &mut playback_ready,
+                        &mut playback_wait_since,
+                        &mut cue_stall_since,
+                        &mut tail_flush_frames,
+                        &mut out_resampler,
+                        &mut cue_player,
+                        &mut cue_volume,
+                        &mut recorder,
+                        &recording_flag,
+                        &snapshot,
+                        &snapshot_version,
+                        &ui_notify,
+                    ) {
+                        return;
+                    }
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+            }
+            continue;
+        }
+        playback_wait_since = None;
+
+        let cur_play_rate = diagnostics.playback_sample_rate();
+        if cur_play_rate != play_rate && cur_play_rate >= 8_000 {
+            play_rate = cur_play_rate;
+            out_resampler = StreamingResampler::new(INTERNAL_SAMPLE_RATE, play_rate, 2, 16_384);
         }
 
         if was_idle {
@@ -1292,8 +1527,13 @@ fn rx_mixer_thread_main(
                         msg,
                         &mut mixer,
                         &mut playback_tx,
+                        &mut playback_ready,
+                        &mut playback_wait_since,
+                        &mut cue_stall_since,
+                        &mut tail_flush_frames,
                         &mut out_resampler,
                         &mut cue_player,
+                        &mut cue_volume,
                         &mut recorder,
                         &recording_flag,
                         &snapshot,
@@ -1322,6 +1562,7 @@ fn rx_mixer_thread_main(
         if playback_tx.is_some()
             && !mixer.has_pending_work()
             && !cue_player.is_active()
+            && tail_flush_frames == 0
             && recorder.is_none()
         {
             was_idle = true;
@@ -1332,15 +1573,48 @@ fn rx_mixer_thread_main(
         let low_water = ((play_rate as usize * 18) / 1000) * 2;
         let high_water = ((play_rate as usize * 48) / 1000) * 2;
         let overflow_water = ((play_rate as usize * 80) / 1000) * 2;
-        let (abandoned, current_queued) = match playback_tx.as_ref() {
-            Some(play_tx) => (
-                play_tx.is_abandoned(),
-                play_tx.buffer().capacity().saturating_sub(play_tx.slots()),
-            ),
-            None => (true, 0),
+        let (abandoned, current_queued, play_cap) = match playback_tx.as_ref() {
+            Some(play_tx) => {
+                let cap = play_tx.buffer().capacity();
+                (
+                    play_tx.is_abandoned(),
+                    cap.saturating_sub(play_tx.slots()),
+                    cap,
+                )
+            }
+            None => (true, 0, 0),
+        };
+        let cue_overflow = (((play_rate as usize * 350) / 1000) * 2)
+            .min(play_cap.saturating_mul(3) / 4)
+            .max(overflow_water);
+        let active_cue_or_tail = cue_player.is_active() || tail_flush_frames > 0;
+        let effective_overflow = if active_cue_or_tail {
+            cue_overflow
+        } else {
+            overflow_water
         };
 
+        if !abandoned && current_queued > effective_overflow && active_cue_or_tail {
+            if cue_stall_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                < Duration::from_millis(500)
+            {
+                let step = Duration::from_millis(10);
+                next_tick += step;
+                if Instant::now().saturating_duration_since(next_tick) > Duration::from_millis(50) {
+                    next_tick = Instant::now() + step;
+                }
+                continue;
+            }
+        } else if current_queued <= effective_overflow {
+            cue_stall_since = None;
+        }
+
         if abandoned || mixer.has_pending_work() || cue_player.is_active() || recorder.is_some() {
+            if mixer.has_pending_work() || cue_player.is_active() {
+                tail_flush_frames = 4;
+            }
             mixer.set_self_tx_active(diagnostics.is_tx_active());
             mixer.mix_10ms(&mut stereo_48k);
 
@@ -1388,7 +1662,7 @@ fn rx_mixer_thread_main(
 
             if let Some(play_tx) = playback_tx.as_mut()
                 && !abandoned
-                && current_queued <= overflow_water
+                && current_queued <= effective_overflow
             {
                 out_resampler.push_interleaved(&stereo_48k);
                 let popped = out_resampler.pop_available(&mut out_scratch);
@@ -1407,7 +1681,7 @@ fn rx_mixer_thread_main(
                         chunk.commit_all();
                     }
                 }
-            } else if !abandoned && current_queued > overflow_water {
+            } else if !abandoned && current_queued > effective_overflow {
                 out_resampler.reset();
             }
 
@@ -1466,6 +1740,33 @@ fn rx_mixer_thread_main(
                 if changed {
                     notify_structural(&snapshot_version, &ui_notify);
                 }
+            }
+        } else if tail_flush_frames > 0 {
+            tail_flush_frames -= 1;
+            stereo_48k.fill(0.0);
+            if let Some(play_tx) = playback_tx.as_mut()
+                && !abandoned
+                && current_queued <= effective_overflow
+            {
+                out_resampler.push_interleaved(&stereo_48k);
+                let popped = out_resampler.pop_available(&mut out_scratch);
+                if popped > 0 {
+                    let writable = popped.min(play_tx.slots());
+                    let aligned = (writable / 2) * 2;
+                    if aligned > 0
+                        && let Ok(mut chunk) = play_tx.write_chunk(aligned)
+                    {
+                        let (s1, s2) = chunk.as_mut_slices();
+                        let n1 = s1.len();
+                        s1.copy_from_slice(&out_scratch[..n1]);
+                        if !s2.is_empty() {
+                            s2.copy_from_slice(&out_scratch[n1..aligned]);
+                        }
+                        chunk.commit_all();
+                    }
+                }
+            } else if !abandoned && current_queued > effective_overflow {
+                out_resampler.reset();
             }
         }
 
@@ -1529,7 +1830,10 @@ fn sync_audio_streams(
         if let Some(t) = tx_wake {
             t.unpark();
         }
-        let _ = mixer_tx.send(MixerMessage::SwapPlayback(Some(new_ch.playback_tx)));
+        let _ = mixer_tx.send(MixerMessage::SwapPlayback(Some((
+            new_ch.playback_tx,
+            new_ch.playback_ready,
+        ))));
         *stream_ctrl = Some(new_ctrl);
         if !audio_active.swap(true, Ordering::AcqRel) {
             notify_structural(snapshot_version, ui_notify);
@@ -1768,7 +2072,7 @@ fn handle_send_rich_message(
 }
 
 fn send_own_recording_state(sess: &ActiveSession, recording: bool) {
-    if let Some(sid) = sess.handle.state().session {
+    if let Some(sid) = sess.handle.with_state(|s| s.session) {
         let _ = sess.handle.send_admin_user_state(
             mumble_client_protocol::proto::UserState {
                 session: Some(sid),
@@ -1895,6 +2199,20 @@ fn reset_session_state(
     crate::trim_process_memory();
 }
 
+#[inline]
+fn current_lang_zh(config: &Arc<Mutex<AppConfig>>) -> bool {
+    matches!(
+        config.lock().unwrap_or_else(|e| e.into_inner()).ui.language,
+        crate::config::UiLanguage::Zh
+    )
+}
+
+#[inline]
+fn cue_hold_ms(clip_ms: u64, cold_start: bool) -> u64 {
+    let margin = if cold_start { 420 } else { 260 };
+    clip_ms.saturating_add(margin).clamp(420, 5_600)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn network_control_loop(
     config_dir: PathBuf,
@@ -1904,6 +2222,7 @@ async fn network_control_loop(
     diagnostics: Arc<AtomicAudioDiagnostics>,
     audio_active: Arc<AtomicBool>,
     effective_deaf: Arc<AtomicBool>,
+    self_voice: Arc<Mutex<SelfVoiceState>>,
     loopback_active: Arc<AtomicBool>,
     whisper_active: Arc<AtomicBool>,
     server_tx_blocked: Arc<AtomicBool>,
@@ -1913,7 +2232,7 @@ async fn network_control_loop(
     tx_loss_hint: Arc<AtomicI32>,
     wake_gate: CaptureWakeGate,
     ui_notify: UiNotifyCallback,
-    mut cmd_rx: tokio_mpsc::UnboundedReceiver<CoreCommand>,
+    mut cmd_rx: tokio_mpsc::UnboundedReceiver<EngineCmd>,
     mut tx_opus_rx: tokio_mpsc::Receiver<TxEncodedPacket>,
     mixer_tx: Sender<MixerMessage>,
     tx_cfg_tx: Sender<(TxConfig, bool)>,
@@ -1927,9 +2246,10 @@ async fn network_control_loop(
     let mut in_flight_connect: Option<tokio::task::JoinHandle<ConnectOutcome>> = None;
     let mut pending_tofu: Option<PendingTofuState> = None;
     let mut next_prompt_id: u64 = 1;
-    let mut self_muted = false;
-    let mut muted_before_deaf = false;
-    let mut self_deaf = false;
+    let read_self_voice = || {
+        let st = self_voice.lock().unwrap_or_else(|e| e.into_inner());
+        (st.self_muted, st.self_deaf)
+    };
     let mut audio_preview = false;
     let mut stream_ctrl: Option<AudioStreamController> = None;
     let mut loopback_test = false;
@@ -1951,7 +2271,39 @@ async fn network_control_loop(
     let mut last_channel_roster: Vec<u32> = Vec::new();
     let mut rich_cache = RichParsedCache::new();
     let mut last_rtt_notify = Instant::now();
-    let mut applied_audio = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
+    let (mut applied_audio, mut applied_tts) = {
+        let cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+        (cfg.audio.clone(), cfg.tts.clone())
+    };
+    let mut tts_engine = crate::tts::TtsEngine::new();
+    let mut cue_durations_ms: [u64; mumble_dsp::CueKind::COUNT] = std::array::from_fn(|i| {
+        mumble_dsp::builtin_cue_duration_ms(mumble_dsp::CueKind::from_index(i).unwrap())
+    });
+    let _ = mixer_tx.send(MixerMessage::SetCueVolume(applied_audio.cue_volume));
+    if !applied_audio.custom_cue_paths.is_empty() {
+        for (key, path) in &applied_audio.custom_cue_paths {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(kind) = mumble_dsp::CueKind::from_config_key(key) {
+                match mumble_dsp::decode_wav_cue_48k(std::path::Path::new(trimmed)) {
+                    Ok(samples) => {
+                        let ms = ((samples.len() as u64) * 1000)
+                            / u64::from(mumble_dsp::INTERNAL_SAMPLE_RATE);
+                        cue_durations_ms[kind as usize] = ms;
+                        let _ = mixer_tx.send(MixerMessage::SetCustomCue(kind, Some(samples)));
+                    }
+                    Err(e) => {
+                        push_system_log(
+                            &snapshot,
+                            &format!("Custom cue '{key}' ignored: {e}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
     let (async_res_tx, mut async_res_rx) = tokio_mpsc::unbounded_channel::<AsyncTaskResult>();
 
     let mut stats_interval = tokio::time::interval(Duration::from_millis(1000));
@@ -2010,8 +2362,71 @@ async fn network_control_loop(
 
         tokio::select! {
             maybe_cmd = cmd_rx.recv() => {
-                let Some(cmd) = maybe_cmd else { break };
-                match cmd {
+                let Some(engine_cmd) = maybe_cmd else { break };
+                match engine_cmd {
+                    EngineCmd::SyncSelfVoice {
+                        self_muted,
+                        self_deaf,
+                        is_deaf_action,
+                        generation,
+                    } => {
+                        if generation != self_voice.lock().unwrap_or_else(|e| e.into_inner()).generation {
+                            continue;
+                        }
+                        if let Some(sess) = &active {
+                            if let Some(sid) = sess.handle.with_state(|s| s.session) {
+                                let _ = sess.handle.send_admin_user_state(
+                                    mumble_client_protocol::proto::UserState {
+                                        session: Some(sid),
+                                        self_mute: Some(self_muted),
+                                        self_deaf: Some(self_deaf),
+                                        ..Default::default()
+                                    },
+                                );
+                            } else {
+                                let _ = sess.handle.set_self_deaf(self_deaf);
+                                let _ = sess.handle.set_self_mute(self_muted);
+                            }
+                        }
+                        if applied_audio.audio_cues_enabled && applied_audio.cue_mute_deaf {
+                            let kind = if is_deaf_action {
+                                if self_deaf {
+                                    mumble_dsp::CueKind::DeafOn
+                                } else {
+                                    mumble_dsp::CueKind::DeafOff
+                                }
+                            } else if self_muted {
+                                mumble_dsp::CueKind::MuteOn
+                            } else {
+                                mumble_dsp::CueKind::MuteOff
+                            };
+                            let _ = mixer_tx.send(MixerMessage::PlayCue(kind));
+                        }
+                        if applied_tts.enabled && applied_tts.announce_mute_deaf {
+                            let zh = current_lang_zh(&config);
+                            let msg = if is_deaf_action {
+                                crate::tts::format_tts_deaf(self_deaf, zh)
+                            } else {
+                                crate::tts::format_tts_mute(self_muted, zh)
+                            };
+                            tts_engine.speak(msg, applied_tts.volume, applied_tts.rate, true);
+                        }
+                        let bw = server_max_bw.load(Ordering::Acquire);
+                        let _ = tx_cfg_tx.send((
+                            effective_tx_config(&applied_audio, (bw > 0).then_some(bw)),
+                            self_muted,
+                        ));
+                        if let Some(t) = &tx_wake {
+                            t.unpark();
+                        }
+                        let eff_deaf = self_deaf || server_rx_deaf.load(Ordering::Acquire);
+                        effective_deaf.store(eff_deaf, Ordering::Release);
+                        let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(
+                            &applied_audio,
+                            eff_deaf,
+                        )));
+                    }
+                    EngineCmd::Public(cmd) => match cmd {
                     CoreCommand::Shutdown => {
                         if let Some(jh) = in_flight_connect.take() {
                             jh.abort();
@@ -2023,6 +2438,7 @@ async fn network_control_loop(
                         if let Some(sess) = active.take() {
                             sess.handle.disconnect();
                         }
+                        tts_engine.stop_and_unload();
                         break;
                     }
                     CoreCommand::Connect { host, port, username, password, tokens, initial_channel } => {
@@ -2073,7 +2489,7 @@ async fn network_control_loop(
                             &mut rich_cache,
                             &mut recording_active,
                             &recording_flag,
-                            self_deaf,
+                            read_self_voice().1,
                             &effective_deaf,
                             &server_tx_blocked,
                             &server_rx_deaf,
@@ -2104,7 +2520,8 @@ async fn network_control_loop(
                         if let Some(jh) = in_flight_connect.take() {
                             jh.abort();
                         }
-                        let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
+                        let audio_cfg = applied_audio.clone();
+                        let (cur_self_muted, cur_self_deaf) = read_self_voice();
                         reset_session_state(
                             &mut active,
                             &mut proto_events,
@@ -2122,7 +2539,7 @@ async fn network_control_loop(
                             &mut rich_cache,
                             &mut recording_active,
                             &recording_flag,
-                            self_deaf,
+                            cur_self_deaf,
                             &effective_deaf,
                             &server_tx_blocked,
                             &server_rx_deaf,
@@ -2137,14 +2554,30 @@ async fn network_control_loop(
                         if let Ok(mut s) = snapshot.write() {
                             s.status = ConnectionStatus::Disconnected;
                         }
-                        let _ = tx_cfg_tx.send((audio_cfg.to_tx_config(), self_muted));
+                        let _ = tx_cfg_tx.send((audio_cfg.to_tx_config(), cur_self_muted));
                         if stream_ctrl.is_some()
                             && audio_cfg.audio_cues_enabled
                             && audio_cfg.cue_connect_disconnect
                         {
                             let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::Disconnected));
+                            let dur = cue_hold_ms(
+                                cue_durations_ms[mumble_dsp::CueKind::Disconnected as usize],
+                                false,
+                            );
                             cue_audio_deadline =
-                                Some(tokio::time::Instant::now() + Duration::from_millis(260));
+                                Some(tokio::time::Instant::now() + Duration::from_millis(dur));
+                        }
+                        if applied_tts.enabled
+                            && applied_tts.announce_connect_disconnect
+                            && !cur_self_deaf
+                        {
+                            let zh = current_lang_zh(&config);
+                            tts_engine.speak(
+                                crate::tts::format_tts_disconnected(zh),
+                                applied_tts.volume,
+                                applied_tts.rate,
+                                false,
+                            );
                         }
                         sync_audio_streams(
                             audio_preview || loopback_test || cue_audio_deadline.is_some(),
@@ -2296,7 +2729,9 @@ async fn network_control_loop(
                                             push_system_log(
                                                 &snapshot,
                                                 &format!(
-                                                    "Saved avatar locally, but size ({bytes_len} B) exceeds server limit ({max_img} B)."
+                                                    "Saved avatar locally, but size ({:.1} KB) exceeds server limit ({:.1} KB).",
+                                                    bytes_len as f64 / 1024.0,
+                                                    max_img as f64 / 1024.0
                                                 ),
                                             );
                                         } else {
@@ -2366,7 +2801,8 @@ async fn network_control_loop(
                                 &mut session_channels,
                                 &mut last_channel_roster,
                                 &mut rich_cache,
-                                self_deaf,
+                                &self_voice,
+                                &recording_flag,
                                 &effective_deaf,
                                 &server_tx_blocked,
                                 &server_rx_deaf,
@@ -2484,7 +2920,8 @@ async fn network_control_loop(
                                     &mut session_channels,
                                     &mut last_channel_roster,
                                     &mut rich_cache,
-                                    self_deaf,
+                                    &self_voice,
+                                    &recording_flag,
                                     &effective_deaf,
                                     &server_tx_blocked,
                                     &server_rx_deaf,
@@ -2720,7 +3157,6 @@ async fn network_control_loop(
                         if let Some(t) = &tx_wake {
                             t.unpark();
                         }
-                        let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
                         sync_audio_streams(
                             active.is_some()
                                 || audio_preview
@@ -2728,7 +3164,7 @@ async fn network_control_loop(
                                 || cue_audio_deadline.is_some(),
                             false,
                             &mut stream_ctrl,
-                            &audio_cfg,
+                            &applied_audio,
                             &diagnostics,
                             &audio_active,
                             &tx_swap_tx,
@@ -2743,27 +3179,46 @@ async fn network_control_loop(
                         }
                         notify_structural(&snapshot_version, &ui_notify);
                     }
-                    CoreCommand::StartRecording => {
-                        recording_active = recording_flag.load(Ordering::Acquire);
-                        if !recording_active {
+                    CoreCommand::StartRecording
+                    | CoreCommand::StopRecording
+                    | CoreCommand::ToggleRecording => {
+                        let cur_rec = recording_flag.load(Ordering::Acquire);
+                        let want_start = match cmd {
+                            CoreCommand::StartRecording => true,
+                            CoreCommand::StopRecording => false,
+                            CoreCommand::ToggleRecording => !cur_rec,
+                            _ => unreachable!(),
+                        };
+                        if want_start && !cur_rec {
                             if active.is_none() && !loopback_test {
-                                push_system_log(&snapshot, "Recording requires an active connection or loopback test.");
+                                push_system_log(&snapshot, "Recording requires an active connection or audio loopback.");
                                 notify_structural(&snapshot_version, &ui_notify);
                                 continue;
                             }
-                            let cfg_now = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
                             let allowed = snapshot
                                 .read()
                                 .ok()
                                 .and_then(|s| s.server_info.as_ref().map(|i| i.recording_allowed))
                                 .unwrap_or(true);
                             if !allowed {
-                                push_system_log(&snapshot, "Server disables recording.");
+                                push_system_log(&snapshot, "Recording is disabled by the server.");
                                 notify_structural(&snapshot_version, &ui_notify);
                             } else {
-                                let rec_dir = cfg_now.effective_recording_dir(&config_dir);
+                                let rec_dir = config
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .effective_recording_dir(&config_dir);
                                 let stamp = now_local_filename_stamp();
-                                let path = rec_dir.join(format!("rustle-{stamp}.wav"));
+                                let mut path = rec_dir.join(format!("rustle-{stamp}.wav"));
+                                if path.exists() {
+                                    for seq in 2..=999 {
+                                        let candidate = rec_dir.join(format!("rustle-{stamp}-{seq}.wav"));
+                                        if !candidate.exists() {
+                                            path = candidate;
+                                            break;
+                                        }
+                                    }
+                                }
                                 match std::fs::create_dir_all(&rec_dir).and_then(|()| mumble_dsp::WavRecorder::start(path.clone())) {
                                     Ok(rec) => {
                                         recording_active = true;
@@ -2773,7 +3228,7 @@ async fn network_control_loop(
                                         if let Some(sess) = &active {
                                             send_own_recording_state(sess, true);
                                         }
-                                        if cfg_now.audio.audio_cues_enabled && cfg_now.audio.cue_mute_deaf {
+                                        if applied_audio.audio_cues_enabled && applied_audio.cue_recording {
                                             let _ = mixer_tx.send(MixerMessage::PlayCue(
                                                 mumble_dsp::CueKind::RecordingStart,
                                             ));
@@ -2781,6 +3236,11 @@ async fn network_control_loop(
                                         if let Ok(mut s) = snapshot.write() {
                                             s.recording_active = true;
                                             s.recording_path = Some(path_str.clone());
+                                            if let Some(sid) = s.own_session
+                                                && let Some(me) = s.users.get_mut(&sid)
+                                            {
+                                                me.recording = true;
+                                            }
                                         }
                                         push_system_log(&snapshot, &format!("Recording to {path_str}"));
                                         notify_structural(&snapshot_version, &ui_notify);
@@ -2791,21 +3251,27 @@ async fn network_control_loop(
                                     }
                                 }
                             }
-                        }
-                    }
-                    CoreCommand::StopRecording => {
-                        recording_active = recording_flag.load(Ordering::Acquire);
-                        if recording_active {
+                        } else if !want_start && cur_rec {
                             recording_active = false;
                             recording_flag.store(false, Ordering::Release);
+                            if let Ok(mut s) = snapshot.write() {
+                                s.recording_active = false;
+                                if let Some(sid) = s.own_session
+                                    && let Some(me) = s.users.get_mut(&sid)
+                                {
+                                    me.recording = false;
+                                }
+                            }
+                            notify_structural(&snapshot_version, &ui_notify);
                             let _ = mixer_tx.send(MixerMessage::StopRecording);
                             if let Some(sess) = &active {
                                 send_own_recording_state(sess, false);
                             }
-                            let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
-                            if audio_cfg.audio_cues_enabled && audio_cfg.cue_mute_deaf {
+                            if applied_audio.audio_cues_enabled && applied_audio.cue_recording {
                                 let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::RecordingStop));
                             }
+                        } else {
+                            recording_active = cur_rec;
                         }
                     }
                     CoreCommand::PlayCue(kind) => {
@@ -2813,14 +3279,14 @@ async fn network_control_loop(
                         if is_ptt_cue && active.is_none() && !audio_preview && !loopback_test {
                             continue;
                         }
-                        let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
-                        if audio_cfg.audio_cues_enabled {
-                            if stream_ctrl.is_none() {
+                        if applied_audio.audio_cues_enabled {
+                            let was_cold = stream_ctrl.is_none();
+                            if was_cold {
                                 sync_audio_streams(
                                     true,
                                     false,
                                     &mut stream_ctrl,
-                                    &audio_cfg,
+                                    &applied_audio,
                                     &diagnostics,
                                     &audio_active,
                                     &tx_swap_tx,
@@ -2832,11 +3298,68 @@ async fn network_control_loop(
                                 );
                             }
                             if active.is_none() && !audio_preview && !loopback_test {
-                                cue_audio_deadline =
-                                    Some(tokio::time::Instant::now() + Duration::from_millis(320));
+                                let hold = cue_hold_ms(cue_durations_ms[kind as usize], was_cold);
+                                let next = tokio::time::Instant::now() + Duration::from_millis(hold);
+                                cue_audio_deadline = Some(match cue_audio_deadline {
+                                    Some(cur) if cur > next => cur,
+                                    _ => next,
+                                });
                             }
                             let _ = mixer_tx.send(MixerMessage::PlayCue(kind));
                         }
+                    }
+                    CoreCommand::PreviewCue {
+                        kind,
+                        custom_path,
+                        volume,
+                    } => {
+                        let samples = match custom_path.as_deref().filter(|p| !p.trim().is_empty()) {
+                            Some(path_str) => match mumble_dsp::decode_wav_cue_48k(Path::new(path_str)) {
+                                Ok(pcm) => pcm,
+                                Err(err) => {
+                                    push_system_log(
+                                        &snapshot,
+                                        &format!("Cue preview failed: {err}"),
+                                    );
+                                    notify_structural(&snapshot_version, &ui_notify);
+                                    continue;
+                                }
+                            },
+                            None => mumble_dsp::render_builtin_cue(kind),
+                        };
+                        let dur_ms = ((samples.len() as u64) * 1000) / (INTERNAL_SAMPLE_RATE as u64);
+                        let was_cold = stream_ctrl.is_none();
+                        if was_cold {
+                            sync_audio_streams(
+                                true,
+                                false,
+                                &mut stream_ctrl,
+                                &applied_audio,
+                                &diagnostics,
+                                &audio_active,
+                                &tx_swap_tx,
+                                &tx_wake,
+                                &wake_gate,
+                                &mixer_tx,
+                                &snapshot_version,
+                                &ui_notify,
+                            );
+                        }
+                        if active.is_none() && !audio_preview && !loopback_test {
+                            let hold = cue_hold_ms(dur_ms, was_cold);
+                            let next = tokio::time::Instant::now() + Duration::from_millis(hold);
+                            cue_audio_deadline = Some(match cue_audio_deadline {
+                                Some(cur) if cur > next => cur,
+                                _ => next,
+                            });
+                        }
+                        let _ = mixer_tx.send(MixerMessage::PlayCueOneshot(
+                            samples,
+                            volume.clamp(0.0, 1.5),
+                        ));
+                    }
+                    CoreCommand::PreviewTts { text, volume, rate } => {
+                        tts_engine.speak(text, volume, rate, true);
                     }
                     CoreCommand::PingServers(targets) => {
                         tokio::spawn(ping_servers_task(
@@ -2858,136 +3381,10 @@ async fn network_control_loop(
                             let _ = cfg.save_to_dir(&config_dir);
                         }
                     }
-                    CoreCommand::SetSelfMute(mute) => {
-                        self_muted = mute;
-                        let cleared_deaf = if !mute && self_deaf {
-                            self_deaf = false;
-                            muted_before_deaf = false;
-                            true
-                        } else {
-                            false
-                        };
-                        if let Some(sess) = &active {
-                            if cleared_deaf {
-                                if let Some(own_sid) = sess.handle.state().session {
-                                    let _ = sess.handle.send_admin_user_state(
-                                        mumble_client_protocol::proto::UserState {
-                                            session: Some(own_sid),
-                                            self_mute: Some(self_muted),
-                                            self_deaf: Some(false),
-                                            ..Default::default()
-                                        },
-                                    );
-                                } else {
-                                    let _ = sess.handle.set_self_deaf(false);
-                                    let _ = sess.handle.set_self_mute(self_muted);
-                                }
-                            } else {
-                                let _ = sess.handle.set_self_mute(self_muted);
-                            }
-                        }
-                        let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
-                        if audio_cfg.audio_cues_enabled && audio_cfg.cue_mute_deaf {
-                            let cue = if self_muted {
-                                mumble_dsp::CueKind::MuteOn
-                            } else {
-                                mumble_dsp::CueKind::MuteOff
-                            };
-                            let _ = mixer_tx.send(MixerMessage::PlayCue(cue));
-                        }
-                        let bw = server_max_bw.load(Ordering::Relaxed);
-                        wake_gate.self_muted.store(self_muted, Ordering::Release);
-                        let _ = tx_cfg_tx.send((
-                            effective_tx_config(&audio_cfg, (bw > 0).then_some(bw)),
-                            self_muted,
-                        ));
-                        if let Some(t) = &tx_wake {
-                            t.unpark();
-                        }
-                        let eff_deaf = self_deaf || server_rx_deaf.load(Ordering::Relaxed);
-                        effective_deaf.store(eff_deaf, Ordering::Release);
-                        let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(&audio_cfg, eff_deaf)));
-                        if let Ok(mut s) = snapshot.write() {
-                            s.self_mute = self_muted;
-                            s.self_deaf = self_deaf;
-                            if let Some(sid) = s.own_session
-                                && let Some(me) = s.users.get_mut(&sid)
-                            {
-                                me.self_mute = self_muted;
-                                me.self_deaf = self_deaf;
-                                if self_muted {
-                                    me.is_speaking = false;
-                                    me.is_whispering = false;
-                                }
-                            }
-                        }
-                        notify_structural(&snapshot_version, &ui_notify);
-                    }
-                    CoreCommand::SetSelfDeaf(deaf) => {
-                        if deaf {
-                            if !self_deaf {
-                                muted_before_deaf = self_muted;
-                            }
-                            self_deaf = true;
-                            self_muted = true;
-                        } else {
-                            self_deaf = false;
-                            self_muted = muted_before_deaf;
-                        }
-                        if let Some(sess) = &active {
-                            if let Some(own_sid) = sess.handle.state().session {
-                                let _ = sess.handle.send_admin_user_state(
-                                    mumble_client_protocol::proto::UserState {
-                                        session: Some(own_sid),
-                                        self_mute: Some(self_muted),
-                                        self_deaf: Some(self_deaf),
-                                        ..Default::default()
-                                    },
-                                );
-                            } else {
-                                let _ = sess.handle.set_self_deaf(self_deaf);
-                                if !deaf {
-                                    let _ = sess.handle.set_self_mute(self_muted);
-                                }
-                            }
-                        }
-                        let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
-                        if audio_cfg.audio_cues_enabled && audio_cfg.cue_mute_deaf {
-                            let cue = if self_deaf {
-                                mumble_dsp::CueKind::DeafOn
-                            } else {
-                                mumble_dsp::CueKind::DeafOff
-                            };
-                            let _ = mixer_tx.send(MixerMessage::PlayCue(cue));
-                        }
-                        let bw = server_max_bw.load(Ordering::Relaxed);
-                        wake_gate.self_muted.store(self_muted, Ordering::Release);
-                        let _ = tx_cfg_tx.send((
-                            effective_tx_config(&audio_cfg, (bw > 0).then_some(bw)),
-                            self_muted,
-                        ));
-                        if let Some(t) = &tx_wake {
-                            t.unpark();
-                        }
-                        let eff_deaf = self_deaf || server_rx_deaf.load(Ordering::Relaxed);
-                        effective_deaf.store(eff_deaf, Ordering::Release);
-                        let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(&audio_cfg, eff_deaf)));
-                        if let Ok(mut s) = snapshot.write() {
-                            s.self_mute = self_muted;
-                            s.self_deaf = self_deaf;
-                            if let Some(sid) = s.own_session
-                                && let Some(me) = s.users.get_mut(&sid)
-                            {
-                                me.self_mute = self_muted;
-                                me.self_deaf = self_deaf;
-                                if self_muted {
-                                    me.is_speaking = false;
-                                    me.is_whispering = false;
-                                }
-                            }
-                        }
-                        notify_structural(&snapshot_version, &ui_notify);
-                    }
+                    CoreCommand::SetSelfMute(_)
+                    | CoreCommand::SetSelfDeaf(_)
+                    | CoreCommand::ToggleSelfMute
+                    | CoreCommand::ToggleSelfDeaf => {}
                     CoreCommand::SetMasterVolume(volume) => {
                         let clamped = volume.clamp(0.0, 2.0);
                         applied_audio.master_volume = clamped;
@@ -2996,7 +3393,7 @@ async fn network_control_loop(
                             s.audio_settings.master_volume = clamped;
                             snapshot_audio = s.audio_settings.clone();
                         }
-                        let eff_deaf = self_deaf || server_rx_deaf.load(Ordering::Relaxed);
+                        let eff_deaf = read_self_voice().1 || server_rx_deaf.load(Ordering::Relaxed);
                         effective_deaf.store(eff_deaf, Ordering::Release);
                         let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(&snapshot_audio, eff_deaf)));
                         if let Ok(mut cfg) = config.lock() {
@@ -3150,6 +3547,43 @@ async fn network_control_loop(
                         let need_stream_restart = applied_audio.input_device_id != new_audio.input_device_id
                             || applied_audio.output_device_id != new_audio.output_device_id
                             || prev_aec != next_aec;
+                        if (applied_audio.cue_volume - new_audio.cue_volume).abs() > 1e-4 {
+                            let _ = mixer_tx.send(MixerMessage::SetCueVolume(new_audio.cue_volume));
+                        }
+                        for (k, _) in &applied_audio.custom_cue_paths {
+                            if !new_audio.custom_cue_paths.contains_key(k)
+                                && let Some(kind) = mumble_dsp::CueKind::from_config_key(k)
+                            {
+                                cue_durations_ms[kind as usize] =
+                                    mumble_dsp::builtin_cue_duration_ms(kind);
+                                let _ = mixer_tx.send(MixerMessage::SetCustomCue(kind, None));
+                            }
+                        }
+                        for (k, p) in &new_audio.custom_cue_paths {
+                            if applied_audio.custom_cue_paths.get(k) != Some(p)
+                                && let Some(kind) = mumble_dsp::CueKind::from_config_key(k)
+                            {
+                                match mumble_dsp::decode_wav_cue_48k(Path::new(p)) {
+                                    Ok(samples) => {
+                                        let ms = ((samples.len() as u64) * 1000)
+                                            / (INTERNAL_SAMPLE_RATE as u64);
+                                        cue_durations_ms[kind as usize] = ms;
+                                        let _ = mixer_tx
+                                            .send(MixerMessage::SetCustomCue(kind, Some(samples)));
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(cue = k, path = p, error = %err, "custom cue WAV load failed");
+                                        push_system_log(
+                                            &snapshot,
+                                            &format!("Custom sound cue '{k}' failed to load: {err}"),
+                                        );
+                                        cue_durations_ms[kind as usize] =
+                                            mumble_dsp::builtin_cue_duration_ms(kind);
+                                        let _ = mixer_tx.send(MixerMessage::SetCustomCue(kind, None));
+                                    }
+                                }
+                            }
+                        }
                         applied_audio = new_audio.clone();
 
                         {
@@ -3157,17 +3591,18 @@ async fn network_control_loop(
                             cfg.audio = new_audio.clone();
                             let _ = cfg.save_to_dir(&config_dir);
                         }
+                        let (cur_self_muted, cur_self_deaf) = read_self_voice();
                         let bw = server_max_bw.load(Ordering::Relaxed);
                         let eff_tx = effective_tx_config(&new_audio, (bw > 0).then_some(bw));
                         wake_gate.ptt_mode.store(
                             eff_tx.transmit_mode == TransmitMode::PushToTalk,
                             Ordering::Release,
                         );
-                        let _ = tx_cfg_tx.send((eff_tx, self_muted));
+                        let _ = tx_cfg_tx.send((eff_tx, cur_self_muted));
                         if let Some(t) = &tx_wake {
                             t.unpark();
                         }
-                        let eff_deaf = self_deaf || server_rx_deaf.load(Ordering::Relaxed);
+                        let eff_deaf = cur_self_deaf || server_rx_deaf.load(Ordering::Relaxed);
                         let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(&new_audio, eff_deaf)));
 
                         let want_audio = active.is_some()
@@ -3197,10 +3632,21 @@ async fn network_control_loop(
                         }
                         notify_structural(&snapshot_version, &ui_notify);
                     }
+                    CoreCommand::UpdateTtsSettings(new_tts) => {
+                        {
+                            let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+                            cfg.tts = new_tts.clone();
+                            let _ = cfg.save_to_dir(&config_dir);
+                        }
+                        applied_tts = new_tts;
+                        if !applied_tts.enabled {
+                            tts_engine.stop_and_unload();
+                        }
+                        notify_structural(&snapshot_version, &ui_notify);
+                    }
                     CoreCommand::SetAudioPreview(preview) => {
                         audio_preview = preview;
                         wake_gate.mic_preview.store(preview, Ordering::Release);
-                        let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
                         sync_audio_streams(
                             active.is_some()
                                 || in_flight_connect.is_some()
@@ -3209,7 +3655,7 @@ async fn network_control_loop(
                                 || cue_audio_deadline.is_some(),
                             false,
                             &mut stream_ctrl,
-                            &audio_cfg,
+                            &applied_audio,
                             &diagnostics,
                             &audio_active,
                             &tx_swap_tx,
@@ -3271,6 +3717,7 @@ async fn network_control_loop(
                         }
                     }
                 }
+                }
             }
 
             conn_res = poll_connect_task(&mut in_flight_connect) => {
@@ -3324,13 +3771,15 @@ async fn network_control_loop(
                             &mut session_channels,
                             &mut last_channel_roster,
                             &mut rich_cache,
-                            self_deaf,
+                            &self_voice,
+                            &recording_flag,
                             &effective_deaf,
                             &server_tx_blocked,
                             &server_rx_deaf,
                             &tx_wake,
                         );
-                        let eff_deaf = self_deaf || server_rx_deaf.load(Ordering::Relaxed);
+                        let (cur_self_muted, cur_self_deaf) = read_self_voice();
+                        let eff_deaf = cur_self_deaf || server_rx_deaf.load(Ordering::Relaxed);
                         let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(
                             &cfg_now.audio,
                             eff_deaf,
@@ -3349,9 +3798,9 @@ async fn network_control_loop(
                                     push_system_log(
                                         &snapshot,
                                         &format!(
-                                            "Skipped auto avatar upload ({} B exceeds server {} B limit).",
-                                            own_png.len(),
-                                            max_img
+                                            "Skipped auto avatar upload ({:.1} KB exceeds server {:.1} KB limit).",
+                                            own_png.len() as f32 / 1024.0,
+                                            max_img as f32 / 1024.0
                                         ),
                                     );
                                 } else {
@@ -3399,9 +3848,9 @@ async fn network_control_loop(
                                 None => (None, Vec::new(), Vec::new()),
                             };
 
-                        if self_deaf {
+                        if cur_self_deaf {
                             let _ = handle.set_self_deaf(true);
-                        } else if self_muted {
+                        } else if cur_self_muted {
                             let _ = handle.set_self_mute(true);
                         }
                         send_whisper_target(&handle, &cfg_now.whisper, &state);
@@ -3410,7 +3859,7 @@ async fn network_control_loop(
                         server_max_bw.store(max_bw.unwrap_or(0), Ordering::Release);
                         let _ = tx_cfg_tx.send((
                             effective_tx_config(&cfg_now.audio, max_bw),
-                            self_muted,
+                            cur_self_muted,
                         ));
                         if let Some(t) = &tx_wake {
                             t.unpark();
@@ -3436,6 +3885,7 @@ async fn network_control_loop(
                             cert_issuer: seen_cert.and_then(|c| c.issuer),
                         };
                         let tokens = handle.access_tokens();
+                        let server_name_tts = server_name.clone();
 
                         if let Ok(mut s) = snapshot.write() {
                             s.status = ConnectionStatus::Connected {
@@ -3464,7 +3914,7 @@ async fn network_control_loop(
                             true,
                             false,
                             &mut stream_ctrl,
-                            &cfg_now.audio,
+                            &applied_audio,
                             &diagnostics,
                             &audio_active,
                             &tx_swap_tx,
@@ -3474,8 +3924,20 @@ async fn network_control_loop(
                             &snapshot_version,
                             &ui_notify,
                         );
-                        if cfg_now.audio.audio_cues_enabled && cfg_now.audio.cue_connect_disconnect {
+                        if applied_audio.audio_cues_enabled && applied_audio.cue_connect_disconnect {
                             let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::Connected));
+                        }
+                        if applied_tts.enabled
+                            && applied_tts.announce_connect_disconnect
+                            && !read_self_voice().1
+                        {
+                            let zh = current_lang_zh(&config);
+                            tts_engine.speak(
+                                crate::tts::format_tts_connected(&server_name_tts, zh),
+                                applied_tts.volume,
+                                applied_tts.rate,
+                                true,
+                            );
                         }
                         notify_structural(&snapshot_version, &ui_notify);
                     }
@@ -3635,29 +4097,49 @@ async fn network_control_loop(
                             &mut rich_cache,
                             &mut recording_active,
                             &recording_flag,
-                            self_muted,
-                            self_deaf,
+                            &self_voice,
                             &effective_deaf,
                             &server_tx_blocked,
                             &server_rx_deaf,
                             &server_max_bw,
                             &tx_loss_hint,
+                            &applied_audio,
+                            &applied_tts,
+                            &mut tts_engine,
                         );
                         if was_active && active.is_none() {
-                            let cfg_now = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
                             if stream_ctrl.is_some()
-                                && cfg_now.audio.audio_cues_enabled
-                                && cfg_now.audio.cue_connect_disconnect
+                                && applied_audio.audio_cues_enabled
+                                && applied_audio.cue_connect_disconnect
                             {
                                 let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::Disconnected));
-                                cue_audio_deadline =
-                                    Some(tokio::time::Instant::now() + Duration::from_millis(260));
+                                let dur = cue_hold_ms(
+                                    cue_durations_ms[mumble_dsp::CueKind::Disconnected as usize],
+                                    false,
+                                );
+                                let next = tokio::time::Instant::now() + Duration::from_millis(dur);
+                                cue_audio_deadline = Some(match cue_audio_deadline {
+                                    Some(cur) if cur > next => cur,
+                                    _ => next,
+                                });
+                            }
+                            if applied_tts.enabled
+                                && applied_tts.announce_connect_disconnect
+                                && !read_self_voice().1
+                            {
+                                let zh = current_lang_zh(&config);
+                                tts_engine.speak(
+                                    crate::tts::format_tts_disconnected(zh),
+                                    applied_tts.volume,
+                                    applied_tts.rate,
+                                    true,
+                                );
                             }
                             sync_audio_streams(
                                 audio_preview || loopback_test || cue_audio_deadline.is_some(),
                                 false,
                                 &mut stream_ctrl,
-                                &cfg_now.audio,
+                                &applied_audio,
                                 &diagnostics,
                                 &audio_active,
                                 &tx_swap_tx,
@@ -3670,13 +4152,18 @@ async fn network_control_loop(
                             if let Some(reason) = disconnected_reason
                                 && !user_requested_disconnect
                                 && !matches!(reason, DisconnectReason::Requested | DisconnectReason::Kicked { .. })
-                                && cfg_now.network.auto_reconnect
                                 && last_connect_req.is_some()
                             {
-                                let delay = cfg_now.network.reconnect_delay_secs.max(1);
-                                reconnect_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(delay));
-                                push_system_log(&snapshot, &format!("Auto-reconnecting in {delay}s..."));
-                                notify_structural(&snapshot_version, &ui_notify);
+                                let (auto_rec, delay_s) = {
+                                    let cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+                                    (cfg.network.auto_reconnect, cfg.network.reconnect_delay_secs.max(1))
+                                };
+                                if auto_rec {
+                                    reconnect_deadline =
+                                        Some(tokio::time::Instant::now() + Duration::from_secs(delay_s));
+                                    push_system_log(&snapshot, &format!("Auto-reconnecting in {delay_s}s..."));
+                                    notify_structural(&snapshot_version, &ui_notify);
+                                }
                             }
                         }
                     }
@@ -3685,6 +4172,7 @@ async fn network_control_loop(
                         proto_events = None;
                         if was_active {
                             let cfg_now = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            let (_, cur_self_deaf) = read_self_voice();
                             reset_session_state(
                                 &mut active,
                                 &mut proto_events,
@@ -3702,7 +4190,7 @@ async fn network_control_loop(
                                 &mut rich_cache,
                                 &mut recording_active,
                                 &recording_flag,
-                                self_deaf,
+                                cur_self_deaf,
                                 &effective_deaf,
                                 &server_tx_blocked,
                                 &server_rx_deaf,
@@ -3783,7 +4271,8 @@ async fn network_control_loop(
                         });
                     } else if let Some(sess) = &active
                         && let Some(vt) = &sess.voice
-                        && ((!self_muted && !server_tx_blocked.load(Ordering::Relaxed))
+                        && ((!wake_gate.self_muted.load(Ordering::Relaxed)
+                            && !server_tx_blocked.load(Ordering::Relaxed))
                             || pkt.is_last)
                     {
                         vt.send_audio(
@@ -3864,12 +4353,11 @@ async fn network_control_loop(
 
             _ = sleep_until_some_instant(cue_audio_deadline) => {
                 cue_audio_deadline = None;
-                let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
                 sync_audio_streams(
                     active.is_some() || in_flight_connect.is_some() || audio_preview || loopback_test,
                     false,
                     &mut stream_ctrl,
-                    &audio_cfg,
+                    &applied_audio,
                     &diagnostics,
                     &audio_active,
                     &tx_swap_tx,
@@ -3883,6 +4371,7 @@ async fn network_control_loop(
         }
     }
 
+    tts_engine.stop_and_unload();
     if let Some(jh) = in_flight_connect.take() {
         jh.abort();
     }
@@ -4047,16 +4536,20 @@ fn handle_protocol_event(
     rich_cache: &mut RichParsedCache,
     recording_active: &mut bool,
     recording_flag: &AtomicBool,
-    self_muted: bool,
-    self_deaf: bool,
+    self_voice: &Arc<Mutex<SelfVoiceState>>,
     effective_deaf: &AtomicBool,
     server_tx_blocked: &AtomicBool,
     server_rx_deaf: &AtomicBool,
     server_max_bw: &AtomicU32,
     tx_loss_hint: &AtomicI32,
+    audio_cfg: &AudioSettings,
+    tts_cfg: &TtsSettings,
+    tts_engine: &mut crate::tts::TtsEngine,
 ) -> Option<DisconnectReason> {
-    let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
-
+    let (self_muted, self_deaf) = {
+        let st = self_voice.lock().unwrap_or_else(|e| e.into_inner());
+        (st.self_muted, st.self_deaf)
+    };
     match ev {
         Event::ChannelUpdated(_) | Event::ChannelRemoved(_) => {
             if let Some(sess) = active {
@@ -4082,7 +4575,8 @@ fn handle_protocol_event(
                     session_channels,
                     last_channel_roster,
                     rich_cache,
-                    self_deaf,
+                    self_voice,
+                    recording_flag,
                     effective_deaf,
                     server_tx_blocked,
                     server_rx_deaf,
@@ -4123,7 +4617,8 @@ fn handle_protocol_event(
                     session_channels,
                     last_channel_roster,
                     rich_cache,
-                    self_deaf,
+                    self_voice,
+                    recording_flag,
                     effective_deaf,
                     server_tx_blocked,
                     server_rx_deaf,
@@ -4157,7 +4652,8 @@ fn handle_protocol_event(
                     session_channels,
                     last_channel_roster,
                     rich_cache,
-                    self_deaf,
+                    self_voice,
+                    recording_flag,
                     effective_deaf,
                     server_tx_blocked,
                     server_rx_deaf,
@@ -4175,6 +4671,26 @@ fn handle_protocol_event(
                         }) {
                             let _ = sess.handle.request_blobs(&[], &[], &[cid]);
                         }
+                        if prev_own_ch.is_some()
+                            && tts_cfg.enabled
+                            && tts_cfg.announce_channel_switch
+                            && !self_deaf
+                        {
+                            let zh = current_lang_zh(config);
+                            let ch_name = state
+                                .channels
+                                .get(&cid)
+                                .map(|c| c.name.as_str())
+                                .unwrap_or("");
+                            if !ch_name.is_empty() {
+                                tts_engine.speak(
+                                    crate::tts::format_tts_channel_switch(ch_name, zh),
+                                    tts_cfg.volume,
+                                    tts_cfg.rate,
+                                    true,
+                                );
+                            }
+                        }
                     }
                     let whisper_cfg = config
                         .lock()
@@ -4187,12 +4703,19 @@ fn handle_protocol_event(
                         send_whisper_target(&sess.handle, &whisper_cfg, &state);
                     }
                 }
-                if change.joined
-                    && state.session != Some(change.user.session)
-                    && audio_cfg.audio_cues_enabled
-                    && audio_cfg.cue_user_join_leave
-                {
-                    let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::UserJoin));
+                if change.joined && state.session != Some(change.user.session) {
+                    if audio_cfg.audio_cues_enabled && audio_cfg.cue_user_join_leave {
+                        let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::UserJoin));
+                    }
+                    if tts_cfg.enabled && tts_cfg.announce_user_join_leave && !self_deaf {
+                        let zh = current_lang_zh(config);
+                        tts_engine.speak(
+                            crate::tts::format_tts_user_join(&change.user.name, zh),
+                            tts_cfg.volume,
+                            tts_cfg.rate,
+                            false,
+                        );
+                    }
                 } else if !change.joined
                     && state.session != Some(change.user.session)
                     && let Some(from_ch) = change.moved_from
@@ -4203,10 +4726,28 @@ fn handle_protocol_event(
                         if audio_cfg.audio_cues_enabled && audio_cfg.cue_user_join_leave {
                             let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::UserJoin));
                         }
+                        if tts_cfg.enabled && tts_cfg.announce_user_join_leave && !self_deaf {
+                            let zh = current_lang_zh(config);
+                            tts_engine.speak(
+                                crate::tts::format_tts_user_join(&change.user.name, zh),
+                                tts_cfg.volume,
+                                tts_cfg.rate,
+                                false,
+                            );
+                        }
                         push_system_log(snapshot, &format!("{} entered your channel.", change.user.name));
                     } else if from_ch == own_ch {
                         if audio_cfg.audio_cues_enabled && audio_cfg.cue_user_join_leave {
                             let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::UserLeave));
+                        }
+                        if tts_cfg.enabled && tts_cfg.announce_user_join_leave && !self_deaf {
+                            let zh = current_lang_zh(config);
+                            tts_engine.speak(
+                                crate::tts::format_tts_user_leave(&change.user.name, zh),
+                                tts_cfg.volume,
+                                tts_cfg.rate,
+                                false,
+                            );
                         }
                         push_system_log(snapshot, &format!("{} left your channel.", change.user.name));
                     }
@@ -4235,7 +4776,8 @@ fn handle_protocol_event(
                     session_channels,
                     last_channel_roster,
                     rich_cache,
-                    self_deaf,
+                    self_voice,
+                    recording_flag,
                     effective_deaf,
                     server_tx_blocked,
                     server_rx_deaf,
@@ -4244,6 +4786,15 @@ fn handle_protocol_event(
             }
             if audio_cfg.audio_cues_enabled && audio_cfg.cue_user_join_leave {
                 let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::UserLeave));
+            }
+            if tts_cfg.enabled && tts_cfg.announce_user_join_leave && !self_deaf {
+                let zh = current_lang_zh(config);
+                tts_engine.speak(
+                    crate::tts::format_tts_user_leave(&user.name, zh),
+                    tts_cfg.volume,
+                    tts_cfg.rate,
+                    false,
+                );
             }
             let detail = match reason.as_deref() {
                 Some(r) if !r.trim().is_empty() => format!(" ({r})"),
@@ -4311,12 +4862,19 @@ fn handle_protocol_event(
                 };
 
                 let is_self = tm.actor.is_some() && tm.actor == own_session;
-                if tm.actor.is_some()
-                    && !is_self
-                    && audio_cfg.audio_cues_enabled
-                    && audio_cfg.cue_text_message
-                {
-                    let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::TextMessage));
+                if tm.actor.is_some() && !is_self {
+                    if audio_cfg.audio_cues_enabled && audio_cfg.cue_text_message {
+                        let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::TextMessage));
+                    }
+                    if tts_cfg.enabled && tts_cfg.announce_text_message && !self_deaf {
+                        let zh = current_lang_zh(config);
+                        tts_engine.speak(
+                            crate::tts::format_tts_text_message(&sender, &text, zh),
+                            tts_cfg.volume,
+                            tts_cfg.rate,
+                            false,
+                        );
+                    }
                 }
 
                 if let Ok(mut s) = snapshot.write() {
@@ -4370,7 +4928,7 @@ fn handle_protocol_event(
         Event::Acl(acl) => {
             let ch_name = active
                 .as_ref()
-                .and_then(|s| s.handle.state().channels.get(&acl.channel_id).map(|c| c.name.clone()))
+                .and_then(|s| s.handle.with_state(|st| st.channels.get(&acl.channel_id).map(|c| c.name.clone())))
                 .unwrap_or_else(|| format!("Channel {}", acl.channel_id));
             let view = convert_proto_acl(&acl, ch_name);
             if let Ok(mut s) = snapshot.write() {
@@ -4490,11 +5048,11 @@ fn handle_protocol_event(
                 DisconnectReason::Closed => "Server closed connection.".to_owned(),
                 DisconnectReason::Timeout => "Connection timed out.".to_owned(),
                 DisconnectReason::Kicked { reason, ban, .. } => {
-                    format!(
-                        "{}: {}",
-                        if *ban { "Banned" } else { "Kicked" },
-                        reason.as_deref().unwrap_or("")
-                    )
+                    let verb = if *ban { "Banned" } else { "Kicked" };
+                    match reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(r) => format!("{verb}: {r}"),
+                        None => format!("{verb}."),
+                    }
                 }
                 DisconnectReason::Error(e) => format!("Connection error: {e}"),
             };
@@ -4645,7 +5203,8 @@ fn sync_server_state(
     session_channels: &mut HashMap<u32, u32>,
     last_channel_roster: &mut Vec<u32>,
     rich_cache: &mut RichParsedCache,
-    self_deaf: bool,
+    self_voice: &Arc<Mutex<SelfVoiceState>>,
+    recording_flag: &AtomicBool,
     effective_deaf: &AtomicBool,
     server_tx_blocked: &AtomicBool,
     server_rx_deaf: &AtomicBool,
@@ -4661,6 +5220,7 @@ fn sync_server_state(
     {
         t.unpark();
     }
+    let self_deaf = self_voice.lock().unwrap_or_else(|e| e.into_inner()).self_deaf;
     let eff_deaf = self_deaf || new_rx_deaf;
     effective_deaf.store(eff_deaf, Ordering::Release);
     if server_rx_deaf.swap(new_rx_deaf, Ordering::AcqRel) != new_rx_deaf {
@@ -4976,14 +5536,25 @@ fn sync_server_state(
         .map(ToOwned::to_owned);
 
     if let Ok(mut s) = snapshot.write() {
+        let (cur_self_mute, cur_self_deaf) = {
+            let st = self_voice.lock().unwrap_or_else(|e| e.into_inner());
+            (st.self_muted, st.self_deaf)
+        };
+        let cur_recording = recording_flag.load(Ordering::Acquire);
         let own_avatar_fallback = s.own_avatar.clone();
         for (&sid, u) in &mut users {
-            if u.is_self && u.avatar.is_none() && own_avatar_fallback.is_some() {
-                u.avatar = own_avatar_fallback.clone();
+            if u.is_self {
+                u.self_mute = cur_self_mute;
+                u.self_deaf = cur_self_deaf;
+                u.recording = cur_recording;
+                if u.avatar.is_none() && own_avatar_fallback.is_some() {
+                    u.avatar = own_avatar_fallback.clone();
+                }
             }
             if let Some(prev) = s.users.get(&sid) {
-                u.is_speaking = !(u.is_self && new_tx_blocked) && prev.is_speaking;
-                u.is_whispering = !(u.is_self && new_tx_blocked) && prev.is_whispering;
+                let own_muted = u.is_self && (new_tx_blocked || cur_self_mute);
+                u.is_speaking = !own_muted && prev.is_speaking;
+                u.is_whispering = !own_muted && prev.is_whispering;
                 u.rms_db = prev.rms_db;
                 u.lufs_gain_db = prev.lufs_gain_db;
                 u.lufs_frozen = prev.lufs_frozen;
@@ -4991,6 +5562,9 @@ fn sync_server_state(
                 u.ns_active = prev.ns_active;
                 u.ns_suspended = prev.ns_suspended;
                 u.spatial_pan = prev.spatial_pan;
+            } else if u.is_self && (new_tx_blocked || cur_self_mute) {
+                u.is_speaking = false;
+                u.is_whispering = false;
             }
         }
         if let Some(root_name) = root_name_opt
@@ -5005,6 +5579,8 @@ fn sync_server_state(
         {
             s.active_acl = None;
         }
+        s.self_mute = cur_self_mute;
+        s.self_deaf = cur_self_deaf;
         s.own_session = state.session;
         s.own_channel_id = state.own_user().map(|u| u.channel_id);
         s.root_permissions = state.permissions.get(&0).copied();
@@ -5216,10 +5792,7 @@ fn format_permission_denied(pd: &mumble_client_protocol::PermissionDenied) -> St
         Some(r) if !r.trim().is_empty() => r.trim().to_owned(),
         _ => format!("{:?}", pd.kind),
     };
-    match pd.permission {
-        Some(p) => format!("Permission denied: {base} (mask 0x{p:X})"),
-        None => format!("Permission denied: {base}"),
-    }
+    format!("Permission denied: {base}")
 }
 
 async fn ping_servers_task(
@@ -5539,7 +6112,13 @@ mod tests {
         engine.send(CoreCommand::PlayCue(mumble_dsp::CueKind::Connected));
         thread::sleep(Duration::from_millis(60));
         assert!(engine.is_audio_active());
-        thread::sleep(Duration::from_millis(400));
+        // Built-in Connected cue is 360 ms; cold-start hold must not cut off its tail early.
+        thread::sleep(Duration::from_millis(300));
+        assert!(engine.is_audio_active());
+        let deadline = Instant::now() + Duration::from_millis(1_000);
+        while engine.is_audio_active() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
         assert!(!engine.is_audio_active());
 
         engine
@@ -6234,6 +6813,8 @@ mod tests {
         let mut session_channels = HashMap::new();
         let mut last_channel_roster = Vec::new();
         let mut rich_cache = RichParsedCache::new();
+        let self_voice = Arc::new(Mutex::new(SelfVoiceState::default()));
+        let recording_flag = AtomicBool::new(false);
         let effective_deaf = AtomicBool::new(false);
         let server_tx_blocked = AtomicBool::new(false);
         let server_rx_deaf = AtomicBool::new(false);
@@ -6252,7 +6833,8 @@ mod tests {
             &mut session_channels,
             &mut last_channel_roster,
             &mut rich_cache,
-            false,
+            &self_voice,
+            &recording_flag,
             &effective_deaf,
             &server_tx_blocked,
             &server_rx_deaf,
@@ -6275,6 +6857,198 @@ mod tests {
         assert!(ch5.is_enter_restricted);
         assert!(!ch5.can_enter);
         assert!(ch5.is_listening);
+    }
+
+    #[test]
+    fn sync_server_state_preserves_authoritative_local_self_voice_over_stale_server_echo() {
+        let mut state = ServerState {
+            session: Some(1),
+            ..Default::default()
+        };
+        state.channels.insert(
+            0,
+            mumble_client_protocol::state::Channel {
+                id: 0,
+                name: "Root".to_owned(),
+                ..Default::default()
+            },
+        );
+        state.users.insert(
+            1,
+            mumble_client_protocol::state::User {
+                session: 1,
+                name: "Self".to_owned(),
+                channel_id: 0,
+                self_mute: false,
+                self_deaf: false,
+                recording: false,
+                ..Default::default()
+            },
+        );
+        let cfg = Arc::new(Mutex::new(AppConfig::default()));
+        let snap = Arc::new(RwLock::new(UiSnapshot::default()));
+        let (mixer_tx, _mixer_rx) = unbounded();
+        let avatar_cache = HashMap::new();
+        let mut listener_volumes = HashMap::new();
+        let mut pending_listener_volumes = HashMap::new();
+        let mut pending_listening = HashMap::new();
+        let mut last_sent_mixer_prefs = HashMap::new();
+        let mut live_volume_overrides = HashMap::new();
+        let mut session_channels = HashMap::new();
+        let mut last_channel_roster = Vec::new();
+        let mut rich_cache = RichParsedCache::new();
+        let self_voice = Arc::new(Mutex::new(SelfVoiceState {
+            self_muted: true,
+            self_deaf: true,
+            muted_before_deaf: false,
+            generation: 3,
+        }));
+        let recording_flag = AtomicBool::new(true);
+        let effective_deaf = AtomicBool::new(false);
+        let server_tx_blocked = AtomicBool::new(false);
+        let server_rx_deaf = AtomicBool::new(false);
+
+        sync_server_state(
+            &state,
+            &cfg,
+            &snap,
+            &mixer_tx,
+            &avatar_cache,
+            &mut listener_volumes,
+            &mut pending_listener_volumes,
+            &mut pending_listening,
+            &mut last_sent_mixer_prefs,
+            &mut live_volume_overrides,
+            &mut session_channels,
+            &mut last_channel_roster,
+            &mut rich_cache,
+            &self_voice,
+            &recording_flag,
+            &effective_deaf,
+            &server_tx_blocked,
+            &server_rx_deaf,
+            &None,
+        );
+
+        let s = snap.read().unwrap();
+        assert!(s.self_mute);
+        assert!(s.self_deaf);
+        assert!(effective_deaf.load(Ordering::Acquire));
+        let me = &s.users[&1];
+        assert!(me.self_mute);
+        assert!(me.self_deaf);
+        assert!(me.recording);
+        assert!(!me.is_speaking);
+        assert!(!me.is_whispering);
+    }
+
+    #[test]
+    fn rapid_consecutive_mute_deaf_and_recording_toggles_stay_in_sync() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("rustle_rapid_toggle_{nonce}"));
+        let mut engine = CoreEngine::start(dir.clone(), Arc::new(|| {}));
+
+        // Seed own user so me.self_mute/self_deaf/recording parity is verified too.
+        let mut seeded = engine.snapshot();
+        seeded.own_session = Some(1);
+        seeded.users.insert(
+            1,
+            crate::model::UserView {
+                session: 1,
+                name: "Self".to_owned(),
+                channel_id: 0,
+                is_self: true,
+                self_mute: false,
+                self_deaf: false,
+                server_mute: false,
+                server_deaf: false,
+                suppressed: false,
+                server_priority: false,
+                recording: false,
+                cert_hash: None,
+                user_id: None,
+                comment: None,
+                comment_html: None,
+                comment_images: Vec::new(),
+                comment_links: Vec::new(),
+                local_comment: None,
+                comment_hash: None,
+                texture_hash: None,
+                avatar: None,
+                ignore_messages: false,
+                is_speaking: true,
+                is_whispering: false,
+                rms_db: -20.0,
+                lufs_gain_db: 0.0,
+                lufs_frozen: true,
+                in_comfort_window: true,
+                ns_active: false,
+                ns_suspended: true,
+                spatial_pan: 0.0,
+                prefs: UserRxPrefs::default(),
+            },
+        );
+        engine.seed_snapshot_for_test(seeded);
+
+        // Rapid consecutive mute toggles with zero sleep must strictly alternate.
+        assert_eq!(engine.toggle_self_mute(), (true, false));
+        assert!(engine.snapshot().self_mute);
+        assert!(!engine.snapshot().users[&1].is_speaking);
+        assert_eq!(engine.toggle_self_mute(), (false, false));
+        assert!(!engine.snapshot().self_mute);
+        assert_eq!(engine.toggle_self_mute(), (true, false));
+        assert_eq!(engine.toggle_self_mute(), (false, false));
+        assert!(!engine.snapshot().self_mute && !engine.snapshot().self_deaf);
+
+        // Rapid deafen while unmuted -> deaf+muted -> undeafen -> unmuted -> deafen.
+        assert_eq!(engine.toggle_self_deaf(), (true, true));
+        assert_eq!(engine.toggle_self_deaf(), (false, false));
+        assert_eq!(engine.toggle_self_deaf(), (true, true));
+        // Unmute while deafened clears both deaf and mute immediately.
+        assert_eq!(engine.toggle_self_mute(), (false, false));
+        assert!(!engine.snapshot().self_mute && !engine.snapshot().self_deaf);
+
+        // Deafen while already muted -> undeafen preserves muted_before_deaf.
+        assert_eq!(engine.toggle_self_mute(), (true, false));
+        assert_eq!(engine.toggle_self_deaf(), (true, true));
+        assert_eq!(engine.toggle_self_deaf(), (true, false));
+        thread::sleep(Duration::from_millis(80));
+        let settled = engine.snapshot();
+        assert!(settled.self_mute && !settled.self_deaf);
+        assert!(settled.users[&1].self_mute && !settled.users[&1].self_deaf);
+
+        // Same-second ToggleRecording start -> stop -> start yields unique WAV paths and instant stop.
+        engine.send(CoreCommand::SetLoopbackTest(true));
+        thread::sleep(Duration::from_millis(60));
+        engine.send(CoreCommand::ToggleRecording);
+        thread::sleep(Duration::from_millis(80));
+        let rec1 = engine.snapshot();
+        assert!(rec1.recording_active);
+        assert!(rec1.users[&1].recording);
+        let path1 = rec1.recording_path.clone().expect("first recording path");
+        engine.send(CoreCommand::ToggleRecording);
+        thread::sleep(Duration::from_millis(20));
+        let stopped = engine.snapshot();
+        assert!(!stopped.recording_active);
+        assert!(!stopped.users[&1].recording);
+        engine.send(CoreCommand::ToggleRecording);
+        thread::sleep(Duration::from_millis(80));
+        let rec2 = engine.snapshot();
+        assert!(rec2.recording_active);
+        let path2 = rec2.recording_path.clone().expect("second recording path");
+        assert_ne!(path1, path2, "rapid same-second recordings must not collide");
+        assert!(std::path::Path::new(&path1).exists());
+        assert!(std::path::Path::new(&path2).exists());
+        engine.send(CoreCommand::ToggleRecording);
+        engine.send(CoreCommand::SetLoopbackTest(false));
+        thread::sleep(Duration::from_millis(80));
+        assert!(!engine.snapshot().recording_active);
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
