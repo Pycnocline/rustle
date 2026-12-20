@@ -20,12 +20,13 @@ use mumble_dsp::{
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::audio::{
-    AudioStreamConfig, AudioStreamController, enumerate_audio_devices, start_audio_streams,
+    AudioStreamConfig, AudioStreamController, CaptureWakeGate, HighResTimerGuard,
+    enumerate_audio_devices, start_audio_streams,
 };
 use crate::avatar::{
-    ChatImage, DecodedAvatar, clear_own_avatar, decode_avatar_rgba, encode_chat_images_html,
-    extract_inline_chat_images, extract_rich_links, format_outgoing_text_html, load_own_avatar,
-    save_own_avatar,
+    ChatImage, DecodedAvatar, clear_own_avatar, compact_chat_image_rgba, decode_avatar_rgba,
+    encode_chat_images_html, extract_inline_chat_images, extract_rich_links,
+    format_outgoing_text_html, load_own_avatar, save_own_avatar,
 };
 use crate::cert::{
     TofuCheckResult, TofuDecision, TofuPrompt, check_tofu, load_or_generate_identity,
@@ -41,7 +42,12 @@ use crate::model::{
 pub type UiNotifyCallback = Arc<dyn Fn() + Send + Sync>;
 
 const MAX_CHAT_LOG_ENTRIES: usize = 120;
-const MAX_CHAT_RAW_BYTES_BUDGET: usize = 12 * 1024 * 1024;
+const MAX_CHAT_RAW_BYTES_BUDGET: usize = 8 * 1024 * 1024;
+const MAX_CHAT_RGBA_BYTES_BUDGET: usize = 10 * 1024 * 1024;
+const CHAT_COMPACT_THUMB_DIM: u32 = 160;
+const MAX_RICH_CACHE_ENTRIES: usize = 32;
+const MAX_RICH_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RICH_SINGLE_RAW_BYTES: usize = 3 * 1024 * 1024;
 
 #[derive(Clone)]
 struct RichParsedCacheEntry {
@@ -50,41 +56,116 @@ struct RichParsedCacheEntry {
     clean_text: String,
     images: Vec<Arc<ChatImage>>,
     links: Vec<RichLink>,
+    approx_bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct RichParsedCache {
+    map: HashMap<u64, RichParsedCacheEntry>,
+    tick: u64,
+    total_bytes: usize,
+}
+
+impl RichParsedCache {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.total_bytes = 0;
+        self.tick = 0;
+    }
+
+    fn evict_lru_one(&mut self) {
+        let Some(victim_key) = self
+            .map
+            .iter()
+            .min_by_key(|(_, e)| e.last_used)
+            .map(|(&k, _)| k)
+        else {
+            return;
+        };
+        if let Some(removed) = self.map.remove(&victim_key) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+        }
+    }
+
+    fn insert_entry(&mut self, key: u64, mut entry: RichParsedCacheEntry) {
+        if let Some(old) = self.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
+        }
+        while !self.map.is_empty()
+            && (self.map.len() >= MAX_RICH_CACHE_ENTRIES
+                || self.total_bytes.saturating_add(entry.approx_bytes) > MAX_RICH_CACHE_BYTES)
+        {
+            self.evict_lru_one();
+        }
+        if entry.approx_bytes > MAX_RICH_CACHE_BYTES {
+            return;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        entry.last_used = self.tick;
+        self.total_bytes = self.total_bytes.saturating_add(entry.approx_bytes);
+        self.map.insert(key, entry);
+    }
+}
+
+fn rich_entry_bytes(clean_text: &str, images: &[Arc<ChatImage>], links: &[RichLink]) -> usize {
+    let img_bytes: usize = images
+        .iter()
+        .map(|i| i.rgba.len().saturating_add(i.raw_bytes.len()).saturating_add(64))
+        .sum();
+    let link_bytes: usize = links
+        .iter()
+        .map(|l| l.label.len().saturating_add(l.url.len()))
+        .sum();
+    clean_text
+        .len()
+        .saturating_add(img_bytes)
+        .saturating_add(link_bytes)
+        .saturating_add(128)
 }
 
 fn parse_rich_cached(
     raw: &str,
-    cache: &mut HashMap<u64, RichParsedCacheEntry>,
+    cache: &mut RichParsedCache,
 ) -> (String, Vec<Arc<ChatImage>>, Vec<RichLink>) {
     if raw.is_empty() {
         return (String::new(), Vec::new(), Vec::new());
     }
     let key = fnv1a64(raw.as_bytes());
     let raw_sha256 = sha256_digest(raw.as_bytes());
-    if let Some(hit) = cache.get(&key)
+    if let Some(hit) = cache.map.get_mut(&key)
         && hit.raw_len == raw.len()
         && hit.raw_sha256 == raw_sha256
     {
+        cache.tick = cache.tick.wrapping_add(1);
+        hit.last_used = cache.tick;
         return (hit.clean_text.clone(), hit.images.clone(), hit.links.clone());
     }
     let images = extract_inline_chat_images(raw);
     let links = extract_rich_links(raw);
     let has_media = !images.is_empty();
     let clean_text = strip_chat_html_for_display(raw, has_media);
-    if cache.len() >= 128 {
-        let evict: Vec<u64> = cache.keys().take(32).copied().collect();
-        for k in evict {
-            cache.remove(&k);
-        }
-    }
-    cache.insert(
+    let single_raw_total: usize = images.iter().map(|i| i.raw_bytes.len()).sum();
+    let cached_images: Vec<Arc<ChatImage>> = if single_raw_total > MAX_RICH_SINGLE_RAW_BYTES {
+        images.iter().map(strip_image_raw_bytes).collect()
+    } else {
+        images.clone()
+    };
+    let approx_bytes = rich_entry_bytes(&clean_text, &cached_images, &links);
+    cache.insert_entry(
         key,
         RichParsedCacheEntry {
             raw_len: raw.len(),
             raw_sha256,
             clean_text: clean_text.clone(),
-            images: images.clone(),
+            images: cached_images,
             links: links.clone(),
+            approx_bytes,
+            last_used: 0,
         },
     );
     (clean_text, images, links)
@@ -132,12 +213,40 @@ fn enforce_chat_raw_bytes_budget(chat_log: &mut [ChatEntry], max_bytes: usize) {
     }
 }
 
+fn enforce_chat_rgba_bytes_budget(chat_log: &mut [ChatEntry], max_bytes: usize) {
+    let mut total: usize = chat_log
+        .iter()
+        .flat_map(|e| e.inline_images.iter())
+        .map(|img| img.rgba.len())
+        .sum();
+    if total <= max_bytes {
+        return;
+    }
+    for entry in chat_log.iter_mut() {
+        if total <= max_bytes {
+            break;
+        }
+        for img in &mut entry.inline_images {
+            if total <= max_bytes {
+                break;
+            }
+            let old_len = img.rgba.len();
+            if let Some(compacted) = compact_chat_image_rgba(img, CHAT_COMPACT_THUMB_DIM) {
+                let new_len = compacted.rgba.len();
+                *img = Arc::new(compacted);
+                total = total.saturating_sub(old_len.saturating_sub(new_len));
+            }
+        }
+    }
+}
+
 fn trim_chat_log(chat_log: &mut Vec<ChatEntry>) {
     if chat_log.len() > MAX_CHAT_LOG_ENTRIES {
         let drop_count = chat_log.len() - MAX_CHAT_LOG_ENTRIES;
         chat_log.drain(0..drop_count);
     }
     enforce_chat_raw_bytes_budget(chat_log, MAX_CHAT_RAW_BYTES_BUDGET);
+    enforce_chat_rgba_bytes_budget(chat_log, MAX_CHAT_RGBA_BYTES_BUDGET);
 }
 
 enum MixerMessage {
@@ -230,7 +339,7 @@ pub struct CoreEngine {
 
 impl CoreEngine {
     pub fn start(config_dir: PathBuf, ui_notify: UiNotifyCallback) -> Self {
-        set_client_release(concat!("Mumble Lite ", env!("CARGO_PKG_VERSION")));
+        set_client_release(concat!("Rustle ", env!("CARGO_PKG_VERSION")));
 
         let config = AppConfig::load_from_dir(&config_dir);
         let initial_audio = config.audio.clone();
@@ -250,7 +359,7 @@ impl CoreEngine {
                 sender: "System".to_owned(),
                 sender_session: None,
                 is_self: false,
-                text: "Mumble Lite ready. Click Connect to join a server.".to_owned(),
+                text: "Rustle ready. Click Connect to join a server.".to_owned(),
                 is_system: true,
                 target_mode: crate::model::ChatTargetMode::System,
                 target_label: "System".to_owned(),
@@ -277,6 +386,20 @@ impl CoreEngine {
         let loopback_active = Arc::new(AtomicBool::new(false));
         let tx_loss_hint = Arc::new(AtomicI32::new(0));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let tx_cfg_initial = initial_audio.to_tx_config();
+        let wake_gate = CaptureWakeGate {
+            ptt_active: Arc::clone(&ptt_active),
+            whisper_active: Arc::clone(&whisper_active),
+            push_to_mute: Arc::clone(&push_to_mute),
+            server_tx_blocked: Arc::clone(&server_tx_blocked),
+            self_muted: Arc::new(AtomicBool::new(false)),
+            ptt_mode: Arc::new(AtomicBool::new(
+                tx_cfg_initial.transmit_mode == TransmitMode::PushToTalk,
+            )),
+            loopback_active: Arc::clone(&loopback_active),
+            tx_in_flight: Arc::new(AtomicBool::new(false)),
+            mic_preview: Arc::new(AtomicBool::new(false)),
+        };
 
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel::<CoreCommand>();
         let (tx_opus_tx, tx_opus_rx) = tokio_mpsc::channel::<TxEncodedPacket>(64);
@@ -299,11 +422,12 @@ impl CoreEngine {
             let loop_act = Arc::clone(&loopback_active);
             let rec_flag = Arc::clone(&recording_flag);
             let loss_hint = Arc::clone(&tx_loss_hint);
+            let gate_tx = wake_gate.clone();
             let snap = Arc::clone(&snapshot);
             let snap_ver = Arc::clone(&snapshot_version);
             let notify = Arc::clone(&ui_notify);
             let shut = Arc::clone(&shutdown);
-            let tx_cfg = initial_audio.to_tx_config();
+            let tx_cfg = tx_cfg_initial;
             if let Ok(jh) = thread::Builder::new()
                 .name("mumble-tx-dsp".to_owned())
                 .spawn(move || {
@@ -319,6 +443,7 @@ impl CoreEngine {
                         ptm,
                         srv_block,
                         loop_act,
+                        gate_tx,
                         loss_hint,
                         snap,
                         snap_ver,
@@ -378,6 +503,7 @@ impl CoreEngine {
             let rec_flag = Arc::clone(&recording_flag);
             let max_bw = Arc::clone(&server_max_bw);
             let loss_hint = Arc::clone(&tx_loss_hint);
+            let gate_net = wake_gate;
             let notify = Arc::clone(&ui_notify);
             let shut = Arc::clone(&shutdown);
             let mixer_tx_net = mixer_tx.clone();
@@ -405,6 +531,7 @@ impl CoreEngine {
                         rec_flag,
                         max_bw,
                         loss_hint,
+                        gate_net,
                         notify,
                         cmd_rx,
                         tx_opus_rx,
@@ -614,6 +741,7 @@ fn tx_dsp_thread_main(
     push_to_mute: Arc<AtomicBool>,
     server_tx_blocked: Arc<AtomicBool>,
     loopback_active: Arc<AtomicBool>,
+    wake_gate: CaptureWakeGate,
     tx_loss_hint: Arc<AtomicI32>,
     snapshot: Arc<RwLock<UiSnapshot>>,
     snapshot_version: Arc<AtomicU64>,
@@ -647,6 +775,7 @@ fn tx_dsp_thread_main(
     let mut prev_self_whispering = false;
     let mut prev_silent_alert = false;
     let mut tx_cleared = true;
+    let mut muted_idle_since: Option<Instant> = None;
 
     while !shutdown.load(Ordering::Acquire) {
         while let Ok(next_streams) = swap_rx.try_recv() {
@@ -658,6 +787,11 @@ fn tx_dsp_thread_main(
         while let Ok((new_cfg, muted)) = cfg_rx.try_recv() {
             tx_cfg = new_cfg;
             self_muted = muted;
+            wake_gate.self_muted.store(muted, Ordering::Release);
+            wake_gate.ptt_mode.store(
+                new_cfg.transmit_mode == TransmitMode::PushToTalk,
+                Ordering::Release,
+            );
             if let Some(p) = pipeline.as_mut() {
                 p.update_config(tx_cfg);
             }
@@ -678,6 +812,7 @@ fn tx_dsp_thread_main(
                 tx_cleared = true;
             }
             prev_silent_alert = false;
+            muted_idle_since = None;
             if prev_self_speaking || prev_self_whispering {
                 prev_self_speaking = false;
                 prev_self_whispering = false;
@@ -691,28 +826,15 @@ fn tx_dsp_thread_main(
                 notify_structural(&snapshot_version, &ui_notify);
             }
             // Release DeepFilterNet3 / AEC3 / Silero VAD allocations while offline.
-            if pipeline.is_some() {
-                pipeline = None;
+            if pipeline.take().is_some() {
+                wake_gate.tx_in_flight.store(false, Ordering::Release);
+                crate::trim_process_memory();
             }
             // Parked indefinitely until WASAPI streams start or shutdown arrives (~0% CPU offline)
             if !shutdown.load(Ordering::Acquire) {
                 thread::park();
             }
             continue;
-        };
-
-        let pipe = match pipeline.as_mut() {
-            Some(p) => p,
-            None => match TxPipeline::new(tx_cfg) {
-                Ok(mut p) => {
-                    p.set_packet_loss_hint(last_loss_hint);
-                    pipeline.insert(p)
-                }
-                Err(e) => {
-                    tracing::error!("TX pipeline init error: {e}");
-                    return;
-                }
-            },
         };
 
         // Adapt dynamically if WASAPI Automatic Stream Routing changed native device sample rate
@@ -744,7 +866,21 @@ fn tx_dsp_thread_main(
             || push_to_mute.load(Ordering::Relaxed)
             || server_tx_blocked.load(Ordering::Relaxed);
         let loopback_now = loopback_active.load(Ordering::Relaxed);
-        let idle_skip = (effective_muted || ptt_idle) && !pipe.is_transmitting() && !loopback_now;
+        let pipe_transmitting = pipeline.as_ref().is_some_and(TxPipeline::is_transmitting);
+        let idle_skip = (effective_muted || ptt_idle) && !pipe_transmitting && !loopback_now;
+
+        if effective_muted && !loopback_now && !pipe_transmitting {
+            if pipeline.is_some()
+                && muted_idle_since.get_or_insert_with(Instant::now).elapsed()
+                    >= Duration::from_secs(15)
+            {
+                pipeline = None;
+                wake_gate.tx_in_flight.store(false, Ordering::Release);
+                crate::trim_process_memory();
+            }
+        } else {
+            muted_idle_since = None;
+        }
 
         // Drain loopback render reference (only resample/feed AEC3 when TX pipeline actually runs it)
         let ren_avail = render_rx.slots().min(2048);
@@ -786,65 +922,89 @@ fn tx_dsp_thread_main(
             tx_cleared = true;
         }
 
-        // Lock render reference 1:1 with each 10 ms capture frame for tight AEC3 alignment
         let mut processed_any = false;
-        while cap_resampler.pop_exact(&mut frame_cap) {
-            processed_any = true;
-            let whisper_now = whisper_active.load(Ordering::Relaxed);
-            let ptt = ptt_active.load(Ordering::Relaxed) || whisper_now;
-            let muted_now = self_muted
-                || push_to_mute.load(Ordering::Relaxed)
-                || server_tx_blocked.load(Ordering::Relaxed);
-            let ptt_is_idle = tx_cfg.transmit_mode == TransmitMode::PushToTalk && !ptt;
-            let frame_idle = (muted_now || ptt_is_idle) && !loopback_now;
-            if frame_idle && !pipe.is_transmitting() {
-                cap_resampler.reset();
-                break;
-            }
-            tx_cleared = false;
-            if tx_cfg.enable_aec3
-                && ((!muted_now && !ptt_is_idle) || loopback_now)
-                && ren_resampler.pop_exact(&mut frame_ren)
-            {
-                pipe.feed_render_10ms(&frame_ren);
-            }
-            let target_now = if whisper_now { 1u8 } else { 0u8 };
-            if let Some(pkt) = pipe.process_capture_10ms_with_target(
-                &frame_cap,
-                ptt || loopback_now,
-                muted_now && !loopback_now,
-                target_now,
-                Some(&diagnostics),
-            ) {
-                let _ = opus_tx.try_send(pkt);
-                while let Some(extra) = pipe.take_pending_packet() {
-                    let _ = opus_tx.try_send(extra);
+        if pipeline.is_some() || !idle_skip {
+            let pipe = match pipeline.as_mut() {
+                Some(p) => p,
+                None => match TxPipeline::new(tx_cfg) {
+                    Ok(mut p) => {
+                        p.set_packet_loss_hint(last_loss_hint);
+                        if tx_cfg.denoise_strength.is_enabled() {
+                            crate::trim_process_memory();
+                        }
+                        pipeline.insert(p)
+                    }
+                    Err(e) => {
+                        tracing::error!("TX pipeline init error: {e}");
+                        return;
+                    }
+                },
+            };
+
+            // Lock render reference 1:1 with each 10 ms capture frame for tight AEC3 alignment
+            while cap_resampler.pop_exact(&mut frame_cap) {
+                processed_any = true;
+                let whisper_now = whisper_active.load(Ordering::Relaxed);
+                let ptt = ptt_active.load(Ordering::Relaxed) || whisper_now;
+                let muted_now = self_muted
+                    || push_to_mute.load(Ordering::Relaxed)
+                    || server_tx_blocked.load(Ordering::Relaxed);
+                let ptt_is_idle = tx_cfg.transmit_mode == TransmitMode::PushToTalk && !ptt;
+                let frame_idle = (muted_now || ptt_is_idle) && !loopback_now;
+                if frame_idle && !pipe.is_transmitting() {
+                    cap_resampler.reset();
+                    break;
+                }
+                tx_cleared = false;
+                if tx_cfg.enable_aec3
+                    && ((!muted_now && !ptt_is_idle) || loopback_now)
+                    && ren_resampler.pop_exact(&mut frame_ren)
+                {
+                    pipe.feed_render_10ms(&frame_ren);
+                }
+                let target_now = if whisper_now { 1u8 } else { 0u8 };
+                if let Some(pkt) = pipe.process_capture_10ms_with_target(
+                    &frame_cap,
+                    ptt || loopback_now,
+                    muted_now && !loopback_now,
+                    target_now,
+                    Some(&diagnostics),
+                ) {
+                    let _ = opus_tx.try_send(pkt);
+                    while let Some(extra) = pipe.take_pending_packet() {
+                        let _ = opus_tx.try_send(extra);
+                    }
+                }
+                if recording_flag.load(Ordering::Relaxed)
+                    && !loopback_now
+                    && !muted_now
+                    && !ptt_is_idle
+                    && diagnostics.snapshot().tx_active
+                    && rec_tx_prod.slots() >= FRAME_SAMPLES_10MS
+                    && let Ok(mut chunk) = rec_tx_prod.write_chunk(FRAME_SAMPLES_10MS)
+                {
+                    let proc_samples = pipe.last_processed_10ms();
+                    let (s1, s2) = chunk.as_mut_slices();
+                    let n1 = s1.len();
+                    s1.copy_from_slice(&proc_samples[..n1]);
+                    if !s2.is_empty() {
+                        s2.copy_from_slice(&proc_samples[n1..]);
+                    }
+                    chunk.commit_all();
                 }
             }
-            if recording_flag.load(Ordering::Relaxed)
-                && !loopback_now
-                && !muted_now
-                && !ptt_is_idle
-                && diagnostics.snapshot().tx_active
-                && rec_tx_prod.slots() >= FRAME_SAMPLES_10MS
-                && let Ok(mut chunk) = rec_tx_prod.write_chunk(FRAME_SAMPLES_10MS)
-            {
-                let proc_samples = pipe.last_processed_10ms();
-                let (s1, s2) = chunk.as_mut_slices();
-                let n1 = s1.len();
-                s1.copy_from_slice(&proc_samples[..n1]);
-                if !s2.is_empty() {
-                    s2.copy_from_slice(&proc_samples[n1..]);
+            if tx_cfg.enable_aec3 && ((!effective_muted && !ptt_idle) || loopback_now) {
+                while ren_resampler.available_samples() > FRAME_SAMPLES_10MS * 2
+                    && ren_resampler.pop_exact(&mut frame_ren)
+                {
+                    pipe.feed_render_10ms(&frame_ren);
                 }
-                chunk.commit_all();
             }
-        }
-        if tx_cfg.enable_aec3 && ((!effective_muted && !ptt_idle) || loopback_now) {
-            while ren_resampler.available_samples() > FRAME_SAMPLES_10MS * 2
-                && ren_resampler.pop_exact(&mut frame_ren)
-            {
-                pipe.feed_render_10ms(&frame_ren);
-            }
+            wake_gate
+                .tx_in_flight
+                .store(pipe.is_transmitting(), Ordering::Release);
+        } else {
+            wake_gate.tx_in_flight.store(false, Ordering::Release);
         }
 
         let diag_snap = diagnostics.snapshot();
@@ -878,8 +1038,15 @@ fn tx_dsp_thread_main(
         }
 
         if !processed_any {
-            // Unparked immediately by WASAPI capture thread on incoming frames
-            thread::park_timeout(Duration::from_millis(15));
+            let sleep_ms = if pipeline.is_none() && idle_skip {
+                500
+            } else if idle_skip {
+                100
+            } else {
+                15
+            };
+            // Unparked immediately by WASAPI capture thread or config/control changes
+            thread::park_timeout(Duration::from_millis(sleep_ms));
         }
     }
 }
@@ -913,7 +1080,11 @@ fn apply_mixer_message(
         }
         MixerMessage::RemoveUser(sid) => mixer.remove_user(sid),
         MixerMessage::ClearAllTracks => {
+            let had_tracks = mixer.has_warm_tracks();
             mixer.clear_all();
+            if had_tracks {
+                crate::trim_process_memory();
+            }
         }
         MixerMessage::SetServerPriority(sid, p) => mixer.set_server_priority(sid, p),
         MixerMessage::SetUserPrefs(sid, prefs) => mixer.set_user_prefs(sid, prefs),
@@ -1001,6 +1172,7 @@ fn rx_mixer_thread_main(
     let mut telemetry_scratch: Vec<RxTrackTelemetry> = Vec::with_capacity(32);
     let mut tick_count: u64 = 0;
     let mut was_idle = true;
+    let mut hi_res_timer: Option<HighResTimerGuard> = None;
     let mut next_tick = Instant::now();
 
     while !shutdown.load(Ordering::Acquire) {
@@ -1014,6 +1186,7 @@ fn rx_mixer_thread_main(
                 chunk.commit_all();
             }
             was_idle = true;
+            hi_res_timer = None;
             let wait_res = if playback_tx.is_none() || !mixer.has_warm_tracks() {
                 msg_rx
                     .recv()
@@ -1039,7 +1212,11 @@ fn rx_mixer_thread_main(
                     }
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    let had_tracks = mixer.has_warm_tracks();
                     mixer.sweep_idle_tracks();
+                    if had_tracks && !mixer.has_warm_tracks() {
+                        crate::trim_process_memory();
+                    }
                     continue;
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
@@ -1073,11 +1250,15 @@ fn rx_mixer_thread_main(
             && (mixer.has_pending_work() || cue_player.is_active());
         if !playback_need_work && recorder.is_none() {
             was_idle = true;
+            hi_res_timer = None;
             continue;
         }
 
         if was_idle {
             was_idle = false;
+            if hi_res_timer.is_none() {
+                hi_res_timer = Some(HighResTimerGuard::enter());
+            }
             tick_count = 0;
             next_tick = Instant::now();
             // Pre-fill 20 ms silence lead-in directly so WASAPI starts smoothly without draining jitter cushion
@@ -1135,6 +1316,7 @@ fn rx_mixer_thread_main(
 
         if playback_tx.is_none() && recorder.is_none() {
             was_idle = true;
+            hi_res_timer = None;
             continue;
         }
         if playback_tx.is_some()
@@ -1143,6 +1325,7 @@ fn rx_mixer_thread_main(
             && recorder.is_none()
         {
             was_idle = true;
+            hi_res_timer = None;
             continue;
         }
 
@@ -1246,9 +1429,6 @@ fn rx_mixer_thread_main(
                             if u.is_speaking != t.is_speaking
                                 || u.is_whispering != t.is_whispering
                                 || u.in_comfort_window != t.in_comfort_window
-                                || u.ns_active != t.ns_active
-                                || u.ns_suspended != t.ns_suspended
-                                || (u.spatial_pan - t.spatial_pan).abs() > 0.02
                             {
                                 changed = true;
                             }
@@ -1269,6 +1449,9 @@ fn rx_mixer_thread_main(
                             || u.spatial_pan.abs() > 0.005
                             || !u.lufs_frozen
                         {
+                            if u.is_speaking || u.is_whispering || !u.in_comfort_window {
+                                changed = true;
+                            }
                             u.is_speaking = false;
                             u.is_whispering = false;
                             u.rms_db = -96.0;
@@ -1276,7 +1459,7 @@ fn rx_mixer_thread_main(
                             u.ns_active = false;
                             u.ns_suspended = true;
                             u.spatial_pan = 0.0;
-                            changed = true;
+                            u.in_comfort_window = true;
                         }
                     }
                 }
@@ -1318,6 +1501,7 @@ fn sync_audio_streams(
     audio_active: &Arc<AtomicBool>,
     tx_swap_tx: &Sender<Option<(rtrb::Consumer<f32>, rtrb::Consumer<f32>)>>,
     tx_wake: &Option<thread::Thread>,
+    wake_gate: &CaptureWakeGate,
     mixer_tx: &Sender<MixerMessage>,
     snapshot_version: &Arc<AtomicU64>,
     ui_notify: &UiNotifyCallback,
@@ -1337,6 +1521,7 @@ fn sync_audio_streams(
                 output_device_id: audio.output_device_id.clone(),
                 loopback_enabled: audio.enable_aec3 && audio.loopback_aec_enabled,
                 tx_wake: tx_wake.clone(),
+                wake_gate: Some(wake_gate.clone()),
             },
             Arc::clone(diagnostics),
         );
@@ -1629,7 +1814,7 @@ fn reset_session_state(
     live_volume_overrides: &mut HashMap<u32, (f32, Instant)>,
     session_channels: &mut HashMap<u32, u32>,
     last_channel_roster: &mut Vec<u32>,
-    rich_cache: &mut HashMap<u64, RichParsedCacheEntry>,
+    rich_cache: &mut RichParsedCache,
     recording_active: &mut bool,
     recording_flag: &AtomicBool,
     self_deaf: bool,
@@ -1705,7 +1890,9 @@ fn reset_session_state(
                 }
             }
         }
+        enforce_chat_rgba_bytes_budget(&mut s.chat_log, 3 * 1024 * 1024);
     }
+    crate::trim_process_memory();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1724,6 +1911,7 @@ async fn network_control_loop(
     recording_flag: Arc<AtomicBool>,
     server_max_bw: Arc<AtomicU32>,
     tx_loss_hint: Arc<AtomicI32>,
+    wake_gate: CaptureWakeGate,
     ui_notify: UiNotifyCallback,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<CoreCommand>,
     mut tx_opus_rx: tokio_mpsc::Receiver<TxEncodedPacket>,
@@ -1761,7 +1949,7 @@ async fn network_control_loop(
     let mut live_volume_overrides: HashMap<u32, (f32, Instant)> = HashMap::new();
     let mut session_channels: HashMap<u32, u32> = HashMap::new();
     let mut last_channel_roster: Vec<u32> = Vec::new();
-    let mut rich_cache: HashMap<u64, RichParsedCacheEntry> = HashMap::new();
+    let mut rich_cache = RichParsedCache::new();
     let mut last_rtt_notify = Instant::now();
     let mut applied_audio = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
     let (async_res_tx, mut async_res_rx) = tokio_mpsc::unbounded_channel::<AsyncTaskResult>();
@@ -1800,6 +1988,7 @@ async fn network_control_loop(
             &audio_active,
             &tx_swap_tx,
             &tx_wake,
+            &wake_gate,
             &mixer_tx,
             &snapshot_version,
             &ui_notify,
@@ -1966,6 +2155,7 @@ async fn network_control_loop(
                             &audio_active,
                             &tx_swap_tx,
                             &tx_wake,
+                            &wake_gate,
                             &mixer_tx,
                             &snapshot_version,
                             &ui_notify,
@@ -2543,6 +2733,7 @@ async fn network_control_loop(
                             &audio_active,
                             &tx_swap_tx,
                             &tx_wake,
+                            &wake_gate,
                             &mixer_tx,
                             &snapshot_version,
                             &ui_notify,
@@ -2572,7 +2763,7 @@ async fn network_control_loop(
                             } else {
                                 let rec_dir = cfg_now.effective_recording_dir(&config_dir);
                                 let stamp = now_local_filename_stamp();
-                                let path = rec_dir.join(format!("mumble-lite-{stamp}.wav"));
+                                let path = rec_dir.join(format!("rustle-{stamp}.wav"));
                                 match std::fs::create_dir_all(&rec_dir).and_then(|()| mumble_dsp::WavRecorder::start(path.clone())) {
                                     Ok(rec) => {
                                         recording_active = true;
@@ -2634,6 +2825,7 @@ async fn network_control_loop(
                                     &audio_active,
                                     &tx_swap_tx,
                                     &tx_wake,
+                                    &wake_gate,
                                     &mixer_tx,
                                     &snapshot_version,
                                     &ui_notify,
@@ -2704,6 +2896,7 @@ async fn network_control_loop(
                             let _ = mixer_tx.send(MixerMessage::PlayCue(cue));
                         }
                         let bw = server_max_bw.load(Ordering::Relaxed);
+                        wake_gate.self_muted.store(self_muted, Ordering::Release);
                         let _ = tx_cfg_tx.send((
                             effective_tx_config(&audio_cfg, (bw > 0).then_some(bw)),
                             self_muted,
@@ -2768,6 +2961,7 @@ async fn network_control_loop(
                             let _ = mixer_tx.send(MixerMessage::PlayCue(cue));
                         }
                         let bw = server_max_bw.load(Ordering::Relaxed);
+                        wake_gate.self_muted.store(self_muted, Ordering::Release);
                         let _ = tx_cfg_tx.send((
                             effective_tx_config(&audio_cfg, (bw > 0).then_some(bw)),
                             self_muted,
@@ -2964,10 +3158,12 @@ async fn network_control_loop(
                             let _ = cfg.save_to_dir(&config_dir);
                         }
                         let bw = server_max_bw.load(Ordering::Relaxed);
-                        let _ = tx_cfg_tx.send((
-                            effective_tx_config(&new_audio, (bw > 0).then_some(bw)),
-                            self_muted,
-                        ));
+                        let eff_tx = effective_tx_config(&new_audio, (bw > 0).then_some(bw));
+                        wake_gate.ptt_mode.store(
+                            eff_tx.transmit_mode == TransmitMode::PushToTalk,
+                            Ordering::Release,
+                        );
+                        let _ = tx_cfg_tx.send((eff_tx, self_muted));
                         if let Some(t) = &tx_wake {
                             t.unpark();
                         }
@@ -2989,6 +3185,7 @@ async fn network_control_loop(
                                 &audio_active,
                                 &tx_swap_tx,
                                 &tx_wake,
+                                &wake_gate,
                                 &mixer_tx,
                                 &snapshot_version,
                                 &ui_notify,
@@ -3002,6 +3199,7 @@ async fn network_control_loop(
                     }
                     CoreCommand::SetAudioPreview(preview) => {
                         audio_preview = preview;
+                        wake_gate.mic_preview.store(preview, Ordering::Release);
                         let audio_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).audio.clone();
                         sync_audio_streams(
                             active.is_some()
@@ -3016,6 +3214,7 @@ async fn network_control_loop(
                             &audio_active,
                             &tx_swap_tx,
                             &tx_wake,
+                            &wake_gate,
                             &mixer_tx,
                             &snapshot_version,
                             &ui_notify,
@@ -3270,6 +3469,7 @@ async fn network_control_loop(
                             &audio_active,
                             &tx_swap_tx,
                             &tx_wake,
+                            &wake_gate,
                             &mixer_tx,
                             &snapshot_version,
                             &ui_notify,
@@ -3314,6 +3514,7 @@ async fn network_control_loop(
                             &audio_active,
                             &tx_swap_tx,
                             &tx_wake,
+                            &wake_gate,
                             &mixer_tx,
                             &snapshot_version,
                             &ui_notify,
@@ -3335,6 +3536,7 @@ async fn network_control_loop(
                             &audio_active,
                             &tx_swap_tx,
                             &tx_wake,
+                            &wake_gate,
                             &mixer_tx,
                             &snapshot_version,
                             &ui_notify,
@@ -3360,6 +3562,7 @@ async fn network_control_loop(
                             &audio_active,
                             &tx_swap_tx,
                             &tx_wake,
+                            &wake_gate,
                             &mixer_tx,
                             &snapshot_version,
                             &ui_notify,
@@ -3459,6 +3662,7 @@ async fn network_control_loop(
                                 &audio_active,
                                 &tx_swap_tx,
                                 &tx_wake,
+                                &wake_gate,
                                 &mixer_tx,
                                 &snapshot_version,
                                 &ui_notify,
@@ -3522,6 +3726,7 @@ async fn network_control_loop(
                                 &audio_active,
                                 &tx_swap_tx,
                                 &tx_wake,
+                                &wake_gate,
                                 &mixer_tx,
                                 &snapshot_version,
                                 &ui_notify,
@@ -3669,6 +3874,7 @@ async fn network_control_loop(
                     &audio_active,
                     &tx_swap_tx,
                     &tx_wake,
+                    &wake_gate,
                     &mixer_tx,
                     &snapshot_version,
                     &ui_notify,
@@ -3838,7 +4044,7 @@ fn handle_protocol_event(
     live_volume_overrides: &mut HashMap<u32, (f32, Instant)>,
     session_channels: &mut HashMap<u32, u32>,
     last_channel_roster: &mut Vec<u32>,
-    rich_cache: &mut HashMap<u64, RichParsedCacheEntry>,
+    rich_cache: &mut RichParsedCache,
     recording_active: &mut bool,
     recording_flag: &AtomicBool,
     self_muted: bool,
@@ -4344,10 +4550,10 @@ fn cache_insert_avatar(
     *tick = tick.wrapping_add(1);
     let stamp = *tick;
     cache.insert(key, (val, stamp));
-    if cache.len() > 64 {
+    if cache.len() > 32 {
         let mut entries: Vec<(String, u64)> =
             cache.iter().map(|(k, (_, t))| (k.clone(), *t)).collect();
-        let evict_count = entries.len().saturating_sub(48).max(1);
+        let evict_count = entries.len().saturating_sub(24).max(1);
         let idx = evict_count.saturating_sub(1);
         entries.select_nth_unstable_by_key(idx, |&(_, t)| t);
         for (old_k, _) in entries.into_iter().take(evict_count) {
@@ -4364,7 +4570,10 @@ fn sync_avatars_and_request_missing(
     requested_avatar_hashes: &mut HashMap<String, Instant>,
 ) {
     let now = Instant::now();
-    let mut missing_sids = Vec::new();
+    let own_user = state.own_user();
+    let own_ch = own_user.map(|u| u.channel_id);
+    let mut priority_missing_sids = Vec::new();
+    let mut other_missing_sids = Vec::new();
     for (&sid, u) in &state.users {
         let hash_hex = u
             .texture_hash
@@ -4396,11 +4605,25 @@ fn sync_avatars_and_request_missing(
                     .get(key)
                     .is_none_or(|ts| now.duration_since(*ts) >= Duration::from_secs(30));
                 if should_req {
-                    requested_avatar_hashes.insert(key.clone(), now);
-                    missing_sids.push(sid);
+                    let is_priority = own_ch == Some(u.channel_id)
+                        || own_user.is_some_and(|ou| ou.listening.contains(&u.channel_id));
+                    if is_priority {
+                        requested_avatar_hashes.insert(key.clone(), now);
+                        priority_missing_sids.push(sid);
+                    } else {
+                        other_missing_sids.push((sid, key.clone()));
+                    }
                 }
             }
         }
+    }
+    let mut missing_sids = priority_missing_sids;
+    for (sid, key) in other_missing_sids {
+        if avatar_cache.len().saturating_add(missing_sids.len()) >= 32 {
+            break;
+        }
+        requested_avatar_hashes.insert(key, now);
+        missing_sids.push(sid);
     }
     if !missing_sids.is_empty() {
         let _ = handle.request_blobs(&missing_sids, &[], &[]);
@@ -4421,7 +4644,7 @@ fn sync_server_state(
     live_volume_overrides: &mut HashMap<u32, (f32, Instant)>,
     session_channels: &mut HashMap<u32, u32>,
     last_channel_roster: &mut Vec<u32>,
-    rich_cache: &mut HashMap<u64, RichParsedCacheEntry>,
+    rich_cache: &mut RichParsedCache,
     self_deaf: bool,
     effective_deaf: &AtomicBool,
     server_tx_blocked: &AtomicBool,
@@ -4447,23 +4670,49 @@ fn sync_server_state(
         )));
     }
 
-    let (prev_ch_html, prev_u_html): (HashMap<u32, Arc<str>>, HashMap<u32, Arc<str>>) = snapshot
-        .read()
-        .ok()
-        .map(|s| {
-            let ch = s
-                .channels
-                .iter()
-                .filter_map(|(&id, c)| c.description_html.clone().map(|h| (id, h)))
-                .collect();
-            let u = s
-                .users
-                .iter()
-                .filter_map(|(&id, u)| u.comment_html.clone().map(|h| (id, h)))
-                .collect();
-            (ch, u)
-        })
-        .unwrap_or_default();
+    type CachedRichTuple = (Option<String>, Arc<str>, Vec<Arc<ChatImage>>, Vec<RichLink>);
+    let (prev_ch_rich, prev_u_rich): (HashMap<u32, CachedRichTuple>, HashMap<u32, CachedRichTuple>) =
+        snapshot
+            .read()
+            .ok()
+            .map(|s| {
+                let ch = s
+                    .channels
+                    .iter()
+                    .filter_map(|(&id, c)| {
+                        c.description_html.clone().map(|h| {
+                            (
+                                id,
+                                (
+                                    c.description.clone(),
+                                    h,
+                                    c.description_images.clone(),
+                                    c.description_links.clone(),
+                                ),
+                            )
+                        })
+                    })
+                    .collect();
+                let u = s
+                    .users
+                    .iter()
+                    .filter_map(|(&id, u)| {
+                        u.comment_html.clone().map(|h| {
+                            (
+                                id,
+                                (
+                                    u.comment.clone(),
+                                    h,
+                                    u.comment_images.clone(),
+                                    u.comment_links.clone(),
+                                ),
+                            )
+                        })
+                    })
+                    .collect();
+                (ch, u)
+            })
+            .unwrap_or_default();
 
     listener_volumes.retain(|cid, _| state.channels.contains_key(cid));
     pending_listener_volumes.retain(|cid, _| state.channels.contains_key(cid));
@@ -4514,18 +4763,25 @@ fn sync_server_state(
             match ch.description.as_deref() {
                 Some("") | None => (None, None, Vec::new(), Vec::new()),
                 Some(raw) => {
-                    let (clean, imgs, lnks) = parse_rich_cached(raw, rich_cache);
-                    let html_arc = prev_ch_html
-                        .get(&cid)
-                        .filter(|p| p.as_ref() == raw)
-                        .cloned()
-                        .unwrap_or_else(|| Arc::<str>::from(raw));
-                    (
-                        (!clean.is_empty()).then_some(clean),
-                        Some(html_arc),
-                        imgs,
-                        lnks,
-                    )
+                    if let Some((prev_clean, prev_html, prev_imgs, prev_lnks)) =
+                        prev_ch_rich.get(&cid)
+                        && prev_html.as_ref() == raw
+                    {
+                        (
+                            prev_clean.clone(),
+                            Some(Arc::clone(prev_html)),
+                            prev_imgs.clone(),
+                            prev_lnks.clone(),
+                        )
+                    } else {
+                        let (clean, imgs, lnks) = parse_rich_cached(raw, rich_cache);
+                        (
+                            (!clean.is_empty()).then_some(clean),
+                            Some(Arc::<str>::from(raw)),
+                            imgs,
+                            lnks,
+                        )
+                    }
                 }
             };
         let description_hash = if desc_cleared {
@@ -4627,18 +4883,24 @@ fn sync_server_state(
         let (comment, comment_html, comment_images, comment_links) = match u.comment.as_deref() {
             Some("") | None => (None, None, Vec::new(), Vec::new()),
             Some(raw) => {
-                let (clean, imgs, lnks) = parse_rich_cached(raw, rich_cache);
-                let html_arc = prev_u_html
-                    .get(&sid)
-                    .filter(|p| p.as_ref() == raw)
-                    .cloned()
-                    .unwrap_or_else(|| Arc::<str>::from(raw));
-                (
-                    (!clean.is_empty()).then_some(clean),
-                    Some(html_arc),
-                    imgs,
-                    lnks,
-                )
+                if let Some((prev_clean, prev_html, prev_imgs, prev_lnks)) = prev_u_rich.get(&sid)
+                    && prev_html.as_ref() == raw
+                {
+                    (
+                        prev_clean.clone(),
+                        Some(Arc::clone(prev_html)),
+                        prev_imgs.clone(),
+                        prev_lnks.clone(),
+                    )
+                } else {
+                    let (clean, imgs, lnks) = parse_rich_cached(raw, rich_cache);
+                    (
+                        (!clean.is_empty()).then_some(clean),
+                        Some(Arc::<str>::from(raw)),
+                        imgs,
+                        lnks,
+                    )
+                }
             }
         };
         let comment_hash = if comment_cleared {
@@ -5185,7 +5447,11 @@ fn push_system_log(snapshot: &Arc<RwLock<UiSnapshot>>, text: &str) {
             target_mode: crate::model::ChatTargetMode::System,
             target_label: "System".to_owned(),
             inline_images: Vec::new(),
-            links: Vec::new(),
+            links: if text.contains("http") || text.contains("mumble://") {
+                extract_rich_links(text)
+            } else {
+                Vec::new()
+            },
         });
         trim_chat_log(&mut s.chat_log);
         s.chat_seq = s.chat_seq.saturating_add(1);
@@ -5967,7 +6233,7 @@ mod tests {
         let mut live_volume_overrides = HashMap::new();
         let mut session_channels = HashMap::new();
         let mut last_channel_roster = Vec::new();
-        let mut rich_cache = HashMap::new();
+        let mut rich_cache = RichParsedCache::new();
         let effective_deaf = AtomicBool::new(false);
         let server_tx_blocked = AtomicBool::new(false);
         let server_rx_deaf = AtomicBool::new(false);
@@ -6009,5 +6275,99 @@ mod tests {
         assert!(ch5.is_enter_restricted);
         assert!(!ch5.can_enter);
         assert!(ch5.is_listening);
+    }
+
+    #[test]
+    fn trim_chat_log_compacts_old_rgba_within_budget_with_fresh_id() {
+        let make_img = |id: u64, w: u32, h: u32| {
+            Arc::new(ChatImage {
+                id,
+                width: w,
+                height: h,
+                rgba: vec![128u8; (w * h * 4) as usize],
+                orig_width: w * 2,
+                orig_height: h * 2,
+                raw_bytes: Vec::new(),
+                ext: "png".to_owned(),
+            })
+        };
+        let make_entry = |id: u64, w: u32, h: u32| ChatEntry {
+            timestamp: "12:00:00".to_owned(),
+            sender: "A".to_owned(),
+            sender_session: Some(1),
+            is_self: false,
+            text: format!("img {id}"),
+            is_system: false,
+            target_mode: crate::model::ChatTargetMode::Channel,
+            target_label: "#Root".to_owned(),
+            inline_images: vec![make_img(id, w, h)],
+            links: Vec::new(),
+        };
+
+        // 24 x (384x384x4 = 589,824 B) = ~14.16 MiB > 10 MiB budget
+        let mut log: Vec<ChatEntry> = (0..24u64).map(|i| make_entry(1000 + i, 384, 384)).collect();
+        trim_chat_log(&mut log);
+
+        let total_rgba: usize = log
+            .iter()
+            .flat_map(|e| e.inline_images.iter())
+            .map(|i| i.rgba.len())
+            .sum();
+        assert!(
+            total_rgba <= MAX_CHAT_RGBA_BYTES_BUDGET,
+            "expected total RGBA <= {MAX_CHAT_RGBA_BYTES_BUDGET}, got {total_rgba}"
+        );
+        // Oldest image must be compacted with a fresh id and preserved original dims.
+        let oldest = &log[0].inline_images[0];
+        assert!(oldest.width <= CHAT_COMPACT_THUMB_DIM && oldest.height <= CHAT_COMPACT_THUMB_DIM);
+        assert_ne!(oldest.id, 1000);
+        assert_eq!(oldest.orig_width, 768);
+        assert_eq!(oldest.orig_height, 768);
+        // Newest image must remain at full thumbnail resolution.
+        let newest = &log.last().unwrap().inline_images[0];
+        assert_eq!(newest.width, 384);
+        assert_eq!(newest.height, 384);
+        assert_eq!(newest.id, 1023);
+    }
+
+    #[test]
+    fn rich_cache_enforces_entry_and_byte_budget() {
+        let mut cache = RichParsedCache::new();
+        for i in 0..48u64 {
+            let entry = RichParsedCacheEntry {
+                raw_len: 10,
+                raw_sha256: [i as u8; 32],
+                clean_text: format!("entry-{i}"),
+                images: Vec::new(),
+                links: Vec::new(),
+                approx_bytes: 1024,
+                last_used: 0,
+            };
+            cache.insert_entry(i, entry);
+            assert!(cache.map.len() <= MAX_RICH_CACHE_ENTRIES);
+            assert!(cache.total_bytes <= MAX_RICH_CACHE_BYTES);
+        }
+        assert_eq!(cache.map.len(), MAX_RICH_CACHE_ENTRIES);
+        assert!(!cache.map.contains_key(&0), "oldest LRU entry must be evicted");
+        assert!(cache.map.contains_key(&47), "newest entry must be kept");
+
+        // Large entries exceeding byte budget must evict older entries cleanly.
+        for i in 100..105u64 {
+            let entry = RichParsedCacheEntry {
+                raw_len: 10,
+                raw_sha256: [i as u8; 32],
+                clean_text: format!("big-{i}"),
+                images: Vec::new(),
+                links: Vec::new(),
+                approx_bytes: 2 * 1024 * 1024,
+                last_used: 0,
+            };
+            cache.insert_entry(i, entry);
+            assert!(cache.total_bytes <= MAX_RICH_CACHE_BYTES);
+        }
+        assert_eq!(cache.map.len(), 2);
+        cache.clear();
+        assert!(cache.map.is_empty());
+        assert_eq!(cache.total_bytes, 0);
     }
 }

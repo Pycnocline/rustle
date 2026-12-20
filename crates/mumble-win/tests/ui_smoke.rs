@@ -1001,6 +1001,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
                 on_hide_to_tray: Rc::new(|| {}),
                 on_quit: Rc::new(|| {}),
                 on_hotkeys_changed: Rc::new(|_, _, _| {}),
+                on_set_ptt_capture: Rc::new(|_| {}),
             },
         );
         rt.refresh_from_core(&idle_app);
@@ -2120,6 +2121,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
                 on_hide_to_tray: Rc::new(|| {}),
                 on_quit: Rc::new(|| {}),
                 on_hotkeys_changed: Rc::new(|_, _, _| {}),
+                on_set_ptt_capture: Rc::new(|_| {}),
             },
         );
         rt.refresh_from_core(&live_app);
@@ -2653,6 +2655,11 @@ fn slint_ui_interactive_and_visual_screenshots() {
         live_app.invoke_open_settings();
         assert_eq!(live_app.get_active_modal().as_str(), "settings");
         live_app.set_set_tx_idx(0); // PushToTalk
+        live_app.invoke_start_ptt_capture();
+        assert!(live_app.get_set_ptt_capturing());
+        assert!(live_app.invoke_ptt_capture_key_event("g".into()));
+        assert!(!live_app.get_set_ptt_capturing());
+        assert_eq!(live_app.get_set_ptt_val().as_str(), "G");
         live_app.set_set_preroll_idx(2); // 150 ms
         live_app.set_set_tx_redundancy_idx(2); // Always On
         live_app.set_set_tx_ns_idx(1); // Light (12 dB)
@@ -2681,10 +2688,12 @@ fn slint_ui_interactive_and_visual_screenshots() {
         live_app.set_set_hk_rec_idx(hotkey_idx_from_bind(Some(PttKeyBind::F4)) as i32);
         live_app.invoke_save_settings_clicked();
         assert_eq!(live_app.get_active_modal().as_str(), "");
+        assert_eq!(live_app.get_ptt_key_name().as_str(), "G");
 
         thread::sleep(Duration::from_millis(80));
         let persisted = AppConfig::load_from_dir(&e2e_dir);
         assert_eq!(persisted.audio.transmit_mode, ConfigTransmitMode::PushToTalk);
+        assert_eq!(persisted.audio.ptt_key, PttKeyBind::CustomVk(0x47));
         assert_eq!(persisted.audio.vad_preroll_ms, 150);
         assert_eq!(
             persisted.audio.tx_redundancy_mode,

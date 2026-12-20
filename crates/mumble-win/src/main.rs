@@ -79,6 +79,19 @@ impl AppController {
                 #[cfg(not(windows))]
                 let _ = (&ctrl_hotkeys, _shortcuts);
             }),
+            on_set_ptt_capture: {
+                let ctrl_cap = Rc::downgrade(self);
+                Rc::new(move |_active| {
+                    #[cfg(windows)]
+                    if let Some(ctrl) = ctrl_cap.upgrade()
+                        && let Some(ref tray) = *ctrl.tray.borrow()
+                    {
+                        tray.set_capture_ptt(_active);
+                    }
+                    #[cfg(not(windows))]
+                    let _ = &ctrl_cap;
+                })
+            },
         }
     }
 
@@ -141,14 +154,7 @@ impl AppController {
             let _ = live.app.hide();
             drop(live);
         }
-        #[cfg(windows)]
-        unsafe {
-            let _ = windows::Win32::System::Threading::SetProcessWorkingSetSize(
-                windows::Win32::System::Threading::GetCurrentProcess(),
-                usize::MAX,
-                usize::MAX,
-            );
-        }
+        mumble_core::trim_process_memory_now();
     }
 
     fn request_quit(&self) {
@@ -248,9 +254,9 @@ impl AppController {
             (
                 TrayStatusKind::SilentAlert,
                 if zh {
-                    "Mumble Lite — 检测到麦克风无声！"
+                    "Rustle — 检测到麦克风无声！"
                 } else {
-                    "Mumble Lite — Silent microphone detected!"
+                    "Rustle — Silent microphone detected!"
                 }
                 .to_owned(),
             )
@@ -258,9 +264,9 @@ impl AppController {
             (
                 TrayStatusKind::Muted,
                 if zh {
-                    "Mumble Lite — 已闭麦"
+                    "Rustle — 已闭麦"
                 } else {
-                    "Mumble Lite — Deafened"
+                    "Rustle — Deafened"
                 }
                 .to_owned(),
             )
@@ -268,9 +274,9 @@ impl AppController {
             (
                 TrayStatusKind::Muted,
                 if zh {
-                    "Mumble Lite — 已静音"
+                    "Rustle — 已静音"
                 } else {
-                    "Mumble Lite — Muted"
+                    "Rustle — Muted"
                 }
                 .to_owned(),
             )
@@ -279,40 +285,40 @@ impl AppController {
                 ConnectionStatus::Connected { host, port, .. } => (
                     TrayStatusKind::Connected,
                     if zh {
-                        format!("Mumble Lite — 已连接 ({host}:{port})")
+                        format!("Rustle — 已连接 ({host}:{port})")
                     } else {
-                        format!("Mumble Lite — Connected ({host}:{port})")
+                        format!("Rustle — Connected ({host}:{port})")
                     },
                 ),
                 ConnectionStatus::Connecting { host, port } => (
                     TrayStatusKind::Disconnected,
                     if snap.pending_tofu.is_some() {
                         if zh {
-                            format!("Mumble Lite — 待验证证书 ({host}:{port})")
+                            format!("Rustle — 待验证证书 ({host}:{port})")
                         } else {
-                            format!("Mumble Lite — Certificate Check ({host}:{port})")
+                            format!("Rustle — Certificate Check ({host}:{port})")
                         }
                     } else if zh {
-                        format!("Mumble Lite — 连接中 ({host}:{port})")
+                        format!("Rustle — 连接中 ({host}:{port})")
                     } else {
-                        format!("Mumble Lite — Connecting ({host}:{port})")
+                        format!("Rustle — Connecting ({host}:{port})")
                     },
                 ),
                 ConnectionStatus::Error(_) => (
                     TrayStatusKind::SilentAlert,
                     if zh {
-                        "Mumble Lite — 连接异常"
+                        "Rustle — 连接异常"
                     } else {
-                        "Mumble Lite — Connection Error"
+                        "Rustle — Connection Error"
                     }
                     .to_owned(),
                 ),
                 ConnectionStatus::Disconnected => (
                     TrayStatusKind::Disconnected,
                     if zh {
-                        "Mumble Lite — 未连接"
+                        "Rustle — 未连接"
                     } else {
-                        "Mumble Lite — Disconnected"
+                        "Rustle — Disconnected"
                     }
                     .to_owned(),
                 ),
@@ -376,6 +382,11 @@ impl AppController {
             TrayAction::WhisperChanged(_down) => {
                 self.core.borrow().notify_whisper_changed();
             }
+            TrayAction::PttKeyCaptured(captured) => {
+                if let Some(live) = self.live.borrow().clone() {
+                    live.runtime.apply_captured_ptt_key(&live.app, captured);
+                }
+            }
             TrayAction::QuitApp => {
                 self.request_quit();
             }
@@ -407,7 +418,7 @@ fn main() {
 
     // Instantiate the initial Slint window before CoreEngine::start so Slint's
     // event-loop wakeup handle is ready for background engine notifications.
-    let init_app = AppWindow::new().expect("failed to initialize Mumble Lite window");
+    let init_app = AppWindow::new().expect("failed to initialize Rustle window");
 
     let pending_notify = Arc::new(AtomicBool::new(false));
     let ui_notify = {
@@ -484,6 +495,9 @@ fn main() {
     });
 
     controller.bind_existing_window(init_app);
+    slint::Timer::single_shot(std::time::Duration::from_millis(1800), || {
+        mumble_core::trim_process_memory();
+    });
 
     let cfg = core.borrow().config_copy();
     let ping_targets: Vec<(String, u16)> =

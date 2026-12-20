@@ -119,7 +119,7 @@ pub fn load_or_generate_identity(dir: &Path) -> Option<ClientIdentity> {
         });
     }
 
-    let generated = rcgen::generate_simple_self_signed(vec!["mumble-lite".to_owned()]).ok()?;
+    let generated = rcgen::generate_simple_self_signed(vec!["rustle".to_owned()]).ok()?;
     let cert_der = generated.cert.der().to_vec();
     let key_der = generated.signing_key.serialize_der();
 

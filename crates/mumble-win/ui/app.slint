@@ -96,7 +96,8 @@ component MenuTrigger inherits Rectangle {
 }
 
 export component AppWindow inherits Window {
-    title: I18n.zh ? "Mumble Lite · 极简低占用语音" : "Mumble Lite";
+    title: I18n.zh ? "Rustle · 极简低占用语音" : "Rustle";
+    icon: @image-url("icons/rustle-app.png");
     no-frame: true;
     resize-border-width: root.window-maximized ? 0px : 6px;
     min-width: 640px;
@@ -178,7 +179,7 @@ export component AppWindow inherits Window {
     callback open-self-stats();
 
     property <string> mono-font: "Consolas";
-    property <length> content-w: max(0px, root.width - (root.window-maximized ? 0px : 6px));
+    property <length> content-w: max(0px, root.width - (root.window-maximized ? 0px : 2px));
     // Exact 5:7 split matching Stitch lg:col-span-5 / lg:col-span-7
     property <length> tree-w: root.compact-mode ? root.content-w : clamp(root.content-w * 5 / 12, 260px, 460px);
     property <string> tx-mode-label: root.tx-mode-idx == 0
@@ -263,6 +264,8 @@ export component AppWindow inherits Window {
             root.quick-tx-mode(1);
         } else if (id == "tx-cont") {
             root.quick-tx-mode(2);
+        } else if (id == "tx-rebind") {
+            root.open-settings-tab(3);
         } else if (id == "chat-channel") {
             root.set-chat-mode(0);
         } else if (id == "chat-tree") {
@@ -279,7 +282,7 @@ export component AppWindow inherits Window {
         { id: "server-info", label: I18n.zh ? "服务器信息与管理…" : "Server info & tools…", icon: "server", separator-before: false, checked: false, danger: false, disabled: !root.connected },
         { id: "disconnect", label: I18n.zh ? "断开连接" : "Disconnect", icon: "close", separator-before: false, checked: false, danger: true, disabled: !(root.connected || root.connecting) },
         { id: "tray", label: I18n.zh ? "最小化到托盘" : "Minimize to tray", icon: "tray", separator-before: true, checked: false, danger: false, disabled: !root.tray-available },
-        { id: "quit", label: I18n.zh ? "退出 Mumble Lite" : "Quit Mumble Lite", icon: "close", separator-before: false, checked: false, danger: true, disabled: false },
+        { id: "quit", label: I18n.zh ? "退出 Rustle" : "Quit Rustle", icon: "close", separator-before: false, checked: false, danger: true, disabled: false },
     ];
     property <[ContextMenuItemModel]> menu-self: [
         { id: "comment", label: I18n.zh ? "编辑个人签名…" : "Edit comment…", icon: "note", separator-before: false, checked: false, danger: false, disabled: !root.connected },
@@ -297,12 +300,13 @@ export component AppWindow inherits Window {
     ];
     property <[ContextMenuItemModel]> menu-help: [
         { id: "update", label: I18n.zh ? "检查更新" : "Check for updates", icon: "download", separator-before: false, checked: false, danger: false, disabled: false },
-        { id: "about", label: I18n.zh ? "关于 Mumble Lite" : "About Mumble Lite", icon: "headset", separator-before: true, checked: false, danger: false, disabled: false },
+        { id: "about", label: I18n.zh ? "关于 Rustle" : "About Rustle", icon: "rustle", separator-before: true, checked: false, danger: false, disabled: false },
     ];
     property <[ContextMenuItemModel]> menu-txmode: [
         { id: "tx-ptt", label: I18n.zh ? "按键说话（" + root.ptt-key-name + "）" : "Push-to-talk (" + root.ptt-key-name + ")", icon: "mic", separator-before: false, checked: root.tx-mode-idx == 0, danger: false, disabled: false },
         { id: "tx-vad", label: I18n.zh ? "自由麦（VAD）" : "Voice activity (VAD)", icon: "whisper", separator-before: false, checked: root.tx-mode-idx == 1, danger: false, disabled: false },
         { id: "tx-cont", label: I18n.zh ? "连续发送" : "Continuous", icon: "volume", separator-before: false, checked: root.tx-mode-idx == 2, danger: false, disabled: false },
+        { id: "tx-rebind", label: I18n.zh ? "改绑按键说话热键…" : "Rebind PTT key…", icon: "settings", separator-before: true, checked: false, danger: false, disabled: false },
     ];
     property <[ContextMenuItemModel]> menu-chat-target: [
         { id: "chat-channel", label: I18n.zh ? "发送到当前频道" : "Current channel", icon: "channel", separator-before: false, checked: root.chat-target-mode == 0, danger: false, disabled: false },
@@ -399,7 +403,7 @@ export component AppWindow inherits Window {
     in-out property <string> conn-name: "";
     in-out property <string> server-host: "127.0.0.1";
     in-out property <string> server-port: "64738";
-    in-out property <string> server-user: "mumble-lite";
+    in-out property <string> server-user: "rustle";
     in-out property <string> server-pass: "";
     in-out property <string> server-tokens: "";
     in-out property <string> server-channel: "";
@@ -526,9 +530,10 @@ export component AppWindow inherits Window {
     in property <[string]> set-tx-modes: ["Push-to-Talk", "Neural VAD", "Continuous"];
     in-out property <int> set-tx-idx: 1;
     in-out property <string> set-tx-val: "Neural VAD";
-    in property <[string]> set-ptt-options: ["Right Ctrl", "Right Alt", "Left Alt", "Caps Lock", "V", "B", "F1", "F2", "F3", "F4", "Mouse 4", "Mouse 5"];
+    in property <[string]> set-ptt-options: ["Right Ctrl", "Right Alt", "Left Alt", "Caps Lock", "V", "B", "F1", "F2", "F3", "F4", "Mouse 4", "Mouse 5", "Left Ctrl", "Left Shift", "Space", "` (Tilde)", "Mouse 3"];
     in-out property <int> set-ptt-idx: 0;
     in-out property <string> set-ptt-val: "Right Ctrl";
+    in-out property <bool> set-ptt-capturing: false;
     in property <[string]> set-vad-options: ["Sensitive", "Balanced", "Strict"];
     in-out property <int> set-vad-idx: 1;
     in-out property <string> set-vad-val: "Balanced";
@@ -760,6 +765,9 @@ export component AppWindow inherits Window {
     callback regenerate-client-cert();
     callback delete-known-cert(string);
     callback clear-known-certs();
+    callback start-ptt-capture();
+    callback cancel-ptt-capture();
+    callback ptt-capture-key-event(string) -> bool;
 
     forward-focus: root-keys;
     root-keys := FocusScope {
@@ -768,6 +776,14 @@ export component AppWindow inherits Window {
         width: 100%;
         height: 100%;
         capture-key-pressed(event) => {
+            if (root.set-ptt-capturing && root.active-modal == "settings") {
+                if (event.text == Key.Escape) {
+                    root.cancel-ptt-capture();
+                } else {
+                    root.ptt-capture-key-event(event.text);
+                }
+                return accept;
+            }
             if (event.modifiers.control && (event.text == "v" || event.text == "V")) {
                 if (root.active-modal == "" && !root.compact-mode && !tree-filter-input.has-focus && root.try-paste-chat-image()) {
                     return accept;
@@ -882,7 +898,7 @@ export component AppWindow inherits Window {
                 padding-left: root.window-maximized ? 0px : 1px;
                 padding-top: root.window-maximized ? 0px : 1px;
                 padding-bottom: root.window-maximized ? 0px : 1px;
-                padding-right: root.window-maximized ? 0px : 5px;
+                padding-right: root.window-maximized ? 0px : 1px;
                 spacing: 0px;
 
             // ============================================================
@@ -931,7 +947,7 @@ export component AppWindow inherits Window {
                     padding: 16px;
                     spacing: 16px;
 
-                    // Left Cluster: App Identity + Divider + 4 Flat Mumble Menus
+                    // Left Cluster: App Identity + Divider + 4 Flat Rustle Menus
                     HorizontalLayout {
                         horizontal-stretch: 0;
                         spacing: 16px;
@@ -942,13 +958,13 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 alignment: center;
                                 VectorIcon {
-                                    name: "headset";
+                                    name: "rustle";
                                     icon-size: 16px;
                                     icon-color: Theme.accent;
                                 }
                             }
                             Text {
-                                text: "Mumble";
+                                text: "Rustle";
                                 font-size: Theme.fs-label-md;
                                 font-weight: 500;
                                 color: Theme.text;
@@ -1181,7 +1197,7 @@ export component AppWindow inherits Window {
                                                     I18n.zh ? "关闭" : "Close",
                                                     (root.tray-available && root.set-minimize-tray)
                                                         ? (I18n.zh ? "最小化到托盘并保持后台语音" : "Minimize to tray and keep voice running")
-                                                        : (I18n.zh ? "退出 Mumble Lite" : "Exit Mumble Lite"),
+                                                        : (I18n.zh ? "退出 Rustle" : "Exit Rustle"),
                                                     self.absolute-position.x,
                                                     self.absolute-position.y,
                                                     self.width,
@@ -1802,7 +1818,7 @@ export component AppWindow inherits Window {
                                 spacing: 16px;
                                 alignment: start;
 
-                                for msg in root.chat-rows : VerticalLayout {
+                                for msg[msg-idx] in root.chat-rows : VerticalLayout {
                                     spacing: 4px;
 
                                     // Quiet Unified System / Welcome Notice Card
@@ -2021,7 +2037,7 @@ export component AppWindow inherits Window {
                                                 }
                                                 clicked => {
                                                     Tooltip.hide();
-                                                    root.chat-image-clicked(msg.chat-index);
+                                                    root.chat-image-clicked(msg-idx);
                                                 }
                                             }
                                         }
@@ -2659,7 +2675,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 clicked => {
-                                    root.open-bar-menu("txmode", self.absolute-position.x, self.absolute-position.y - root.menu-h(3, 0) - 6px);
+                                    root.open-bar-menu("txmode", self.absolute-position.x, self.absolute-position.y - root.menu-h(4, 1) - 6px);
                                 }
                             }
                         }
@@ -2969,6 +2985,7 @@ export component AppWindow inherits Window {
         set-ptt-options: root.set-ptt-options;
         set-ptt-idx <=> root.set-ptt-idx;
         set-ptt-val <=> root.set-ptt-val;
+        set-ptt-capturing <=> root.set-ptt-capturing;
         set-vad-options: root.set-vad-options;
         set-vad-idx <=> root.set-vad-idx;
         set-vad-val <=> root.set-vad-val;
@@ -3088,6 +3105,12 @@ export component AppWindow inherits Window {
         regenerate-client-cert => { root.regenerate-client-cert(); }
         delete-known-cert(h) => { root.delete-known-cert(h); }
         clear-known-certs => { root.clear-known-certs(); }
+        start-ptt-capture => {
+            ComboPopup.close();
+            root.clear-input-focus();
+            root.start-ptt-capture();
+        }
+        cancel-ptt-capture => { root.cancel-ptt-capture(); }
         set-master-volume(v) => { root.set-master-volume(v); }
         set-master-volume-live(v) => { root.set-master-volume-live(v); }
         refresh-devices-clicked => { root.refresh-devices-clicked(); }
@@ -3214,10 +3237,11 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         alignment: center;
                         horizontal-stretch: 0;
-                        VectorIcon {
-                            name: "headset";
-                            icon-size: 22px;
-                            icon-color: Theme.accent;
+                        Image {
+                            source: @image-url("icons/rustle-app.png");
+                            width: 32px;
+                            height: 32px;
+                            image-fit: contain;
                         }
                     }
                     VerticalLayout {
@@ -3225,7 +3249,7 @@ export component AppWindow inherits Window {
                         horizontal-stretch: 1;
                         spacing: 2px;
                         Text {
-                            text: "Mumble Lite";
+                            text: "Rustle";
                             font-size: Theme.fs-title-md;
                             font-weight: 600;
                             color: Theme.text;

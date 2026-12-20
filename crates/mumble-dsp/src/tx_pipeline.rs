@@ -250,10 +250,15 @@ pub struct TxPipeline {
     smoothed_ns_reduction_db: f32,
     last_loss_hint: i32,
     frame_counter: u64,
+    vad_quiet_frames: u32,
+    df_standby: bool,
+    df_raw_preroll_pending: bool,
+    df_clean_preroll_frames: usize,
 }
 
 impl TxPipeline {
     const RAMP_SAMPLES_5MS: usize = 240;
+    const DF_STANDBY_QUIET_FRAMES: u32 = 300;
 
     pub fn new(config: TxConfig) -> Result<Self, String> {
         let aec_chain = if config.enable_aec3 {
@@ -299,9 +304,18 @@ impl TxPipeline {
             smoothed_ns_reduction_db: 0.0,
             last_loss_hint: 0,
             frame_counter: 0,
+            vad_quiet_frames: 0,
+            df_standby: false,
+            df_raw_preroll_pending: false,
+            df_clean_preroll_frames: 0,
         };
         pipe.apply_redundancy();
         Ok(pipe)
+    }
+
+    #[inline]
+    pub fn is_df_standby(&self) -> bool {
+        self.df_standby
     }
 
     pub fn has_linear_pipeline(&self) -> bool {
@@ -365,6 +379,10 @@ impl TxPipeline {
             if let Some(vad) = self.vad.as_mut() {
                 if mode_changed {
                     vad.reset();
+                    self.vad_quiet_frames = 0;
+                    self.df_standby = false;
+                    self.df_raw_preroll_pending = false;
+                    self.df_clean_preroll_frames = 0;
                 }
                 vad.set_params(config.vad_threshold, config.vad_hangover_ms, config.vad_preroll_ms);
             } else {
@@ -373,9 +391,17 @@ impl TxPipeline {
                     config.vad_hangover_ms,
                     config.vad_preroll_ms,
                 ));
+                self.vad_quiet_frames = 0;
+                self.df_standby = false;
+                self.df_raw_preroll_pending = false;
+                self.df_clean_preroll_frames = 0;
             }
         } else {
             self.vad = None;
+            self.vad_quiet_frames = 0;
+            self.df_standby = false;
+            self.df_raw_preroll_pending = false;
+            self.df_clean_preroll_frames = 0;
         }
 
         if config.enable_aec3 {
@@ -395,10 +421,18 @@ impl TxPipeline {
                 df.set_strength(config.denoise_strength);
             } else if let Ok(df) = DeepFilterEngine::new(config.denoise_strength, false) {
                 self.df_engine = Some(Box::new(df));
+                self.vad_quiet_frames = 0;
+                self.df_standby = false;
+                self.df_raw_preroll_pending = false;
+                self.df_clean_preroll_frames = 0;
             }
         } else {
             self.df_engine = None;
             self.smoothed_ns_reduction_db = 0.0;
+            self.vad_quiet_frames = 0;
+            self.df_standby = false;
+            self.df_raw_preroll_pending = false;
+            self.df_clean_preroll_frames = 0;
         }
 
         if config.enable_agc2 {
@@ -535,6 +569,10 @@ impl TxPipeline {
         if self_muted || ptt_idle {
             self.pending_packets.clear();
             self.smoothed_ns_reduction_db = 0.0;
+            self.vad_quiet_frames = 0;
+            self.df_standby = false;
+            self.df_raw_preroll_pending = false;
+            self.df_clean_preroll_frames = 0;
             self.processed_10ms.fill(0.0);
             if let Some(vad) = self.vad.as_mut() {
                 vad.reset();
@@ -598,26 +636,37 @@ impl TxPipeline {
             self.processed_10ms.copy_from_slice(&self.gained_10ms);
         }
 
-        // Stage 3b: DeepFilterNet3 AI Denoise + Dereverb
-        let mut inst_ns_reduction_db = 0.0f32;
-        if let Some(df) = self.df_engine.as_mut() {
-            let pre_rms = frame_rms(&self.processed_10ms);
-            let _lsnr = df.process_10ms(&mut self.processed_10ms);
-            if pre_rms > 1e-5 {
-                let post_rms = frame_rms(&self.processed_10ms);
-                if post_rms > 1e-9 && post_rms < pre_rms {
-                    inst_ns_reduction_db = (20.0 * (pre_rms / post_rms).log10()).clamp(0.0, 40.0);
+        let run_df_now = !self.df_standby
+            || self.config.transmit_mode != TransmitMode::Vad
+            || target > 0
+            || self.was_transmitting;
+        let mut ran_df_this_frame = false;
+
+        if run_df_now {
+            // Stage 3b: DeepFilterNet3 AI Denoise + Dereverb
+            let mut inst_ns_reduction_db = 0.0f32;
+            if let Some(df) = self.df_engine.as_mut() {
+                let pre_rms = frame_rms(&self.processed_10ms);
+                let _lsnr = df.process_10ms(&mut self.processed_10ms);
+                if pre_rms > 1e-5 {
+                    let post_rms = frame_rms(&self.processed_10ms);
+                    if post_rms > 1e-9 && post_rms < pre_rms {
+                        inst_ns_reduction_db = (20.0 * (pre_rms / post_rms).log10()).clamp(0.0, 40.0);
+                    }
                 }
+                self.smoothed_ns_reduction_db =
+                    self.smoothed_ns_reduction_db * 0.90 + inst_ns_reduction_db * 0.10;
+            } else {
+                self.smoothed_ns_reduction_db = 0.0;
             }
-            self.smoothed_ns_reduction_db =
-                self.smoothed_ns_reduction_db * 0.90 + inst_ns_reduction_db * 0.10;
+
+            // Stage 3c: Optional AGC2 runs after DeepFilterNet3 so gain never amplifies background noise
+            if let Some(agc) = self.direct_agc.as_mut() {
+                agc.process_10ms_in_place(&mut self.processed_10ms);
+            }
+            ran_df_this_frame = true;
         } else {
             self.smoothed_ns_reduction_db = 0.0;
-        }
-
-        // Stage 3c: Optional AGC2 runs after DeepFilterNet3 so gain never amplifies background noise
-        if let Some(agc) = self.direct_agc.as_mut() {
-            agc.process_10ms_in_place(&mut self.processed_10ms);
         }
 
         if let Some(diag) = diagnostics {
@@ -636,6 +685,8 @@ impl TxPipeline {
                 });
                 if target > 0 {
                     vad.reset();
+                    self.df_raw_preroll_pending = false;
+                    self.df_clean_preroll_frames = 0;
                     (true, 1.0, true, false)
                 } else {
                     let d = vad.process_10ms(&self.processed_10ms);
@@ -648,6 +699,29 @@ impl TxPipeline {
             TransmitMode::Continuous => (true, 1.0, true, false),
         };
 
+        let mut woke_from_standby = false;
+        if self.config.transmit_mode == TransmitMode::Vad && self.df_engine.is_some() {
+            let wake_thresh = (self.config.vad_threshold * 0.55).clamp(0.18, 0.35);
+            if self.df_standby {
+                if target > 0 || should_tx || vad_prob >= wake_thresh {
+                    self.df_standby = false;
+                    self.vad_quiet_frames = 0;
+                    woke_from_standby = true;
+                    if let Some(df) = self.df_engine.as_mut() {
+                        df.reset();
+                    }
+                }
+            } else if !should_tx && !self.was_transmitting && target == 0 && vad_prob < 0.12 {
+                self.vad_quiet_frames = self.vad_quiet_frames.saturating_add(1);
+                if self.vad_quiet_frames >= Self::DF_STANDBY_QUIET_FRAMES {
+                    self.df_standby = true;
+                    self.smoothed_ns_reduction_db = 0.0;
+                }
+            } else {
+                self.vad_quiet_frames = 0;
+            }
+        }
+
         if let Some(diag) = diagnostics {
             diag.set_tx_state(vad_prob, vad_open, ptt_active, should_tx);
         }
@@ -659,6 +733,14 @@ impl TxPipeline {
             let term = self.flush_fade_out_terminator();
             self.active_target = target;
             if should_tx {
+                if woke_from_standby && !ran_df_this_frame {
+                    if let Some(df) = self.df_engine.as_mut() {
+                        let _ = df.process_10ms(&mut self.processed_10ms);
+                    }
+                    if let Some(agc) = self.direct_agc.as_mut() {
+                        agc.process_10ms_in_place(&mut self.processed_10ms);
+                    }
+                }
                 self.was_transmitting = true;
                 self.frame_20ms_buf[..FRAME_SAMPLES_10MS].copy_from_slice(&self.processed_10ms);
                 Self::apply_onset_ramp(&mut self.frame_20ms_buf[..Self::RAMP_SAMPLES_5MS]);
@@ -677,6 +759,18 @@ impl TxPipeline {
         }
 
         if !should_tx {
+            if self.config.transmit_mode == TransmitMode::Vad && self.df_engine.is_some() {
+                if !ran_df_this_frame {
+                    self.df_raw_preroll_pending = true;
+                    self.df_clean_preroll_frames = 0;
+                } else if self.df_raw_preroll_pending {
+                    self.df_clean_preroll_frames += 1;
+                    if self.df_clean_preroll_frames >= 16 {
+                        self.df_raw_preroll_pending = false;
+                        self.df_clean_preroll_frames = 0;
+                    }
+                }
+            }
             self.active_target = target;
             self.accum_samples = 0;
             self.last_tx_sample = 0.0;
@@ -693,6 +787,32 @@ impl TxPipeline {
                     .vad
                     .as_mut()
                     .map_or(0, |v| v.take_preroll_into(&mut self.preroll_scratch));
+                if woke_from_standby || self.df_raw_preroll_pending {
+                    let raw_prefix = if self.df_raw_preroll_pending {
+                        count.saturating_sub(self.df_clean_preroll_frames)
+                    } else {
+                        count
+                    };
+                    if let Some(df) = self.df_engine.as_mut() {
+                        for frame in self.preroll_scratch.iter_mut().take(raw_prefix) {
+                            let _ = df.process_10ms(frame);
+                        }
+                        if !ran_df_this_frame {
+                            let _ = df.process_10ms(&mut self.processed_10ms);
+                        }
+                    }
+                    if let Some(agc) = self.direct_agc.as_mut() {
+                        for frame in self.preroll_scratch.iter_mut().take(raw_prefix) {
+                            agc.process_10ms_in_place(frame);
+                        }
+                        if !ran_df_this_frame {
+                            agc.process_10ms_in_place(&mut self.processed_10ms);
+                        }
+                    }
+                    ran_df_this_frame = true;
+                    self.df_raw_preroll_pending = false;
+                    self.df_clean_preroll_frames = 0;
+                }
                 if count > 0 && self.accum_samples == 0 {
                     // Build sequential pairs across [pre[0..count], processed_10ms]
                     let total_frames = count + 1;
@@ -732,6 +852,15 @@ impl TxPipeline {
                     }
                     return first_pkt;
                 }
+            }
+        }
+
+        if woke_from_standby && !ran_df_this_frame {
+            if let Some(df) = self.df_engine.as_mut() {
+                let _ = df.process_10ms(&mut self.processed_10ms);
+            }
+            if let Some(agc) = self.direct_agc.as_mut() {
+                agc.process_10ms_in_place(&mut self.processed_10ms);
             }
         }
 
@@ -1156,5 +1285,99 @@ mod tests {
             assert_eq!(n, FRAME_SAMPLES_20MS);
             assert!(pcm_out.iter().all(|v| v.is_finite()));
         }
+    }
+
+    #[test]
+    fn tx_pipeline_vad_df_standby_sleeps_on_silence_and_wakes_cleanly_on_speech() {
+        let cfg = TxConfig {
+            transmit_mode: TransmitMode::Vad,
+            denoise_strength: DeepFilterStrength::Balanced18dB,
+            enable_hpf: true,
+            enable_agc2: true,
+            vad_threshold: 0.45,
+            vad_preroll_ms: 120,
+            ..TxConfig::default()
+        };
+        let mut tx = TxPipeline::new(cfg).unwrap();
+
+        // 3.2 s of low room floor (-55 dBFS) must put DeepFilterNet3 into standby.
+        let mut seed = 0x1234_5678u32;
+        for _ in 0..320 {
+            let mut ambient = [0.0f32; FRAME_SAMPLES_10MS];
+            for s in &mut ambient {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *s = (((seed >> 8) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0) * 0.0018;
+            }
+            assert!(tx.process_capture_10ms(&ambient, false, false, None).is_none());
+        }
+        assert!(tx.is_df_standby(), "expected DF3 to enter standby after 3s+ quiet VAD");
+
+        // Feed 2.0 s of synthetic multi-vowel speech; DF3 must wake and emit decodable audio.
+        let sr = 48_000.0f32;
+        let mut speech_48k = vec![0.0f32; 48_000 * 2];
+        let mut phase = 0.0f32;
+        let vowels = [
+            (730.0f32, 1090.0f32, 2440.0f32),
+            (270.0, 2290.0, 3010.0),
+            (530.0, 1840.0, 2480.0),
+            (300.0, 870.0, 2240.0),
+        ];
+        for (i, s) in speech_48k.iter_mut().enumerate() {
+            let t = i as f32 / sr;
+            let syl = ((t * 4.0) as usize) % 4;
+            let frac = (t * 4.0).fract();
+            let (f1, f2, f3) = vowels[syl];
+            let f0 = 125.0 + 25.0 * (TAU * 0.9 * t).sin() + 10.0 * (TAU * 2.3 * t).cos();
+            phase += f0 / sr;
+            if phase >= 1.0 {
+                phase -= 1.0;
+            }
+            let env = if frac < 0.08 {
+                frac / 0.08
+            } else if frac < 0.75 {
+                1.0
+            } else if frac < 0.85 {
+                (0.85 - frac) / 0.10
+            } else {
+                0.0
+            };
+            let mut v = 0.0f32;
+            for h in 1..30 {
+                let f = f0 * h as f32;
+                let g1 = (-((f - f1) / 90.0).powi(2)).exp();
+                let g2 = 0.65 * (-((f - f2) / 130.0).powi(2)).exp();
+                let g3 = 0.30 * (-((f - f3) / 180.0).powi(2)).exp();
+                let tilt = 1.0 / (1.0 + (f / 1200.0));
+                v += (g1 + g2 + g3) * tilt * (TAU * h as f32 * phase).sin();
+            }
+            *s = (v * 0.12 * env).clamp(-0.95, 0.95);
+        }
+
+        let mut packets = Vec::new();
+        for arr in speech_48k.as_chunks::<FRAME_SAMPLES_10MS>().0 {
+            if let Some(pkt) = tx.process_capture_10ms(arr, false, false, None) {
+                packets.push(pkt);
+                while let Some(extra) = tx.take_pending_packet() {
+                    packets.push(extra);
+                }
+            }
+        }
+        assert!(!tx.is_df_standby(), "expected DF3 to wake up on incoming speech");
+        assert!(packets.len() >= 10, "expected speech packets after waking, got {}", packets.len());
+
+        let mut dec = crate::codec::VoiceDecoder::new().unwrap();
+        let mut pcm_out = [0.0f32; FRAME_SAMPLES_20MS];
+        let mut max_abs = 0.0f32;
+        for pkt in &packets {
+            let n = dec
+                .decode(&pkt.payload, FRAME_SAMPLES_20MS, &mut pcm_out)
+                .expect("decoded woken VAD packet");
+            assert_eq!(n, FRAME_SAMPLES_20MS);
+            for &s in &pcm_out {
+                assert!(s.is_finite());
+                max_abs = max_abs.max(s.abs());
+            }
+        }
+        assert!(max_abs > 0.02, "expected non-silent decoded speech after wake, got {max_abs}");
     }
 }

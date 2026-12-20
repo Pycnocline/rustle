@@ -14,7 +14,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::w;
 
-use super::{AudioStreamChannels, AudioStreamConfig, AudioStreamController};
+use super::{AudioStreamChannels, AudioStreamConfig, AudioStreamController, CaptureWakeGate};
 use crate::model::{AudioDeviceInfo, AudioDeviceList};
 
 #[link(name = "winmm")]
@@ -23,10 +23,10 @@ unsafe extern "system" {
     fn timeEndPeriod(uPeriod: u32) -> u32;
 }
 
-struct HighResTimerGuard(bool);
+pub(crate) struct HighResTimerGuard(bool);
 
 impl HighResTimerGuard {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         let ok = unsafe { timeBeginPeriod(1) } == 0;
         Self(ok)
     }
@@ -177,9 +177,12 @@ pub fn start_wasapi_streams(
         let diag_c = Arc::clone(&diagnostics);
         let dev_id = cfg.input_device_id.clone();
         let tx_wake = cfg.tx_wake.clone();
+        let wake_gate = cfg.wake_gate.clone();
         if let Ok(jh) = thread::Builder::new()
             .name("wasapi-capture".to_owned())
-            .spawn(move || capture_thread_main(dev_id, cap_tx, diag_c, tx_wake, shutdown_c))
+            .spawn(move || {
+                capture_thread_main(dev_id, cap_tx, diag_c, tx_wake, wake_gate, shutdown_c)
+            })
         {
             threads.push(jh);
         }
@@ -255,6 +258,7 @@ fn capture_thread_main(
     mut prod: rtrb::Producer<f32>,
     diagnostics: Arc<AtomicAudioDiagnostics>,
     tx_wake: Option<thread::Thread>,
+    wake_gate: Option<CaptureWakeGate>,
     shutdown: Arc<AtomicBool>,
 ) {
     let _com = ComMtaGuard::enter();
@@ -266,6 +270,7 @@ fn capture_thread_main(
             &mut prod,
             &diagnostics,
             tx_wake.as_ref(),
+            wake_gate.as_ref(),
             &shutdown,
         ) {
             tracing::warn!("WASAPI capture session ended: {err}");
@@ -281,6 +286,7 @@ fn run_capture_session(
     prod: &mut rtrb::Producer<f32>,
     diagnostics: &AtomicAudioDiagnostics,
     tx_wake: Option<&thread::Thread>,
+    wake_gate: Option<&CaptureWakeGate>,
     shutdown: &AtomicBool,
 ) -> Result<(), String> {
     let mut client = open_client_for_device(device_id, Direction::Capture)?;
@@ -334,6 +340,9 @@ fn run_capture_session(
             break;
         }
 
+        let active_tx = wake_gate.is_none_or(CaptureWakeGate::needs_tx_dsp);
+        let need_meter = active_tx || wake_gate.is_some_and(CaptureWakeGate::needs_meter);
+
         // Drain all ready packets with ZERO allocation, ZERO Mutex, ZERO I/O.
         let mut pushed_any = false;
         loop {
@@ -344,6 +353,9 @@ fn run_capture_session(
                     if frames == 0 {
                         break;
                     }
+                    if !need_meter {
+                        continue;
+                    }
                     let byte_len = frames * info.block_align;
                     decode_pcm_to_mono_f32(
                         &raw_buf[..byte_len],
@@ -352,8 +364,10 @@ fn run_capture_session(
                         &mut mono_buf[..frames],
                     );
                     diagnostics.observe_capture_samples(&mono_buf[..frames], buf_info.flags.silent);
-                    push_rtrb_slice(prod, &mono_buf[..frames], Some(diagnostics), true);
-                    pushed_any = true;
+                    if active_tx {
+                        push_rtrb_slice(prod, &mono_buf[..frames], Some(diagnostics), true);
+                        pushed_any = true;
+                    }
                 }
                 Err(e) => {
                     result = Err(format!("read_from_device failed: {e}"));
@@ -541,7 +555,6 @@ fn playback_thread_main(
     diagnostics: Arc<AtomicAudioDiagnostics>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let _timer = HighResTimerGuard::enter();
     let _com = ComMtaGuard::enter();
     let _mmcss = MmcssProAudioGuard::enter();
 
@@ -586,7 +599,7 @@ fn run_playback_session(
         .map_err(|e| format!("initialize_client playback failed: {e}"))?;
 
     if let Ok(session_ctrl) = client.get_audiosessioncontrol() {
-        let _ = session_ctrl.set_display_name("Mumble Lite");
+        let _ = session_ctrl.set_display_name("Rustle");
     }
 
     let h_event = client

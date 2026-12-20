@@ -2,6 +2,7 @@
 import { Theme } from "tokens.slint";
 
 export global Icons {
+    out property <image> rustle: @image-url("icons/rustle.svg");
     out property <image> headset-outline: @image-url("icons/headset.svg");
     out property <image> headset-solid: @image-url("icons/solid/headset.svg");
     out property <image> headset-off: @image-url("icons/headset-off.svg");
@@ -61,6 +62,7 @@ export global Icons {
     out property <image> zoom-reset: @image-url("icons/zoom-reset.svg");
 
     public pure function lookup(name: string, dark: bool) -> image {
+        if (name == "rustle") { return root.rustle; }
         if (name == "headset") { return dark ? root.headset-solid : root.headset-outline; }
         if (name == "headset-off") { return root.headset-off; }
         if (name == "mic") { return dark ? root.mic-solid : root.mic-outline; }

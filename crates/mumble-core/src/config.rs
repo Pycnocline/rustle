@@ -144,7 +144,57 @@ impl PttKeyBind {
             Self::F4 => "F4".to_owned(),
             Self::MouseX1 => "Mouse 4 (X1)".to_owned(),
             Self::MouseX2 => "Mouse 5 (X2)".to_owned(),
-            Self::CustomVk(vk) => format!("VK 0x{vk:02X}"),
+            Self::CustomVk(vk) => match vk {
+                0x04 => "Mouse 3".to_owned(),
+                0x08 => "Backspace".to_owned(),
+                0x09 => "Tab".to_owned(),
+                0x0D => "Enter".to_owned(),
+                0x10 => "Shift".to_owned(),
+                0x11 => "Ctrl".to_owned(),
+                0x12 => "Alt".to_owned(),
+                0x13 => "Pause".to_owned(),
+                0x14 => "Caps Lock".to_owned(),
+                0x20 => "Space".to_owned(),
+                0x21 => "Page Up".to_owned(),
+                0x22 => "Page Down".to_owned(),
+                0x23 => "End".to_owned(),
+                0x24 => "Home".to_owned(),
+                0x25 => "Left".to_owned(),
+                0x26 => "Up".to_owned(),
+                0x27 => "Right".to_owned(),
+                0x28 => "Down".to_owned(),
+                0x2D => "Insert".to_owned(),
+                0x2E => "Delete".to_owned(),
+                0x30..=0x39 => ((vk as u8) as char).to_string(),
+                0x41..=0x5A => ((vk as u8) as char).to_string(),
+                0x60..=0x69 => format!("Numpad {}", vk - 0x60),
+                0x6A => "Numpad *".to_owned(),
+                0x6B => "Numpad +".to_owned(),
+                0x6D => "Numpad -".to_owned(),
+                0x6E => "Numpad .".to_owned(),
+                0x6F => "Numpad /".to_owned(),
+                0x70..=0x87 => format!("F{}", vk - 0x6F),
+                0x90 => "Num Lock".to_owned(),
+                0x91 => "Scroll Lock".to_owned(),
+                0xA0 => "Left Shift".to_owned(),
+                0xA1 => "Right Shift".to_owned(),
+                0xA2 => "Left Ctrl".to_owned(),
+                0xA3 => "Right Ctrl".to_owned(),
+                0xA4 => "Left Alt".to_owned(),
+                0xA5 => "Right Alt".to_owned(),
+                0xBA => ";".to_owned(),
+                0xBB => "=".to_owned(),
+                0xBC => ",".to_owned(),
+                0xBD => "-".to_owned(),
+                0xBE => ".".to_owned(),
+                0xBF => "/".to_owned(),
+                0xC0 => "`".to_owned(),
+                0xDB => "[".to_owned(),
+                0xDC => "\\".to_owned(),
+                0xDD => "]".to_owned(),
+                0xDE => "'".to_owned(),
+                _ => format!("VK 0x{vk:02X}"),
+            },
         }
     }
 
@@ -820,17 +870,32 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn default_config_dir() -> PathBuf {
+        fn pick(base: PathBuf) -> PathBuf {
+            let preferred = base.join("rustle");
+            let legacy = base.join("mumble-lite");
+            if !preferred.exists() && legacy.exists() {
+                legacy
+            } else {
+                preferred
+            }
+        }
         #[cfg(windows)]
         if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("mumble-lite");
+            return pick(PathBuf::from(appdata));
         }
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-            return PathBuf::from(xdg).join("mumble-lite");
+            return pick(PathBuf::from(xdg));
         }
         if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(".config").join("mumble-lite");
+            return pick(PathBuf::from(home).join(".config"));
         }
-        PathBuf::from(".mumble-lite")
+        let preferred = PathBuf::from(".rustle");
+        let legacy = PathBuf::from(".mumble-lite");
+        if !preferred.exists() && legacy.exists() {
+            legacy
+        } else {
+            preferred
+        }
     }
 
     pub fn effective_recording_dir(&self, config_dir: &Path) -> PathBuf {
@@ -983,7 +1048,7 @@ fn default_port() -> u16 {
     64738
 }
 fn default_username() -> String {
-    "mumble-lite".to_owned()
+    "rustle".to_owned()
 }
 fn default_width() -> i32 {
     820
@@ -1228,5 +1293,20 @@ tx_ns_level = "Aggressive21dB"
             cfg.mark_comment_seen(format!("k:{i}"), format!("v:{i}"));
         }
         assert!(cfg.seen_comments.len() <= 512);
+    }
+
+    #[test]
+    fn custom_vk_labels_and_roundtrip() {
+        assert_eq!(PttKeyBind::CustomVk(0xA2).label(), "Left Ctrl");
+        assert_eq!(PttKeyBind::CustomVk(0x20).label(), "Space");
+        assert_eq!(PttKeyBind::CustomVk(0x47).label(), "G");
+        assert_eq!(PttKeyBind::CustomVk(0x04).label(), "Mouse 3");
+        assert_eq!(PttKeyBind::CustomVk(0xC0).label(), "`");
+
+        let mut cfg = AppConfig::default();
+        cfg.audio.ptt_key = PttKeyBind::CustomVk(0x47);
+        let s = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: AppConfig = toml::from_str(&s).unwrap();
+        assert_eq!(parsed.audio.ptt_key, PttKeyBind::CustomVk(0x47));
     }
 }

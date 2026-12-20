@@ -184,7 +184,8 @@ pub fn format_diag_tooltip(
     }
     let cap = format_khz(diag.capture_sample_rate);
     let play = format_khz(diag.playback_sample_rate);
-    let vad_pct = (diag.vad_probability.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let raw_vad_pct = (diag.vad_probability.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let vad_pct = ((raw_vad_pct + 2) / 5) * 5;
     let aec = if aec_enabled {
         if zh {
             format!("AEC3 开启 (回声抑制 {:.1} dB · 延迟 {} ms)", diag.aec_erle_db, diag.aec_delay_ms)
@@ -194,11 +195,11 @@ pub fn format_diag_tooltip(
     } else {
         tr(zh, "AEC3 关闭", "AEC3 Off").to_owned()
     };
-    let ns_part = if diag.tx_ns_reduction_db >= 0.5 {
+    let ns_part = if diag.tx_ns_reduction_db >= 1.0 {
         if zh {
-            format!(" · 发送降噪 -{:.1} dB", diag.tx_ns_reduction_db)
+            format!(" · 发送降噪 -{:.0} dB", diag.tx_ns_reduction_db)
         } else {
-            format!(" · TX NS -{:.1} dB", diag.tx_ns_reduction_db)
+            format!(" · TX NS -{:.0} dB", diag.tx_ns_reduction_db)
         }
     } else {
         String::new()

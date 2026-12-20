@@ -37,7 +37,7 @@ pub fn install_crash_handlers(config_dir: &Path) {
 
         #[cfg(windows)]
         show_windows_fatal_box(&format!(
-            "Mumble Lite encountered an unexpected error:\n\n{payload}\nLocation: {loc}\n\nDetails appended to crash.log"
+            "Rustle encountered an unexpected error:\n\n{payload}\nLocation: {loc}\n\nDetails appended to crash.log"
         ));
 
         prev_hook(info);
@@ -78,7 +78,7 @@ fn show_windows_fatal_box(msg: &str) {
 
     let text = HSTRING::from(msg);
     unsafe {
-        let _ = MessageBoxW(None, &text, w!("Mumble Lite — Crash Report"), MB_OK | MB_ICONERROR);
+        let _ = MessageBoxW(None, &text, w!("Rustle — Crash Report"), MB_OK | MB_ICONERROR);
     }
 }
 

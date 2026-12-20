@@ -58,6 +58,11 @@ pub const PTT_KEY_CHOICES: &[(PttKeyBind, &str)] = &[
     (PttKeyBind::F4, "F4"),
     (PttKeyBind::MouseX1, "Mouse 4"),
     (PttKeyBind::MouseX2, "Mouse 5"),
+    (PttKeyBind::CustomVk(0xA2), "Left Ctrl"),
+    (PttKeyBind::CustomVk(0xA0), "Left Shift"),
+    (PttKeyBind::CustomVk(0x20), "Space"),
+    (PttKeyBind::CustomVk(0xC0), "` (Tilde)"),
+    (PttKeyBind::CustomVk(0x04), "Mouse 3"),
 ];
 
 pub const SHORTCUT_KEY_CHOICES: &[(Option<PttKeyBind>, &str)] = &[
@@ -583,8 +588,120 @@ pub fn ptt_key_label(bind: PttKeyBind) -> String {
         return (*lbl).to_owned();
     }
     match bind {
-        PttKeyBind::CustomVk(vk) => format!("Custom (0x{vk:02X})"),
-        other => format!("{other:?}"),
+        other => other.label(),
+    }
+}
+
+pub fn apply_captured_ptt_bind(
+    app: &AppWindow,
+    choices: &mut SettingsModalChoices,
+    bind: PttKeyBind,
+) {
+    let idx = if let Some(pos) = choices.ptt_choices.iter().position(|b| *b == bind) {
+        pos
+    } else {
+        choices.ptt_choices.push(bind);
+        let names: Vec<SharedString> = choices
+            .ptt_choices
+            .iter()
+            .map(|b| SharedString::from(ptt_key_label(*b)))
+            .collect();
+        sync_model_rc(&app.get_set_ptt_options(), names, |m| {
+            app.set_set_ptt_options(m)
+        });
+        choices.ptt_choices.len() - 1
+    };
+    app.set_set_ptt_idx(idx as i32);
+    app.set_set_ptt_val(SharedString::from(ptt_key_label(bind)));
+    app.set_set_ptt_capturing(false);
+}
+
+pub fn ptt_bind_from_slint_key_text(text: &str) -> Option<PttKeyBind> {
+    use slint::platform::Key;
+    let mut chars = text.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    if ch == char::from(Key::Escape) {
+        return None;
+    }
+    if ch == char::from(Key::F1) {
+        return Some(PttKeyBind::F1);
+    }
+    if ch == char::from(Key::F2) {
+        return Some(PttKeyBind::F2);
+    }
+    if ch == char::from(Key::F3) {
+        return Some(PttKeyBind::F3);
+    }
+    if ch == char::from(Key::F4) {
+        return Some(PttKeyBind::F4);
+    }
+    if ch == char::from(Key::F5) {
+        return Some(PttKeyBind::CustomVk(0x74));
+    }
+    if ch == char::from(Key::F6) {
+        return Some(PttKeyBind::CustomVk(0x75));
+    }
+    if ch == char::from(Key::F7) {
+        return Some(PttKeyBind::CustomVk(0x76));
+    }
+    if ch == char::from(Key::F8) {
+        return Some(PttKeyBind::CustomVk(0x77));
+    }
+    if ch == char::from(Key::F9) {
+        return Some(PttKeyBind::CustomVk(0x78));
+    }
+    if ch == char::from(Key::F10) {
+        return Some(PttKeyBind::CustomVk(0x79));
+    }
+    if ch == char::from(Key::F11) {
+        return Some(PttKeyBind::CustomVk(0x7A));
+    }
+    if ch == char::from(Key::F12) {
+        return Some(PttKeyBind::CustomVk(0x7B));
+    }
+    if ch == char::from(Key::CapsLock) {
+        return Some(PttKeyBind::CapsLock);
+    }
+    if ch == char::from(Key::Control) {
+        return Some(PttKeyBind::CustomVk(0xA2));
+    }
+    if ch == char::from(Key::ControlR) {
+        return Some(PttKeyBind::RightCtrl);
+    }
+    if ch == char::from(Key::Alt) {
+        return Some(PttKeyBind::LeftAlt);
+    }
+    if ch == char::from(Key::AltGr) {
+        return Some(PttKeyBind::RightAlt);
+    }
+    if ch == char::from(Key::Shift) {
+        return Some(PttKeyBind::CustomVk(0xA0));
+    }
+    if ch == char::from(Key::ShiftR) {
+        return Some(PttKeyBind::CustomVk(0xA1));
+    }
+    match ch.to_ascii_uppercase() {
+        'V' => Some(PttKeyBind::KeyV),
+        'B' => Some(PttKeyBind::KeyB),
+        c @ 'A'..='Z' => Some(PttKeyBind::CustomVk(c as u16)),
+        c @ '0'..='9' => Some(PttKeyBind::CustomVk(c as u16)),
+        ' ' => Some(PttKeyBind::CustomVk(0x20)),
+        '\t' => Some(PttKeyBind::CustomVk(0x09)),
+        ';' => Some(PttKeyBind::CustomVk(0xBA)),
+        '=' => Some(PttKeyBind::CustomVk(0xBB)),
+        ',' => Some(PttKeyBind::CustomVk(0xBC)),
+        '-' => Some(PttKeyBind::CustomVk(0xBD)),
+        '.' => Some(PttKeyBind::CustomVk(0xBE)),
+        '/' => Some(PttKeyBind::CustomVk(0xBF)),
+        '`' => Some(PttKeyBind::CustomVk(0xC0)),
+        '[' => Some(PttKeyBind::CustomVk(0xDB)),
+        '\\' => Some(PttKeyBind::CustomVk(0xDC)),
+        ']' => Some(PttKeyBind::CustomVk(0xDD)),
+        '\'' => Some(PttKeyBind::CustomVk(0xDE)),
+        _ => None,
     }
 }
 
@@ -719,6 +836,7 @@ pub fn open_settings_modal(
     app.set_cert_status("".into());
     app.set_set_avatar_error("".into());
     app.set_settings_vol_dragging(false);
+    app.set_set_ptt_capturing(false);
 
     if let Some(summary) = inspect_client_identity(cfg_dir) {
         app.set_cert_path(summary.cert_path.into());

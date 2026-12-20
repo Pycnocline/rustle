@@ -3,6 +3,7 @@ pub mod avatar;
 pub mod cert;
 pub mod config;
 pub mod engine;
+pub mod mem_trim;
 pub mod model;
 
 pub use avatar::{
@@ -25,6 +26,7 @@ pub use config::{
     WhisperTargetMode,
 };
 pub use engine::{CoreEngine, UiNotifyCallback};
+pub use mem_trim::{trim_process_memory, trim_process_memory_now};
 pub use model::{
     AclGroupView, AclRuleView, AclView, AudioDeviceInfo, AudioDeviceList, BanView, ChannelView,
     ChatEntry, ChatMessageTarget, ChatTargetMode, ConnectionStatus, ContextActionScope,

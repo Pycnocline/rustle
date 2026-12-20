@@ -173,9 +173,10 @@ export component SettingsModal inherits Rectangle {
     in property <[string]> set-tx-modes: ["Push-to-Talk", "Neural VAD", "Continuous"];
     in-out property <int> set-tx-idx: 1;
     in-out property <string> set-tx-val: "Neural VAD";
-    in property <[string]> set-ptt-options: ["Right Ctrl", "Right Alt", "Left Alt", "Caps Lock", "V", "B", "F1", "F2", "F3", "F4", "Mouse 4", "Mouse 5"];
+    in property <[string]> set-ptt-options: ["Right Ctrl", "Right Alt", "Left Alt", "Caps Lock", "V", "B", "F1", "F2", "F3", "F4", "Mouse 4", "Mouse 5", "Left Ctrl", "Left Shift", "Space", "` (Tilde)", "Mouse 3"];
     in-out property <int> set-ptt-idx: 0;
     in-out property <string> set-ptt-val: "Right Ctrl";
+    in-out property <bool> set-ptt-capturing: false;
     in property <[string]> set-vad-options: ["Sensitive", "Balanced", "Strict"];
     in-out property <int> set-vad-idx: 1;
     in-out property <string> set-vad-val: "Balanced";
@@ -303,11 +304,16 @@ export component SettingsModal inherits Rectangle {
     callback regenerate-client-cert();
     callback delete-known-cert(string);
     callback clear-known-certs();
+    callback start-ptt-capture();
+    callback cancel-ptt-capture();
 
     changed set-tab => {
         set-scroll.content-y = 0px;
         ComboPopup.close();
         Tooltip.hide();
+        if (root.set-ptt-capturing) {
+            root.cancel-ptt-capture();
+        }
     }
 
     width: 100%;
@@ -351,7 +357,7 @@ export component SettingsModal inherits Rectangle {
                     Text {
                         horizontal-stretch: 1;
                         min-width: 0px;
-                        text: I18n.zh ? "客户端设置 — Mumble Lite 音频工作台" : "Settings — Mumble Lite Audio Studio";
+                        text: I18n.zh ? "客户端设置 — Rustle 音频工作台" : "Settings — Rustle Audio Studio";
                         font-size: 14px;
                         font-weight: 700;
                         color: Theme.text;
@@ -647,18 +653,34 @@ export component SettingsModal inherits Rectangle {
                                         }
                                     }
                                     if root.set-tx-idx == 0 : Row {
-                                        Text { text: I18n.zh ? "按键说话热键:" : "PTT Key:"; font-size: Theme.fs-label-sm; color: Theme.text; vertical-alignment: center; overflow: elide; }
-                                        AppComboBox {
-                                            combo-id: "set-ptt-key";
-                                            horizontal-stretch: 1;
-                                            min-width: 0px;
-                                            preferred-width: 0px;
-                                            model: root.set-ptt-options;
-                                            current-index <=> root.set-ptt-idx;
-                                            current-value <=> root.set-ptt-val;
+                                        Text { text: I18n.zh ? "按键说话 (PTT):" : "PTT Key:"; font-size: Theme.fs-label-sm; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        HorizontalLayout {
+                                            colspan: 3;
+                                            spacing: 8px;
+                                            AppComboBox {
+                                                combo-id: "set-ptt-key";
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                preferred-width: 0px;
+                                                model: root.set-ptt-options;
+                                                current-index <=> root.set-ptt-idx;
+                                                current-value <=> root.set-ptt-val;
+                                            }
+                                            AppButton {
+                                                horizontal-stretch: 0;
+                                                text: root.set-ptt-capturing
+                                                    ? (I18n.zh ? "请按键… (Esc)" : "Press key… (Esc)")
+                                                    : (I18n.zh ? "按键录制" : "Record Key");
+                                                primary: root.set-ptt-capturing;
+                                                clicked => {
+                                                    if (root.set-ptt-capturing) {
+                                                        root.cancel-ptt-capture();
+                                                    } else {
+                                                        root.start-ptt-capture();
+                                                    }
+                                                }
+                                            }
                                         }
-                                        Rectangle { width: 102px; }
-                                        Rectangle { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; }
                                     }
                                     if root.set-tx-idx == 1 : Row {
                                         Text { text: I18n.zh ? "VAD 灵敏度:" : "VAD Sensitivity:"; font-size: Theme.fs-label-sm; color: Theme.text; vertical-alignment: center; overflow: elide; }
@@ -1090,6 +1112,36 @@ export component SettingsModal inherits Rectangle {
                                 GridLayout {
                                     spacing-horizontal: 10px;
                                     spacing-vertical: 7px;
+                                    Row {
+                                        Text { width: 106px; text: I18n.zh ? "按键说话 (PTT):" : "PTT Key:"; font-size: Theme.fs-label-sm; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        HorizontalLayout {
+                                            colspan: 3;
+                                            spacing: 8px;
+                                            AppComboBox {
+                                                combo-id: "set-ptt-key-hk";
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                preferred-width: 0px;
+                                                model: root.set-ptt-options;
+                                                current-index <=> root.set-ptt-idx;
+                                                current-value <=> root.set-ptt-val;
+                                            }
+                                            AppButton {
+                                                horizontal-stretch: 0;
+                                                text: root.set-ptt-capturing
+                                                    ? (I18n.zh ? "请按键… (Esc)" : "Press key… (Esc)")
+                                                    : (I18n.zh ? "按键录制" : "Record Key");
+                                                primary: root.set-ptt-capturing;
+                                                clicked => {
+                                                    if (root.set-ptt-capturing) {
+                                                        root.cancel-ptt-capture();
+                                                    } else {
+                                                        root.start-ptt-capture();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     Row {
                                         Text { width: 106px; text: I18n.zh ? "静音麦克风:" : "Toggle Mute:"; font-size: Theme.fs-label-sm; color: Theme.text; vertical-alignment: center; overflow: elide; }
                                         AppComboBox { combo-id: "set-hk-mute"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; model: root.shortcut-key-names; current-index <=> root.set-hk-mute-idx; current-value <=> root.set-hk-mute-val; }

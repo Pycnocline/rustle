@@ -60,7 +60,7 @@ pub fn sync_model_rc<T: Clone + PartialEq + 'static>(
 pub use crate::ui_modals::{
     BITRATE_CHOICES, COMFORT_CHOICES, DEESSER_CHOICES, LIMITER_CEIL_CHOICES, LUFS_BOOST_CHOICES,
     LUFS_CEIL_CHOICES, LUFS_FLOOR_CHOICES, LUFS_SPEED_CHOICES, MIC_GAIN_CHOICES, PREROLL_CHOICES,
-    PTT_KEY_CHOICES, RX_EQ_CHOICES, RX_NS_CHOICES, SHORTCUT_KEY_CHOICES, SPATIAL_COOLDOWN_CHOICES,
+    RX_EQ_CHOICES, RX_NS_CHOICES, SHORTCUT_KEY_CHOICES, SPATIAL_COOLDOWN_CHOICES,
     SPATIAL_MODE_CHOICES, SPATIAL_STRENGTH_CHOICES, SPATIAL_WIDTH_CHOICES, TX_DUCK_CHOICES,
     TX_MODE_LABELS, TX_NS_CHOICES, TX_REDUNDANCY_CHOICES, USER_NS_LABELS,
     USER_SPATIAL_SEAT_CHOICES, USER_VOL_CHOICES, VAD_CHOICES, apply_audio_preset_to_ui,
@@ -140,6 +140,24 @@ impl DiagBarMeta {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiagTipKey {
+    pub zh: bool,
+    pub is_audio_active: bool,
+    pub aec_enabled: bool,
+    pub capture_sample_rate: u32,
+    pub capture_channels: u16,
+    pub playback_sample_rate: u32,
+    pub playback_channels: u16,
+    pub aec_erle_x10: i32,
+    pub aec_delay_ms: i32,
+    pub ns_int: i32,
+    pub vad_bucket: u32,
+    pub rx_active_count: usize,
+    pub playback_xruns: u64,
+    pub capture_xruns: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MeterCache {
     pub initialized: bool,
@@ -147,6 +165,9 @@ pub struct MeterCache {
     pub peak_norm: f32,
     pub zone: i32,
     pub silent_alert: bool,
+    pub db_int: Option<i32>,
+    pub diag_line_key: Option<(bool, bool, bool, u32, u32, i32, usize, u64, u64)>,
+    pub diag_tip_key: Option<DiagTipKey>,
     pub db_text: String,
     pub diag_text: String,
     pub diag_tooltip: String,
@@ -157,6 +178,7 @@ pub struct UiHostHooks {
     pub on_hide_to_tray: Rc<dyn Fn()>,
     pub on_quit: Rc<dyn Fn()>,
     pub on_hotkeys_changed: Rc<dyn Fn(bool, PttKeyBind, ShortcutsConfig)>,
+    pub on_set_ptt_capture: Rc<dyn Fn(bool)>,
 }
 
 pub struct UiState {
@@ -894,7 +916,6 @@ pub fn build_filtered_tree_rows(
 
             let mut u_sub = Vec::new();
             if u.is_self {
-                u_sub.push(format!("{:.1} dBFS", u.rms_db));
                 if u.recording {
                     u_sub.push(tr(zh, "录音中", "Recording").to_owned());
                 }
@@ -907,13 +928,7 @@ pub fn build_filtered_tree_rows(
                     .to_owned(),
                 );
             } else {
-                u_sub.push(format!(
-                    "{:.1} dBFS · {} {:.0}% · LUFS {:+.1} dB",
-                    u.rms_db,
-                    tr(zh, "音量", "Vol"),
-                    u.prefs.volume * 100.0,
-                    u.lufs_gain_db
-                ));
+                u_sub.push(format!("{} {:.0}%", tr(zh, "音量", "Vol"), u.prefs.volume * 100.0));
                 if u.prefs.local_priority || u.server_priority {
                     u_sub.push(tr(zh, "优先发言人", "Priority").to_owned());
                 }
@@ -1143,7 +1158,7 @@ pub fn stage_pending_chat_images(
         if state.pending_chat_images.len() >= MAX_CLIP_IMAGES {
             break;
         }
-        if let Some(decoded) = decode_chat_image(raw, 480, None) {
+        if let Some(decoded) = decode_chat_image(raw, 240, None) {
             state.pending_chat_images.push(Arc::new(decoded));
             added += 1;
         }
@@ -1312,8 +1327,7 @@ pub fn build_chat_rows(
     let rows: Vec<ChatRowModel> = snap
         .chat_log
         .iter()
-        .enumerate()
-        .map(|(chat_idx, e): (usize, &ChatEntry)| {
+        .map(|e: &ChatEntry| {
             let sender_session = e.sender_session.map(|s| s as i32).unwrap_or_else(|| {
                 snap.users
                     .values()
@@ -1323,9 +1337,11 @@ pub fn build_chat_rows(
             let is_self = !e.is_system && (e.is_self || self_name == Some(e.sender.as_str()));
             let effective_links = if !e.links.is_empty() {
                 rich_links_to_model(&e.links)
-            } else {
+            } else if e.text.contains("http") || e.text.contains("mumble://") {
                 let extracted = mumble_core::extract_rich_links(&e.text);
                 rich_links_to_model(&extracted)
+            } else {
+                ModelRc::default()
             };
             let has_links = effective_links.row_count() > 0;
             let (
@@ -1356,7 +1372,7 @@ pub fn build_chat_rows(
             let has_target_badge = !e.is_system
                 && matches!(e.target_mode, ChatTargetMode::Tree | ChatTargetMode::DirectUser);
             ChatRowModel {
-                chat_index: chat_idx as i32,
+                chat_index: 0,
                 sender: SharedString::from(e.sender.as_str()),
                 sender_session,
                 time: SharedString::from(e.timestamp.as_str()),
@@ -1424,7 +1440,27 @@ fn sync_chat_model_rc(
     setter: impl FnOnce(ModelRc<ChatRowModel>),
 ) {
     if let Some(vm) = current.as_any().downcast_ref::<VecModel<ChatRowModel>>() {
-        let old_len = vm.row_count();
+        let mut old_len = vm.row_count();
+        if old_len >= 2 && !next.is_empty() {
+            let max_shift = 8.min(old_len - 1);
+            if !vm
+                .row_data(0)
+                .is_some_and(|existing| chat_row_eq(&existing, &next[0]))
+            {
+                for k in 1..=max_shift {
+                    if vm
+                        .row_data(k)
+                        .is_some_and(|existing| chat_row_eq(&existing, &next[0]))
+                    {
+                        for _ in 0..k {
+                            vm.remove(0);
+                        }
+                        old_len = vm.row_count();
+                        break;
+                    }
+                }
+            }
+        }
         let common = old_len.min(next.len());
         for (i, item) in next.iter().take(common).enumerate() {
             if !vm
@@ -1648,26 +1684,45 @@ pub fn sync_diagnostics(
     };
     let silent_alert = meta.is_audio_active && diag.capture_silent_alert && !muted;
 
-    let db_text = if muted || !meta.is_audio_active || diag.input_rms_db <= -54.0 {
-        "-∞ dB".to_owned()
+    let db_int = if muted || !meta.is_audio_active || diag.input_rms_db <= -54.0 {
+        None
     } else {
-        format!("{:.0} dB", diag.input_rms_db.clamp(-60.0, 0.0))
+        Some(diag.input_rms_db.clamp(-60.0, 0.0).round() as i32)
     };
-
-    let diag_text = format_diag_line(
+    let diag_line_key = (
         meta.zh,
         meta.is_audio_active,
         meta.aec_enabled,
-        diag,
+        diag.capture_sample_rate,
+        diag.playback_sample_rate,
+        diag.aec_erle_db.round() as i32,
         meta.rx_active_count,
+        diag.playback_xruns,
+        diag.capture_xruns,
     );
-    let diag_tooltip = format_diag_tooltip(
-        meta.zh,
-        meta.is_audio_active,
-        meta.aec_enabled,
-        diag,
-        meta.rx_active_count,
-    );
+    let raw_vad_pct = (diag.vad_probability.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let vad_bucket = ((raw_vad_pct + 2) / 5) * 5;
+    let ns_int = if diag.tx_ns_reduction_db >= 1.0 {
+        diag.tx_ns_reduction_db.round() as i32
+    } else {
+        0
+    };
+    let diag_tip_key = DiagTipKey {
+        zh: meta.zh,
+        is_audio_active: meta.is_audio_active,
+        aec_enabled: meta.aec_enabled,
+        capture_sample_rate: diag.capture_sample_rate,
+        capture_channels: diag.capture_channels,
+        playback_sample_rate: diag.playback_sample_rate,
+        playback_channels: diag.playback_channels,
+        aec_erle_x10: (diag.aec_erle_db * 10.0).round() as i32,
+        aec_delay_ms: diag.aec_delay_ms,
+        ns_int,
+        vad_bucket,
+        rx_active_count: meta.rx_active_count,
+        playback_xruns: diag.playback_xruns,
+        capture_xruns: diag.capture_xruns,
+    };
 
     let first = !cache.initialized;
     cache.initialized = true;
@@ -1684,17 +1739,44 @@ pub fn sync_diagnostics(
         cache.zone = zone;
         app.set_meter_zone(zone);
     }
-    if first || cache.db_text != db_text {
-        cache.db_text = db_text.clone();
-        app.set_level_db_text(db_text.into());
+    if first || cache.db_int != db_int {
+        cache.db_int = db_int;
+        let db_text = match db_int {
+            None => "-∞ dB".to_owned(),
+            Some(v) => format!("{v} dB"),
+        };
+        if cache.db_text != db_text {
+            cache.db_text = db_text.clone();
+            app.set_level_db_text(db_text.into());
+        }
     }
-    if first || cache.diag_text != diag_text {
-        cache.diag_text = diag_text.clone();
-        app.set_diag_text(diag_text.into());
+    if first || cache.diag_line_key != Some(diag_line_key) {
+        cache.diag_line_key = Some(diag_line_key);
+        let diag_text = format_diag_line(
+            meta.zh,
+            meta.is_audio_active,
+            meta.aec_enabled,
+            diag,
+            meta.rx_active_count,
+        );
+        if cache.diag_text != diag_text {
+            cache.diag_text = diag_text.clone();
+            app.set_diag_text(diag_text.into());
+        }
     }
-    if first || cache.diag_tooltip != diag_tooltip {
-        cache.diag_tooltip = diag_tooltip.clone();
-        app.set_diag_tooltip(diag_tooltip.into());
+    if first || cache.diag_tip_key != Some(diag_tip_key) {
+        cache.diag_tip_key = Some(diag_tip_key);
+        let diag_tooltip = format_diag_tooltip(
+            meta.zh,
+            meta.is_audio_active,
+            meta.aec_enabled,
+            diag,
+            meta.rx_active_count,
+        );
+        if cache.diag_tooltip != diag_tooltip {
+            cache.diag_tooltip = diag_tooltip.clone();
+            app.set_diag_tooltip(diag_tooltip.into());
+        }
     }
     if first || cache.silent_alert != silent_alert {
         cache.silent_alert = silent_alert;
@@ -2071,6 +2153,15 @@ fn build_context_menu_for_bookmark(
 }
 
 impl UiRuntime {
+    pub fn apply_captured_ptt_key(&self, app: &AppWindow, captured: Option<PttKeyBind>) {
+        if let Some(bind) = captured {
+            let mut st = self.state.borrow_mut();
+            crate::ui_modals::apply_captured_ptt_bind(app, &mut st.settings_choices, bind);
+        } else {
+            app.set_set_ptt_capturing(false);
+        }
+    }
+
     pub fn refresh_from_core(&self, app: &AppWindow) {
         let (snap, cfg, active, cfg_dir) = {
             let c = self.core.borrow();
@@ -2112,14 +2203,8 @@ impl UiRuntime {
         if app.get_tx_mode_idx() != tx_idx {
             app.set_tx_mode_idx(tx_idx);
         }
-        let custom_ptt;
-        let ptt_name = if let Some((_, n)) = PTT_KEY_CHOICES.iter().find(|(k, _)| *k == cfg.audio.ptt_key) {
-            *n
-        } else {
-            custom_ptt = cfg.audio.ptt_key.label();
-            custom_ptt.as_str()
-        };
-        if app.get_ptt_key_name().as_str() != ptt_name {
+        let ptt_name = crate::ui_modals::ptt_key_label(cfg.audio.ptt_key);
+        if app.get_ptt_key_name().as_str() != ptt_name.as_str() {
             app.set_ptt_key_name(ptt_name.into());
         }
         if app.get_app_version().is_empty() {
@@ -2499,7 +2584,14 @@ impl UiRuntime {
     }
 
     pub fn sync_diag_timer(&self, app: &AppWindow, audio_active: bool) {
-        if audio_active && !self.diag_timer.running() {
+        let (muted, mic_preview) = {
+            let st = self.state.borrow();
+            (st.meta.self_mute || st.meta.self_deaf, st.mic_preview)
+        };
+        let user_modal = app.get_active_modal().as_str() == "user-menu";
+        let need_timer = audio_active && (!muted || mic_preview || user_modal);
+
+        if need_timer && !self.diag_timer.running() {
             let core_tick = Rc::clone(&self.core);
             let state_tick = Rc::clone(&self.state);
             let timer_tick = Rc::clone(&self.diag_timer);
@@ -2514,13 +2606,12 @@ impl UiRuntime {
                         return;
                     };
                     tick_n = tick_n.wrapping_add(1);
+                    let in_user_modal = app.get_active_modal().as_str() == "user-menu";
                     let (active, diag, user_tele) = {
                         let c = core_tick.borrow();
                         let active = c.is_audio_active();
                         let diag = c.diagnostics_snapshot();
-                        let user_tele = if tick_n.is_multiple_of(3)
-                            && app.get_active_modal().as_str() == "user-menu"
-                        {
+                        let user_tele = if tick_n.is_multiple_of(3) && in_user_modal {
                             let sid = app.get_um_session() as u32;
                             c.with_snapshot(|snap| {
                                 let global_rx_ns = snap.audio_settings.rx_denoise_strength
@@ -2541,18 +2632,27 @@ impl UiRuntime {
                         app.set_um_telemetry(tele_str.into());
                         app.set_um_in_comfort_window(in_window);
                     }
-                    {
+                    let keep_running = {
                         let mut st = state_tick.borrow_mut();
                         st.meta.is_audio_active = active;
                         let meta = st.meta.clone();
                         sync_diagnostics(&app, &diag, &meta, &mut st.meter_cache);
-                    }
-                    if !active {
+                        let is_muted = meta.self_mute || meta.self_deaf;
+                        active && (!is_muted || st.mic_preview || in_user_modal)
+                    };
+                    if !keep_running {
                         timer_tick.stop();
                     }
                 },
             );
-        } else if !audio_active && self.diag_timer.running() {
+        } else if !need_timer && self.diag_timer.running() {
+            let diag = self.core.borrow().diagnostics_snapshot();
+            {
+                let mut st = self.state.borrow_mut();
+                st.meta.is_audio_active = audio_active;
+                let meta = st.meta.clone();
+                sync_diagnostics(app, &diag, &meta, &mut st.meter_cache);
+            }
             self.diag_timer.stop();
         }
     }
@@ -2726,6 +2826,7 @@ pub fn bind_app_window(
                 };
                 rt.state.borrow_mut().move_channel_ids = move_ids;
                 app.set_um_tab(1);
+                rt.sync_diag_timer(&app, c.is_audio_active());
                 request_missing_user_comment(&c, &snap, sid);
                 c.send(CoreCommand::RequestUserStats {
                     session: sid,
@@ -3104,6 +3205,7 @@ pub fn bind_app_window(
                     };
                     rt.state.borrow_mut().move_channel_ids = move_ids;
                     app.set_um_tab(1);
+                    rt.sync_diag_timer(&app, c.is_audio_active());
                     request_missing_user_comment(&c, &snap, id);
                     c.send(CoreCommand::RequestUserStats {
                         session: id,
@@ -3296,6 +3398,7 @@ pub fn bind_app_window(
                                 open_user_modal(&app, &snap, u, dark, &mut st.avatar_cache)
                             };
                             rt.state.borrow_mut().move_channel_ids = move_ids;
+                            rt.sync_diag_timer(&app, c.is_audio_active());
                             request_missing_user_comment(&c, &snap, sid);
                             c.send(CoreCommand::RequestUserStats {
                                 session: sid,
@@ -3312,6 +3415,7 @@ pub fn bind_app_window(
                             };
                             rt.state.borrow_mut().move_channel_ids = move_ids;
                             app.set_um_tab(1);
+                            rt.sync_diag_timer(&app, c.is_audio_active());
                             request_missing_user_comment(&c, &snap, sid);
                             c.send(CoreCommand::RequestUserStats {
                                 session: sid,
@@ -3328,6 +3432,7 @@ pub fn bind_app_window(
                             };
                             rt.state.borrow_mut().move_channel_ids = move_ids;
                             app.set_um_tab(2);
+                            rt.sync_diag_timer(&app, c.is_audio_active());
                             request_missing_user_comment(&c, &snap, sid);
                             c.send(CoreCommand::RequestUserStats {
                                 session: sid,
@@ -4155,8 +4260,13 @@ pub fn bind_app_window(
         let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         let hotkeys_cb = Rc::clone(&hooks.on_hotkeys_changed);
+        let capture_cb = Rc::clone(&hooks.on_set_ptt_capture);
         app.on_save_settings_clicked(move || {
             let Some(app) = app_w.upgrade() else { return };
+            if app.get_set_ptt_capturing() {
+                app.set_set_ptt_capturing(false);
+                capture_cb(false);
+            }
             let (cfg, snap) = {
                 let c = core.borrow();
                 (c.config_copy(), c.snapshot())
@@ -4204,6 +4314,42 @@ pub fn bind_app_window(
             );
             app.set_active_modal("".into());
             rt.refresh_from_core(&app);
+        });
+    }
+
+    {
+        let app_w = app.as_weak();
+        let capture_cb = Rc::clone(&hooks.on_set_ptt_capture);
+        app.on_start_ptt_capture(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            app.set_set_ptt_capturing(true);
+            capture_cb(true);
+        });
+    }
+    {
+        let app_w = app.as_weak();
+        let capture_cb = Rc::clone(&hooks.on_set_ptt_capture);
+        app.on_cancel_ptt_capture(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            app.set_set_ptt_capturing(false);
+            capture_cb(false);
+        });
+    }
+    {
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        let capture_cb = Rc::clone(&hooks.on_set_ptt_capture);
+        let tray_avail = hooks.tray_available;
+        app.on_ptt_capture_key_event(move |text| {
+            let Some(app) = app_w.upgrade() else { return false };
+            if cfg!(windows) && tray_avail {
+                // Let WinTray Raw Input capture with full L/R modifier and Mouse 3/4/5 precision.
+                return false;
+            }
+            let captured = crate::ui_modals::ptt_bind_from_slint_key_text(text.as_str());
+            rt.apply_captured_ptt_key(&app, captured);
+            capture_cb(false);
+            true
         });
     }
 
@@ -5089,6 +5235,7 @@ pub fn bind_app_window(
     {
         let core = Rc::clone(&core);
         let rt = Rc::clone(&runtime);
+        let capture_cb = Rc::clone(&hooks.on_set_ptt_capture);
         let app_w = app.as_weak();
         app.on_close_modal(move || {
             let Some(app) = app_w.upgrade() else { return };
@@ -5098,6 +5245,10 @@ pub fn bind_app_window(
             let current = app.get_active_modal();
             app.set_active_modal("".into());
             if current == "settings" {
+                if app.get_set_ptt_capturing() {
+                    app.set_set_ptt_capturing(false);
+                    capture_cb(false);
+                }
                 let (was_preview, was_loopback, orig_snap) = {
                     let mut st = rt.state.borrow_mut();
                     let p = st.mic_preview;
@@ -5165,6 +5316,9 @@ pub fn bind_app_window(
                     app.set_active_modal(ret.into());
                     rt.refresh_from_core(&app);
                 }
+                mumble_core::trim_process_memory();
+            } else if current == "user-menu" {
+                rt.sync_diag_timer(&app, core.borrow().is_audio_active());
             } else if current == "detail" {
                 rt.state.borrow_mut().detail_target = None;
             }
@@ -5199,10 +5353,14 @@ pub fn bind_app_window(
                 });
                 app.set_iv_image(slint::Image::default());
                 if !app.global::<RichHover>().get_visible() {
-                    rt.state
-                        .borrow_mut()
-                        .avatar_cache
+                    let mut st = rt.state.borrow_mut();
+                    let before = st.avatar_cache.len();
+                    st.avatar_cache
                         .retain(|k, _| !k.starts_with("av:") && !k.starts_with("richimg:"));
+                    if st.avatar_cache.len() < before {
+                        drop(st);
+                        mumble_core::trim_process_memory();
+                    }
                 }
             }
         });
@@ -5333,4 +5491,70 @@ pub fn bind_app_window(
     }
 
     runtime
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_chat_model_rc_rolling_shift_avoids_full_rewrite() {
+        let make_row = |i: usize| -> ChatRowModel {
+            let link_vm = VecModel::from(vec![crate::RichLinkModel {
+                label: SharedString::from(format!("L{i}")),
+                url: SharedString::from(format!("https://example.com/{i}")),
+            }]);
+            ChatRowModel {
+                chat_index: 0,
+                sender: SharedString::from("User"),
+                sender_session: 1,
+                time: SharedString::from("12:00:00"),
+                body: SharedString::from(format!("msg-{i}")),
+                target: SharedString::from("频道"),
+                target_badge: SharedString::from("频道"),
+                has_target_badge: false,
+                is_system: false,
+                is_self: false,
+                links: ModelRc::new(link_vm),
+                has_links: true,
+                has_inline_image: false,
+                inline_image: slint::Image::default(),
+                inline_image_w: 0.0,
+                inline_image_h: 0.0,
+                inline_image_info: SharedString::default(),
+                extra_image_count: 0,
+            }
+        };
+
+        let initial: Vec<ChatRowModel> = (0..120).map(make_row).collect();
+        let initial_ptrs: Vec<*const VecModel<crate::RichLinkModel>> = initial
+            .iter()
+            .map(|r| {
+                r.links
+                    .as_any()
+                    .downcast_ref::<VecModel<crate::RichLinkModel>>()
+                    .unwrap() as *const _
+            })
+            .collect();
+
+        let mut model = ModelRc::new(VecModel::from(initial));
+        // Simulate rolling window dropping oldest 1 entry and appending 120.
+        let rolled: Vec<ChatRowModel> = (1..121).map(make_row).collect();
+        let current = model.clone();
+        sync_chat_model_rc(&current, rolled, |m| model = m);
+
+        assert_eq!(model.row_count(), 120);
+        for i in 0..119 {
+            let row = model.row_data(i).unwrap();
+            assert_eq!(row.body.as_str(), format!("msg-{}", i + 1));
+            let ptr = row
+                .links
+                .as_any()
+                .downcast_ref::<VecModel<crate::RichLinkModel>>()
+                .unwrap() as *const _;
+            // Exact same inner VecModel proves row i was shifted via remove(0), NOT rewritten via set_row_data!
+            assert_eq!(ptr, initial_ptrs[i + 1], "row {i} was unnecessarily rewritten");
+        }
+        assert_eq!(model.row_data(119).unwrap().body.as_str(), "msg-120");
+    }
 }

@@ -317,8 +317,8 @@ fn b64_val(b: u8) -> Option<u8> {
 
 static NEXT_CHAT_IMAGE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Maximum decoded thumbnail dimension (2x HiDPI for the 260px logical chat preview box).
-pub const CHAT_THUMB_MAX_DIM: u32 = 520;
+/// Maximum decoded thumbnail dimension (~1.48x supersampled for the 260px logical chat box).
+pub const CHAT_THUMB_MAX_DIM: u32 = 384;
 
 /// Decoded aspect-preserving chat image bitmap safe for Slint display and saving to disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,6 +331,29 @@ pub struct ChatImage {
     pub orig_height: u32,
     pub raw_bytes: Vec<u8>,
     pub ext: String,
+}
+
+/// Downscales an already-decoded thumbnail's RGBA buffer to fit `max_dim × max_dim` and assigns
+/// a fresh `id` so UI caches drop the older, larger bitmap automatically. Returns `None` if already small.
+pub fn compact_chat_image_rgba(img: &ChatImage, max_dim: u32) -> Option<ChatImage> {
+    if max_dim == 0 || (img.width <= max_dim && img.height <= max_dim) {
+        return None;
+    }
+    let rgba_buf = RgbaImage::from_raw(img.width, img.height, img.rgba.clone())?;
+    let resized = DynamicImage::ImageRgba8(rgba_buf)
+        .resize(max_dim, max_dim, FilterType::Triangle)
+        .to_rgba8();
+    let (width, height) = resized.dimensions();
+    Some(ChatImage {
+        id: NEXT_CHAT_IMAGE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        width,
+        height,
+        rgba: resized.into_raw(),
+        orig_width: img.orig_width,
+        orig_height: img.orig_height,
+        raw_bytes: img.raw_bytes.clone(),
+        ext: img.ext.clone(),
+    })
 }
 
 fn format_extension(fmt: image::ImageFormat) -> Option<&'static str> {

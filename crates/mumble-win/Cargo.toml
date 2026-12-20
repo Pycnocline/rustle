@@ -10,7 +10,7 @@ name = "mumble_win"
 path = "src/lib.rs"
 
 [[bin]]
-name = "mumble-lite"
+name = "rustle"
 path = "src/main.rs"
 
 [features]
