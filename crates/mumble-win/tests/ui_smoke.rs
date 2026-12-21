@@ -29,8 +29,8 @@ use mumble_win::app_ui::{
     hotkey_idx_from_bind, open_channel_modal, open_connect_modal, open_server_hub_modal,
     open_settings_modal, open_tofu_modal, open_user_modal, parse_connect_inputs,
     read_new_acl_rule_from_ui, read_settings_from_ui, stage_pending_chat_images, sync_acl_model,
-    sync_diagnostics, sync_settings_device_models, sync_structural, sync_user_modal_live,
-    update_chat_target_ui,
+    sync_diagnostics, sync_mic_monitor, sync_settings_device_models, sync_structural,
+    sync_user_modal_live, update_chat_target_ui,
 };
 use mumble_win::ui_modals::SettingsModalChoices;
 use mumble_win::{AppWindow, ComboPopup, I18n, RichHover, Theme, Tooltip};
@@ -778,6 +778,11 @@ fn build_rich_snapshot() -> UiSnapshot {
             aec_erle_db: 14.3,
             aec_delay_ms: 40,
             tx_ns_reduction_db: 11.4,
+            tx_gate_rms_db: -22.0,
+            vad_gate_reason: 1,
+            voiceprint_score: -1.0,
+            voiceprint_enrolling: false,
+            voiceprint_enroll_progress: 0,
         },
         pending_tofu: None,
         audio_settings: AudioSettings {
@@ -1616,57 +1621,139 @@ fn slint_ui_interactive_and_visual_screenshots() {
 
     *settings_choices.borrow_mut() =
         open_settings_modal(&app, &cfg, &snap.devices, &snap, &cert_tmp_dir);
+    assert!(!app.get_set_mic_advanced());
+    assert!(!app.get_set_rx_advanced());
+    assert!(!app.get_set_cues_custom_expanded());
     assert_eq!(app.get_set_tx_ns_idx(), 2);
     assert_eq!(app.get_set_rx_ns_idx(), 0);
-    assert_eq!(app.get_set_preroll_idx(), 1);
+    assert!((app.get_set_vad_thresh_pct() - 45.0).abs() < 0.01);
+    assert!((app.get_set_vad_min_db() - (-42.0)).abs() < 0.01);
+    assert!((app.get_set_vad_hangover_ms() - 420.0).abs() < 0.01);
+    assert!((app.get_set_vad_preroll_ms() - 120.0).abs() < 0.01);
+    assert!((app.get_set_aec_delay_ms() - 40.0).abs() < 0.01);
+    assert!((app.get_set_vp_thresh_pct() - 58.0).abs() < 0.01);
     assert_eq!(app.get_set_tx_redundancy_idx(), 1);
     assert!(app.get_set_neteq_timescale());
     assert_eq!(app.get_set_deesser_idx(), 1);
     assert!(app.get_set_dugan());
     assert!(app.get_set_spatial());
     assert_eq!(app.get_set_spatial_mode_idx(), 0);
-    assert_eq!(app.get_set_spatial_width_idx(), 1);
+    assert!((app.get_set_spatial_width_deg() - 40.0).abs() < 0.01);
     assert_eq!(app.get_set_spatial_strength_idx(), 1);
     assert_eq!(app.get_set_spatial_cooldown_idx(), 1);
     assert!(app.get_set_spectral_unmask());
     assert_eq!(app.get_set_comfort_ambience_idx(), 1);
     assert!(app.get_set_rx_lufs());
+    assert!((app.get_set_priority_duck_db() - 7.0).abs() < 0.01);
     assert_eq!(app.get_set_opus_enhance_idx(), 1);
     assert!(app.get_set_opus_bwe());
+    assert_eq!(app.get_set_bitrate_min_kbps(), 6.0);
+    assert_eq!(app.get_set_bitrate_max_kbps(), 112.0);
+    assert!(app.get_set_bitrate_hint().contains("128"));
+    assert!(app.get_set_avatar_limit_hint().contains("128"));
 
-    // Preset #2 ("Noisy Room Max AI") updates coordinated TX/RX DeepFilter3, Pre-Roll, DRED, De-Esser & Ambience
+    // sync_mic_monitor reflects Idle (0), Open (1), BlockedByLevel (2), BlockedByVoiceprint (3), and enrollment progress
+    {
+        let mut diag = mumble_core::AudioDiagnosticsSnapshot::default();
+        sync_mic_monitor(&app, &diag, false);
+        assert!(!app.get_set_live_audio_active());
+        assert_eq!(app.get_set_live_rms_text().as_str(), "-∞ dB");
+        assert_eq!(app.get_set_live_gate_reason(), 0);
+
+        diag.tx_gate_rms_db = -30.0;
+        diag.vad_probability = 0.72;
+        diag.vad_gate_reason = 1; // Open
+        diag.voiceprint_score = 0.81;
+        diag.voiceprint_enrolling = true;
+        diag.voiceprint_enroll_progress = 64;
+        sync_mic_monitor(&app, &diag, true);
+        assert!(app.get_set_live_audio_active());
+        assert!((app.get_set_live_rms_norm() - 0.5).abs() < 0.01);
+        assert_eq!(app.get_set_live_rms_text().as_str(), "-30 dB");
+        assert!((app.get_set_live_vad_prob() - 0.72).abs() < 0.01);
+        assert_eq!(app.get_set_live_gate_reason(), 1);
+        assert!((app.get_set_live_vp_score() - 0.81).abs() < 0.01);
+        assert!(app.get_set_vp_enrolling());
+        assert!((app.get_set_vp_enroll_pct() - 64.0).abs() < 0.01);
+
+        diag.vad_gate_reason = 2; // BlockedByLevel
+        sync_mic_monitor(&app, &diag, true);
+        assert_eq!(app.get_set_live_gate_reason(), 2);
+
+        diag.vad_gate_reason = 3; // BlockedByVoiceprint
+        diag.voiceprint_enrolling = false;
+        diag.voiceprint_enroll_progress = 0;
+        sync_mic_monitor(&app, &diag, true);
+        assert_eq!(app.get_set_live_gate_reason(), 3);
+        assert!(!app.get_set_vp_enrolling());
+    }
+
+    // Preset #2 ("Strong Denoise") updates coordinated TX/RX DeepFilter3, Pre-Roll, DRED, De-Esser & Ambience
     app.invoke_apply_audio_preset(2);
     assert_eq!(app.get_set_tx_ns_idx(), 3);
     assert_eq!(app.get_set_rx_ns_idx(), 2);
-    assert_eq!(app.get_set_preroll_idx(), 2);
+    assert!((app.get_set_vad_thresh_pct() - 62.0).abs() < 0.01);
+    assert!((app.get_set_vad_min_db() - (-36.0)).abs() < 0.01);
+    assert!((app.get_set_vad_hangover_ms() - 480.0).abs() < 0.01);
+    assert!((app.get_set_vad_preroll_ms() - 140.0).abs() < 0.01);
     assert_eq!(app.get_set_tx_redundancy_idx(), 2);
     assert_eq!(app.get_set_deesser_idx(), 2);
     assert_eq!(app.get_set_comfort_ambience_idx(), 2);
     assert!(app.get_set_spatial());
-    assert_eq!(app.get_set_spatial_width_idx(), 0);
+    assert!((app.get_set_spatial_width_deg() - 25.0).abs() < 0.01);
     assert_eq!(app.get_set_spatial_strength_idx(), 0);
-    assert!(app.get_set_ducking());
-    assert_eq!(app.get_set_tx_duck_idx(), 2);
-    assert_eq!(app.get_set_lufs_boost_idx(), 2);
+    assert!((app.get_set_priority_duck_db() - 7.0).abs() < 0.01);
+    assert!((app.get_set_tx_duck_db() - 10.0).abs() < 0.01);
+    assert!((app.get_set_lufs_boost() - 18.0).abs() < 0.01);
+    assert!((app.get_set_limiter_ceil() - (-3.0)).abs() < 0.01);
     assert!(!app.get_set_preset_notice().is_empty());
 
-    // Preset #3 ("Studio Raw") clears ducking, TX duck, AEC & restores LUFS defaults; Preset #0 restores balanced defaults
+    // Preset #3 ("Direct Audio") clears ducking, TX duck, AEC, clamps 128 kbps target to server 112 kbps max; Preset #0 restores balanced defaults
     app.invoke_apply_audio_preset(3);
     assert!(!app.get_set_spatial());
-    assert!(!app.get_set_ducking());
-    assert_eq!(app.get_set_tx_duck_idx(), 0);
+    assert!((app.get_set_priority_duck_db() - 0.0).abs() < 0.01);
+    assert!((app.get_set_tx_duck_db() - 0.0).abs() < 0.01);
+    assert!((app.get_set_vad_min_db() - (-60.0)).abs() < 0.01);
     assert!(!app.get_set_aec());
-    assert_eq!(app.get_set_lufs_boost_idx(), 0);
+    assert!((app.get_set_lufs_boost() - 6.0).abs() < 0.01);
+    assert_eq!(app.get_set_bitrate_kbps(), 112.0);
     app.invoke_apply_audio_preset(0);
     assert!(app.get_set_spatial());
     assert_eq!(app.get_set_spatial_mode_idx(), 0);
-    assert_eq!(app.get_set_spatial_width_idx(), 1);
+    assert!((app.get_set_spatial_width_deg() - 40.0).abs() < 0.01);
     assert_eq!(app.get_set_spatial_strength_idx(), 1);
     assert_eq!(app.get_set_spatial_cooldown_idx(), 1);
-    assert!(app.get_set_ducking());
-    assert_eq!(app.get_set_tx_duck_idx(), 0);
-    assert_eq!(app.get_set_lufs_boost_idx(), 1);
+    assert!((app.get_set_priority_duck_db() - 7.0).abs() < 0.01);
+    assert!((app.get_set_tx_duck_db() - 0.0).abs() < 0.01);
+    assert!((app.get_set_lufs_boost() - 12.0).abs() < 0.01);
     assert_eq!(app.get_set_lufs_speed_idx(), 1);
+    assert_eq!(app.get_set_bitrate_kbps(), 40.0);
+
+    // Unedited high bitrate (192 kbps) is preserved when saving Settings on a 72 kbps server
+    {
+        let mut cfg_hi = cfg.clone();
+        cfg_hi.audio.opus_bitrate_bps = 192_000;
+        let mut snap_72k = snap.clone();
+        if let Some(si) = snap_72k.server_info.as_mut() {
+            si.max_bandwidth_bps = Some(72_000);
+        }
+        let choices_72k = open_settings_modal(&app, &cfg_hi, &snap_72k.devices, &snap_72k, &cert_tmp_dir);
+        assert_eq!(app.get_set_bitrate_max_kbps(), 56.0);
+        assert_eq!(app.get_set_bitrate_kbps(), 56.0);
+        assert!(!app.get_set_bitrate_edited());
+        let (audio_saved, ..) =
+            read_settings_from_ui(&app, &cfg_hi, &snap_72k.devices, &snap_72k, &choices_72k);
+        assert_eq!(audio_saved.opus_bitrate_bps, 192_000);
+
+        // Offline / unlimited server exposes full 6..=320 kbps Mumble 20 ms range
+        let mut snap_offline = snap.clone();
+        snap_offline.server_info = None;
+        let _ = open_settings_modal(&app, &cfg_hi, &snap_offline.devices, &snap_offline, &cert_tmp_dir);
+        assert_eq!(app.get_set_bitrate_max_kbps(), 320.0);
+        assert_eq!(app.get_set_bitrate_kbps(), 192.0);
+        app.invoke_apply_audio_preset(3);
+        assert_eq!(app.get_set_bitrate_kbps(), 128.0);
+    }
 
     // Re-open resets preset notice and checks device preservation & minimize-to-tray sync
     *settings_choices.borrow_mut() =
@@ -1700,27 +1787,33 @@ fn slint_ui_interactive_and_visual_screenshots() {
     }
 
     app.set_set_tx_idx(0); // PushToTalk
-    app.set_set_preroll_idx(0); // 100 ms
+    app.set_set_vad_thresh_pct(52.0);
+    app.set_set_vad_min_db(-38.0);
+    app.set_set_vad_hangover_ms(760.0);
+    app.set_set_vad_preroll_ms(100.0);
+    app.set_set_aec_delay_ms(90.0);
+    app.set_set_vp_thresh_pct(67.0);
     app.set_set_tx_redundancy_idx(0); // Off
     app.set_set_tx_ns_idx(3); // Strong (30 dB)
     app.set_set_rx_ns_idx(4); // Max (Full AI)
     app.set_set_neteq_timescale(false);
     app.set_set_deesser_idx(0); // Off
     app.set_set_spatial_mode_idx(1); // ChannelFixed
-    app.set_set_spatial_width_idx(2); // Wide (±55°)
+    app.set_set_spatial_width_deg(55.0);
     app.set_set_spatial_strength_idx(2); // Deep
     app.set_set_spatial_cooldown_idx(3); // Keep in Channel (0)
     app.set_set_dugan(false);
     app.set_set_spectral_unmask(false);
     app.set_set_comfort_ambience_idx(2); // RoomCozy
     app.set_set_rx_lufs(false);
-    app.set_set_lufs_floor_idx(2); // -20 LUFS
-    app.set_set_lufs_ceil_idx(1); // -14 LUFS
-    app.set_set_lufs_boost_idx(2); // +18 dB
+    app.set_set_lufs_floor(-20.0);
+    app.set_set_lufs_ceil(-14.0);
+    app.set_set_lufs_boost(18.0);
     app.set_set_lufs_speed_idx(2); // Fast (2)
-    app.set_set_tx_duck_idx(2); // -10 dB
-    app.set_set_mic_gain_idx(3); // +12 dB
-    app.set_set_limiter_ceil_idx(1); // -3 dBTP
+    app.set_set_priority_duck_db(9.0);
+    app.set_set_tx_duck_db(10.0);
+    app.set_set_mic_gain_db(12.0);
+    app.set_set_limiter_ceil(-3.0);
     app.set_set_eq_idx(2); // WarmSoft
     app.set_set_opus_enhance_idx(3); // NoLACE
     app.set_set_opus_bwe(false);
@@ -1734,7 +1827,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.set_set_cue_vol_pct(75.0);
     app.set_set_tts_enabled(true);
     app.set_set_tts_vol_pct(60.0);
-    app.set_set_tts_rate_idx(3); // Fast (rate = 3)
+    app.set_set_tts_rate(3.0);
     app.set_set_tts_mute_deaf(true);
     app.set_set_tts_channel(true);
     app.invoke_save_settings_clicked();
@@ -1745,7 +1838,13 @@ fn slint_ui_interactive_and_visual_screenshots() {
         .clone()
         .expect("settings submit recorded");
     assert_eq!(saved.0.transmit_mode, ConfigTransmitMode::PushToTalk);
+    assert!((saved.0.vad_threshold - 0.52).abs() < 0.001);
+    assert!((saved.0.vad_min_db - (-38.0)).abs() < 0.01);
+    assert_eq!(saved.0.vad_hangover_ms, 760);
     assert_eq!(saved.0.vad_preroll_ms, 100);
+    assert_eq!(saved.0.aec_initial_delay_ms, 90);
+    assert!(!saved.0.voiceprint_enabled); // disabled without saved profile
+    assert!((saved.0.voiceprint_threshold - 0.67).abs() < 0.001);
     assert_eq!(saved.0.tx_redundancy_mode, ConfigTxRedundancyMode::Off);
     assert_eq!(saved.0.tx_ns_level, ConfigDeepFilterStrength::Strong30dB);
     assert_eq!(saved.0.rx_denoise_strength, ConfigDeepFilterStrength::Max);
@@ -1764,6 +1863,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert!((saved.0.auto_level_ceiling_lufs - (-14.0)).abs() < 0.01);
     assert!((saved.0.auto_level_max_boost_db - 18.0).abs() < 0.01);
     assert_eq!(saved.0.auto_level_speed, 2);
+    assert!((saved.0.smart_ducking_db - 9.0).abs() < 0.01);
     assert!((saved.0.tx_ducking_db - 10.0).abs() < 0.01);
     assert!((saved.0.mic_gain_db - 12.0).abs() < 0.01);
     assert!((saved.0.limiter_ceiling_dbtp - (-3.0)).abs() < 0.01);
@@ -1855,6 +1955,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert_eq!(app.get_active_modal().as_str(), "server");
     let srv_info = app.get_server_info_text();
     assert!(srv_info.contains("Welcome to Pycnocline Mumble"));
+    assert!(srv_info.contains("5000"));
+    assert!(srv_info.contains("128 KB"));
     assert!(!srv_info.contains("<p>") && !srv_info.contains("<b>"));
     assert_eq!(app.get_access_tokens().row_count(), 2);
     assert_eq!(app.get_ban_entries().row_count(), 2);
@@ -2683,29 +2785,41 @@ fn slint_ui_interactive_and_visual_screenshots() {
         assert!(live_app.invoke_ptt_capture_key_event("g".into()));
         assert!(!live_app.get_set_ptt_capturing());
         assert_eq!(live_app.get_set_ptt_val().as_str(), "G");
-        live_app.set_set_preroll_idx(2); // 150 ms
+        live_app.invoke_start_voiceprint_enroll();
+        assert!(live_app.get_set_vp_enrolling());
+        live_app.invoke_cancel_voiceprint_enroll();
+        assert!(!live_app.get_set_vp_enrolling());
+        live_app.set_set_vad_thresh_pct(55.0);
+        live_app.set_set_vad_min_db(-37.0);
+        live_app.set_set_vad_hangover_ms(640.0);
+        live_app.set_set_vad_preroll_ms(150.0);
+        live_app.set_set_aec_delay_ms(80.0);
+        live_app.set_set_vp_thresh_pct(63.0);
         live_app.set_set_tx_redundancy_idx(2); // Always On
         live_app.set_set_tx_ns_idx(1); // Light (12 dB)
         live_app.set_set_rx_ns_idx(3); // Strong (30 dB)
         live_app.set_set_neteq_timescale(false);
         live_app.set_set_deesser_idx(2); // Strong
+        live_app.set_set_spatial_width_deg(50.0);
         live_app.set_set_dugan(false);
         live_app.set_set_spectral_unmask(false);
         live_app.set_set_comfort_ambience_idx(0); // Off
         live_app.set_set_rx_lufs(false);
-        live_app.set_set_lufs_floor_idx(2); // -20 LUFS
-        live_app.set_set_lufs_ceil_idx(1); // -14 LUFS
-        live_app.set_set_lufs_boost_idx(2); // +18 dB
+        live_app.set_set_lufs_floor(-20.0);
+        live_app.set_set_lufs_ceil(-14.0);
+        live_app.set_set_lufs_boost(18.0);
         live_app.set_set_lufs_speed_idx(2); // Fast
-        live_app.set_set_tx_duck_idx(2); // -10 dB
-        live_app.set_set_mic_gain_idx(3); // +12 dB
-        live_app.set_set_limiter_ceil_idx(1); // -3 dBTP
+        live_app.set_set_priority_duck_db(8.0);
+        live_app.set_set_tx_duck_db(10.0);
+        live_app.set_set_mic_gain_db(12.0);
+        live_app.set_set_limiter_ceil(-3.0);
         live_app.set_set_eq_idx(2); // WarmSoft
         live_app.set_set_opus_enhance_idx(3); // NoLACE
         live_app.set_set_opus_bwe(false);
         live_app.set_set_hpf(false);
         live_app.set_set_force_tcp(true);
         live_app.set_set_show_user_count(false);
+        live_app.set_set_tts_rate(4.0);
         live_app.set_set_hk_mute_idx(hotkey_idx_from_bind(Some(PttKeyBind::F2)) as i32);
         live_app.set_set_hk_ptm_idx(hotkey_idx_from_bind(Some(PttKeyBind::KeyB)) as i32);
         live_app.set_set_hk_rec_idx(hotkey_idx_from_bind(Some(PttKeyBind::F4)) as i32);
@@ -2717,7 +2831,12 @@ fn slint_ui_interactive_and_visual_screenshots() {
         let persisted = AppConfig::load_from_dir(&e2e_dir);
         assert_eq!(persisted.audio.transmit_mode, ConfigTransmitMode::PushToTalk);
         assert_eq!(persisted.audio.ptt_key, PttKeyBind::CustomVk(0x47));
+        assert!((persisted.audio.vad_threshold - 0.55).abs() < 0.001);
+        assert!((persisted.audio.vad_min_db - (-37.0)).abs() < 0.01);
+        assert_eq!(persisted.audio.vad_hangover_ms, 640);
         assert_eq!(persisted.audio.vad_preroll_ms, 150);
+        assert_eq!(persisted.audio.aec_initial_delay_ms, 80);
+        assert!((persisted.audio.voiceprint_threshold - 0.63).abs() < 0.001);
         assert_eq!(
             persisted.audio.tx_redundancy_mode,
             ConfigTxRedundancyMode::AlwaysOn
@@ -2729,6 +2848,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         );
         assert!(!persisted.audio.neteq_time_scale_enabled);
         assert_eq!(persisted.audio.deesser_mode, ConfigDeEsserMode::Strong);
+        assert!((persisted.audio.spatial_width_deg - 50.0).abs() < 0.01);
         assert!(!persisted.audio.dugan_automixer_enabled);
         assert!(!persisted.audio.spectral_unmasking_enabled);
         assert_eq!(persisted.audio.comfort_ambience, ConfigComfortAmbience::Off);
@@ -2738,6 +2858,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         assert!((persisted.audio.auto_level_ceiling_lufs - (-14.0)).abs() < 0.01);
         assert!((persisted.audio.auto_level_max_boost_db - 18.0).abs() < 0.01);
         assert_eq!(persisted.audio.auto_level_speed, 2);
+        assert!((persisted.audio.smart_ducking_db - 8.0).abs() < 0.01);
         assert!((persisted.audio.tx_ducking_db - 10.0).abs() < 0.01);
         assert!((persisted.audio.mic_gain_db - 12.0).abs() < 0.01);
         assert!((persisted.audio.limiter_ceiling_dbtp - (-3.0)).abs() < 0.01);
@@ -2747,6 +2868,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         assert!(!persisted.audio.enable_hpf);
         assert!(persisted.network.force_tcp);
         assert!(!persisted.ui.show_user_count);
+        assert_eq!(persisted.tts.rate, 4);
         assert_eq!(persisted.shortcuts.toggle_mute, Some(PttKeyBind::F2));
         assert_eq!(persisted.shortcuts.push_to_mute, Some(PttKeyBind::KeyB));
         assert_eq!(persisted.shortcuts.toggle_record, Some(PttKeyBind::F4));

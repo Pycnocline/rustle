@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use mumble_dsp::{
     AutoLevelConfig, ComfortAmbienceMode, DEFAULT_PREROLL_MS, DeEsserMode, DeepFilterStrength,
     MixerConfig, OpusDecoderConfig, OpusDecoderEnhanceMode, RxEqPreset, SpatialConfig,
-    SpatialSeatMode, SpatialStrength, TransmitMode, TxConfig, TxRedundancyMode, UserRxNsOverride,
-    UserSpatialSeatOverride,
+    SpatialSeatMode, SpatialStrength, SpeakerVoiceprint, TransmitMode, TxConfig,
+    TxRedundancyMode, UserRxNsOverride, UserSpatialSeatOverride,
 };
 use serde::{Deserialize, Serialize};
 
@@ -449,6 +449,54 @@ impl From<UserSpatialSeatOverride> for ConfigUserSpatialSeat {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct ConfigSpeakerVoiceprint {
+    pub version: u8,
+    pub mfcc_mean: [f32; 16],
+    pub mfcc_std: [f32; 16],
+    pub log_f0_mean: f32,
+    pub log_f0_std: f32,
+    pub prox_mean: f32,
+    pub prox_std: f32,
+    pub centroid_mean: f32,
+    pub centroid_std: f32,
+    pub sample_frames: u32,
+}
+
+impl From<SpeakerVoiceprint> for ConfigSpeakerVoiceprint {
+    fn from(v: SpeakerVoiceprint) -> Self {
+        Self {
+            version: v.version,
+            mfcc_mean: v.mfcc_mean,
+            mfcc_std: v.mfcc_std,
+            log_f0_mean: v.log_f0_mean,
+            log_f0_std: v.log_f0_std,
+            prox_mean: v.prox_mean,
+            prox_std: v.prox_std,
+            centroid_mean: v.centroid_mean,
+            centroid_std: v.centroid_std,
+            sample_frames: v.sample_frames,
+        }
+    }
+}
+
+impl From<ConfigSpeakerVoiceprint> for SpeakerVoiceprint {
+    fn from(v: ConfigSpeakerVoiceprint) -> Self {
+        Self {
+            version: v.version,
+            mfcc_mean: v.mfcc_mean,
+            mfcc_std: v.mfcc_std,
+            log_f0_mean: v.log_f0_mean,
+            log_f0_std: v.log_f0_std,
+            prox_mean: v.prox_mean,
+            prox_std: v.prox_std,
+            centroid_mean: v.centroid_mean,
+            centroid_std: v.centroid_std,
+            sample_frames: v.sample_frames,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AudioSettings {
     /// None = Default device with Windows Automatic Stream Routing.
@@ -479,10 +527,18 @@ pub struct AudioSettings {
     pub ptt_key: PttKeyBind,
     #[serde(default = "default_vad_thresh")]
     pub vad_threshold: f32,
+    #[serde(default = "default_vad_min_db")]
+    pub vad_min_db: f32,
     #[serde(default = "default_hangover_ms")]
     pub vad_hangover_ms: u32,
     #[serde(default = "default_preroll_ms")]
     pub vad_preroll_ms: u32,
+    #[serde(default)]
+    pub voiceprint_enabled: bool,
+    #[serde(default = "default_voiceprint_threshold")]
+    pub voiceprint_threshold: f32,
+    #[serde(default)]
+    pub speaker_profile: Option<ConfigSpeakerVoiceprint>,
     #[serde(default = "default_bitrate")]
     pub opus_bitrate_bps: i32,
     #[serde(default)]
@@ -571,8 +627,12 @@ impl Default for AudioSettings {
             transmit_mode: ConfigTransmitMode::Vad,
             ptt_key: PttKeyBind::RightCtrl,
             vad_threshold: 0.45,
+            vad_min_db: default_vad_min_db(),
             vad_hangover_ms: 420,
             vad_preroll_ms: DEFAULT_PREROLL_MS,
+            voiceprint_enabled: false,
+            voiceprint_threshold: default_voiceprint_threshold(),
+            speaker_profile: None,
             opus_bitrate_bps: 40_000,
             tx_redundancy_mode: ConfigTxRedundancyMode::AutoAdaptive,
             neteq_time_scale_enabled: true,
@@ -612,6 +672,33 @@ impl Default for AudioSettings {
     }
 }
 
+/// Approximate 20 ms (50 pkt/s) wire overhead for Mumble UDP voice packets (~40 B/pkt).
+pub const MUMBLE_UDP_OVERHEAD_20MS_BPS: i32 = 16_000;
+/// Approximate 20 ms (50 pkt/s) wire overhead for Mumble TCP-tunnelled voice packets (~50 B/pkt).
+pub const MUMBLE_TCP_OVERHEAD_20MS_BPS: i32 = 20_000;
+
+/// Returns `(min_bps, max_bps)` of usable Opus audio bitrate for 20 ms Mumble frames
+/// given the server's advertised `max_bandwidth_bps` (`None` or `Some(0)` = unlimited)
+/// and whether TCP voice tunnelling is active.
+pub fn mumble_bitrate_bounds(max_bandwidth_bps: Option<u32>, force_tcp: bool) -> (i32, i32) {
+    let min_bps = mumble_dsp::OPUS_MIN_BITRATE_BPS;
+    let hard_max = mumble_dsp::MUMBLE_20MS_MAX_BITRATE_BPS;
+    match max_bandwidth_bps {
+        Some(bw) if bw > 0 => {
+            let overhead = if force_tcp {
+                MUMBLE_TCP_OVERHEAD_20MS_BPS
+            } else {
+                MUMBLE_UDP_OVERHEAD_20MS_BPS
+            };
+            let raw_max = (bw as i64).saturating_sub(i64::from(overhead));
+            // Round down to nearest 1 kbps while staying within [min_bps, hard_max].
+            let rounded = ((raw_max / 1000) * 1000) as i32;
+            (min_bps, rounded.clamp(min_bps, hard_max))
+        }
+        _ => (min_bps, hard_max),
+    }
+}
+
 impl AudioSettings {
     pub fn to_tx_config(&self) -> TxConfig {
         let denoise_strength = if !self.enable_ns {
@@ -624,14 +711,18 @@ impl AudioSettings {
             enable_aec3: self.enable_aec3 && self.loopback_aec_enabled,
             denoise_strength,
             enable_agc2: self.enable_agc2,
-            aec_initial_delay_ms: self.aec_initial_delay_ms,
+            aec_initial_delay_ms: self.aec_initial_delay_ms.clamp(0, 200),
             transmit_mode: self.transmit_mode.into(),
-            vad_threshold: self.vad_threshold,
-            vad_hangover_ms: self.vad_hangover_ms,
-            vad_preroll_ms: self.vad_preroll_ms.clamp(100, 150),
+            vad_threshold: self.vad_threshold.clamp(0.05, 0.95),
+            vad_min_db: self.vad_min_db.clamp(-60.0, -15.0),
+            vad_hangover_ms: self.vad_hangover_ms.clamp(100, 1500),
+            vad_preroll_ms: self.vad_preroll_ms.min(150),
             bitrate_bps: self.opus_bitrate_bps,
-            mic_gain_db: self.mic_gain_db,
+            mic_gain_db: self.mic_gain_db.clamp(-12.0, 24.0),
             redundancy_mode: self.tx_redundancy_mode.into(),
+            voiceprint_enabled: self.voiceprint_enabled,
+            voiceprint_threshold: self.voiceprint_threshold.clamp(0.35, 0.85),
+            speaker_profile: self.speaker_profile.map(Into::into),
         }
     }
 
@@ -1057,6 +1148,12 @@ fn default_aec_delay() -> i32 {
 fn default_vad_thresh() -> f32 {
     0.45
 }
+fn default_vad_min_db() -> f32 {
+    -42.0
+}
+fn default_voiceprint_threshold() -> f32 {
+    0.58
+}
 fn default_hangover_ms() -> u32 {
     420
 }
@@ -1402,5 +1499,52 @@ tx_ns_level = "Aggressive21dB"
             Some("C:\\cues\\mute.wav")
         );
         assert_eq!(decoded.tts, cfg.tts);
+    }
+
+    #[test]
+    fn mumble_bitrate_bounds_respects_server_and_transport_overhead() {
+        assert_eq!(mumble_bitrate_bounds(None, false), (6_000, 320_000));
+        assert_eq!(mumble_bitrate_bounds(Some(0), true), (6_000, 320_000));
+        assert_eq!(mumble_bitrate_bounds(Some(558_000), false), (6_000, 320_000));
+        assert_eq!(mumble_bitrate_bounds(Some(128_000), false), (6_000, 112_000));
+        assert_eq!(mumble_bitrate_bounds(Some(128_000), true), (6_000, 108_000));
+        assert_eq!(mumble_bitrate_bounds(Some(72_000), false), (6_000, 56_000));
+        assert_eq!(mumble_bitrate_bounds(Some(20_000), false), (6_000, 6_000));
+    }
+
+    #[test]
+    fn vad_and_voiceprint_config_roundtrip() {
+        let mut cfg = AppConfig::default();
+        cfg.audio.vad_min_db = -37.0;
+        cfg.audio.vad_hangover_ms = 920;
+        cfg.audio.vad_preroll_ms = 60;
+        cfg.audio.voiceprint_enabled = true;
+        cfg.audio.voiceprint_threshold = 0.64;
+        cfg.audio.speaker_profile = Some(ConfigSpeakerVoiceprint {
+            version: 1,
+            mfcc_mean: [0.5; 16],
+            mfcc_std: [2.0; 16],
+            log_f0_mean: 6.9,
+            log_f0_std: 0.25,
+            prox_mean: -0.4,
+            prox_std: 0.7,
+            centroid_mean: 9.8,
+            centroid_std: 0.5,
+            sample_frames: 220,
+        });
+        let s = toml::to_string_pretty(&cfg).unwrap();
+        let decoded: AppConfig = toml::from_str(&s).unwrap();
+        assert!((decoded.audio.vad_min_db - (-37.0)).abs() < 1e-4);
+        assert_eq!(decoded.audio.vad_hangover_ms, 920);
+        assert_eq!(decoded.audio.vad_preroll_ms, 60);
+        assert!(decoded.audio.voiceprint_enabled);
+        assert!((decoded.audio.voiceprint_threshold - 0.64).abs() < 1e-4);
+        assert_eq!(decoded.audio.speaker_profile, cfg.audio.speaker_profile);
+        let tx = decoded.audio.to_tx_config();
+        assert_eq!(tx.vad_min_db, -37.0);
+        assert_eq!(tx.vad_hangover_ms, 920);
+        assert_eq!(tx.vad_preroll_ms, 60);
+        assert!(tx.voiceprint_enabled);
+        assert!(tx.speaker_profile.is_some());
     }
 }

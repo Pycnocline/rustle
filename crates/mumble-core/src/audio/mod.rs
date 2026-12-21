@@ -70,6 +70,7 @@ pub struct CaptureWakeGate {
     pub loopback_active: Arc<AtomicBool>,
     pub tx_in_flight: Arc<AtomicBool>,
     pub mic_preview: Arc<AtomicBool>,
+    pub enroll_active: Arc<AtomicBool>,
 }
 
 impl CaptureWakeGate {
@@ -77,6 +78,8 @@ impl CaptureWakeGate {
     pub fn needs_tx_dsp(&self) -> bool {
         if self.loopback_active.load(Ordering::Relaxed)
             || self.tx_in_flight.load(Ordering::Relaxed)
+            || self.enroll_active.load(Ordering::Relaxed)
+            || self.mic_preview.load(Ordering::Relaxed)
         {
             return true;
         }
@@ -95,7 +98,7 @@ impl CaptureWakeGate {
 
     #[inline]
     pub fn needs_meter(&self) -> bool {
-        self.mic_preview.load(Ordering::Relaxed)
+        self.mic_preview.load(Ordering::Relaxed) || self.enroll_active.load(Ordering::Relaxed)
     }
 }
 

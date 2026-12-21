@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// Snapshot of audio diagnostics safe to read from the UI thread without locking.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -25,6 +25,14 @@ pub struct AudioDiagnosticsSnapshot {
     pub aec_delay_ms: i32,
     /// Estimated TX noise suppression attenuation in dB (0.0 when inactive/off).
     pub tx_ns_reduction_db: f32,
+    /// Post-DF3, pre-AGC RMS level used for near-field energy gating (`dBFS`).
+    pub tx_gate_rms_db: f32,
+    /// `0 = Idle, 1 = Open, 2 = BlockedByLevel, 3 = BlockedByVoiceprint`.
+    pub vad_gate_reason: u8,
+    /// `-1.0` when inactive / no voiced frame scored yet; otherwise `0.0..=1.0`.
+    pub voiceprint_score: f32,
+    pub voiceprint_enrolling: bool,
+    pub voiceprint_enroll_progress: u8,
 }
 
 /// Lock-free, allocation-free diagnostics shared between WASAPI RT threads, DSP threads, and UI.
@@ -36,6 +44,11 @@ pub struct AtomicAudioDiagnostics {
     processed_input_peak_db_bits: AtomicU32,
     has_processed_tx: AtomicBool,
     tx_ns_reduction_db_bits: AtomicU32,
+    tx_gate_rms_db_bits: AtomicU32,
+    vad_gate_reason: AtomicU8,
+    voiceprint_score_bits: AtomicU32,
+    voiceprint_enrolling: AtomicBool,
+    voiceprint_enroll_progress: AtomicU8,
     output_peak_db_bits: AtomicU32,
     vad_prob_bits: AtomicU32,
     vad_active: AtomicBool,
@@ -80,6 +93,11 @@ impl AtomicAudioDiagnostics {
             processed_input_peak_db_bits: AtomicU32::new(floor_bits),
             has_processed_tx: AtomicBool::new(false),
             tx_ns_reduction_db_bits: AtomicU32::new(0.0f32.to_bits()),
+            tx_gate_rms_db_bits: AtomicU32::new(floor_bits),
+            vad_gate_reason: AtomicU8::new(0),
+            voiceprint_score_bits: AtomicU32::new((-1.0f32).to_bits()),
+            voiceprint_enrolling: AtomicBool::new(false),
+            voiceprint_enroll_progress: AtomicU8::new(0),
             output_peak_db_bits: AtomicU32::new(floor_bits),
             vad_prob_bits: AtomicU32::new(0.0f32.to_bits()),
             vad_active: AtomicBool::new(false),
@@ -224,6 +242,42 @@ impl AtomicAudioDiagnostics {
         self.has_processed_tx.store(false, Ordering::Release);
         self.tx_ns_reduction_db_bits
             .store(0.0f32.to_bits(), Ordering::Relaxed);
+        self.tx_gate_rms_db_bits
+            .store(Self::FLOOR_DB.to_bits(), Ordering::Relaxed);
+        self.vad_gate_reason.store(0, Ordering::Relaxed);
+        self.voiceprint_score_bits
+            .store((-1.0f32).to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_tx_gate_metrics(&self, gate_rms_db: f32, gate_reason: u8, vp_score: f32) {
+        let rms = if gate_rms_db.is_finite() {
+            gate_rms_db.clamp(Self::FLOOR_DB, 0.0)
+        } else {
+            Self::FLOOR_DB
+        };
+        let score = if vp_score.is_finite() {
+            if vp_score < 0.0 {
+                -1.0
+            } else {
+                vp_score.clamp(0.0, 1.0)
+            }
+        } else {
+            -1.0
+        };
+        self.tx_gate_rms_db_bits
+            .store(rms.to_bits(), Ordering::Relaxed);
+        self.vad_gate_reason.store(gate_reason, Ordering::Relaxed);
+        self.voiceprint_score_bits
+            .store(score.to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_voiceprint_enroll_state(&self, enrolling: bool, progress_pct: u8) {
+        self.voiceprint_enrolling
+            .store(enrolling, Ordering::Relaxed);
+        self.voiceprint_enroll_progress
+            .store(progress_pct.min(100), Ordering::Relaxed);
     }
 
     #[inline]
@@ -321,6 +375,11 @@ impl AtomicAudioDiagnostics {
             aec_erle_db: f32::from_bits(self.aec_erle_db_bits.load(Ordering::Relaxed)),
             aec_delay_ms: self.aec_delay_ms.load(Ordering::Relaxed),
             tx_ns_reduction_db: f32::from_bits(self.tx_ns_reduction_db_bits.load(Ordering::Relaxed)),
+            tx_gate_rms_db: f32::from_bits(self.tx_gate_rms_db_bits.load(Ordering::Relaxed)),
+            vad_gate_reason: self.vad_gate_reason.load(Ordering::Relaxed),
+            voiceprint_score: f32::from_bits(self.voiceprint_score_bits.load(Ordering::Relaxed)),
+            voiceprint_enrolling: self.voiceprint_enrolling.load(Ordering::Relaxed),
+            voiceprint_enroll_progress: self.voiceprint_enroll_progress.load(Ordering::Relaxed),
         }
     }
 }

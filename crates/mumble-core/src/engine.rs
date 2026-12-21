@@ -26,7 +26,7 @@ use crate::audio::{
 use crate::avatar::{
     ChatImage, DecodedAvatar, clear_own_avatar, compact_chat_image_rgba, decode_avatar_rgba,
     encode_chat_images_html, extract_inline_chat_images, extract_rich_links,
-    format_outgoing_text_html, load_own_avatar, save_own_avatar,
+    format_outgoing_text_html, load_own_avatar, prepare_upload_avatar_bytes, save_own_avatar,
 };
 use crate::cert::{
     TofuCheckResult, TofuDecision, TofuPrompt, check_tofu, load_or_generate_identity,
@@ -308,14 +308,14 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 #[inline]
-fn effective_tx_config(audio: &AudioSettings, max_bandwidth_bps: Option<u32>) -> TxConfig {
+fn effective_tx_config(
+    audio: &AudioSettings,
+    max_bandwidth_bps: Option<u32>,
+    force_tcp: bool,
+) -> TxConfig {
     let mut cfg = audio.to_tx_config();
-    if let Some(bw) = max_bandwidth_bps
-        && bw > 0
-    {
-        let cap = (bw as i32).saturating_sub(22_000).max(12_000);
-        cfg.bitrate_bps = cfg.bitrate_bps.min(cap);
-    }
+    let (min_bps, max_bps) = crate::config::mumble_bitrate_bounds(max_bandwidth_bps, force_tcp);
+    cfg.bitrate_bps = cfg.bitrate_bps.clamp(min_bps, max_bps);
     cfg
 }
 
@@ -362,6 +362,12 @@ impl SelfVoiceState {
     }
 }
 
+enum TxThreadMsg {
+    UpdateConfig(TxConfig, bool),
+    StartEnroll,
+    CancelEnroll,
+}
+
 enum EngineCmd {
     Public(CoreCommand),
     SyncSelfVoice {
@@ -370,6 +376,7 @@ enum EngineCmd {
         is_deaf_action: bool,
         generation: u64,
     },
+    VoiceprintEnrolled(mumble_dsp::SpeakerVoiceprint),
 }
 
 /// UI-independent headless Mumble client core:
@@ -460,12 +467,13 @@ impl CoreEngine {
             loopback_active: Arc::clone(&loopback_active),
             tx_in_flight: Arc::new(AtomicBool::new(false)),
             mic_preview: Arc::new(AtomicBool::new(false)),
+            enroll_active: Arc::new(AtomicBool::new(false)),
         };
 
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel::<EngineCmd>();
         let (tx_opus_tx, tx_opus_rx) = tokio_mpsc::channel::<TxEncodedPacket>(64);
         let (mixer_tx, mixer_rx) = unbounded::<MixerMessage>();
-        let (tx_cfg_tx, tx_cfg_rx) = unbounded::<(TxConfig, bool)>();
+        let (tx_cfg_tx, tx_cfg_rx) = unbounded::<TxThreadMsg>();
         let (tx_swap_tx, tx_swap_rx) =
             unbounded::<Option<(rtrb::Consumer<f32>, rtrb::Consumer<f32>)>>();
         let (rec_tx_prod, rec_tx_cons) = rtrb::RingBuffer::<f32>::new(8_192);
@@ -488,6 +496,7 @@ impl CoreEngine {
             let snap_ver = Arc::clone(&snapshot_version);
             let notify = Arc::clone(&ui_notify);
             let shut = Arc::clone(&shutdown);
+            let engine_tx = cmd_tx.clone();
             let tx_cfg = tx_cfg_initial;
             if let Ok(jh) = thread::Builder::new()
                 .name("mumble-tx-dsp".to_owned())
@@ -496,6 +505,7 @@ impl CoreEngine {
                         tx_swap_rx,
                         tx_cfg_rx,
                         tx_opus_tx,
+                        engine_tx,
                         rec_tx_prod,
                         rec_flag,
                         diag,
@@ -888,8 +898,9 @@ impl Drop for CoreEngine {
 #[allow(clippy::too_many_arguments)]
 fn tx_dsp_thread_main(
     swap_rx: Receiver<Option<(rtrb::Consumer<f32>, rtrb::Consumer<f32>)>>,
-    cfg_rx: Receiver<(TxConfig, bool)>,
+    cfg_rx: Receiver<TxThreadMsg>,
     opus_tx: tokio_mpsc::Sender<TxEncodedPacket>,
+    engine_tx: tokio_mpsc::UnboundedSender<EngineCmd>,
     mut rec_tx_prod: rtrb::Producer<f32>,
     recording_flag: Arc<AtomicBool>,
     diagnostics: Arc<AtomicAudioDiagnostics>,
@@ -932,6 +943,7 @@ fn tx_dsp_thread_main(
     let mut prev_silent_alert = false;
     let mut tx_cleared = true;
     let mut muted_idle_since: Option<Instant> = None;
+    let mut pending_enroll = false;
 
     while !shutdown.load(Ordering::Acquire) {
         while let Ok(next_streams) = swap_rx.try_recv() {
@@ -940,14 +952,32 @@ fn tx_dsp_thread_main(
             ren_resampler.reset();
         }
 
-        while let Ok((new_cfg, _muted)) = cfg_rx.try_recv() {
-            tx_cfg = new_cfg;
-            wake_gate.ptt_mode.store(
-                new_cfg.transmit_mode == TransmitMode::PushToTalk,
-                Ordering::Release,
-            );
-            if let Some(p) = pipeline.as_mut() {
-                p.update_config(tx_cfg);
+        while let Ok(msg) = cfg_rx.try_recv() {
+            match msg {
+                TxThreadMsg::UpdateConfig(new_cfg, _muted) => {
+                    tx_cfg = new_cfg;
+                    wake_gate.ptt_mode.store(
+                        new_cfg.transmit_mode == TransmitMode::PushToTalk,
+                        Ordering::Release,
+                    );
+                    if let Some(p) = pipeline.as_mut() {
+                        p.update_config(tx_cfg);
+                    }
+                }
+                TxThreadMsg::StartEnroll => {
+                    pending_enroll = true;
+                    if let Some(p) = pipeline.as_mut() {
+                        p.start_voiceprint_enroll();
+                        pending_enroll = false;
+                    }
+                }
+                TxThreadMsg::CancelEnroll => {
+                    pending_enroll = false;
+                    if let Some(p) = pipeline.as_mut() {
+                        p.cancel_voiceprint_enroll();
+                    }
+                    diagnostics.set_voiceprint_enroll_state(false, 0);
+                }
             }
         }
 
@@ -1020,10 +1050,16 @@ fn tx_dsp_thread_main(
             || push_to_mute.load(Ordering::Relaxed)
             || server_tx_blocked.load(Ordering::Relaxed);
         let loopback_now = loopback_active.load(Ordering::Relaxed);
+        let mic_preview_now = wake_gate.mic_preview.load(Ordering::Acquire);
+        let enroll_now = wake_gate.enroll_active.load(Ordering::Acquire) || pending_enroll;
         let pipe_transmitting = pipeline.as_ref().is_some_and(TxPipeline::is_transmitting);
-        let idle_skip = (effective_muted || ptt_idle) && !pipe_transmitting && !loopback_now;
+        let idle_skip = (effective_muted || ptt_idle)
+            && !pipe_transmitting
+            && !loopback_now
+            && !mic_preview_now
+            && !enroll_now;
 
-        if effective_muted && !loopback_now && !pipe_transmitting {
+        if effective_muted && !loopback_now && !mic_preview_now && !enroll_now && !pipe_transmitting {
             if pipeline.is_some()
                 && muted_idle_since.get_or_insert_with(Instant::now).elapsed()
                     >= Duration::from_secs(15)
@@ -1041,7 +1077,9 @@ fn tx_dsp_thread_main(
         if ren_avail > 0
             && let Ok(chunk) = render_rx.read_chunk(ren_avail)
         {
-            if tx_cfg.enable_aec3 && ((!effective_muted && !ptt_idle) || loopback_now) {
+            if tx_cfg.enable_aec3
+                && ((!effective_muted && !ptt_idle) || loopback_now || mic_preview_now || enroll_now)
+            {
                 let (s1, s2) = chunk.as_slices();
                 ren_resampler.push_interleaved(s1);
                 if !s2.is_empty() {
@@ -1083,6 +1121,10 @@ fn tx_dsp_thread_main(
                 None => match TxPipeline::new(tx_cfg) {
                     Ok(mut p) => {
                         p.set_packet_loss_hint(last_loss_hint);
+                        if pending_enroll {
+                            p.start_voiceprint_enroll();
+                            pending_enroll = false;
+                        }
                         if tx_cfg.denoise_strength.is_enabled() {
                             crate::trim_process_memory();
                         }
@@ -1103,35 +1145,53 @@ fn tx_dsp_thread_main(
                 let muted_now = wake_gate.self_muted.load(Ordering::Acquire)
                     || push_to_mute.load(Ordering::Relaxed)
                     || server_tx_blocked.load(Ordering::Relaxed);
+                let preview_now = wake_gate.mic_preview.load(Ordering::Acquire);
+                let enrolling_now = pipe.is_voiceprint_enrolling();
                 let ptt_is_idle = tx_cfg.transmit_mode == TransmitMode::PushToTalk && !ptt;
-                let frame_idle = (muted_now || ptt_is_idle) && !loopback_now;
+                let frame_idle =
+                    (muted_now || ptt_is_idle) && !loopback_now && !preview_now && !enrolling_now;
                 if frame_idle && !pipe.is_transmitting() {
                     cap_resampler.reset();
                     break;
                 }
                 tx_cleared = false;
                 if tx_cfg.enable_aec3
-                    && ((!muted_now && !ptt_is_idle) || loopback_now)
+                    && ((!muted_now && !ptt_is_idle) || loopback_now || preview_now || enrolling_now)
                     && ren_resampler.pop_exact(&mut frame_ren)
                 {
                     pipe.feed_render_10ms(&frame_ren);
                 }
                 let target_now = if whisper_now { 1u8 } else { 0u8 };
+                let suppress_net_tx =
+                    !loopback_now && (muted_now || enrolling_now || (preview_now && ptt_is_idle));
+                let pipe_ptt = ptt || loopback_now || (preview_now && ptt_is_idle);
+                let pipe_muted = muted_now && !loopback_now && !preview_now;
                 if let Some(pkt) = pipe.process_capture_10ms_with_target(
                     &frame_cap,
-                    ptt || loopback_now,
-                    muted_now && !loopback_now,
+                    pipe_ptt,
+                    pipe_muted,
                     target_now,
                     Some(&diagnostics),
                 ) {
-                    let _ = opus_tx.try_send(pkt);
-                    while let Some(extra) = pipe.take_pending_packet() {
-                        let _ = opus_tx.try_send(extra);
+                    if !suppress_net_tx {
+                        let _ = opus_tx.try_send(pkt);
                     }
+                    while let Some(extra) = pipe.take_pending_packet() {
+                        if !suppress_net_tx {
+                            let _ = opus_tx.try_send(extra);
+                        }
+                    }
+                } else {
+                    while pipe.take_pending_packet().is_some() {}
+                }
+                if let Some(vp) = pipe.take_completed_voiceprint() {
+                    wake_gate.enroll_active.store(false, Ordering::Release);
+                    let _ = engine_tx.send(EngineCmd::VoiceprintEnrolled(vp));
                 }
                 if recording_flag.load(Ordering::Relaxed)
                     && !loopback_now
                     && !muted_now
+                    && !enrolling_now
                     && !ptt_is_idle
                     && diagnostics.snapshot().tx_active
                     && rec_tx_prod.slots() >= FRAME_SAMPLES_10MS
@@ -1147,7 +1207,9 @@ fn tx_dsp_thread_main(
                     chunk.commit_all();
                 }
             }
-            if tx_cfg.enable_aec3 && ((!effective_muted && !ptt_idle) || loopback_now) {
+            if tx_cfg.enable_aec3
+                && ((!effective_muted && !ptt_idle) || loopback_now || mic_preview_now || enroll_now)
+            {
                 while ren_resampler.available_samples() > FRAME_SAMPLES_10MS * 2
                     && ren_resampler.pop_exact(&mut frame_ren)
                 {
@@ -1172,7 +1234,9 @@ fn tx_dsp_thread_main(
         let muted_now = wake_gate.self_muted.load(Ordering::Acquire)
             || push_to_mute.load(Ordering::Relaxed)
             || server_tx_blocked.load(Ordering::Relaxed);
+        let enrolling_now = wake_gate.enroll_active.load(Ordering::Acquire);
         let speaking_now = !muted_now
+            && !enrolling_now
             && !(tx_cfg.transmit_mode == TransmitMode::PushToTalk && !ptt_now)
             && diag_snap.tx_active;
         let whispering_now = speaking_now && whisper_now;
@@ -2005,15 +2069,19 @@ fn handle_send_rich_message(
         return;
     };
 
-    let (allow_html, max_img_len) = snapshot
+    let (allow_html, max_msg_len, max_img_len) = snapshot
         .read()
         .ok()
         .and_then(|s| {
-            s.server_info
-                .as_ref()
-                .map(|si| (si.allow_html, si.max_image_message_length.unwrap_or(131_072)))
+            s.server_info.as_ref().map(|si| {
+                (
+                    si.allow_html,
+                    si.max_message_length,
+                    si.max_image_message_length.unwrap_or(131_072),
+                )
+            })
         })
-        .unwrap_or((true, 131_072));
+        .unwrap_or((true, None, 131_072));
 
     let st = sess.handle.state();
     let (own_name, own_session, text_target, target_mode, target_label) =
@@ -2041,7 +2109,26 @@ fn handle_send_rich_message(
             }
         }
     } else {
-        let wire_html = format_outgoing_text_html(clean_text, allow_html);
+        let mut wire_html = format_outgoing_text_html(clean_text, allow_html);
+        if let Some(limit) = max_msg_len.filter(|&l| l > 0) {
+            if wire_html.chars().count() > limit as usize
+                && allow_html
+                && clean_text.chars().count() <= limit as usize
+            {
+                wire_html = clean_text.to_owned();
+            }
+            let char_len = wire_html.chars().count();
+            if char_len > limit as usize {
+                push_system_log(
+                    snapshot,
+                    &format!(
+                        "Message not sent: exceeds server length limit ({char_len} / {limit} chars)."
+                    ),
+                );
+                notify_structural(snapshot_version, ui_notify);
+                return;
+            }
+        }
         match sess.handle.send_text(&text_target, &wire_html) {
             Ok(()) => {
                 if let Ok(mut s) = snapshot.write() {
@@ -2235,7 +2322,7 @@ async fn network_control_loop(
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<EngineCmd>,
     mut tx_opus_rx: tokio_mpsc::Receiver<TxEncodedPacket>,
     mixer_tx: Sender<MixerMessage>,
-    tx_cfg_tx: Sender<(TxConfig, bool)>,
+    tx_cfg_tx: Sender<TxThreadMsg>,
     tx_swap_tx: Sender<Option<(rtrb::Consumer<f32>, rtrb::Consumer<f32>)>>,
     tx_wake: Option<thread::Thread>,
     shutdown: Arc<AtomicBool>,
@@ -2251,6 +2338,7 @@ async fn network_control_loop(
         (st.self_muted, st.self_deaf)
     };
     let mut audio_preview = false;
+    let mut enroll_active = false;
     let mut stream_ctrl: Option<AudioStreamController> = None;
     let mut loopback_test = false;
     let mut loopback_seq: u64 = 0;
@@ -2271,9 +2359,9 @@ async fn network_control_loop(
     let mut last_channel_roster: Vec<u32> = Vec::new();
     let mut rich_cache = RichParsedCache::new();
     let mut last_rtt_notify = Instant::now();
-    let (mut applied_audio, mut applied_tts) = {
+    let (mut applied_audio, mut applied_tts, mut applied_force_tcp) = {
         let cfg = config.lock().unwrap_or_else(|e| e.into_inner());
-        (cfg.audio.clone(), cfg.tts.clone())
+        (cfg.audio.clone(), cfg.tts.clone(), cfg.network.force_tcp)
     };
     let mut tts_engine = crate::tts::TtsEngine::new();
     let mut cue_durations_ms: [u64; mumble_dsp::CueKind::COUNT] = std::array::from_fn(|i| {
@@ -2412,8 +2500,12 @@ async fn network_control_loop(
                             tts_engine.speak(msg, applied_tts.volume, applied_tts.rate, true);
                         }
                         let bw = server_max_bw.load(Ordering::Acquire);
-                        let _ = tx_cfg_tx.send((
-                            effective_tx_config(&applied_audio, (bw > 0).then_some(bw)),
+                        let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
+                            effective_tx_config(
+                                &applied_audio,
+                                (bw > 0).then_some(bw),
+                                applied_force_tcp,
+                            ),
                             self_muted,
                         ));
                         if let Some(t) = &tx_wake {
@@ -2425,6 +2517,56 @@ async fn network_control_loop(
                             &applied_audio,
                             eff_deaf,
                         )));
+                    }
+                    EngineCmd::VoiceprintEnrolled(vp) => {
+                        enroll_active = false;
+                        wake_gate.enroll_active.store(false, Ordering::Release);
+                        diagnostics.set_voiceprint_enroll_state(false, 100);
+                        applied_audio.speaker_profile = Some(vp.into());
+                        applied_audio.voiceprint_enabled = true;
+                        {
+                            let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+                            cfg.audio.speaker_profile = applied_audio.speaker_profile;
+                            cfg.audio.voiceprint_enabled = true;
+                            let _ = cfg.save_to_dir(&config_dir);
+                        }
+                        let (cur_self_muted, _) = read_self_voice();
+                        let bw = server_max_bw.load(Ordering::Relaxed);
+                        let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
+                            effective_tx_config(
+                                &applied_audio,
+                                (bw > 0).then_some(bw),
+                                applied_force_tcp,
+                            ),
+                            cur_self_muted,
+                        ));
+                        if let Some(t) = &tx_wake {
+                            t.unpark();
+                        }
+                        if let Ok(mut s) = snapshot.write() {
+                            s.audio_settings.speaker_profile = applied_audio.speaker_profile;
+                            s.audio_settings.voiceprint_enabled = true;
+                        }
+                        sync_audio_streams(
+                            active.is_some()
+                                || in_flight_connect.is_some()
+                                || audio_preview
+                                || loopback_test
+                                || enroll_active
+                                || cue_audio_deadline.is_some(),
+                            false,
+                            &mut stream_ctrl,
+                            &applied_audio,
+                            &diagnostics,
+                            &audio_active,
+                            &tx_swap_tx,
+                            &tx_wake,
+                            &wake_gate,
+                            &mixer_tx,
+                            &snapshot_version,
+                            &ui_notify,
+                        );
+                        notify_structural(&snapshot_version, &ui_notify);
                     }
                     EngineCmd::Public(cmd) => match cmd {
                     CoreCommand::Shutdown => {
@@ -2554,7 +2696,10 @@ async fn network_control_loop(
                         if let Ok(mut s) = snapshot.write() {
                             s.status = ConnectionStatus::Disconnected;
                         }
-                        let _ = tx_cfg_tx.send((audio_cfg.to_tx_config(), cur_self_muted));
+                        let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
+                            audio_cfg.to_tx_config(),
+                            cur_self_muted,
+                        ));
                         if stream_ctrl.is_some()
                             && audio_cfg.audio_cues_enabled
                             && audio_cfg.cue_connect_disconnect
@@ -2580,7 +2725,10 @@ async fn network_control_loop(
                             );
                         }
                         sync_audio_streams(
-                            audio_preview || loopback_test || cue_audio_deadline.is_some(),
+                            audio_preview
+                                || loopback_test
+                                || enroll_active
+                                || cue_audio_deadline.is_some(),
                             false,
                             &mut stream_ctrl,
                             &audio_cfg,
@@ -2702,6 +2850,30 @@ async fn network_control_loop(
                     }
                     CoreCommand::SetOwnComment(comment) => {
                         if let Some(sess) = &active {
+                            let (max_msg_len, max_img_len) = snapshot
+                                .read()
+                                .ok()
+                                .and_then(|s| {
+                                    s.server_info
+                                        .as_ref()
+                                        .map(|si| (si.max_message_length, si.max_image_message_length))
+                                })
+                                .unwrap_or((None, None));
+                            let has_img = comment.to_ascii_lowercase().contains("<img");
+                            let active_limit = if has_img { max_img_len } else { max_msg_len };
+                            if let Some(limit) = active_limit.filter(|&l| l > 0)
+                                && comment.chars().count() > limit as usize
+                            {
+                                push_system_log(
+                                    &snapshot,
+                                    &format!(
+                                        "Comment not saved: exceeds server length limit ({} / {limit} chars).",
+                                        comment.chars().count()
+                                    ),
+                                );
+                                notify_structural(&snapshot_version, &ui_notify);
+                                continue;
+                            }
                             let _ = sess.handle.set_comment(comment);
                         }
                     }
@@ -2726,14 +2898,31 @@ async fn network_control_loop(
                                     );
                                     if let Some(sess) = &active {
                                         if max_img > 0 && bytes_len > max_img as usize {
-                                            push_system_log(
-                                                &snapshot,
-                                                &format!(
-                                                    "Saved avatar locally, but size ({:.1} KB) exceeds server limit ({:.1} KB).",
-                                                    bytes_len as f64 / 1024.0,
-                                                    max_img as f64 / 1024.0
-                                                ),
-                                            );
+                                            match prepare_upload_avatar_bytes(&bytes, max_img as usize) {
+                                                Ok(adapted) => {
+                                                    let adapted_len = adapted.len();
+                                                    let _ = sess.handle.set_texture(adapted);
+                                                    push_system_log(
+                                                        &snapshot,
+                                                        &format!(
+                                                            "Avatar auto-compressed for server limit ({:.1} KB -> {:.1} KB / {:.1} KB max).",
+                                                            bytes_len as f64 / 1024.0,
+                                                            adapted_len as f64 / 1024.0,
+                                                            max_img as f64 / 1024.0
+                                                        ),
+                                                    );
+                                                }
+                                                Err(_) => {
+                                                    push_system_log(
+                                                        &snapshot,
+                                                        &format!(
+                                                            "Saved avatar locally, but size ({:.1} KB) exceeds server limit ({:.1} KB).",
+                                                            bytes_len as f64 / 1024.0,
+                                                            max_img as f64 / 1024.0
+                                                        ),
+                                                    );
+                                                }
+                                            }
                                         } else {
                                             let _ = sess.handle.set_texture(bytes);
                                             push_system_log(&snapshot, "Avatar updated.");
@@ -3114,6 +3303,22 @@ async fn network_control_loop(
                             let _ = cfg.save_to_dir(&config_dir);
                             changed
                         };
+                        applied_force_tcp = net.force_tcp;
+                        if force_tcp_changed {
+                            let bw = server_max_bw.load(Ordering::Acquire);
+                            let cur_muted = read_self_voice().0;
+                            let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
+                                effective_tx_config(
+                                    &applied_audio,
+                                    (bw > 0).then_some(bw),
+                                    applied_force_tcp,
+                                ),
+                                cur_muted,
+                            ));
+                            if let Some(t) = &tx_wake {
+                                t.unpark();
+                            }
+                        }
                         if force_tcp_changed && let Some(sess) = active.as_mut() {
                             sess.voice = None;
                             voice_events = None;
@@ -3161,6 +3366,7 @@ async fn network_control_loop(
                             active.is_some()
                                 || audio_preview
                                 || loopback_test
+                                || enroll_active
                                 || cue_audio_deadline.is_some(),
                             false,
                             &mut stream_ctrl,
@@ -3593,12 +3799,16 @@ async fn network_control_loop(
                         }
                         let (cur_self_muted, cur_self_deaf) = read_self_voice();
                         let bw = server_max_bw.load(Ordering::Relaxed);
-                        let eff_tx = effective_tx_config(&new_audio, (bw > 0).then_some(bw));
+                        let eff_tx = effective_tx_config(
+                            &new_audio,
+                            (bw > 0).then_some(bw),
+                            applied_force_tcp,
+                        );
                         wake_gate.ptt_mode.store(
                             eff_tx.transmit_mode == TransmitMode::PushToTalk,
                             Ordering::Release,
                         );
-                        let _ = tx_cfg_tx.send((eff_tx, cur_self_muted));
+                        let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(eff_tx, cur_self_muted));
                         if let Some(t) = &tx_wake {
                             t.unpark();
                         }
@@ -3609,6 +3819,7 @@ async fn network_control_loop(
                             || in_flight_connect.is_some()
                             || audio_preview
                             || loopback_test
+                            || enroll_active
                             || cue_audio_deadline.is_some();
                         if stream_ctrl.is_some() && need_stream_restart {
                             sync_audio_streams(
@@ -3632,6 +3843,106 @@ async fn network_control_loop(
                         }
                         notify_structural(&snapshot_version, &ui_notify);
                     }
+                    CoreCommand::PreviewAudioSettings(preview_audio) => {
+                        let (cur_self_muted, cur_self_deaf) = read_self_voice();
+                        let bw = server_max_bw.load(Ordering::Relaxed);
+                        let eff_tx = effective_tx_config(
+                            &preview_audio,
+                            (bw > 0).then_some(bw),
+                            applied_force_tcp,
+                        );
+                        wake_gate.ptt_mode.store(
+                            eff_tx.transmit_mode == TransmitMode::PushToTalk,
+                            Ordering::Release,
+                        );
+                        let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(eff_tx, cur_self_muted));
+                        if let Some(t) = &tx_wake {
+                            t.unpark();
+                        }
+                        let eff_deaf = cur_self_deaf || server_rx_deaf.load(Ordering::Relaxed);
+                        let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(
+                            &preview_audio,
+                            eff_deaf,
+                        )));
+                    }
+                    CoreCommand::StartVoiceprintEnroll => {
+                        enroll_active = true;
+                        wake_gate.enroll_active.store(true, Ordering::Release);
+                        diagnostics.set_voiceprint_enroll_state(true, 0);
+                        sync_audio_streams(
+                            true,
+                            false,
+                            &mut stream_ctrl,
+                            &applied_audio,
+                            &diagnostics,
+                            &audio_active,
+                            &tx_swap_tx,
+                            &tx_wake,
+                            &wake_gate,
+                            &mixer_tx,
+                            &snapshot_version,
+                            &ui_notify,
+                        );
+                        let _ = tx_cfg_tx.send(TxThreadMsg::StartEnroll);
+                        if let Some(t) = &tx_wake {
+                            t.unpark();
+                        }
+                    }
+                    CoreCommand::CancelVoiceprintEnroll => {
+                        enroll_active = false;
+                        wake_gate.enroll_active.store(false, Ordering::Release);
+                        diagnostics.set_voiceprint_enroll_state(false, 0);
+                        let _ = tx_cfg_tx.send(TxThreadMsg::CancelEnroll);
+                        if let Some(t) = &tx_wake {
+                            t.unpark();
+                        }
+                        sync_audio_streams(
+                            active.is_some()
+                                || in_flight_connect.is_some()
+                                || audio_preview
+                                || loopback_test
+                                || cue_audio_deadline.is_some(),
+                            false,
+                            &mut stream_ctrl,
+                            &applied_audio,
+                            &diagnostics,
+                            &audio_active,
+                            &tx_swap_tx,
+                            &tx_wake,
+                            &wake_gate,
+                            &mixer_tx,
+                            &snapshot_version,
+                            &ui_notify,
+                        );
+                    }
+                    CoreCommand::ClearVoiceprint => {
+                        applied_audio.speaker_profile = None;
+                        applied_audio.voiceprint_enabled = false;
+                        {
+                            let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+                            cfg.audio.speaker_profile = None;
+                            cfg.audio.voiceprint_enabled = false;
+                            let _ = cfg.save_to_dir(&config_dir);
+                        }
+                        let (cur_self_muted, _) = read_self_voice();
+                        let bw = server_max_bw.load(Ordering::Relaxed);
+                        let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
+                            effective_tx_config(
+                                &applied_audio,
+                                (bw > 0).then_some(bw),
+                                applied_force_tcp,
+                            ),
+                            cur_self_muted,
+                        ));
+                        if let Some(t) = &tx_wake {
+                            t.unpark();
+                        }
+                        if let Ok(mut s) = snapshot.write() {
+                            s.audio_settings.speaker_profile = None;
+                            s.audio_settings.voiceprint_enabled = false;
+                        }
+                        notify_structural(&snapshot_version, &ui_notify);
+                    }
                     CoreCommand::UpdateTtsSettings(new_tts) => {
                         {
                             let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
@@ -3647,11 +3958,15 @@ async fn network_control_loop(
                     CoreCommand::SetAudioPreview(preview) => {
                         audio_preview = preview;
                         wake_gate.mic_preview.store(preview, Ordering::Release);
+                        if let Some(t) = &tx_wake {
+                            t.unpark();
+                        }
                         sync_audio_streams(
                             active.is_some()
                                 || in_flight_connect.is_some()
                                 || audio_preview
                                 || loopback_test
+                                || enroll_active
                                 || cue_audio_deadline.is_some(),
                             false,
                             &mut stream_ctrl,
@@ -3795,14 +4110,31 @@ async fn network_control_loop(
                                 == Some(own_sha1.as_str());
                             if !server_matches {
                                 if max_img > 0 && own_png.len() > max_img as usize {
-                                    push_system_log(
-                                        &snapshot,
-                                        &format!(
-                                            "Skipped auto avatar upload ({:.1} KB exceeds server {:.1} KB limit).",
-                                            own_png.len() as f32 / 1024.0,
-                                            max_img as f32 / 1024.0
-                                        ),
-                                    );
+                                    match prepare_upload_avatar_bytes(&own_png, max_img as usize) {
+                                        Ok(adapted) => {
+                                            let adapted_len = adapted.len();
+                                            let _ = handle.set_texture(adapted);
+                                            push_system_log(
+                                                &snapshot,
+                                                &format!(
+                                                    "Auto-compressed avatar for server limit ({:.1} KB -> {:.1} KB / {:.1} KB max).",
+                                                    own_png.len() as f32 / 1024.0,
+                                                    adapted_len as f32 / 1024.0,
+                                                    max_img as f32 / 1024.0
+                                                ),
+                                            );
+                                        }
+                                        Err(_) => {
+                                            push_system_log(
+                                                &snapshot,
+                                                &format!(
+                                                    "Skipped auto avatar upload ({:.1} KB exceeds server {:.1} KB limit).",
+                                                    own_png.len() as f32 / 1024.0,
+                                                    max_img as f32 / 1024.0
+                                                ),
+                                            );
+                                        }
+                                    }
                                 } else {
                                     let _ = handle.set_texture(own_png);
                                 }
@@ -3857,8 +4189,8 @@ async fn network_control_loop(
 
                         let max_bw = state.server.max_bandwidth;
                         server_max_bw.store(max_bw.unwrap_or(0), Ordering::Release);
-                        let _ = tx_cfg_tx.send((
-                            effective_tx_config(&cfg_now.audio, max_bw),
+                        let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
+                            effective_tx_config(&cfg_now.audio, max_bw, cfg_now.network.force_tcp),
                             cur_self_muted,
                         ));
                         if let Some(t) = &tx_wake {
@@ -3968,7 +4300,7 @@ async fn network_control_loop(
                             s.pending_tofu = Some(prompt);
                         }
                         sync_audio_streams(
-                            audio_preview || loopback_test || cue_audio_deadline.is_some(),
+                            audio_preview || loopback_test || enroll_active || cue_audio_deadline.is_some(),
                             false,
                             &mut stream_ctrl,
                             &cfg_now.audio,
@@ -3990,7 +4322,7 @@ async fn network_control_loop(
                         }
                         push_system_log(&snapshot, &format!("Connect failed: {error}"));
                         sync_audio_streams(
-                            audio_preview || loopback_test || cue_audio_deadline.is_some(),
+                            audio_preview || loopback_test || enroll_active || cue_audio_deadline.is_some(),
                             false,
                             &mut stream_ctrl,
                             &cfg_now.audio,
@@ -4016,7 +4348,7 @@ async fn network_control_loop(
                             s.status = ConnectionStatus::Error(msg.clone());
                         }
                         sync_audio_streams(
-                            audio_preview || loopback_test || cue_audio_deadline.is_some(),
+                            audio_preview || loopback_test || enroll_active || cue_audio_deadline.is_some(),
                             false,
                             &mut stream_ctrl,
                             &cfg_now.audio,
@@ -4104,6 +4436,7 @@ async fn network_control_loop(
                             &server_max_bw,
                             &tx_loss_hint,
                             &applied_audio,
+                            applied_force_tcp,
                             &applied_tts,
                             &mut tts_engine,
                         );
@@ -4136,7 +4469,7 @@ async fn network_control_loop(
                                 );
                             }
                             sync_audio_streams(
-                                audio_preview || loopback_test || cue_audio_deadline.is_some(),
+                                audio_preview || loopback_test || enroll_active || cue_audio_deadline.is_some(),
                                 false,
                                 &mut stream_ctrl,
                                 &applied_audio,
@@ -4206,7 +4539,7 @@ async fn network_control_loop(
                                 s.status = ConnectionStatus::Disconnected;
                             }
                             sync_audio_streams(
-                                audio_preview || loopback_test || cue_audio_deadline.is_some(),
+                                audio_preview || loopback_test || enroll_active || cue_audio_deadline.is_some(),
                                 false,
                                 &mut stream_ctrl,
                                 &cfg_now.audio,
@@ -4354,7 +4687,7 @@ async fn network_control_loop(
             _ = sleep_until_some_instant(cue_audio_deadline) => {
                 cue_audio_deadline = None;
                 sync_audio_streams(
-                    active.is_some() || in_flight_connect.is_some() || audio_preview || loopback_test,
+                    active.is_some() || in_flight_connect.is_some() || audio_preview || loopback_test || enroll_active,
                     false,
                     &mut stream_ctrl,
                     &applied_audio,
@@ -4520,7 +4853,7 @@ fn handle_protocol_event(
     snapshot: &Arc<RwLock<UiSnapshot>>,
     snapshot_version: &Arc<AtomicU64>,
     mixer_tx: &Sender<MixerMessage>,
-    tx_cfg_tx: &Sender<(TxConfig, bool)>,
+    tx_cfg_tx: &Sender<TxThreadMsg>,
     tx_wake: &Option<thread::Thread>,
     ui_notify: &UiNotifyCallback,
     avatar_cache: &mut AvatarCacheMap,
@@ -4543,6 +4876,7 @@ fn handle_protocol_event(
     server_max_bw: &AtomicU32,
     tx_loss_hint: &AtomicI32,
     audio_cfg: &AudioSettings,
+    force_tcp: bool,
     tts_cfg: &TtsSettings,
     tts_engine: &mut crate::tts::TtsEngine,
 ) -> Option<DisconnectReason> {
@@ -4996,8 +5330,8 @@ fn handle_protocol_event(
         Event::ServerConfigUpdated(info) => {
             if let Some(bw) = info.max_bandwidth {
                 server_max_bw.store(bw, Ordering::Release);
-                let _ = tx_cfg_tx.send((
-                    effective_tx_config(&audio_cfg, (bw > 0).then_some(bw)),
+                let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
+                    effective_tx_config(&audio_cfg, (bw > 0).then_some(bw), force_tcp),
                     self_muted,
                 ));
                 if let Some(t) = tx_wake {
@@ -5011,11 +5345,12 @@ fn handle_protocol_event(
             if let Ok(mut s) = snapshot.write()
                 && let Some(si) = s.server_info.as_mut()
             {
-                si.max_bandwidth_bps = info.max_bandwidth;
-                si.max_users = info.max_users;
+                si.max_bandwidth_bps = info.max_bandwidth.or(si.max_bandwidth_bps);
+                si.max_users = info.max_users.or(si.max_users);
                 si.allow_html = info.allow_html.unwrap_or(si.allow_html);
-                si.max_message_length = info.message_length;
-                si.max_image_message_length = info.image_message_length;
+                si.max_message_length = info.message_length.or(si.max_message_length);
+                si.max_image_message_length =
+                    info.image_message_length.or(si.max_image_message_length);
                 si.recording_allowed = info.recording_allowed.unwrap_or(si.recording_allowed);
                 if let Some((clean, imgs, lnks)) = welcome_parsed {
                     si.welcome_text = (!clean.is_empty()).then_some(clean);
@@ -7143,5 +7478,88 @@ mod tests {
         cache.clear();
         assert!(cache.map.is_empty());
         assert_eq!(cache.total_bytes, 0);
+    }
+
+    #[test]
+    fn effective_tx_config_respects_mumble_server_bandwidth_and_tcp_overhead() {
+        let mut audio = AudioSettings {
+            opus_bitrate_bps: 192_000,
+            ..Default::default()
+        };
+        assert_eq!(effective_tx_config(&audio, None, false).bitrate_bps, 192_000);
+        assert_eq!(effective_tx_config(&audio, Some(0), true).bitrate_bps, 192_000);
+        assert_eq!(effective_tx_config(&audio, Some(128_000), false).bitrate_bps, 112_000);
+        assert_eq!(effective_tx_config(&audio, Some(128_000), true).bitrate_bps, 108_000);
+        assert_eq!(effective_tx_config(&audio, Some(72_000), false).bitrate_bps, 56_000);
+
+        audio.opus_bitrate_bps = 320_000;
+        assert_eq!(effective_tx_config(&audio, None, false).bitrate_bps, 320_000);
+        audio.opus_bitrate_bps = 4_000;
+        assert_eq!(effective_tx_config(&audio, None, false).bitrate_bps, 6_000);
+    }
+
+    #[test]
+    fn preview_audio_and_voiceprint_commands_behave_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustle-vp-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut engine = CoreEngine::start(dir.clone(), Arc::new(|| {}));
+
+        // Seed a saved voiceprint profile via UpdateAudioSettings
+        let mut seeded = engine.config_copy().audio;
+        seeded.vad_min_db = -40.0;
+        seeded.voiceprint_enabled = true;
+        seeded.speaker_profile = Some(crate::config::ConfigSpeakerVoiceprint {
+            version: 1,
+            mfcc_mean: [0.2; 16],
+            mfcc_std: [2.0; 16],
+            log_f0_mean: 7.0,
+            log_f0_std: 0.25,
+            prox_mean: -0.3,
+            prox_std: 0.6,
+            centroid_mean: 9.7,
+            centroid_std: 0.5,
+            sample_frames: 220,
+        });
+        engine.update_audio_config(seeded.clone());
+        thread::sleep(Duration::from_millis(80));
+        assert!(engine.snapshot().audio_settings.speaker_profile.is_some());
+
+        // PreviewAudioSettings must NOT write to config.toml or overwrite applied audio
+        let mut preview = seeded.clone();
+        preview.vad_min_db = -22.0;
+        preview.mic_gain_db = 16.0;
+        engine.send(CoreCommand::PreviewAudioSettings(preview));
+        thread::sleep(Duration::from_millis(80));
+        let reloaded = AppConfig::load_from_dir(&dir);
+        assert!((reloaded.audio.vad_min_db - (-40.0)).abs() < 0.01);
+        assert!(reloaded.audio.mic_gain_db.abs() < 0.01);
+        assert!((engine.snapshot().audio_settings.vad_min_db - (-40.0)).abs() < 0.01);
+
+        // Start & cancel enrollment toggles diagnostics flag cleanly
+        engine.send(CoreCommand::StartVoiceprintEnroll);
+        thread::sleep(Duration::from_millis(80));
+        assert!(engine.diagnostics_snapshot().voiceprint_enrolling);
+        engine.send(CoreCommand::CancelVoiceprintEnroll);
+        thread::sleep(Duration::from_millis(80));
+        assert!(!engine.diagnostics_snapshot().voiceprint_enrolling);
+
+        // ClearVoiceprint clears both snapshot and disk config
+        engine.send(CoreCommand::ClearVoiceprint);
+        thread::sleep(Duration::from_millis(80));
+        assert!(engine.snapshot().audio_settings.speaker_profile.is_none());
+        assert!(!engine.snapshot().audio_settings.voiceprint_enabled);
+        let reloaded2 = AppConfig::load_from_dir(&dir);
+        assert!(reloaded2.audio.speaker_profile.is_none());
+        assert!(!reloaded2.audio.voiceprint_enabled);
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

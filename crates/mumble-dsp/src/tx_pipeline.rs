@@ -14,8 +14,9 @@ use bytes::Bytes;
 
 use crate::codec::{TxRedundancyMode, VoiceEncoder};
 use crate::denoise::{DeepFilterEngine, DeepFilterStrength};
-use crate::diagnostics::AtomicAudioDiagnostics;
-use crate::vad::{DEFAULT_PREROLL_MS, MAX_PREROLL_FRAMES, SileroVadGate};
+use crate::diagnostics::{AtomicAudioDiagnostics, linear_to_dbfs};
+use crate::vad::{DEFAULT_PREROLL_MS, MAX_PREROLL_FRAMES, SileroVadGate, VadGateReason};
+use crate::voiceprint::{SpeakerVoiceprint, VoiceprintEngine};
 use crate::{FRAME_SAMPLES_10MS, FRAME_SAMPLES_20MS, INTERNAL_SAMPLE_RATE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,12 +38,17 @@ pub struct TxConfig {
     pub aec_initial_delay_ms: i32,
     pub transmit_mode: TransmitMode,
     pub vad_threshold: f32,
+    /// Minimum post-DF3, pre-AGC RMS level (`dBFS`) required to open VAD (`-60.0` disables).
+    pub vad_min_db: f32,
     pub vad_hangover_ms: u32,
-    /// Configurable pre-roll window in ms (`100..=150`, default `120`) to prevent onset clipping.
+    /// Configurable pre-roll window in ms (`0..=150`, default `120`) to prevent onset clipping.
     pub vad_preroll_ms: u32,
     pub bitrate_bps: i32,
     pub mic_gain_db: f32,
     pub redundancy_mode: TxRedundancyMode,
+    pub voiceprint_enabled: bool,
+    pub voiceprint_threshold: f32,
+    pub speaker_profile: Option<SpeakerVoiceprint>,
 }
 
 impl Default for TxConfig {
@@ -54,12 +60,16 @@ impl Default for TxConfig {
             enable_agc2: true,
             aec_initial_delay_ms: 40,
             transmit_mode: TransmitMode::Vad,
-            vad_threshold: 0.42,
+            vad_threshold: 0.45,
+            vad_min_db: -42.0,
             vad_hangover_ms: 420,
             vad_preroll_ms: DEFAULT_PREROLL_MS,
             bitrate_bps: 40_000,
             mic_gain_db: 0.0,
             redundancy_mode: TxRedundancyMode::AutoAdaptive,
+            voiceprint_enabled: false,
+            voiceprint_threshold: 0.58,
+            speaker_profile: None,
         }
     }
 }
@@ -225,9 +235,9 @@ fn build_linear_pipeline(cfg: &TxConfig) -> Result<LinearPipeline, String> {
 
 /// Complete TX DSP chain:
 /// Capture 48 kHz mono -> HPF (80 Hz) -> Mic Pre-Gain (soft knee) ->
-/// Optional AEC3 (speakers) -> Lazy DeepFilterNet3 AI Denoise/Dereverb ->
-/// Optional AGC2 -> Silero VAD v6.2 (100–150 ms pre-roll) ->
-/// 5 ms onset/offset ramp -> Opus 1.6.1 (Adaptive FEC + DRED).
+/// Optional AEC3 (speakers) -> Continuous DeepFilterNet3 AI Denoise/Dereverb ->
+/// Pre-AGC RMS envelope -> Silero VAD v6.2 + Near-Field Gate + Optional Speaker Voiceprint ->
+/// Post-gate AGC2 (only on transmitted frames) -> 5 ms onset/offset ramp -> Opus 1.6.1 (Adaptive FEC + DRED).
 pub struct TxPipeline {
     config: TxConfig,
     aec_chain: Option<LinearPipeline>,
@@ -235,6 +245,8 @@ pub struct TxPipeline {
     direct_agc: Option<Box<DirectAgc2>>,
     simple_hpf: SimpleHpf80Hz,
     vad: Option<SileroVadGate>,
+    voiceprint: Box<VoiceprintEngine>,
+    completed_voiceprint: Option<SpeakerVoiceprint>,
     encoder: VoiceEncoder,
     hpf_10ms: [f32; FRAME_SAMPLES_10MS],
     gained_10ms: [f32; FRAME_SAMPLES_10MS],
@@ -248,17 +260,13 @@ pub struct TxPipeline {
     active_target: u8,
     last_tx_sample: f32,
     smoothed_ns_reduction_db: f32,
+    gate_env_rms: f32,
     last_loss_hint: i32,
     frame_counter: u64,
-    vad_quiet_frames: u32,
-    df_standby: bool,
-    df_raw_preroll_pending: bool,
-    df_clean_preroll_frames: usize,
 }
 
 impl TxPipeline {
     const RAMP_SAMPLES_5MS: usize = 240;
-    const DF_STANDBY_QUIET_FRAMES: u32 = 300;
 
     pub fn new(config: TxConfig) -> Result<Self, String> {
         let aec_chain = if config.enable_aec3 {
@@ -280,6 +288,8 @@ impl TxPipeline {
                 config.vad_preroll_ms,
             )
         });
+        let mut voiceprint = Box::new(VoiceprintEngine::new());
+        voiceprint.set_profile(config.speaker_profile);
         let encoder = VoiceEncoder::new(config.bitrate_bps).map_err(|e| e.to_string())?;
 
         let mut pipe = Self {
@@ -289,6 +299,8 @@ impl TxPipeline {
             direct_agc,
             simple_hpf: SimpleHpf80Hz::new(),
             vad,
+            voiceprint,
+            completed_voiceprint: None,
             encoder,
             hpf_10ms: [0.0; FRAME_SAMPLES_10MS],
             gained_10ms: [0.0; FRAME_SAMPLES_10MS],
@@ -302,20 +314,12 @@ impl TxPipeline {
             active_target: 0,
             last_tx_sample: 0.0,
             smoothed_ns_reduction_db: 0.0,
+            gate_env_rms: 0.0,
             last_loss_hint: 0,
             frame_counter: 0,
-            vad_quiet_frames: 0,
-            df_standby: false,
-            df_raw_preroll_pending: false,
-            df_clean_preroll_frames: 0,
         };
         pipe.apply_redundancy();
         Ok(pipe)
-    }
-
-    #[inline]
-    pub fn is_df_standby(&self) -> bool {
-        self.df_standby
     }
 
     pub fn has_linear_pipeline(&self) -> bool {
@@ -340,6 +344,35 @@ impl TxPipeline {
         self.vad.as_ref().map_or(0.0, SileroVadGate::last_prob)
     }
 
+    pub fn start_voiceprint_enroll(&mut self) {
+        self.completed_voiceprint = None;
+        self.voiceprint.start_enroll();
+        if self.vad.is_none() {
+            self.vad = Some(SileroVadGate::new(
+                self.config.vad_threshold,
+                self.config.vad_hangover_ms,
+                self.config.vad_preroll_ms,
+            ));
+        }
+    }
+
+    pub fn cancel_voiceprint_enroll(&mut self) {
+        self.voiceprint.cancel_enroll();
+        if self.config.transmit_mode != TransmitMode::Vad {
+            self.vad = None;
+        }
+    }
+
+    #[inline]
+    pub fn is_voiceprint_enrolling(&self) -> bool {
+        self.voiceprint.is_enrolling()
+    }
+
+    #[inline]
+    pub fn take_completed_voiceprint(&mut self) -> Option<SpeakerVoiceprint> {
+        self.completed_voiceprint.take()
+    }
+
     #[cfg(test)]
     pub fn set_vad_prob_override(&mut self, prob: Option<f32>) {
         if self.vad.is_none() {
@@ -362,7 +395,7 @@ impl TxPipeline {
         self.was_transmitting
     }
 
-    /// Drains secondary 20 ms packets queued during a 100–150 ms Silero VAD pre-roll onset burst.
+    /// Drains secondary 20 ms packets queued during a 0–150 ms Silero VAD pre-roll onset burst.
     pub fn take_pending_packet(&mut self) -> Option<TxEncodedPacket> {
         self.pending_packets.pop_front()
     }
@@ -373,16 +406,18 @@ impl TxPipeline {
         let delay_changed = self.config.aec_initial_delay_ms != config.aec_initial_delay_ms;
         let bitrate_changed = self.config.bitrate_bps != config.bitrate_bps;
         let red_changed = self.config.redundancy_mode != config.redundancy_mode;
+        let profile_changed = self.config.speaker_profile != config.speaker_profile;
         self.config = config;
 
-        if config.transmit_mode == TransmitMode::Vad {
+        if profile_changed {
+            self.voiceprint.set_profile(config.speaker_profile);
+        }
+
+        if config.transmit_mode == TransmitMode::Vad || self.voiceprint.is_enrolling() {
             if let Some(vad) = self.vad.as_mut() {
                 if mode_changed {
                     vad.reset();
-                    self.vad_quiet_frames = 0;
-                    self.df_standby = false;
-                    self.df_raw_preroll_pending = false;
-                    self.df_clean_preroll_frames = 0;
+                    self.voiceprint.reset_utterance();
                 }
                 vad.set_params(config.vad_threshold, config.vad_hangover_ms, config.vad_preroll_ms);
             } else {
@@ -391,17 +426,11 @@ impl TxPipeline {
                     config.vad_hangover_ms,
                     config.vad_preroll_ms,
                 ));
-                self.vad_quiet_frames = 0;
-                self.df_standby = false;
-                self.df_raw_preroll_pending = false;
-                self.df_clean_preroll_frames = 0;
+                self.voiceprint.reset_utterance();
             }
         } else {
             self.vad = None;
-            self.vad_quiet_frames = 0;
-            self.df_standby = false;
-            self.df_raw_preroll_pending = false;
-            self.df_clean_preroll_frames = 0;
+            self.voiceprint.reset_utterance();
         }
 
         if config.enable_aec3 {
@@ -421,18 +450,10 @@ impl TxPipeline {
                 df.set_strength(config.denoise_strength);
             } else if let Ok(df) = DeepFilterEngine::new(config.denoise_strength, false) {
                 self.df_engine = Some(Box::new(df));
-                self.vad_quiet_frames = 0;
-                self.df_standby = false;
-                self.df_raw_preroll_pending = false;
-                self.df_clean_preroll_frames = 0;
             }
         } else {
             self.df_engine = None;
             self.smoothed_ns_reduction_db = 0.0;
-            self.vad_quiet_frames = 0;
-            self.df_standby = false;
-            self.df_raw_preroll_pending = false;
-            self.df_clean_preroll_frames = 0;
         }
 
         if config.enable_agc2 {
@@ -566,13 +587,12 @@ impl TxPipeline {
         self.frame_counter = self.frame_counter.wrapping_add(1);
 
         let ptt_idle = self.config.transmit_mode == TransmitMode::PushToTalk && !ptt_active;
-        if self_muted || ptt_idle {
+        let enrolling = self.voiceprint.is_enrolling();
+        if (self_muted || ptt_idle) && !enrolling {
             self.pending_packets.clear();
             self.smoothed_ns_reduction_db = 0.0;
-            self.vad_quiet_frames = 0;
-            self.df_standby = false;
-            self.df_raw_preroll_pending = false;
-            self.df_clean_preroll_frames = 0;
+            self.gate_env_rms = 0.0;
+            self.voiceprint.reset_utterance();
             self.processed_10ms.fill(0.0);
             if let Some(vad) = self.vad.as_mut() {
                 vad.reset();
@@ -580,6 +600,7 @@ impl TxPipeline {
             if let Some(diag) = diagnostics {
                 diag.set_tx_state(0.0, false, ptt_active, false);
                 diag.clear_tx_processed();
+                diag.set_voiceprint_enroll_state(false, 0);
             }
             if self.was_transmitting {
                 self.was_transmitting = false;
@@ -609,7 +630,7 @@ impl TxPipeline {
 
         // Stage 2: Mic pre-gain with smooth soft-knee saturation
         if self.config.mic_gain_db.abs() > 0.05 {
-            let gain = 10.0f32.powf(self.config.mic_gain_db.clamp(-12.0, 18.0) / 20.0);
+            let gain = 10.0f32.powf(self.config.mic_gain_db.clamp(-12.0, 24.0) / 20.0);
             for (dst, &src) in self.gained_10ms.iter_mut().zip(self.hpf_10ms.iter()) {
                 *dst = soft_knee_saturate(src * gain);
             }
@@ -636,94 +657,148 @@ impl TxPipeline {
             self.processed_10ms.copy_from_slice(&self.gained_10ms);
         }
 
-        let run_df_now = !self.df_standby
-            || self.config.transmit_mode != TransmitMode::Vad
-            || target > 0
-            || self.was_transmitting;
-        let mut ran_df_this_frame = false;
-
-        if run_df_now {
-            // Stage 3b: DeepFilterNet3 AI Denoise + Dereverb
-            let mut inst_ns_reduction_db = 0.0f32;
-            if let Some(df) = self.df_engine.as_mut() {
-                let pre_rms = frame_rms(&self.processed_10ms);
-                let _lsnr = df.process_10ms(&mut self.processed_10ms);
-                if pre_rms > 1e-5 {
-                    let post_rms = frame_rms(&self.processed_10ms);
-                    if post_rms > 1e-9 && post_rms < pre_rms {
-                        inst_ns_reduction_db = (20.0 * (pre_rms / post_rms).log10()).clamp(0.0, 40.0);
-                    }
+        // Stage 3b: Continuous DeepFilterNet3 AI Denoise + Dereverb so room noise floor
+        // stays tracked and Silero VAD / voiceprint always evaluate clean speech.
+        let mut inst_ns_reduction_db = 0.0f32;
+        if let Some(df) = self.df_engine.as_mut() {
+            let pre_rms = frame_rms(&self.processed_10ms);
+            let _lsnr = df.process_10ms(&mut self.processed_10ms);
+            if pre_rms > 1e-5 {
+                let post_rms = frame_rms(&self.processed_10ms);
+                if post_rms > 1e-9 && post_rms < pre_rms {
+                    inst_ns_reduction_db = (20.0 * (pre_rms / post_rms).log10()).clamp(0.0, 40.0);
                 }
-                self.smoothed_ns_reduction_db =
-                    self.smoothed_ns_reduction_db * 0.90 + inst_ns_reduction_db * 0.10;
-            } else {
-                self.smoothed_ns_reduction_db = 0.0;
             }
-
-            // Stage 3c: Optional AGC2 runs after DeepFilterNet3 so gain never amplifies background noise
-            if let Some(agc) = self.direct_agc.as_mut() {
-                agc.process_10ms_in_place(&mut self.processed_10ms);
-            }
-            ran_df_this_frame = true;
+            self.smoothed_ns_reduction_db =
+                self.smoothed_ns_reduction_db * 0.90 + inst_ns_reduction_db * 0.10;
         } else {
             self.smoothed_ns_reduction_db = 0.0;
         }
 
-        if let Some(diag) = diagnostics {
-            diag.observe_tx_processed(&self.processed_10ms, self.smoothed_ns_reduction_db);
+        // Stage 3c: Post-DF3, pre-AGC RMS envelope (fast attack, ~40 ms decay) for near-field gate
+        let inst_rms = frame_rms(&self.processed_10ms);
+        self.gate_env_rms = if inst_rms >= self.gate_env_rms {
+            inst_rms
+        } else {
+            self.gate_env_rms * 0.78 + inst_rms * 0.22
+        };
+        let gate_rms_db = linear_to_dbfs(self.gate_env_rms, -96.0);
+
+        // Speaker voiceprint enrollment branch (never transmits audio while enrolling)
+        if enrolling {
+            let vad = self.vad.get_or_insert_with(|| {
+                SileroVadGate::new(
+                    self.config.vad_threshold,
+                    self.config.vad_hangover_ms,
+                    self.config.vad_preroll_ms,
+                )
+            });
+            let (vad_prob, pcm_16k) = vad.feed_and_score_10ms(&self.processed_10ms);
+            if let Some(done) = self
+                .voiceprint
+                .push_enroll_frame(pcm_16k, vad_prob, gate_rms_db)
+            {
+                self.completed_voiceprint = Some(done);
+                self.voiceprint.set_profile(Some(done));
+            }
+            if let Some(diag) = diagnostics {
+                diag.observe_tx_processed(&self.processed_10ms, self.smoothed_ns_reduction_db);
+                diag.set_tx_state(vad_prob, false, false, false);
+                diag.set_tx_gate_metrics(gate_rms_db, VadGateReason::Idle as u8, -1.0);
+                diag.set_voiceprint_enroll_state(
+                    self.voiceprint.is_enrolling(),
+                    self.voiceprint.enroll_progress_pct(),
+                );
+            }
+            if self.was_transmitting {
+                self.was_transmitting = false;
+                self.pending_packets.clear();
+                let term = self.flush_fade_out_terminator();
+                self.active_target = target;
+                return term;
+            }
+            self.active_target = target;
+            self.accum_samples = 0;
+            self.last_tx_sample = 0.0;
+            return None;
         }
 
-        // Stage 4: Neural Silero VAD v6.2 / PTT / Continuous gate
-        let (should_tx, vad_prob, vad_open, vad_just_opened) = match self.config.transmit_mode {
-            TransmitMode::Vad => {
-                let vad = self.vad.get_or_insert_with(|| {
-                    SileroVadGate::new(
-                        self.config.vad_threshold,
-                        self.config.vad_hangover_ms,
-                        self.config.vad_preroll_ms,
-                    )
-                });
-                if target > 0 {
-                    vad.reset();
-                    self.df_raw_preroll_pending = false;
-                    self.df_clean_preroll_frames = 0;
-                    (true, 1.0, true, false)
-                } else {
-                    let d = vad.process_10ms(&self.processed_10ms);
-                    (d.gate_open, d.probability, d.gate_open, d.just_opened)
-                }
-            }
-            TransmitMode::PushToTalk => {
-                (ptt_active, if ptt_active { 1.0 } else { 0.0 }, ptt_active, false)
-            }
-            TransmitMode::Continuous => (true, 1.0, true, false),
-        };
-
-        let mut woke_from_standby = false;
-        if self.config.transmit_mode == TransmitMode::Vad && self.df_engine.is_some() {
-            let wake_thresh = (self.config.vad_threshold * 0.55).clamp(0.18, 0.35);
-            if self.df_standby {
-                if target > 0 || should_tx || vad_prob >= wake_thresh {
-                    self.df_standby = false;
-                    self.vad_quiet_frames = 0;
-                    woke_from_standby = true;
-                    if let Some(df) = self.df_engine.as_mut() {
-                        df.reset();
+        // Stage 4: Neural Silero VAD v6.2 + Near-field energy gate + Optional Speaker Voiceprint
+        let (should_tx, vad_prob, vad_open, vad_just_opened, gate_reason, vp_score) =
+            match self.config.transmit_mode {
+                TransmitMode::Vad => {
+                    let vad = self.vad.get_or_insert_with(|| {
+                        SileroVadGate::new(
+                            self.config.vad_threshold,
+                            self.config.vad_hangover_ms,
+                            self.config.vad_preroll_ms,
+                        )
+                    });
+                    if target > 0 {
+                        vad.reset();
+                        self.voiceprint.reset_utterance();
+                        (true, 1.0, true, false, VadGateReason::Open, -1.0)
+                    } else {
+                        let (vad_prob, pcm_16k) = vad.feed_and_score_10ms(&self.processed_10ms);
+                        let (level_onset_ok, level_hold_ok) = if self.config.vad_min_db <= -59.5 {
+                            (true, true)
+                        } else {
+                            (
+                                gate_rms_db >= self.config.vad_min_db,
+                                gate_rms_db >= self.config.vad_min_db - 8.0,
+                            )
+                        };
+                        let (spk_onset_ok, spk_hold_ok, vp_score) =
+                            if self.config.voiceprint_enabled && self.config.speaker_profile.is_some()
+                            {
+                                let vp = self.voiceprint.evaluate_16k(
+                                    pcm_16k,
+                                    vad_prob,
+                                    gate_rms_db,
+                                    self.config.voiceprint_threshold,
+                                    self.was_transmitting,
+                                );
+                                (vp.onset_ok, vp.hold_ok, vp.score)
+                            } else {
+                                (true, true, -1.0)
+                            };
+                        let d = vad.evaluate_gate(
+                            &self.processed_10ms,
+                            vad_prob,
+                            level_onset_ok,
+                            level_hold_ok,
+                            spk_onset_ok,
+                            spk_hold_ok,
+                        );
+                        (
+                            d.gate_open,
+                            d.probability,
+                            d.gate_open,
+                            d.just_opened,
+                            d.gate_reason,
+                            vp_score,
+                        )
                     }
                 }
-            } else if !should_tx && !self.was_transmitting && target == 0 && vad_prob < 0.12 {
-                self.vad_quiet_frames = self.vad_quiet_frames.saturating_add(1);
-                if self.vad_quiet_frames >= Self::DF_STANDBY_QUIET_FRAMES {
-                    self.df_standby = true;
-                    self.smoothed_ns_reduction_db = 0.0;
-                }
-            } else {
-                self.vad_quiet_frames = 0;
-            }
-        }
+                TransmitMode::PushToTalk => (
+                    ptt_active,
+                    if ptt_active { 1.0 } else { 0.0 },
+                    ptt_active,
+                    false,
+                    if ptt_active {
+                        VadGateReason::Open
+                    } else {
+                        VadGateReason::Idle
+                    },
+                    -1.0,
+                ),
+                TransmitMode::Continuous => (true, 1.0, true, false, VadGateReason::Open, -1.0),
+            };
 
         if let Some(diag) = diagnostics {
             diag.set_tx_state(vad_prob, vad_open, ptt_active, should_tx);
+            diag.set_tx_gate_metrics(gate_rms_db, gate_reason as u8, vp_score);
+            diag.set_voiceprint_enroll_state(false, 0);
         }
 
         // Transition: Target changed mid-stream (e.g. whisper released while VAD/PTT stays live)
@@ -733,24 +808,27 @@ impl TxPipeline {
             let term = self.flush_fade_out_terminator();
             self.active_target = target;
             if should_tx {
-                if woke_from_standby && !ran_df_this_frame {
-                    if let Some(df) = self.df_engine.as_mut() {
-                        let _ = df.process_10ms(&mut self.processed_10ms);
-                    }
-                    if let Some(agc) = self.direct_agc.as_mut() {
-                        agc.process_10ms_in_place(&mut self.processed_10ms);
-                    }
+                if let Some(agc) = self.direct_agc.as_mut() {
+                    agc.process_10ms_in_place(&mut self.processed_10ms);
+                }
+                if let Some(diag) = diagnostics {
+                    diag.observe_tx_processed(&self.processed_10ms, self.smoothed_ns_reduction_db);
                 }
                 self.was_transmitting = true;
                 self.frame_20ms_buf[..FRAME_SAMPLES_10MS].copy_from_slice(&self.processed_10ms);
                 Self::apply_onset_ramp(&mut self.frame_20ms_buf[..Self::RAMP_SAMPLES_5MS]);
                 self.accum_samples = FRAME_SAMPLES_10MS;
+            } else if let Some(diag) = diagnostics {
+                diag.observe_tx_processed(&self.processed_10ms, self.smoothed_ns_reduction_db);
             }
             return term;
         }
 
         // Transition: Active -> Idle => send clickless fade-out silent terminator frame on active_target
         if self.was_transmitting && !should_tx {
+            if let Some(diag) = diagnostics {
+                diag.observe_tx_processed(&self.processed_10ms, self.smoothed_ns_reduction_db);
+            }
             self.was_transmitting = false;
             self.pending_packets.clear();
             let term = self.flush_fade_out_terminator();
@@ -759,17 +837,9 @@ impl TxPipeline {
         }
 
         if !should_tx {
-            if self.config.transmit_mode == TransmitMode::Vad && self.df_engine.is_some() {
-                if !ran_df_this_frame {
-                    self.df_raw_preroll_pending = true;
-                    self.df_clean_preroll_frames = 0;
-                } else if self.df_raw_preroll_pending {
-                    self.df_clean_preroll_frames += 1;
-                    if self.df_clean_preroll_frames >= 16 {
-                        self.df_raw_preroll_pending = false;
-                        self.df_clean_preroll_frames = 0;
-                    }
-                }
+            // Show clean post-DF3 level on live monitor, but NEVER run AGC2 on rejected silence/chatter.
+            if let Some(diag) = diagnostics {
+                diag.observe_tx_processed(&self.processed_10ms, self.smoothed_ns_reduction_db);
             }
             self.active_target = target;
             self.accum_samples = 0;
@@ -777,41 +847,25 @@ impl TxPipeline {
             return None;
         }
 
+        // Stage 5: Post-gate AGC2 runs ONLY on frames that will actually be transmitted
         let just_started = !self.was_transmitting;
         if just_started {
             self.was_transmitting = true;
             self.active_target = target;
-            // On Silero VAD onset, flush the full 100-150 ms pre-roll FIFO in chronological 20 ms packets!
+            // On Silero VAD onset, flush the full 0-150 ms pre-roll FIFO (already post-DF3!)
             if self.config.transmit_mode == TransmitMode::Vad && vad_just_opened {
                 let count = self
                     .vad
                     .as_mut()
                     .map_or(0, |v| v.take_preroll_into(&mut self.preroll_scratch));
-                if woke_from_standby || self.df_raw_preroll_pending {
-                    let raw_prefix = if self.df_raw_preroll_pending {
-                        count.saturating_sub(self.df_clean_preroll_frames)
-                    } else {
-                        count
-                    };
-                    if let Some(df) = self.df_engine.as_mut() {
-                        for frame in self.preroll_scratch.iter_mut().take(raw_prefix) {
-                            let _ = df.process_10ms(frame);
-                        }
-                        if !ran_df_this_frame {
-                            let _ = df.process_10ms(&mut self.processed_10ms);
-                        }
+                if let Some(agc) = self.direct_agc.as_mut() {
+                    for frame in self.preroll_scratch.iter_mut().take(count) {
+                        agc.process_10ms_in_place(frame);
                     }
-                    if let Some(agc) = self.direct_agc.as_mut() {
-                        for frame in self.preroll_scratch.iter_mut().take(raw_prefix) {
-                            agc.process_10ms_in_place(frame);
-                        }
-                        if !ran_df_this_frame {
-                            agc.process_10ms_in_place(&mut self.processed_10ms);
-                        }
-                    }
-                    ran_df_this_frame = true;
-                    self.df_raw_preroll_pending = false;
-                    self.df_clean_preroll_frames = 0;
+                    agc.process_10ms_in_place(&mut self.processed_10ms);
+                }
+                if let Some(diag) = diagnostics {
+                    diag.observe_tx_processed(&self.processed_10ms, self.smoothed_ns_reduction_db);
                 }
                 if count > 0 && self.accum_samples == 0 {
                     // Build sequential pairs across [pre[0..count], processed_10ms]
@@ -852,15 +906,20 @@ impl TxPipeline {
                     }
                     return first_pkt;
                 }
+            } else {
+                if let Some(agc) = self.direct_agc.as_mut() {
+                    agc.process_10ms_in_place(&mut self.processed_10ms);
+                }
+                if let Some(diag) = diagnostics {
+                    diag.observe_tx_processed(&self.processed_10ms, self.smoothed_ns_reduction_db);
+                }
             }
-        }
-
-        if woke_from_standby && !ran_df_this_frame {
-            if let Some(df) = self.df_engine.as_mut() {
-                let _ = df.process_10ms(&mut self.processed_10ms);
-            }
+        } else {
             if let Some(agc) = self.direct_agc.as_mut() {
                 agc.process_10ms_in_place(&mut self.processed_10ms);
+            }
+            if let Some(diag) = diagnostics {
+                diag.observe_tx_processed(&self.processed_10ms, self.smoothed_ns_reduction_db);
             }
         }
 
@@ -1287,32 +1346,73 @@ mod tests {
         }
     }
 
+    fn synth_speaker_48k(
+        base_f0: f32,
+        formants: (f32, f32, f32),
+        tilt_hz: f32,
+        amp: f32,
+        secs: f32,
+    ) -> Vec<f32> {
+        let sr = 48_000.0f32;
+        let n = (sr * secs) as usize;
+        let mut out = vec![0.0f32; n];
+        let mut phase = 0.0f32;
+        for (i, s) in out.iter_mut().enumerate() {
+            let t = i as f32 / sr;
+            let f0 = base_f0 + (base_f0 * 0.08) * (TAU * 1.4 * t).sin();
+            phase += f0 / sr;
+            if phase >= 1.0 {
+                phase -= 1.0;
+            }
+            let (f1, f2, f3) = formants;
+            let mut v = 0.0f32;
+            for h in 1..28 {
+                let f = f0 * h as f32;
+                if f >= 7_800.0 {
+                    break;
+                }
+                let g1 = (-((f - f1) / 110.0).powi(2)).exp();
+                let g2 = 0.70 * (-((f - f2) / 160.0).powi(2)).exp();
+                let g3 = 0.35 * (-((f - f3) / 220.0).powi(2)).exp();
+                let tilt = 1.0 / (1.0 + (f / tilt_hz));
+                v += (g1 + g2 + g3) * tilt * (TAU * h as f32 * phase).sin();
+            }
+            *s = (v * amp).clamp(-0.95, 0.95);
+        }
+        out
+    }
+
     #[test]
-    fn tx_pipeline_vad_df_standby_sleeps_on_silence_and_wakes_cleanly_on_speech() {
+    fn tx_pipeline_keeps_df3_continuous_across_silence_and_transmits_clean_speech() {
         let cfg = TxConfig {
             transmit_mode: TransmitMode::Vad,
             denoise_strength: DeepFilterStrength::Balanced18dB,
             enable_hpf: true,
             enable_agc2: true,
             vad_threshold: 0.45,
+            vad_min_db: -42.0,
             vad_preroll_ms: 120,
             ..TxConfig::default()
         };
         let mut tx = TxPipeline::new(cfg).unwrap();
+        let diag = AtomicAudioDiagnostics::new();
 
-        // 3.2 s of low room floor (-55 dBFS) must put DeepFilterNet3 into standby.
+        // 3.5 s of low room noise (-55 dBFS) keeps DF3 active with nonzero attenuation metric
         let mut seed = 0x1234_5678u32;
-        for _ in 0..320 {
+        for _ in 0..350 {
             let mut ambient = [0.0f32; FRAME_SAMPLES_10MS];
             for s in &mut ambient {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 *s = (((seed >> 8) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0) * 0.0018;
             }
-            assert!(tx.process_capture_10ms(&ambient, false, false, None).is_none());
+            assert!(tx.process_capture_10ms(&ambient, false, false, Some(&diag)).is_none());
         }
-        assert!(tx.is_df_standby(), "expected DF3 to enter standby after 3s+ quiet VAD");
+        assert!(
+            diag.snapshot().tx_ns_reduction_db > 0.5,
+            "expected continuous DF3 attenuation during quiet room floor, got {}",
+            diag.snapshot().tx_ns_reduction_db
+        );
 
-        // Feed 2.0 s of synthetic multi-vowel speech; DF3 must wake and emit decodable audio.
         let sr = 48_000.0f32;
         let mut speech_48k = vec![0.0f32; 48_000 * 2];
         let mut phase = 0.0f32;
@@ -1355,15 +1455,14 @@ mod tests {
 
         let mut packets = Vec::new();
         for arr in speech_48k.as_chunks::<FRAME_SAMPLES_10MS>().0 {
-            if let Some(pkt) = tx.process_capture_10ms(arr, false, false, None) {
+            if let Some(pkt) = tx.process_capture_10ms(arr, false, false, Some(&diag)) {
                 packets.push(pkt);
                 while let Some(extra) = tx.take_pending_packet() {
                     packets.push(extra);
                 }
             }
         }
-        assert!(!tx.is_df_standby(), "expected DF3 to wake up on incoming speech");
-        assert!(packets.len() >= 10, "expected speech packets after waking, got {}", packets.len());
+        assert!(packets.len() >= 10, "expected speech packets, got {}", packets.len());
 
         let mut dec = crate::codec::VoiceDecoder::new().unwrap();
         let mut pcm_out = [0.0f32; FRAME_SAMPLES_20MS];
@@ -1371,13 +1470,137 @@ mod tests {
         for pkt in &packets {
             let n = dec
                 .decode(&pkt.payload, FRAME_SAMPLES_20MS, &mut pcm_out)
-                .expect("decoded woken VAD packet");
+                .expect("decoded VAD packet");
             assert_eq!(n, FRAME_SAMPLES_20MS);
             for &s in &pcm_out {
                 assert!(s.is_finite());
                 max_abs = max_abs.max(s.abs());
             }
         }
-        assert!(max_abs > 0.02, "expected non-silent decoded speech after wake, got {max_abs}");
+        assert!(max_abs > 0.02, "expected non-silent decoded speech, got {max_abs}");
+    }
+
+    #[test]
+    fn tx_pipeline_near_field_gate_blocks_distant_voice_even_with_agc2_and_high_vad_prob() {
+        let cfg = TxConfig {
+            transmit_mode: TransmitMode::Vad,
+            denoise_strength: DeepFilterStrength::Off,
+            enable_hpf: false,
+            enable_agc2: true,
+            vad_threshold: 0.45,
+            vad_min_db: -42.0,
+            ..TxConfig::default()
+        };
+        let mut tx = TxPipeline::new(cfg).unwrap();
+        let diag = AtomicAudioDiagnostics::new();
+        tx.set_vad_prob_override(Some(0.95));
+
+        // Distant faint speech (~ -52 dBFS RMS) must be blocked by near-field energy gate
+        let mut distant = [0.0f32; FRAME_SAMPLES_10MS];
+        for (i, s) in distant.iter_mut().enumerate() {
+            *s = (TAU * 320.0 * i as f32 / 48_000.0).sin() * 0.0035;
+        }
+        for _ in 0..40 {
+            assert!(
+                tx.process_capture_10ms(&distant, false, false, Some(&diag))
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            diag.snapshot().vad_gate_reason,
+            VadGateReason::BlockedByLevel as u8
+        );
+        assert!(!diag.snapshot().tx_active);
+
+        // Near-field speech (~ -22 dBFS RMS) opens immediately and transmits
+        let mut near = [0.0f32; FRAME_SAMPLES_10MS];
+        for (i, s) in near.iter_mut().enumerate() {
+            *s = (TAU * 320.0 * i as f32 / 48_000.0).sin() * 0.11;
+        }
+        let mut emitted = 0usize;
+        for _ in 0..20 {
+            if tx.process_capture_10ms(&near, false, false, Some(&diag)).is_some() {
+                emitted += 1;
+                while tx.take_pending_packet().is_some() {
+                    emitted += 1;
+                }
+            }
+        }
+        assert!(emitted > 0, "expected near-field speech to transmit");
+        assert_eq!(diag.snapshot().vad_gate_reason, VadGateReason::Open as u8);
+    }
+
+    #[test]
+    fn tx_pipeline_voiceprint_enrolls_passes_owner_and_blocks_bystander() {
+        let cfg = TxConfig {
+            transmit_mode: TransmitMode::Vad,
+            denoise_strength: DeepFilterStrength::Off,
+            enable_hpf: false,
+            enable_agc2: false,
+            vad_threshold: 0.45,
+            vad_min_db: -45.0,
+            voiceprint_enabled: true,
+            voiceprint_threshold: 0.58,
+            ..TxConfig::default()
+        };
+        let mut tx = TxPipeline::new(cfg).unwrap();
+        let diag = AtomicAudioDiagnostics::new();
+        tx.set_vad_prob_override(Some(0.92));
+
+        let spk_a = synth_speaker_48k(120.0, (520.0, 1180.0, 2400.0), 900.0, 0.14, 2.6);
+        let spk_b = synth_speaker_48k(240.0, (820.0, 2250.0, 3250.0), 2200.0, 0.14, 0.8);
+
+        tx.start_voiceprint_enroll();
+        assert!(tx.is_voiceprint_enrolling());
+        let mut enrolled = None;
+        for arr in spk_a.as_chunks::<FRAME_SAMPLES_10MS>().0 {
+            // Enrollment must never transmit audio
+            assert!(tx.process_capture_10ms(arr, false, false, Some(&diag)).is_none());
+            if let Some(p) = tx.take_completed_voiceprint() {
+                enrolled = Some(p);
+                break;
+            }
+        }
+        let profile = enrolled.expect("enrollment should produce profile");
+        assert!(profile.is_valid());
+        assert!(!tx.is_voiceprint_enrolling());
+
+        tx.update_config(TxConfig {
+            speaker_profile: Some(profile),
+            ..cfg
+        });
+
+        // Bystander Speaker B must be blocked by voiceprint
+        let mut bystander_emitted = 0usize;
+        for arr in spk_b.as_chunks::<FRAME_SAMPLES_10MS>().0 {
+            if tx.process_capture_10ms(arr, false, false, Some(&diag)).is_some() {
+                bystander_emitted += 1;
+            }
+        }
+        assert_eq!(bystander_emitted, 0, "bystander voice should be blocked");
+        assert_eq!(
+            diag.snapshot().vad_gate_reason,
+            VadGateReason::BlockedByVoiceprint as u8
+        );
+
+        // Flush silence so utterance resets, then verify owner Speaker A passes
+        let silence = [0.0f32; FRAME_SAMPLES_10MS];
+        tx.set_vad_prob_override(Some(0.02));
+        for _ in 0..20 {
+            let _ = tx.process_capture_10ms(&silence, false, false, Some(&diag));
+        }
+
+        tx.set_vad_prob_override(Some(0.92));
+        let mut owner_emitted = 0usize;
+        for arr in spk_a[..48_000 / 2].as_chunks::<FRAME_SAMPLES_10MS>().0 {
+            if tx.process_capture_10ms(arr, false, false, Some(&diag)).is_some() {
+                owner_emitted += 1;
+                while tx.take_pending_packet().is_some() {
+                    owner_emitted += 1;
+                }
+            }
+        }
+        assert!(owner_emitted > 0, "enrolled owner voice should transmit");
+        assert_eq!(diag.snapshot().vad_gate_reason, VadGateReason::Open as u8);
     }
 }

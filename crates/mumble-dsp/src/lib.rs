@@ -18,6 +18,7 @@ pub mod spatial;
 pub mod time_scale;
 pub mod tx_pipeline;
 pub mod vad;
+pub mod voiceprint;
 
 /// Fixed internal DSP sample rate (48 kHz mono/stereo).
 pub const INTERNAL_SAMPLE_RATE: u32 = 48_000;
@@ -32,8 +33,9 @@ pub const VAD_FRAME_SAMPLES: usize = 512;
 
 pub use automixer::{DuganAutomixer, SpectralUnmasker};
 pub use codec::{
-    CodecError, OpusDecoderConfig, OpusDecoderEnhanceMode, OpusDredParse, OpusDredState,
-    TxRedundancyMode, VoiceDecoder, VoiceEncoder, opus_backend_label, opus_packet_10ms_frames,
+    CodecError, MUMBLE_20MS_MAX_BITRATE_BPS, OPUS_MAX_BITRATE_BPS, OPUS_MIN_BITRATE_BPS,
+    OpusDecoderConfig, OpusDecoderEnhanceMode, OpusDredParse, OpusDredState, TxRedundancyMode,
+    VoiceDecoder, VoiceEncoder, opus_backend_label, opus_packet_10ms_frames,
     opus_supports_neural_decoder,
 };
 pub use comfort_noise::{ComfortAmbience, ComfortAmbienceMode};
@@ -58,4 +60,8 @@ pub use spatial::{
 };
 pub use time_scale::{TimeScaleAction, WsolaTimeScaler};
 pub use tx_pipeline::{TransmitMode, TxConfig, TxEncodedPacket, TxNsLevel, TxPipeline};
-pub use vad::{DEFAULT_PREROLL_MS, MAX_PREROLL_FRAMES, SileroVadGate, VadDecision};
+pub use vad::{DEFAULT_PREROLL_MS, MAX_PREROLL_FRAMES, SileroVadGate, VadDecision, VadGateReason};
+pub use voiceprint::{
+    SpeakerVoiceprint, VOICEPRINT_ENROLL_TARGET_FRAMES, VOICEPRINT_MFCC_DIMS, VoiceprintEngine,
+    VoiceprintVerifyResult,
+};

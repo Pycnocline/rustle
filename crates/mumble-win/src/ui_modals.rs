@@ -92,62 +92,12 @@ pub struct SettingsModalChoices {
     pub whisper_channel_ids: Vec<Option<u32>>,
 }
 
-pub const VAD_CHOICES: &[(f32, &str)] = &[
-    (0.30, "Sensitive"),
-    (0.45, "Balanced"),
-    (0.65, "Strict"),
-];
-const VAD_ZH: &[&str] = &["灵敏", "均衡", "严格"];
-
-pub const PREROLL_CHOICES: &[(u32, &str)] = &[
-    (100, "100 ms"),
-    (120, "120 ms"),
-    (150, "150 ms"),
-];
-const PREROLL_LABELS: &[&str] = &["100 ms", "120 ms", "150 ms"];
-
-pub const BITRATE_CHOICES: &[(i32, &str)] = &[
-    (24_000, "24 kbps"),
-    (40_000, "40 kbps"),
-    (48_000, "48 kbps"),
-    (72_000, "72 kbps"),
-];
-const BITRATE_LABELS: &[&str] = &["24 kbps", "40 kbps", "48 kbps", "72 kbps"];
-
 pub const TX_REDUNDANCY_CHOICES: &[(ConfigTxRedundancyMode, &str)] = &[
     (ConfigTxRedundancyMode::Off, "Off"),
     (ConfigTxRedundancyMode::AutoAdaptive, "Auto"),
     (ConfigTxRedundancyMode::AlwaysOn, "Always On"),
 ];
 const TX_REDUNDANCY_ZH: &[&str] = &["关", "自动", "始终开启"];
-
-pub const MIC_GAIN_CHOICES: &[(f32, &str)] = &[
-    (-6.0, "-6 dB"),
-    (0.0, "0 dB"),
-    (6.0, "+6 dB"),
-    (12.0, "+12 dB"),
-    (18.0, "+18 dB"),
-];
-
-pub const LUFS_FLOOR_CHOICES: &[(f32, &str)] = &[
-    (-28.0, "-28 LUFS"),
-    (-24.0, "-24 LUFS"),
-    (-20.0, "-20 LUFS"),
-    (-16.0, "-16 LUFS"),
-];
-
-pub const LUFS_CEIL_CHOICES: &[(f32, &str)] = &[
-    (-16.0, "-16 LUFS"),
-    (-14.0, "-14 LUFS"),
-    (-12.0, "-12 LUFS"),
-    (-10.0, "-10 LUFS"),
-];
-
-pub const LUFS_BOOST_CHOICES: &[(f32, &str)] = &[
-    (6.0, "+6 dB"),
-    (12.0, "+12 dB"),
-    (18.0, "+18 dB"),
-];
 
 pub const LUFS_SPEED_CHOICES: &[(u8, &str)] = &[
     (0, "Slow"),
@@ -162,20 +112,6 @@ pub const DEESSER_CHOICES: &[(ConfigDeEsserMode, &str)] = &[
     (ConfigDeEsserMode::Strong, "Strong"),
 ];
 const DEESSER_ZH: &[&str] = &["关", "轻柔", "强力"];
-
-pub const TX_DUCK_CHOICES: &[(f32, &str)] = &[
-    (0.0, "Off"),
-    (6.0, "-6 dB"),
-    (10.0, "-10 dB"),
-    (14.0, "-14 dB"),
-];
-const TX_DUCK_ZH: &[&str] = &["关", "-6 dB", "-10 dB", "-14 dB"];
-
-pub const LIMITER_CEIL_CHOICES: &[(f32, &str)] = &[
-    (-1.0, "-1 dBTP"),
-    (-3.0, "-3 dBTP"),
-    (-6.0, "-6 dBTP"),
-];
 
 pub const RX_EQ_CHOICES: &[(ConfigRxEqPreset, &str)] = &[
     (ConfigRxEqPreset::Flat, "Flat"),
@@ -206,13 +142,6 @@ pub const SPATIAL_MODE_CHOICES: &[(ConfigSpatialSeatMode, &str)] = &[
 ];
 const SPATIAL_MODE_ZH: &[&str] = &["智能圆桌", "固定座位", "居中外化"];
 
-pub const SPATIAL_WIDTH_CHOICES: &[(f32, &str)] = &[
-    (25.0, "±25°"),
-    (40.0, "±40°"),
-    (55.0, "±55°"),
-];
-const SPATIAL_WIDTH_LABELS: &[&str] = &["±25°", "±40°", "±55°"];
-
 pub const SPATIAL_STRENGTH_CHOICES: &[(ConfigSpatialStrength, &str)] = &[
     (ConfigSpatialStrength::Subtle, "Subtle"),
     (ConfigSpatialStrength::Balanced, "Balanced"),
@@ -237,14 +166,6 @@ pub const USER_SPATIAL_SEAT_CHOICES: &[(UserSpatialSeatOverride, &str)] = &[
     (UserSpatialSeatOverride::OuterRight, "Side Right"),
 ];
 const USER_SPATIAL_SEAT_ZH: &[&str] = &["自动", "居中 (0°)", "左前", "右前", "左外侧", "右外侧"];
-
-pub const TTS_RATE_CHOICES: &[(i8, &str, &str)] = &[
-    (-3, "Slow", "较慢"),
-    (-1, "Slightly Slow", "稍慢"),
-    (1, "Normal", "标准"),
-    (3, "Fast", "较快"),
-    (5, "Very Fast", "很快"),
-];
 
 const WH_MODE_EN: &[&str] = &["Channel Tree", "User Sessions"];
 const WH_MODE_ZH: &[&str] = &["频道树", "指定成员"];
@@ -361,33 +282,6 @@ pub fn sync_settings_choice_labels(
         zh,
     );
     sync_choice_pair(
-        &app.get_set_vad_options(),
-        |m| app.set_set_vad_options(m),
-        |v| app.set_set_vad_val(v),
-        app.get_set_vad_idx(),
-        VAD_CHOICES,
-        VAD_ZH,
-        zh,
-    );
-    sync_label_pair(
-        &app.get_set_preroll_options(),
-        |m| app.set_set_preroll_options(m),
-        |v| app.set_set_preroll_val(v),
-        app.get_set_preroll_idx(),
-        PREROLL_LABELS,
-        PREROLL_LABELS,
-        zh,
-    );
-    sync_label_pair(
-        &app.get_set_bitrate_options(),
-        |m| app.set_set_bitrate_options(m),
-        |v| app.set_set_bitrate_val(v),
-        app.get_set_bitrate_idx(),
-        BITRATE_LABELS,
-        BITRATE_LABELS,
-        zh,
-    );
-    sync_choice_pair(
         &app.get_set_tx_redundancy_options(),
         |m| app.set_set_tx_redundancy_options(m),
         |v| app.set_set_tx_redundancy_val(v),
@@ -433,15 +327,6 @@ pub fn sync_settings_choice_labels(
         zh,
     );
     sync_choice_pair(
-        &app.get_set_tx_duck_options(),
-        |m| app.set_set_tx_duck_options(m),
-        |v| app.set_set_tx_duck_val(v),
-        app.get_set_tx_duck_idx(),
-        TX_DUCK_CHOICES,
-        TX_DUCK_ZH,
-        zh,
-    );
-    sync_choice_pair(
         &app.get_set_eq_options(),
         |m| app.set_set_eq_options(m),
         |v| app.set_set_eq_val(v),
@@ -466,15 +351,6 @@ pub fn sync_settings_choice_labels(
         app.get_set_spatial_mode_idx(),
         SPATIAL_MODE_CHOICES,
         SPATIAL_MODE_ZH,
-        zh,
-    );
-    sync_label_pair(
-        &app.get_set_spatial_width_options(),
-        |m| app.set_set_spatial_width_options(m),
-        |v| app.set_set_spatial_width_val(v),
-        app.get_set_spatial_width_idx(),
-        SPATIAL_WIDTH_LABELS,
-        SPATIAL_WIDTH_LABELS,
         zh,
     );
     sync_choice_pair(
@@ -513,16 +389,6 @@ pub fn sync_settings_choice_labels(
         WH_MODE_ZH,
         zh,
     );
-    let tts_opts: Vec<SharedString> = TTS_RATE_CHOICES
-        .iter()
-        .map(|(_, en, cn)| SharedString::from(tr(zh, cn, en)))
-        .collect();
-    let tts_i = (app.get_set_tts_rate_idx().max(0) as usize).min(tts_opts.len().saturating_sub(1));
-    let tts_val = tts_opts.get(tts_i).cloned().unwrap_or_default();
-    sync_model_rc(&app.get_set_tts_rate_options(), tts_opts, |m| {
-        app.set_set_tts_rate_options(m)
-    });
-    app.set_set_tts_rate_val(tts_val);
 
     let sc_names: Vec<SharedString> = choices
         .shortcut_choices
@@ -646,6 +512,36 @@ pub fn sync_troubleshooting_summary(
     app.set_set_diag_line_1(line1.into());
     app.set_set_diag_line_2(line2.into());
     app.set_set_diag_warn(warn);
+}
+
+pub fn sync_mic_monitor(app: &AppWindow, diag: &AudioDiagnosticsSnapshot, audio_active: bool) {
+    app.set_set_live_audio_active(audio_active);
+    if audio_active {
+        let db = diag.tx_gate_rms_db.clamp(-80.0, 0.0);
+        let norm = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        app.set_set_live_rms_norm(norm);
+        let rms_text = if db <= -79.0 {
+            "-∞ dB".to_owned()
+        } else {
+            format!("{:.0} dB", db)
+        };
+        if app.get_set_live_rms_text().as_str() != rms_text {
+            app.set_set_live_rms_text(rms_text.into());
+        }
+        app.set_set_live_vad_prob(diag.vad_probability.clamp(0.0, 1.0));
+        app.set_set_live_gate_reason(i32::from(diag.vad_gate_reason));
+        app.set_set_live_vp_score(diag.voiceprint_score);
+    } else {
+        app.set_set_live_rms_norm(0.0);
+        if app.get_set_live_rms_text().as_str() != "-∞ dB" {
+            app.set_set_live_rms_text("-∞ dB".into());
+        }
+        app.set_set_live_vad_prob(0.0);
+        app.set_set_live_gate_reason(0);
+        app.set_set_live_vp_score(-1.0);
+    }
+    app.set_set_vp_enrolling(diag.voiceprint_enrolling);
+    app.set_set_vp_enroll_pct(f32::from(diag.voiceprint_enroll_progress));
 }
 
 pub fn decoded_avatar_to_slint(av: &DecodedAvatar) -> slint::Image {
@@ -996,16 +892,6 @@ pub fn open_connect_modal(app: &AppWindow, cfg: &AppConfig, snap: &UiSnapshot) {
     app.set_active_modal("connect".into());
 }
 
-fn nearest_f32_choice(val: f32, choices: &[(f32, &str)], fallback: usize) -> (i32, SharedString) {
-    let idx = choices
-        .iter()
-        .enumerate()
-        .min_by(|(_, (a, _)), (_, (b, _))| (*a - val).abs().total_cmp(&(*b - val).abs()))
-        .map(|(i, _)| i)
-        .unwrap_or(fallback);
-    (idx as i32, SharedString::from(choices[idx].1))
-}
-
 pub fn ptt_key_label(bind: PttKeyBind) -> String {
     if let Some((_, lbl)) = PTT_KEY_CHOICES.iter().find(|(b, _)| *b == bind) {
         return (*lbl).to_owned();
@@ -1266,6 +1152,90 @@ pub fn sync_settings_channel_list(
     choices.whisper_channel_ids = whisper_channel_ids;
 }
 
+pub fn sync_settings_server_limits(
+    app: &AppWindow,
+    cfg: &AppConfig,
+    snap: &UiSnapshot,
+    zh: bool,
+    preserve_edited_bitrate: bool,
+) {
+    let max_bw = snap.server_info.as_ref().and_then(|s| s.max_bandwidth_bps);
+    let (min_bps, max_bps) = mumble_core::mumble_bitrate_bounds(max_bw, cfg.network.force_tcp);
+    let min_kbps = (min_bps / 1000) as f32;
+    let max_kbps = (max_bps / 1000) as f32;
+    app.set_set_bitrate_min_kbps(min_kbps);
+    app.set_set_bitrate_max_kbps(max_kbps);
+
+    let edited = app.get_set_bitrate_edited();
+    if !preserve_edited_bitrate || !edited {
+        let clamped_kbps = (cfg.audio.opus_bitrate_bps.clamp(min_bps, max_bps) / 1000) as f32;
+        app.set_set_bitrate_kbps(clamped_kbps);
+        if !preserve_edited_bitrate {
+            app.set_set_bitrate_edited(false);
+        }
+    } else {
+        let cur = app.get_set_bitrate_kbps();
+        app.set_set_bitrate_kbps(cur.clamp(min_kbps, max_kbps));
+    }
+
+    let br_hint = if let Some(bw) = max_bw.filter(|&b| b > 0) {
+        let bw_kbps = bw / 1000;
+        let min_k = min_bps / 1000;
+        let max_k = max_bps / 1000;
+        if !app.get_set_bitrate_edited() && cfg.audio.opus_bitrate_bps > max_bps {
+            let orig_k = cfg.audio.opus_bitrate_bps / 1000;
+            if zh {
+                format!("服务器带宽上限 {bw_kbps} kbps · 可用音频码率 {min_k}–{max_k} kbps（已按上限限制，原目标 {orig_k} kbps）")
+            } else {
+                format!("Server max bandwidth {bw_kbps} kbps · usable audio {min_k}–{max_k} kbps (capped from {orig_k} kbps)")
+            }
+        } else if zh {
+            format!("服务器带宽上限 {bw_kbps} kbps · 当前可用音频码率 {min_k}–{max_k} kbps（已扣协议开销）")
+        } else {
+            format!("Server max bandwidth {bw_kbps} kbps · usable audio {min_k}–{max_k} kbps (after protocol overhead)")
+        }
+    } else {
+        let min_k = min_bps / 1000;
+        let max_k = max_bps / 1000;
+        if zh {
+            format!("Mumble 20 ms 帧可用范围：{min_k}–{max_k} kbps（连接服务器后自动按服务器上限约束）")
+        } else {
+            format!("Mumble 20 ms range: {min_k}–{max_k} kbps (auto-capped to server limit when connected)")
+        }
+    };
+    app.set_set_bitrate_hint(br_hint.into());
+
+    let avatar_hint = match snap
+        .server_info
+        .as_ref()
+        .and_then(|s| s.max_image_message_length)
+    {
+        Some(n) if n > 0 => {
+            let kb = n.div_ceil(1024);
+            if zh {
+                format!("按当前服务器上限自动压缩至 ≤ {kb} KB，用于频道名牌。")
+            } else {
+                format!("Auto-resized to server limit (≤ {kb} KB) for nameplate.")
+            }
+        }
+        Some(_) => {
+            if zh {
+                "当前服务器不限图片大小，自动优化至 ≤ 512 KB，用于频道名牌。".to_owned()
+            } else {
+                "Server has no image size limit; auto-optimized to ≤ 512 KB.".to_owned()
+            }
+        }
+        None => {
+            if zh {
+                "未连接服务器，默认压缩至 ≤ 128 KB（连接后按服务器上限适配）。".to_owned()
+            } else {
+                "Offline default: ≤ 128 KB (auto-adapts to server limit on connect).".to_owned()
+            }
+        }
+    };
+    app.set_set_avatar_limit_hint(avatar_hint.into());
+}
+
 pub fn open_settings_modal(
     app: &AppWindow,
     cfg: &AppConfig,
@@ -1275,6 +1245,9 @@ pub fn open_settings_modal(
 ) -> SettingsModalChoices {
     let zh = app.global::<crate::I18n>().get_zh();
     app.set_set_tab(0);
+    app.set_set_mic_advanced(false);
+    app.set_set_rx_advanced(false);
+    app.set_set_cues_custom_expanded(false);
     app.set_cert_status("".into());
     app.set_set_avatar_error("".into());
     app.set_set_cue_error("".into());
@@ -1348,24 +1321,20 @@ pub fn open_settings_modal(
     app.set_set_ptt_val(ptt_names[ptt_idx].clone());
 
     app.set_set_preset_notice("".into());
-    let (vad_idx, _) = nearest_f32_choice(cfg.audio.vad_threshold, VAD_CHOICES, 1);
-    app.set_set_vad_idx(vad_idx);
+    app.set_set_vad_thresh_pct((cfg.audio.vad_threshold.clamp(0.10, 0.90) * 100.0).round());
+    app.set_set_vad_min_db(cfg.audio.vad_min_db.clamp(-60.0, -15.0).round());
+    app.set_set_vad_hangover_ms(cfg.audio.vad_hangover_ms.clamp(100, 1500) as f32);
+    app.set_set_vad_preroll_ms(cfg.audio.vad_preroll_ms.min(150) as f32);
+    app.set_set_aec_delay_ms(cfg.audio.aec_initial_delay_ms.min(200) as f32);
 
-    let pr_idx = PREROLL_CHOICES
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, (ms, _))| ms.abs_diff(cfg.audio.vad_preroll_ms))
-        .map(|(i, _)| i)
-        .unwrap_or(1);
-    app.set_set_preroll_idx(pr_idx as i32);
+    let has_vp = cfg.audio.speaker_profile.is_some();
+    app.set_set_vp_has_profile(has_vp);
+    app.set_set_vp_frames(cfg.audio.speaker_profile.map_or(0, |p| p.sample_frames as i32));
+    app.set_set_vp_enabled(has_vp && cfg.audio.voiceprint_enabled);
+    app.set_set_vp_thresh_pct((cfg.audio.voiceprint_threshold.clamp(0.35, 0.85) * 100.0).round());
 
-    let br_idx = BITRATE_CHOICES
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, (bps, _))| bps.abs_diff(cfg.audio.opus_bitrate_bps))
-        .map(|(i, _)| i)
-        .unwrap_or(1);
-    app.set_set_bitrate_idx(br_idx as i32);
+    app.set_set_bitrate_edited(false);
+    sync_settings_server_limits(app, cfg, snap, zh, false);
 
     let tr_idx = TX_REDUNDANCY_CHOICES
         .iter()
@@ -1373,9 +1342,7 @@ pub fn open_settings_modal(
         .unwrap_or(1);
     app.set_set_tx_redundancy_idx(tr_idx as i32);
 
-    let (mg_idx, mg_val) = nearest_f32_choice(cfg.audio.mic_gain_db, MIC_GAIN_CHOICES, 1);
-    app.set_set_mic_gain_idx(mg_idx);
-    app.set_set_mic_gain_val(mg_val);
+    app.set_set_mic_gain_db(cfg.audio.mic_gain_db.clamp(-12.0, 24.0).round());
     app.set_master_vol_pct((cfg.audio.master_volume.clamp(0.0, 2.0) * 100.0).round());
 
     // DSP, DeepFilterNet3, NetEQ & Comfort Auto-Level
@@ -1402,20 +1369,16 @@ pub fn open_settings_modal(
     app.set_set_hpf(cfg.audio.enable_hpf);
     app.set_set_rx_lufs(cfg.audio.rx_auto_level_enabled);
 
-    let (fl_idx, fl_val) =
-        nearest_f32_choice(cfg.audio.auto_level_floor_lufs, LUFS_FLOOR_CHOICES, 1);
-    app.set_set_lufs_floor_idx(fl_idx);
-    app.set_set_lufs_floor_val(fl_val);
-
-    let (cl_idx, cl_val) =
-        nearest_f32_choice(cfg.audio.auto_level_ceiling_lufs, LUFS_CEIL_CHOICES, 0);
-    app.set_set_lufs_ceil_idx(cl_idx);
-    app.set_set_lufs_ceil_val(cl_val);
-
-    let (mb_idx, mb_val) =
-        nearest_f32_choice(cfg.audio.auto_level_max_boost_db.max(6.0), LUFS_BOOST_CHOICES, 1);
-    app.set_set_lufs_boost_idx(mb_idx);
-    app.set_set_lufs_boost_val(mb_val);
+    let floor = cfg.audio.auto_level_floor_lufs.clamp(-32.0, -16.0).round();
+    let ceil = cfg
+        .audio
+        .auto_level_ceiling_lufs
+        .clamp(-24.0, -10.0)
+        .max(floor + 2.0)
+        .round();
+    app.set_set_lufs_floor(floor);
+    app.set_set_lufs_ceil(ceil);
+    app.set_set_lufs_boost(cfg.audio.auto_level_max_boost_db.clamp(0.0, 24.0).round());
 
     let sp_idx = cfg.audio.auto_level_speed.min(2) as usize;
     app.set_set_lufs_speed_idx(sp_idx as i32);
@@ -1426,13 +1389,8 @@ pub fn open_settings_modal(
         .unwrap_or(1);
     app.set_set_deesser_idx(ds_idx as i32);
 
-    let (td_idx, _) = nearest_f32_choice(cfg.audio.tx_ducking_db.abs(), TX_DUCK_CHOICES, 0);
-    app.set_set_tx_duck_idx(td_idx);
-
-    let (lc_idx, lc_val) =
-        nearest_f32_choice(cfg.audio.limiter_ceiling_dbtp, LIMITER_CEIL_CHOICES, 0);
-    app.set_set_limiter_ceil_idx(lc_idx);
-    app.set_set_limiter_ceil_val(lc_val);
+    app.set_set_tx_duck_db(cfg.audio.tx_ducking_db.abs().clamp(0.0, 18.0).round());
+    app.set_set_limiter_ceil(cfg.audio.limiter_ceiling_dbtp.clamp(-6.0, -0.5));
 
     let eq_idx = RX_EQ_CHOICES
         .iter()
@@ -1454,17 +1412,7 @@ pub fn open_settings_modal(
         .unwrap_or(0);
     app.set_set_spatial_mode_idx(sm_idx as i32);
 
-    let sw_idx = SPATIAL_WIDTH_CHOICES
-        .iter()
-        .enumerate()
-        .min_by(|(_, (a, _)), (_, (b, _))| {
-            (a - cfg.audio.spatial_width_deg)
-                .abs()
-                .total_cmp(&(b - cfg.audio.spatial_width_deg).abs())
-        })
-        .map(|(i, _)| i)
-        .unwrap_or(1);
-    app.set_set_spatial_width_idx(sw_idx as i32);
+    app.set_set_spatial_width_deg(cfg.audio.spatial_width_deg.clamp(15.0, 55.0).round());
 
     let ss_idx = SPATIAL_STRENGTH_CHOICES
         .iter()
@@ -1486,7 +1434,7 @@ pub fn open_settings_modal(
         .unwrap_or(1);
     app.set_set_comfort_ambience_idx(ca_idx as i32);
 
-    app.set_set_ducking(cfg.audio.smart_ducking_db > 0.0);
+    app.set_set_priority_duck_db(cfg.audio.smart_ducking_db.clamp(0.0, 18.0).round());
 
     // Tab 5: Sound Cues & TTS
     app.set_set_cues(cfg.audio.audio_cues_enabled);
@@ -1501,13 +1449,7 @@ pub fn open_settings_modal(
 
     app.set_set_tts_enabled(cfg.tts.enabled);
     app.set_set_tts_vol_pct(f32::from(cfg.tts.volume.min(100)));
-    let tts_rate_idx = TTS_RATE_CHOICES
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, (r, _, _))| (i16::from(*r) - i16::from(cfg.tts.rate)).abs())
-        .map(|(i, _)| i)
-        .unwrap_or(2);
-    app.set_set_tts_rate_idx(tts_rate_idx as i32);
+    app.set_set_tts_rate(f32::from(cfg.tts.rate.clamp(-6, 6)));
     app.set_set_tts_join_leave(cfg.tts.announce_user_join_leave);
     app.set_set_tts_connect(cfg.tts.announce_connect_disconnect);
     app.set_set_tts_text(cfg.tts.announce_text_message);
@@ -1588,6 +1530,7 @@ pub fn open_settings_modal(
     };
     sync_settings_choice_labels(app, &choices, zh);
     sync_troubleshooting_summary(app, &snap.diagnostics, false, snap, zh);
+    sync_mic_monitor(app, &snap.diagnostics, false);
 
     app.invoke_dismiss_overlays();
     app.set_active_modal("settings".into());
@@ -1643,30 +1586,30 @@ pub fn read_settings_from_ui(
             PTT_KEY_CHOICES[i].0
         });
 
-    let vad_i = app
-        .get_set_vad_idx()
-        .clamp(0, (VAD_CHOICES.len() - 1) as i32) as usize;
-    audio.vad_threshold = VAD_CHOICES[vad_i].0;
+    audio.vad_threshold = (app.get_set_vad_thresh_pct() / 100.0).clamp(0.05, 0.95);
+    audio.vad_min_db = app.get_set_vad_min_db().clamp(-60.0, -15.0);
+    audio.vad_hangover_ms = app.get_set_vad_hangover_ms().round().clamp(100.0, 1500.0) as u32;
+    audio.vad_preroll_ms = app.get_set_vad_preroll_ms().round().clamp(0.0, 150.0) as u32;
+    audio.aec_initial_delay_ms = app.get_set_aec_delay_ms().round().clamp(0.0, 200.0) as i32;
+    audio.voiceprint_enabled = audio.speaker_profile.is_some() && app.get_set_vp_enabled();
+    audio.voiceprint_threshold = (app.get_set_vp_thresh_pct() / 100.0).clamp(0.35, 0.85);
 
-    let pr_i = app
-        .get_set_preroll_idx()
-        .clamp(0, (PREROLL_CHOICES.len() - 1) as i32) as usize;
-    audio.vad_preroll_ms = PREROLL_CHOICES[pr_i].0;
-
-    let br_i = app
-        .get_set_bitrate_idx()
-        .clamp(0, (BITRATE_CHOICES.len() - 1) as i32) as usize;
-    audio.opus_bitrate_bps = BITRATE_CHOICES[br_i].0;
+    if app.get_set_bitrate_edited() {
+        let raw_bps = (app.get_set_bitrate_kbps().round() as i32) * 1000;
+        audio.opus_bitrate_bps = raw_bps.clamp(
+            mumble_core::OPUS_MIN_BITRATE_BPS,
+            mumble_core::MUMBLE_20MS_MAX_BITRATE_BPS,
+        );
+    } else {
+        audio.opus_bitrate_bps = cfg.audio.opus_bitrate_bps;
+    }
 
     let tr_i = app
         .get_set_tx_redundancy_idx()
         .clamp(0, (TX_REDUNDANCY_CHOICES.len() - 1) as i32) as usize;
     audio.tx_redundancy_mode = TX_REDUNDANCY_CHOICES[tr_i].0;
 
-    let mg_i = app
-        .get_set_mic_gain_idx()
-        .clamp(0, (MIC_GAIN_CHOICES.len() - 1) as i32) as usize;
-    audio.mic_gain_db = MIC_GAIN_CHOICES[mg_i].0;
+    audio.mic_gain_db = app.get_set_mic_gain_db().clamp(-12.0, 24.0);
     audio.master_volume = (app.get_master_vol_pct() / 100.0).clamp(0.0, 2.0);
 
     let aec = app.get_set_aec();
@@ -1687,21 +1630,13 @@ pub fn read_settings_from_ui(
     audio.enable_agc2 = app.get_set_agc();
     audio.enable_hpf = app.get_set_hpf();
 
-    let fl_i = app
-        .get_set_lufs_floor_idx()
-        .clamp(0, (LUFS_FLOOR_CHOICES.len() - 1) as i32) as usize;
-    audio.auto_level_floor_lufs = LUFS_FLOOR_CHOICES[fl_i].0;
-
-    let cl_i = app
-        .get_set_lufs_ceil_idx()
-        .clamp(0, (LUFS_CEIL_CHOICES.len() - 1) as i32) as usize;
-    audio.auto_level_ceiling_lufs = LUFS_CEIL_CHOICES[cl_i].0.max(audio.auto_level_floor_lufs);
-
-    let mb_i = app
-        .get_set_lufs_boost_idx()
-        .clamp(0, (LUFS_BOOST_CHOICES.len() - 1) as i32) as usize;
+    audio.auto_level_floor_lufs = app.get_set_lufs_floor().clamp(-32.0, -16.0);
+    audio.auto_level_ceiling_lufs = app
+        .get_set_lufs_ceil()
+        .clamp(-24.0, -10.0)
+        .max(audio.auto_level_floor_lufs + 2.0);
     audio.rx_auto_level_enabled = app.get_set_rx_lufs();
-    audio.auto_level_max_boost_db = LUFS_BOOST_CHOICES[mb_i].0;
+    audio.auto_level_max_boost_db = app.get_set_lufs_boost().clamp(0.0, 24.0);
     audio.target_lufs = (audio.auto_level_floor_lufs + audio.auto_level_ceiling_lufs) * 0.5;
 
     let sp_i = app
@@ -1714,15 +1649,8 @@ pub fn read_settings_from_ui(
         .clamp(0, (DEESSER_CHOICES.len() - 1) as i32) as usize;
     audio.deesser_mode = DEESSER_CHOICES[ds_i].0;
 
-    let td_i = app
-        .get_set_tx_duck_idx()
-        .clamp(0, (TX_DUCK_CHOICES.len() - 1) as i32) as usize;
-    audio.tx_ducking_db = TX_DUCK_CHOICES[td_i].0;
-
-    let lc_i = app
-        .get_set_limiter_ceil_idx()
-        .clamp(0, (LIMITER_CEIL_CHOICES.len() - 1) as i32) as usize;
-    audio.limiter_ceiling_dbtp = LIMITER_CEIL_CHOICES[lc_i].0;
+    audio.tx_ducking_db = app.get_set_tx_duck_db().clamp(0.0, 18.0);
+    audio.limiter_ceiling_dbtp = app.get_set_limiter_ceil().clamp(-6.0, -0.5);
 
     let eq_i = app
         .get_set_eq_idx()
@@ -1740,10 +1668,7 @@ pub fn read_settings_from_ui(
         .get_set_spatial_mode_idx()
         .clamp(0, (SPATIAL_MODE_CHOICES.len() - 1) as i32) as usize;
     audio.spatial_seat_mode = SPATIAL_MODE_CHOICES[sm_i].0;
-    let sw_i = app
-        .get_set_spatial_width_idx()
-        .clamp(0, (SPATIAL_WIDTH_CHOICES.len() - 1) as i32) as usize;
-    audio.spatial_width_deg = SPATIAL_WIDTH_CHOICES[sw_i].0;
+    audio.spatial_width_deg = app.get_set_spatial_width_deg().clamp(15.0, 55.0);
     let ss_i = app
         .get_set_spatial_strength_idx()
         .clamp(0, (SPATIAL_STRENGTH_CHOICES.len() - 1) as i32) as usize;
@@ -1760,15 +1685,7 @@ pub fn read_settings_from_ui(
         .clamp(0, (COMFORT_CHOICES.len() - 1) as i32) as usize;
     audio.comfort_ambience = COMFORT_CHOICES[ca_i].0;
 
-    audio.smart_ducking_db = if app.get_set_ducking() {
-        if cfg.audio.smart_ducking_db > 0.0 {
-            cfg.audio.smart_ducking_db
-        } else {
-            7.0
-        }
-    } else {
-        0.0
-    };
+    audio.smart_ducking_db = app.get_set_priority_duck_db().clamp(0.0, 18.0);
     audio.audio_cues_enabled = app.get_set_cues();
     audio.cue_mute_deaf = app.get_set_cue_mute_deaf();
     audio.cue_ptt_beep = app.get_set_cue_ptt();
@@ -1778,13 +1695,10 @@ pub fn read_settings_from_ui(
     audio.cue_recording = app.get_set_cue_recording();
     audio.cue_volume = (app.get_set_cue_vol_pct() / 100.0).clamp(0.0, 1.5);
 
-    let tts_rate_i = app
-        .get_set_tts_rate_idx()
-        .clamp(0, (TTS_RATE_CHOICES.len() - 1) as i32) as usize;
     let tts = TtsSettings {
         enabled: app.get_set_tts_enabled(),
         volume: app.get_set_tts_vol_pct().round().clamp(0.0, 100.0) as u8,
-        rate: TTS_RATE_CHOICES[tts_rate_i].0,
+        rate: app.get_set_tts_rate().round().clamp(-10.0, 10.0) as i8,
         announce_user_join_leave: app.get_set_tts_join_leave(),
         announce_connect_disconnect: app.get_set_tts_connect(),
         announce_text_message: app.get_set_tts_text(),
@@ -1914,17 +1828,11 @@ pub fn open_tofu_modal(app: &AppWindow, prompt: &TofuPrompt) {
 
 pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
     let pick = |en: &'static str, cn: &'static str| tr(zh, cn, en);
-    let set_vad = |i: usize| {
-        app.set_set_vad_idx(i as i32);
-        app.set_set_vad_val(pick(VAD_CHOICES[i].1, VAD_ZH[i]).into());
-    };
-    let set_preroll = |i: usize| {
-        app.set_set_preroll_idx(i as i32);
-        app.set_set_preroll_val(PREROLL_LABELS[i].into());
-    };
-    let set_bitrate = |i: usize| {
-        app.set_set_bitrate_idx(i as i32);
-        app.set_set_bitrate_val(BITRATE_LABELS[i].into());
+    let set_bitrate_kbps = |target_kbps: f32| {
+        let lo = app.get_set_bitrate_min_kbps();
+        let hi = app.get_set_bitrate_max_kbps().max(lo);
+        app.set_set_bitrate_kbps(target_kbps.clamp(lo, hi));
+        app.set_set_bitrate_edited(true);
     };
     let set_redundancy = |i: usize| {
         app.set_set_tx_redundancy_idx(i as i32);
@@ -1954,40 +1862,32 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
         app.set_set_eq_idx(i as i32);
         app.set_set_eq_val(pick(RX_EQ_CHOICES[i].1, RX_EQ_ZH[i]).into());
     };
-    let set_lim = |i: usize| {
-        app.set_set_limiter_ceil_idx(i as i32);
-        app.set_set_limiter_ceil_val(LIMITER_CEIL_CHOICES[i].1.into());
-    };
-    let set_tx_duck = |i: usize| {
-        app.set_set_tx_duck_idx(i as i32);
-        app.set_set_tx_duck_val(pick(TX_DUCK_CHOICES[i].1, TX_DUCK_ZH[i]).into());
-    };
-    let set_spatial_opts = |mode_i: usize, width_i: usize, strength_i: usize, cd_i: usize| {
+    let set_spatial_opts = |mode_i: usize, width_deg: f32, strength_i: usize, cd_i: usize| {
         app.set_set_spatial_mode_idx(mode_i as i32);
         app.set_set_spatial_mode_val(pick(SPATIAL_MODE_CHOICES[mode_i].1, SPATIAL_MODE_ZH[mode_i]).into());
-        app.set_set_spatial_width_idx(width_i as i32);
-        app.set_set_spatial_width_val(SPATIAL_WIDTH_LABELS[width_i].into());
+        app.set_set_spatial_width_deg(width_deg);
         app.set_set_spatial_strength_idx(strength_i as i32);
         app.set_set_spatial_strength_val(pick(SPATIAL_STRENGTH_CHOICES[strength_i].1, SPATIAL_STRENGTH_ZH[strength_i]).into());
         app.set_set_spatial_cooldown_idx(cd_i as i32);
         app.set_set_spatial_cooldown_val(pick(SPATIAL_COOLDOWN_CHOICES[cd_i].1, SPATIAL_COOLDOWN_ZH[cd_i]).into());
     };
-    let set_lufs = |fl: usize, cl: usize, mb: usize, sp: usize| {
-        app.set_set_lufs_floor_idx(fl as i32);
-        app.set_set_lufs_floor_val(LUFS_FLOOR_CHOICES[fl].1.into());
-        app.set_set_lufs_ceil_idx(cl as i32);
-        app.set_set_lufs_ceil_val(LUFS_CEIL_CHOICES[cl].1.into());
-        app.set_set_lufs_boost_idx(mb as i32);
-        app.set_set_lufs_boost_val(LUFS_BOOST_CHOICES[mb].1.into());
+    let set_lufs = |floor: f32, ceil: f32, boost: f32, sp: usize| {
+        app.set_set_lufs_floor(floor);
+        app.set_set_lufs_ceil(ceil);
+        app.set_set_lufs_boost(boost);
         app.set_set_lufs_speed_idx(sp as i32);
         app.set_set_lufs_speed_val(pick(LUFS_SPEED_CHOICES[sp].1, LUFS_SPEED_ZH[sp]).into());
     };
 
     let label = match preset_id {
         1 => {
-            set_vad(0);
-            set_preroll(0);
-            set_bitrate(1);
+            app.set_set_vad_thresh_pct(35.0);
+            app.set_set_vad_min_db(-44.0);
+            app.set_set_vad_hangover_ms(280.0);
+            app.set_set_vad_preroll_ms(100.0);
+            app.set_set_mic_gain_db(0.0);
+            app.set_set_aec_delay_ms(40.0);
+            set_bitrate_kbps(40.0);
             set_redundancy(1);
             set_tx_ns(1);
             set_rx_ns(0);
@@ -1997,23 +1897,27 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             set_opus_enh(1);
             app.set_set_opus_bwe(true);
             app.set_set_spatial(true);
-            set_spatial_opts(0, 1, 1, 1);
+            set_spatial_opts(0, 40.0, 1, 1);
             app.set_set_dugan(true);
             app.set_set_spectral_unmask(true);
             set_comfort(0);
-            app.set_set_ducking(true);
-            set_tx_duck(1);
+            app.set_set_priority_duck_db(7.0);
+            app.set_set_tx_duck_db(6.0);
             app.set_set_rx_lufs(true);
-            set_lufs(1, 0, 1, 2);
+            set_lufs(-24.0, -16.0, 12.0, 2);
             set_deesser(1);
             set_eq(1);
-            set_lim(0);
+            app.set_set_limiter_ceil(-1.0);
             tr(zh, "低延迟游戏", "Low Latency")
         }
         2 => {
-            set_vad(2);
-            set_preroll(2);
-            set_bitrate(1);
+            app.set_set_vad_thresh_pct(62.0);
+            app.set_set_vad_min_db(-36.0);
+            app.set_set_vad_hangover_ms(480.0);
+            app.set_set_vad_preroll_ms(140.0);
+            app.set_set_mic_gain_db(0.0);
+            app.set_set_aec_delay_ms(40.0);
+            set_bitrate_kbps(40.0);
             set_redundancy(2);
             set_tx_ns(3);
             set_rx_ns(2);
@@ -2023,23 +1927,27 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             set_opus_enh(3);
             app.set_set_opus_bwe(true);
             app.set_set_spatial(true);
-            set_spatial_opts(0, 0, 0, 1);
+            set_spatial_opts(0, 25.0, 0, 1);
             app.set_set_dugan(true);
             app.set_set_spectral_unmask(true);
             set_comfort(2);
-            app.set_set_ducking(true);
-            set_tx_duck(2);
+            app.set_set_priority_duck_db(7.0);
+            app.set_set_tx_duck_db(10.0);
             app.set_set_rx_lufs(true);
-            set_lufs(1, 0, 2, 1);
+            set_lufs(-24.0, -16.0, 18.0, 1);
             set_deesser(2);
             set_eq(1);
-            set_lim(1);
+            app.set_set_limiter_ceil(-3.0);
             tr(zh, "强力降噪", "Strong Denoise")
         }
         3 => {
-            set_vad(0);
-            set_preroll(1);
-            set_bitrate(3);
+            app.set_set_vad_thresh_pct(30.0);
+            app.set_set_vad_min_db(-60.0);
+            app.set_set_vad_hangover_ms(420.0);
+            app.set_set_vad_preroll_ms(120.0);
+            app.set_set_mic_gain_db(0.0);
+            app.set_set_aec_delay_ms(40.0);
+            set_bitrate_kbps(128.0);
             set_redundancy(0);
             set_tx_ns(0);
             set_rx_ns(0);
@@ -2050,23 +1958,28 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             set_opus_enh(1);
             app.set_set_opus_bwe(false);
             app.set_set_spatial(false);
-            set_spatial_opts(2, 1, 0, 1);
+            set_spatial_opts(2, 40.0, 0, 1);
             app.set_set_dugan(false);
             app.set_set_spectral_unmask(false);
             set_comfort(0);
-            app.set_set_ducking(false);
-            set_tx_duck(0);
+            app.set_set_priority_duck_db(0.0);
+            app.set_set_tx_duck_db(0.0);
             app.set_set_rx_lufs(false);
-            set_lufs(1, 0, 0, 0);
+            set_lufs(-24.0, -16.0, 6.0, 0);
             set_deesser(0);
             set_eq(0);
-            set_lim(0);
+            app.set_set_limiter_ceil(-1.0);
             tr(zh, "原声直通", "Direct Audio")
         }
         _ => {
-            set_vad(1);
-            set_preroll(1);
-            set_bitrate(1);
+            app.set_set_vad_thresh_pct(45.0);
+            app.set_set_vad_min_db(-42.0);
+            app.set_set_vad_hangover_ms(420.0);
+            app.set_set_vad_preroll_ms(120.0);
+            app.set_set_mic_gain_db(0.0);
+            app.set_set_aec_delay_ms(40.0);
+            app.set_set_vp_thresh_pct(58.0);
+            set_bitrate_kbps(40.0);
             set_redundancy(1);
             set_tx_ns(2);
             set_rx_ns(0);
@@ -2076,17 +1989,17 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             set_opus_enh(1);
             app.set_set_opus_bwe(true);
             app.set_set_spatial(true);
-            set_spatial_opts(0, 1, 1, 1);
+            set_spatial_opts(0, 40.0, 1, 1);
             app.set_set_dugan(true);
             app.set_set_spectral_unmask(true);
             set_comfort(1);
-            app.set_set_ducking(true);
-            set_tx_duck(0);
+            app.set_set_priority_duck_db(7.0);
+            app.set_set_tx_duck_db(0.0);
             app.set_set_rx_lufs(true);
-            set_lufs(1, 0, 1, 1);
+            set_lufs(-24.0, -16.0, 12.0, 1);
             set_deesser(1);
             set_eq(0);
-            set_lim(0);
+            app.set_set_limiter_ceil(-1.0);
             tr(zh, "清晰人声", "Voice Clarity")
         }
     };
@@ -2880,10 +2793,26 @@ pub fn sync_server_hub_models(
         let mut lines = Vec::new();
         let max_bw = si
             .max_bandwidth_bps
+            .filter(|&b| b > 0)
             .map_or_else(|| tr(zh, "不限", "Unlimited").to_owned(), |b| format!("{} kbps", b / 1000));
         let max_u = si
             .max_users
+            .filter(|&m| m > 0)
             .map_or_else(|| tr(zh, "不限", "Unlimited").to_owned(), |m| m.to_string());
+        let max_msg = si
+            .max_message_length
+            .filter(|&m| m > 0)
+            .map_or_else(
+                || tr(zh, "不限", "Unlimited").to_owned(),
+                |m| if zh { format!("{m} 字符") } else { format!("{m} chars") },
+            );
+        let max_img = si
+            .max_image_message_length
+            .filter(|&m| m > 0)
+            .map_or_else(
+                || tr(zh, "不限", "Unlimited").to_owned(),
+                |m| format!("{} KB", m.div_ceil(1024)),
+            );
         if zh {
             lines.push(format!("地址：{}:{}", si.host, si.port));
             lines.push(format!(
@@ -2899,6 +2828,7 @@ pub fn sync_server_hub_models(
                 if si.allow_html { "允许" } else { "禁止" },
                 if si.recording_allowed { "允许" } else { "禁止" }
             ));
+            lines.push(format!("消息上限：{max_msg} · 图片上限：{max_img}"));
             if let Some(issuer) = &si.cert_issuer {
                 lines.push(format!("证书签发者：{issuer}"));
             }
@@ -2929,6 +2859,7 @@ pub fn sync_server_hub_models(
                 if si.allow_html { "Yes" } else { "No" },
                 if si.recording_allowed { "Yes" } else { "No" }
             ));
+            lines.push(format!("Max Text: {max_msg} | Max Image: {max_img}"));
             if let Some(issuer) = &si.cert_issuer {
                 lines.push(format!("Cert Issuer: {issuer}"));
             }

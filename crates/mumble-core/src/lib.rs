@@ -12,7 +12,7 @@ pub use avatar::{
     decode_chat_image, decode_chat_image_full_rgba, dib_to_bmp_bytes, encode_chat_image_html,
     encode_chat_images_html, extract_inline_chat_images, extract_rich_links,
     format_outgoing_text_html, parse_mumble_url, parse_rich_markdown_blocks,
-    prepare_upload_avatar_png,
+    prepare_upload_avatar_bytes, prepare_upload_avatar_png,
 };
 pub use cert::{
     ClientCertSummary, TofuDecision, TofuPrompt, TofuReason, inspect_client_identity,
@@ -21,10 +21,11 @@ pub use cert::{
 pub use config::{
     AppConfig, AudioSettings, ConfigComfortAmbience, ConfigDeEsserMode, ConfigDeepFilterStrength,
     ConfigNsMode, ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigSpatialSeatMode,
-    ConfigSpatialStrength, ConfigTransmitMode, ConfigTxNsLevel, ConfigTxRedundancyMode,
-    ConfigUserNsOverride, ConfigUserSpatialSeat, NetworkSettings, PinnedCert, PttKeyBind,
-    SavedServer, SavedUserPrefs, ShortcutsConfig, TtsSettings, UiLanguage, UiSettings, UiTheme,
-    WhisperConfig, WhisperTargetMode,
+    ConfigSpatialStrength, ConfigSpeakerVoiceprint, ConfigTransmitMode, ConfigTxNsLevel,
+    ConfigTxRedundancyMode, ConfigUserNsOverride, ConfigUserSpatialSeat,
+    MUMBLE_TCP_OVERHEAD_20MS_BPS, MUMBLE_UDP_OVERHEAD_20MS_BPS, NetworkSettings, PinnedCert,
+    PttKeyBind, SavedServer, SavedUserPrefs, ShortcutsConfig, TtsSettings, UiLanguage, UiSettings,
+    UiTheme, WhisperConfig, WhisperTargetMode, mumble_bitrate_bounds,
 };
 pub use engine::{CoreEngine, UiNotifyCallback};
 pub use mem_trim::{trim_process_memory, trim_process_memory_now};
@@ -38,8 +39,9 @@ pub use model::{
 pub use mumble_dsp::{
     AtomicAudioDiagnostics, AudioDiagnosticsSnapshot, AutoLevelConfig, ComfortAmbienceMode,
     CueKind, DEFAULT_PREROLL_MS, DeEsserMode, DeepFilterStrength, MAX_SPATIAL_ANGLE_DEG,
-    MixerConfig, OpusDecoderConfig, OpusDecoderEnhanceMode, RxEqPreset, RxNoiseSuppressionMode,
-    SpatialConfig, SpatialSeatMode, SpatialStrength, TransmitMode, TxNsLevel, TxRedundancyMode,
-    UserRxNsOverride, UserRxPrefs, UserSpatialSeatOverride, opus_backend_label,
-    opus_supports_neural_decoder,
+    MUMBLE_20MS_MAX_BITRATE_BPS, MixerConfig, OPUS_MAX_BITRATE_BPS, OPUS_MIN_BITRATE_BPS,
+    OpusDecoderConfig, OpusDecoderEnhanceMode, RxEqPreset, RxNoiseSuppressionMode, SpatialConfig,
+    SpatialSeatMode, SpatialStrength, SpeakerVoiceprint, TransmitMode, TxNsLevel, TxRedundancyMode,
+    UserRxNsOverride, UserRxPrefs, UserSpatialSeatOverride, VOICEPRINT_ENROLL_TARGET_FRAMES,
+    VadGateReason, opus_backend_label, opus_supports_neural_decoder,
 };

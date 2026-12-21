@@ -128,6 +128,14 @@ fn shared_dred_decoder() -> &'static OpusDredDecoder {
     SHARED_DRED_DECODER.get_or_init(OpusDredDecoder::new)
 }
 
+/// RFC 6716 minimum recommended Opus speech bitrate (6 kbps).
+pub const OPUS_MIN_BITRATE_BPS: i32 = 6_000;
+/// RFC 6716 maximum Opus mono bitrate (510 kbps).
+pub const OPUS_MAX_BITRATE_BPS: i32 = 510_000;
+/// Safe 20 ms mono Opus bitrate ceiling inside Mumble's `MAX_VOICE_PAYLOAD` (958 B/pkt = 383.2 kbps hard wire cap),
+/// leaving headroom for VBR peaks and DRED redundancy.
+pub const MUMBLE_20MS_MAX_BITRATE_BPS: i32 = 320_000;
+
 pub struct VoiceEncoder {
     inner: OpusEncoder,
 }
@@ -141,7 +149,7 @@ impl VoiceEncoder {
     ) -> Result<Self, CodecError> {
         let mut enc = OpusEncoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip)
             .map_err(|e| CodecError::Init(format!("{e:?}")))?;
-        let clamped_bps = bitrate_bps.clamp(12_000, 128_000) as u32;
+        let clamped_bps = bitrate_bps.clamp(OPUS_MIN_BITRATE_BPS, OPUS_MAX_BITRATE_BPS) as u32;
         let nz = NonZeroU32::new(clamped_bps).unwrap_or(const { NonZeroU32::new(40_000).unwrap() });
         enc.set_bitrate(Bitrate::BitsPerSecond(nz));
         let _ = enc.set_complexity(7);
@@ -163,7 +171,7 @@ impl VoiceEncoder {
     }
 
     pub fn set_bitrate(&mut self, bitrate_bps: i32) {
-        let clamped_bps = bitrate_bps.clamp(12_000, 128_000) as u32;
+        let clamped_bps = bitrate_bps.clamp(OPUS_MIN_BITRATE_BPS, OPUS_MAX_BITRATE_BPS) as u32;
         if let Some(nz) = NonZeroU32::new(clamped_bps) {
             self.inner.set_bitrate(Bitrate::BitsPerSecond(nz));
         }
@@ -427,6 +435,20 @@ mod tests {
         let plc = dec.decode_plc(960, &mut out).unwrap();
         assert_eq!(plc, 960);
         assert!(out.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn opus_bitrate_accepts_full_mumble_20ms_range() {
+        let frames = make_speech_like_frames(6);
+        let mut enc = VoiceEncoder::new(OPUS_MIN_BITRATE_BPS).unwrap();
+        let mut buf = [0u8; 958];
+        for &bps in &[OPUS_MIN_BITRATE_BPS, 40_000, 128_000, MUMBLE_20MS_MAX_BITRATE_BPS] {
+            enc.set_bitrate(bps);
+            for pcm in &frames {
+                let n = enc.encode(pcm, &mut buf).unwrap();
+                assert!(n > 0 && n <= buf.len(), "bps={bps} produced invalid packet len={n}");
+            }
+        }
     }
 
     #[test]

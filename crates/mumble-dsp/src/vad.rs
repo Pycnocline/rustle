@@ -6,6 +6,17 @@ use crate::{FRAME_SAMPLES_10MS, VAD_FRAME_SAMPLES};
 pub const MAX_PREROLL_FRAMES: usize = 16;
 pub const DEFAULT_PREROLL_MS: u32 = 120;
 
+/// Why the VAD gate is currently open or blocking speech onset.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VadGateReason {
+    #[default]
+    Idle = 0,
+    Open = 1,
+    BlockedByLevel = 2,
+    BlockedByVoiceprint = 3,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VadDecision {
     pub is_speech_now: bool,
@@ -15,11 +26,12 @@ pub struct VadDecision {
     pub is_terminator: bool,
     /// True on the exact 10 ms frame where the gate transitions from closed -> open.
     pub just_opened: bool,
+    pub gate_reason: VadGateReason,
 }
 
 /// Neural Voice Activity Detector powered by pure-Rust `Silero VAD v6.2`.
 /// Downsamples 48 kHz 10 ms mono frames to 16 kHz / 32 ms (`512`-sample + `64`-sample context) chunks
-/// and maintains a configurable `100–150 ms` pre-roll ring buffer to prevent initial syllable clipping.
+/// and maintains a configurable `0–150 ms` pre-roll ring buffer to prevent initial syllable clipping.
 pub struct SileroVadGate {
     vad: SileroVadV6,
     decimator: Decimator3to1,
@@ -51,7 +63,7 @@ impl SileroVadGate {
             decim_scratch: [0.0; 160],
             last_prob: 0.0,
             threshold: threshold.clamp(0.05, 0.95),
-            hangover_frames: (hangover_ms / 10).clamp(5, 100),
+            hangover_frames: (hangover_ms / 10).clamp(5, 150),
             hangover_remaining: 0,
             prev_open: false,
             quiet_closed_frames: 0,
@@ -71,7 +83,7 @@ impl SileroVadGate {
 
     pub fn set_params(&mut self, threshold: f32, hangover_ms: u32, preroll_ms: u32) {
         self.threshold = threshold.clamp(0.05, 0.95);
-        self.hangover_frames = (hangover_ms / 10).clamp(5, 100);
+        self.hangover_frames = (hangover_ms / 10).clamp(5, 150);
         self.preroll_target_frames = preroll_ms_to_frames(preroll_ms);
         if self.preroll_count > self.preroll_target_frames {
             self.preroll_count = self.preroll_target_frames;
@@ -111,8 +123,12 @@ impl SileroVadGate {
         self.preroll_count = (self.preroll_count + 1).min(self.preroll_target_frames);
     }
 
-    /// Evaluates one 10 ms 48 kHz mono frame (`480` samples) with zero heap allocations.
-    pub fn process_10ms(&mut self, frame_48k: &[f32; FRAME_SAMPLES_10MS]) -> VadDecision {
+    /// Downsamples one 10 ms 48 kHz mono frame to 16 kHz, updates Silero VAD v6.2, and returns
+    /// `(effective_prob, pcm_16k_slice)` without allocating.
+    pub fn feed_and_score_10ms(
+        &mut self,
+        frame_48k: &[f32; FRAME_SAMPLES_10MS],
+    ) -> (f32, &[f32]) {
         let produced = self
             .decimator
             .process_48k_to_16k(frame_48k, &mut self.decim_scratch);
@@ -150,14 +166,39 @@ impl SileroVadGate {
         #[cfg(not(test))]
         let effective_prob = self.last_prob;
 
+        (effective_prob, &self.decim_scratch[..produced])
+    }
+
+    /// Evaluates the Schmitt-trigger + hangover gate combining VAD probability with optional
+    /// near-field energy and speaker voiceprint gates.
+    pub fn evaluate_gate(
+        &mut self,
+        frame_48k: &[f32; FRAME_SAMPLES_10MS],
+        effective_prob: f32,
+        level_onset_ok: bool,
+        level_hold_ok: bool,
+        speaker_onset_ok: bool,
+        speaker_hold_ok: bool,
+    ) -> VadDecision {
         // Schmitt-trigger hysteresis prevents stuttering on syllables near threshold
         let onset_thresh = self.threshold;
-        let offset_thresh = (self.threshold - 0.15).max(0.10);
-        let is_speech_now = if self.prev_open {
+        let offset_thresh = (self.threshold - 0.15).max(0.08);
+        let prob_ok = if self.prev_open {
             effective_prob >= offset_thresh
         } else {
             effective_prob >= onset_thresh
         };
+        let level_ok = if self.prev_open {
+            level_hold_ok
+        } else {
+            level_onset_ok
+        };
+        let speaker_ok = if self.prev_open {
+            speaker_hold_ok
+        } else {
+            speaker_onset_ok
+        };
+        let is_speech_now = prob_ok && level_ok && speaker_ok;
         if is_speech_now {
             self.hangover_remaining = self.hangover_frames;
         } else if self.hangover_remaining > 0 {
@@ -180,9 +221,19 @@ impl SileroVadGate {
         }
 
         if !gate_open {
-            // Keep rolling 100-150 ms pre-roll while closed so onset preserves consonants cleanly.
+            // Keep rolling 0-150 ms pre-roll while closed so onset preserves consonants cleanly.
             self.push_preroll(frame_48k);
         }
+
+        let gate_reason = if gate_open {
+            VadGateReason::Open
+        } else if prob_ok && !level_onset_ok {
+            VadGateReason::BlockedByLevel
+        } else if prob_ok && level_onset_ok && !speaker_onset_ok {
+            VadGateReason::BlockedByVoiceprint
+        } else {
+            VadGateReason::Idle
+        };
 
         VadDecision {
             is_speech_now,
@@ -190,7 +241,14 @@ impl SileroVadGate {
             probability: self.last_prob,
             is_terminator,
             just_opened,
+            gate_reason,
         }
+    }
+
+    /// Evaluates one 10 ms 48 kHz mono frame (`480` samples) with zero heap allocations.
+    pub fn process_10ms(&mut self, frame_48k: &[f32; FRAME_SAMPLES_10MS]) -> VadDecision {
+        let (prob, _) = self.feed_and_score_10ms(frame_48k);
+        self.evaluate_gate(frame_48k, prob, true, true, true, true)
     }
 
     /// Writes stored pre-roll frames in strict chronological order into `out[0..count]`
@@ -215,16 +273,7 @@ impl SileroVadGate {
 
 #[inline]
 const fn preroll_ms_to_frames(preroll_ms: u32) -> usize {
-    if preroll_ms == 0 {
-        return 0;
-    }
-    let clamped_ms = if preroll_ms < 100 {
-        100
-    } else if preroll_ms > 150 {
-        150
-    } else {
-        preroll_ms
-    };
+    let clamped_ms = if preroll_ms > 150 { 150 } else { preroll_ms };
     (clamped_ms / 10) as usize
 }
 
@@ -366,5 +415,38 @@ mod tests {
             open_frames >= 50,
             "expected VAD gate to stay open across speech, open_frames={open_frames}"
         );
+    }
+
+    #[test]
+    fn expanded_hangover_preroll_and_gate_reasons_work() {
+        let f = [0.0f32; FRAME_SAMPLES_10MS];
+
+        let vad_zero = SileroVadGate::new(0.45, 200, 0);
+        assert_eq!(vad_zero.preroll_frames(), 0);
+        let vad_60 = SileroVadGate::new(0.45, 200, 60);
+        assert_eq!(vad_60.preroll_frames(), 6);
+
+        let mut vad = SileroVadGate::new(0.45, 1400, 100);
+        let d_lvl = vad.evaluate_gate(&f, 0.90, false, false, true, true);
+        assert!(!d_lvl.gate_open);
+        assert_eq!(d_lvl.gate_reason, VadGateReason::BlockedByLevel);
+
+        let d_vp = vad.evaluate_gate(&f, 0.90, true, true, false, false);
+        assert!(!d_vp.gate_open);
+        assert_eq!(d_vp.gate_reason, VadGateReason::BlockedByVoiceprint);
+
+        let d_open = vad.evaluate_gate(&f, 0.90, true, true, true, true);
+        assert!(d_open.gate_open && d_open.just_opened);
+        assert_eq!(d_open.gate_reason, VadGateReason::Open);
+
+        // Hangover holds for 1400 ms total: the active frame + 139 quiet frames stay open, frame 140 closes
+        for _ in 0..139 {
+            let d = vad.evaluate_gate(&f, 0.01, false, false, false, false);
+            assert!(d.gate_open);
+            assert_eq!(d.gate_reason, VadGateReason::Open);
+        }
+        let d_end = vad.evaluate_gate(&f, 0.01, false, false, false, false);
+        assert!(!d_end.gate_open && d_end.is_terminator);
+        assert_eq!(d_end.gate_reason, VadGateReason::Idle);
     }
 }

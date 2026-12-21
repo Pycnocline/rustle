@@ -71,28 +71,35 @@ pub fn decode_avatar_rgba(bytes: &[u8], target_dim: u32) -> Option<DecodedAvatar
     })
 }
 
-/// Reads an image file from `path` and scales/encodes it (preserving aspect ratio) as compact PNG or JPEG within `max_bytes`.
-pub fn prepare_upload_avatar_png(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
-    const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
-    let meta = fs::metadata(path).map_err(|e| format!("Failed to inspect file: {e}"))?;
-    if meta.len() == 0 {
+/// Scales and encodes raw image bytes (preserving aspect ratio) as compact PNG or JPEG within `max_bytes`.
+pub fn prepare_upload_avatar_bytes(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    const MAX_RAW_BYTES: usize = 8 * 1024 * 1024;
+    if raw.is_empty() {
         return Err("Avatar file is empty.".to_owned());
     }
-    if meta.len() > MAX_FILE_BYTES {
+    if raw.len() > MAX_RAW_BYTES {
         return Err("Avatar source file exceeds 8 MB limit.".to_owned());
     }
-    let raw = fs::read(path).map_err(|e| format!("Failed to read image: {e}"))?;
-    let img = image::load_from_memory(&raw).map_err(|e| format!("Unsupported image format: {e}"))?;
+    let img = image::load_from_memory(raw).map_err(|e| format!("Unsupported image format: {e}"))?;
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 || w > 4096 || h > 4096 {
         return Err("Invalid image dimensions.".to_owned());
     }
 
-    let budget = if max_bytes == 0 { 128 * 1024 } else { max_bytes };
+    let budget = if max_bytes == 0 {
+        512 * 1024
+    } else {
+        max_bytes.clamp(8 * 1024, 4 * 1024 * 1024)
+    };
     let has_alpha = img.color().has_alpha() && img.to_rgba8().pixels().any(|p| p[3] < 255);
+    let dims: &[u32] = if budget > 160 * 1024 {
+        &[512, 384, 320, 256, 192, 160, 128, 96, 64, 48]
+    } else {
+        &[320, 256, 192, 160, 128, 96, 64, 48]
+    };
 
     let mut smallest_err = String::from("Failed to encode avatar image");
-    for dim in [320u32, 256, 192, 160, 128, 96, 64, 48] {
+    for &dim in dims {
         let resized = if w > dim || h > dim {
             img.resize(dim, dim, FilterType::Lanczos3)
         } else {
@@ -121,6 +128,20 @@ pub fn prepare_upload_avatar_png(path: &Path, max_bytes: usize) -> Result<Vec<u8
                     smallest_err = format!("PNG encode failed: {e}");
                 }
             }
+            if budget < 64 * 1024 && dim <= 96 {
+                let rgb = composite_rgba_on_white(&resized);
+                let (jrw, jrh) = rgb.dimensions();
+                for &quality in &[82u8, 68, 52] {
+                    let mut jbuf = Vec::with_capacity(8 * 1024);
+                    if JpegEncoder::new_with_quality(&mut jbuf, quality)
+                        .write_image(rgb.as_raw(), jrw, jrh, ExtendedColorType::Rgb8)
+                        .is_ok()
+                        && jbuf.len() <= budget
+                    {
+                        return Ok(jbuf);
+                    }
+                }
+            }
         } else {
             let rgb = resized.to_rgb8();
             let (rw, rh) = rgb.dimensions();
@@ -132,7 +153,7 @@ pub fn prepare_upload_avatar_png(path: &Path, max_bytes: usize) -> Result<Vec<u8
             {
                 return Ok(buf);
             }
-            for &quality in &[88u8, 76, 64] {
+            for &quality in &[88u8, 76, 64, 52] {
                 let mut jbuf = Vec::with_capacity(16 * 1024);
                 match JpegEncoder::new_with_quality(&mut jbuf, quality).write_image(
                     rgb.as_raw(),
@@ -160,13 +181,27 @@ pub fn prepare_upload_avatar_png(path: &Path, max_bytes: usize) -> Result<Vec<u8
     Err(smallest_err)
 }
 
+/// Reads an image file from `path` and scales/encodes it (preserving aspect ratio) as compact PNG or JPEG within `max_bytes`.
+pub fn prepare_upload_avatar_png(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+    let meta = fs::metadata(path).map_err(|e| format!("Failed to inspect file: {e}"))?;
+    if meta.len() == 0 {
+        return Err("Avatar file is empty.".to_owned());
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err("Avatar source file exceeds 8 MB limit.".to_owned());
+    }
+    let raw = fs::read(path).map_err(|e| format!("Failed to read image: {e}"))?;
+    prepare_upload_avatar_bytes(&raw, max_bytes)
+}
+
 pub fn own_avatar_path(config_dir: &Path) -> PathBuf {
     config_dir.join("avatar.png")
 }
 
 pub fn load_own_avatar(config_dir: &Path) -> Option<Vec<u8>> {
     let bytes = fs::read(own_avatar_path(config_dir)).ok()?;
-    if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+    if bytes.is_empty() || bytes.len() > 4 * 1024 * 1024 {
         return None;
     }
     Some(bytes)

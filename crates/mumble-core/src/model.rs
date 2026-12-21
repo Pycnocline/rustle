@@ -590,6 +590,11 @@ pub enum CoreCommand {
     },
     ClearChatLog,
     UpdateAudioSettings(AudioSettings),
+    /// Live DSP preview while Settings modal is open (never writes config.toml or restarts devices).
+    PreviewAudioSettings(AudioSettings),
+    StartVoiceprintEnroll,
+    CancelVoiceprintEnroll,
+    ClearVoiceprint,
     UpdateShortcutsConfig(ShortcutsConfig),
     UpdateWhisperConfig(WhisperConfig),
     UpdateNetworkConfig(NetworkSettings),
