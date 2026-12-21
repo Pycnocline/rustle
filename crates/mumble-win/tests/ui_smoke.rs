@@ -1320,7 +1320,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         &mut last_chat_dark,
         &mut avatar_cache,
     );
-    app.set_app_version("1.1.1".into());
+    app.set_app_version("1.2.0".into());
     app.set_active_modal("about".into());
     capture_and_save_png(&app, 1000, 680, "01f_about_light_zh.png");
     app.set_active_modal("".into());
