@@ -374,32 +374,46 @@ impl AppController {
                 self.core.borrow().send(CoreCommand::ToggleRecording);
             }
             TrayAction::PttChanged(down) => {
-                let c = self.core.borrow();
-                let (self_mute, self_deaf, connected) = c.with_snapshot(|snap| {
-                    (
-                        snap.self_mute,
-                        snap.self_deaf,
-                        matches!(snap.status, ConnectionStatus::Connected { .. }),
-                    )
-                });
-                let (cues_enabled, cue_ptt_beep) =
-                    c.with_config(|cfg| (cfg.audio.audio_cues_enabled, cfg.audio.cue_ptt_beep));
-                if cues_enabled
-                    && cue_ptt_beep
-                    && c.is_audio_active()
-                    && !self_mute
-                    && !self_deaf
-                    && connected
-                {
-                    c.send(CoreCommand::PlayCue(if down {
-                        CueKind::PttOn
-                    } else {
-                        CueKind::PttOff
-                    }));
+                let audio_active = {
+                    let c = self.core.borrow();
+                    let active = c.is_audio_active();
+                    let (self_mute, self_deaf, connected) = c.with_snapshot(|snap| {
+                        (
+                            snap.self_mute,
+                            snap.self_deaf,
+                            matches!(snap.status, ConnectionStatus::Connected { .. }),
+                        )
+                    });
+                    let (cues_enabled, cue_ptt_beep) =
+                        c.with_config(|cfg| (cfg.audio.audio_cues_enabled, cfg.audio.cue_ptt_beep));
+                    if cues_enabled
+                        && cue_ptt_beep
+                        && active
+                        && !self_mute
+                        && !self_deaf
+                        && connected
+                    {
+                        c.send(CoreCommand::PlayCue(if down {
+                            CueKind::PttOn
+                        } else {
+                            CueKind::PttOff
+                        }));
+                    }
+                    active
+                };
+                if let Some(live) = self.live.borrow().clone() {
+                    live.runtime.sync_diag_timer(&live.app, audio_active);
                 }
             }
             TrayAction::WhisperChanged(_down) => {
-                self.core.borrow().notify_whisper_changed();
+                let audio_active = {
+                    let c = self.core.borrow();
+                    c.notify_whisper_changed();
+                    c.is_audio_active()
+                };
+                if let Some(live) = self.live.borrow().clone() {
+                    live.runtime.sync_diag_timer(&live.app, audio_active);
+                }
             }
             TrayAction::PttKeyCaptured(captured) => {
                 if let Some(live) = self.live.borrow().clone() {

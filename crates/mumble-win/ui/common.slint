@@ -731,13 +731,17 @@ export component AppSlider inherits Rectangle {
             if (!root.disabled && ev.button == PointerEventButton.left) {
                 if (ev.kind == PointerEventKind.down) {
                     root.dragging = true;
-                    root.value = root.snap-value(self.mouse-x);
-                    root.changed(root.value);
+                    if (root.snap-value(self.mouse-x) != root.value) {
+                        root.value = root.snap-value(self.mouse-x);
+                        root.changed(root.value);
+                    }
                 } else if (ev.kind == PointerEventKind.up) {
                     if (root.dragging) {
                         root.dragging = false;
-                        root.value = root.snap-value(self.mouse-x);
-                        root.changed(root.value);
+                        if (root.snap-value(self.mouse-x) != root.value) {
+                            root.value = root.snap-value(self.mouse-x);
+                            root.changed(root.value);
+                        }
                         root.released(root.value);
                     }
                 }
@@ -748,30 +752,11 @@ export component AppSlider inherits Rectangle {
         }
         moved => {
             if (!root.disabled && root.dragging && self.pressed) {
-                root.value = root.snap-value(self.mouse-x);
-                root.changed(root.value);
-            }
-        }
-        scroll-event(ev) => {
-            if (!root.disabled && ev.delta-y != 0px) {
-                if (ev.delta-y > 0px) {
-                    root.value = clamp(
-                        root.value + (root.step > 0.0 ? root.step : max(1.0, root.span / 20.0)),
-                        root.minimum,
-                        root.maximum
-                    );
-                } else {
-                    root.value = clamp(
-                        root.value - (root.step > 0.0 ? root.step : max(1.0, root.span / 20.0)),
-                        root.minimum,
-                        root.maximum
-                    );
+                if (root.snap-value(self.mouse-x) != root.value) {
+                    root.value = root.snap-value(self.mouse-x);
+                    root.changed(root.value);
                 }
-                root.changed(root.value);
-                root.released(root.value);
-                return accept;
             }
-            return reject;
         }
     }
 }

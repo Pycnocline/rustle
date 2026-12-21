@@ -51,38 +51,95 @@ const TX_MODE_ZH: &[&str] = &["按键说话", "自由麦", "连续发送"];
 
 pub const PTT_KEY_CHOICES: &[(PttKeyBind, &str)] = &[
     (PttKeyBind::RightCtrl, "Right Ctrl"),
+    (PttKeyBind::CustomVk(0xA2), "Left Ctrl"),
     (PttKeyBind::RightAlt, "Right Alt"),
     (PttKeyBind::LeftAlt, "Left Alt"),
+    (PttKeyBind::CustomVk(0xA0), "Left Shift"),
+    (PttKeyBind::CustomVk(0xA1), "Right Shift"),
     (PttKeyBind::CapsLock, "Caps Lock"),
     (PttKeyBind::KeyV, "V"),
     (PttKeyBind::KeyB, "B"),
+    (PttKeyBind::CustomVk(0x20), "Space"),
+    (PttKeyBind::CustomVk(0xC0), "`"),
+    (PttKeyBind::CustomVk(0x09), "Tab"),
     (PttKeyBind::F1, "F1"),
     (PttKeyBind::F2, "F2"),
     (PttKeyBind::F3, "F3"),
     (PttKeyBind::F4, "F4"),
+    (PttKeyBind::CustomVk(0x74), "F5"),
+    (PttKeyBind::CustomVk(0x75), "F6"),
+    (PttKeyBind::CustomVk(0x76), "F7"),
+    (PttKeyBind::CustomVk(0x77), "F8"),
+    (PttKeyBind::CustomVk(0x78), "F9"),
+    (PttKeyBind::CustomVk(0x79), "F10"),
+    (PttKeyBind::CustomVk(0x7A), "F11"),
+    (PttKeyBind::CustomVk(0x7B), "F12"),
+    (PttKeyBind::CustomVk(0x04), "Mouse 3"),
     (PttKeyBind::MouseX1, "Mouse 4"),
     (PttKeyBind::MouseX2, "Mouse 5"),
-    (PttKeyBind::CustomVk(0xA2), "Left Ctrl"),
-    (PttKeyBind::CustomVk(0xA0), "Left Shift"),
-    (PttKeyBind::CustomVk(0x20), "Space"),
-    (PttKeyBind::CustomVk(0xC0), "`"),
-    (PttKeyBind::CustomVk(0x04), "Mouse 3"),
+    (PttKeyBind::CustomVk(0x2D), "Insert"),
+    (PttKeyBind::CustomVk(0x2E), "Delete"),
+    (PttKeyBind::CustomVk(0x24), "Home"),
+    (PttKeyBind::CustomVk(0x23), "End"),
+    (PttKeyBind::CustomVk(0x13), "Pause"),
+    (PttKeyBind::CustomVk(0x91), "Scroll Lock"),
+    (PttKeyBind::CustomVk(0x60), "Numpad 0"),
+    (PttKeyBind::CustomVk(0x61), "Numpad 1"),
+    (PttKeyBind::CustomVk(0x62), "Numpad 2"),
+    (PttKeyBind::CustomVk(0x63), "Numpad 3"),
+    (PttKeyBind::CustomVk(0x64), "Numpad 4"),
+    (PttKeyBind::CustomVk(0x65), "Numpad 5"),
+    (PttKeyBind::CustomVk(0x66), "Numpad 6"),
+    (PttKeyBind::CustomVk(0x67), "Numpad 7"),
+    (PttKeyBind::CustomVk(0x68), "Numpad 8"),
+    (PttKeyBind::CustomVk(0x69), "Numpad 9"),
 ];
 
 pub const SHORTCUT_KEY_CHOICES: &[(Option<PttKeyBind>, &str)] = &[
     (None, "Disabled"),
+    (Some(PttKeyBind::RightCtrl), "Right Ctrl"),
+    (Some(PttKeyBind::CustomVk(0xA2)), "Left Ctrl"),
+    (Some(PttKeyBind::RightAlt), "Right Alt"),
     (Some(PttKeyBind::LeftAlt), "Left Alt"),
+    (Some(PttKeyBind::CustomVk(0xA0)), "Left Shift"),
+    (Some(PttKeyBind::CustomVk(0xA1)), "Right Shift"),
+    (Some(PttKeyBind::CapsLock), "Caps Lock"),
+    (Some(PttKeyBind::KeyV), "V"),
+    (Some(PttKeyBind::KeyB), "B"),
+    (Some(PttKeyBind::CustomVk(0x20)), "Space"),
+    (Some(PttKeyBind::CustomVk(0xC0)), "`"),
+    (Some(PttKeyBind::CustomVk(0x09)), "Tab"),
     (Some(PttKeyBind::F1), "F1"),
     (Some(PttKeyBind::F2), "F2"),
     (Some(PttKeyBind::F3), "F3"),
     (Some(PttKeyBind::F4), "F4"),
-    (Some(PttKeyBind::KeyB), "B"),
-    (Some(PttKeyBind::KeyV), "V"),
-    (Some(PttKeyBind::CapsLock), "Caps Lock"),
-    (Some(PttKeyBind::RightAlt), "Right Alt"),
-    (Some(PttKeyBind::RightCtrl), "Right Ctrl"),
+    (Some(PttKeyBind::CustomVk(0x74)), "F5"),
+    (Some(PttKeyBind::CustomVk(0x75)), "F6"),
+    (Some(PttKeyBind::CustomVk(0x76)), "F7"),
+    (Some(PttKeyBind::CustomVk(0x77)), "F8"),
+    (Some(PttKeyBind::CustomVk(0x78)), "F9"),
+    (Some(PttKeyBind::CustomVk(0x79)), "F10"),
+    (Some(PttKeyBind::CustomVk(0x7A)), "F11"),
+    (Some(PttKeyBind::CustomVk(0x7B)), "F12"),
+    (Some(PttKeyBind::CustomVk(0x04)), "Mouse 3"),
     (Some(PttKeyBind::MouseX1), "Mouse 4"),
     (Some(PttKeyBind::MouseX2), "Mouse 5"),
+    (Some(PttKeyBind::CustomVk(0x2D)), "Insert"),
+    (Some(PttKeyBind::CustomVk(0x2E)), "Delete"),
+    (Some(PttKeyBind::CustomVk(0x24)), "Home"),
+    (Some(PttKeyBind::CustomVk(0x23)), "End"),
+    (Some(PttKeyBind::CustomVk(0x13)), "Pause"),
+    (Some(PttKeyBind::CustomVk(0x91)), "Scroll Lock"),
+    (Some(PttKeyBind::CustomVk(0x60)), "Numpad 0"),
+    (Some(PttKeyBind::CustomVk(0x61)), "Numpad 1"),
+    (Some(PttKeyBind::CustomVk(0x62)), "Numpad 2"),
+    (Some(PttKeyBind::CustomVk(0x63)), "Numpad 3"),
+    (Some(PttKeyBind::CustomVk(0x64)), "Numpad 4"),
+    (Some(PttKeyBind::CustomVk(0x65)), "Numpad 5"),
+    (Some(PttKeyBind::CustomVk(0x66)), "Numpad 6"),
+    (Some(PttKeyBind::CustomVk(0x67)), "Numpad 7"),
+    (Some(PttKeyBind::CustomVk(0x68)), "Numpad 8"),
+    (Some(PttKeyBind::CustomVk(0x69)), "Numpad 9"),
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -509,39 +566,134 @@ pub fn sync_troubleshooting_summary(
         )
     };
 
-    app.set_set_diag_line_1(line1.into());
-    app.set_set_diag_line_2(line2.into());
-    app.set_set_diag_warn(warn);
+    if app.get_set_diag_line_1().as_str() != line1 {
+        app.set_set_diag_line_1(line1.into());
+    }
+    if app.get_set_diag_line_2().as_str() != line2 {
+        app.set_set_diag_line_2(line2.into());
+    }
+    if app.get_set_diag_warn() != warn {
+        app.set_set_diag_warn(warn);
+    }
+}
+
+pub struct MicMonitorCache {
+    pub audio_active: Option<bool>,
+    pub rms_norm: f32,
+    pub db_int: Option<i32>,
+    pub vad_prob: f32,
+    pub gate_reason: i32,
+    pub vp_score: f32,
+    pub enrolling: Option<bool>,
+    pub enroll_pct: f32,
+}
+
+impl Default for MicMonitorCache {
+    fn default() -> Self {
+        Self {
+            audio_active: None,
+            rms_norm: -1.0,
+            db_int: None,
+            vad_prob: -1.0,
+            gate_reason: -1,
+            vp_score: -2.0,
+            enrolling: None,
+            enroll_pct: -1.0,
+        }
+    }
+}
+
+pub fn sync_mic_monitor_cached(
+    app: &AppWindow,
+    diag: &AudioDiagnosticsSnapshot,
+    audio_active: bool,
+    cache: &mut MicMonitorCache,
+) {
+    if cache.audio_active != Some(audio_active) {
+        cache.audio_active = Some(audio_active);
+        app.set_set_live_audio_active(audio_active);
+    }
+    if audio_active {
+        let db = diag.tx_gate_rms_db.clamp(-80.0, 0.0);
+        let raw_norm = if db <= -54.0 {
+            0.0
+        } else {
+            ((db + 60.0) / 60.0).clamp(0.0, 1.0)
+        };
+        let norm = (raw_norm * 50.0).round() / 50.0;
+        if (cache.rms_norm - norm).abs() >= 0.01 {
+            cache.rms_norm = norm;
+            app.set_set_live_rms_norm(norm);
+        }
+        let db_int = if db <= -79.0 {
+            i32::MIN
+        } else {
+            db.round() as i32
+        };
+        if cache.db_int != Some(db_int) {
+            cache.db_int = Some(db_int);
+            let rms_text = if db_int == i32::MIN {
+                "-∞ dB".to_owned()
+            } else {
+                format!("{db_int} dB")
+            };
+            app.set_set_live_rms_text(rms_text.into());
+        }
+        let vad_prob = (diag.vad_probability.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        if (cache.vad_prob - vad_prob).abs() >= 0.005 {
+            cache.vad_prob = vad_prob;
+            app.set_set_live_vad_prob(vad_prob);
+        }
+        let gate_reason = i32::from(diag.vad_gate_reason);
+        if cache.gate_reason != gate_reason {
+            cache.gate_reason = gate_reason;
+            app.set_set_live_gate_reason(gate_reason);
+        }
+        let vp_score = if diag.voiceprint_score < 0.0 {
+            -1.0
+        } else {
+            (diag.voiceprint_score.clamp(0.0, 1.0) * 100.0).round() / 100.0
+        };
+        if (cache.vp_score - vp_score).abs() >= 0.005 {
+            cache.vp_score = vp_score;
+            app.set_set_live_vp_score(vp_score);
+        }
+    } else {
+        if cache.rms_norm != 0.0 {
+            cache.rms_norm = 0.0;
+            app.set_set_live_rms_norm(0.0);
+        }
+        if cache.db_int != Some(i32::MIN) {
+            cache.db_int = Some(i32::MIN);
+            app.set_set_live_rms_text("-∞ dB".into());
+        }
+        if cache.vad_prob != 0.0 {
+            cache.vad_prob = 0.0;
+            app.set_set_live_vad_prob(0.0);
+        }
+        if cache.gate_reason != 0 {
+            cache.gate_reason = 0;
+            app.set_set_live_gate_reason(0);
+        }
+        if cache.vp_score != -1.0 {
+            cache.vp_score = -1.0;
+            app.set_set_live_vp_score(-1.0);
+        }
+    }
+    if cache.enrolling != Some(diag.voiceprint_enrolling) {
+        cache.enrolling = Some(diag.voiceprint_enrolling);
+        app.set_set_vp_enrolling(diag.voiceprint_enrolling);
+    }
+    let enroll_pct = f32::from(diag.voiceprint_enroll_progress);
+    if (cache.enroll_pct - enroll_pct).abs() >= 0.5 {
+        cache.enroll_pct = enroll_pct;
+        app.set_set_vp_enroll_pct(enroll_pct);
+    }
 }
 
 pub fn sync_mic_monitor(app: &AppWindow, diag: &AudioDiagnosticsSnapshot, audio_active: bool) {
-    app.set_set_live_audio_active(audio_active);
-    if audio_active {
-        let db = diag.tx_gate_rms_db.clamp(-80.0, 0.0);
-        let norm = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-        app.set_set_live_rms_norm(norm);
-        let rms_text = if db <= -79.0 {
-            "-∞ dB".to_owned()
-        } else {
-            format!("{:.0} dB", db)
-        };
-        if app.get_set_live_rms_text().as_str() != rms_text {
-            app.set_set_live_rms_text(rms_text.into());
-        }
-        app.set_set_live_vad_prob(diag.vad_probability.clamp(0.0, 1.0));
-        app.set_set_live_gate_reason(i32::from(diag.vad_gate_reason));
-        app.set_set_live_vp_score(diag.voiceprint_score);
-    } else {
-        app.set_set_live_rms_norm(0.0);
-        if app.get_set_live_rms_text().as_str() != "-∞ dB" {
-            app.set_set_live_rms_text("-∞ dB".into());
-        }
-        app.set_set_live_vad_prob(0.0);
-        app.set_set_live_gate_reason(0);
-        app.set_set_live_vp_score(-1.0);
-    }
-    app.set_set_vp_enrolling(diag.voiceprint_enrolling);
-    app.set_set_vp_enroll_pct(f32::from(diag.voiceprint_enroll_progress));
+    let mut cache = MicMonitorCache::default();
+    sync_mic_monitor_cached(app, diag, audio_active, &mut cache);
 }
 
 pub fn decoded_avatar_to_slint(av: &DecodedAvatar) -> slint::Image {
@@ -799,8 +951,22 @@ pub fn child_channel_ids(snap: &UiSnapshot, parent_id: u32) -> Vec<u32> {
 }
 
 pub fn ordered_channels(snap: &UiSnapshot) -> Vec<&ChannelView> {
+    let mut children_by_parent: HashMap<u32, Vec<&ChannelView>> =
+        HashMap::with_capacity(snap.channels.len());
+    for ch in snap.channels.values() {
+        if let Some(pid) = ch.parent
+            && pid != ch.id
+        {
+            children_by_parent.entry(pid).or_default().push(ch);
+        }
+    }
+    for bucket in children_by_parent.values_mut() {
+        bucket.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.name.cmp(&b.name)));
+    }
+
     fn dfs<'a>(
         snap: &'a UiSnapshot,
+        children_by_parent: &HashMap<u32, Vec<&'a ChannelView>>,
         cid: u32,
         seen: &mut HashSet<u32>,
         out: &mut Vec<&'a ChannelView>,
@@ -810,16 +976,18 @@ pub fn ordered_channels(snap: &UiSnapshot) -> Vec<&ChannelView> {
         }
         if let Some(ch) = snap.channels.get(&cid) {
             out.push(ch);
-            for child in child_channel_ids(snap, cid) {
-                dfs(snap, child, seen, out);
+            if let Some(children) = children_by_parent.get(&cid) {
+                for child in children {
+                    dfs(snap, children_by_parent, child.id, seen, out);
+                }
             }
         }
     }
 
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    let mut seen = HashSet::with_capacity(snap.channels.len());
+    let mut out = Vec::with_capacity(snap.channels.len());
     if snap.channels.contains_key(&0) {
-        dfs(snap, 0, &mut seen, &mut out);
+        dfs(snap, &children_by_parent, 0, &mut seen, &mut out);
     }
     let mut rest: Vec<u32> = snap
         .channels
@@ -829,7 +997,7 @@ pub fn ordered_channels(snap: &UiSnapshot) -> Vec<&ChannelView> {
         .collect();
     rest.sort_unstable();
     for id in rest {
-        dfs(snap, id, &mut seen, &mut out);
+        dfs(snap, &children_by_parent, id, &mut seen, &mut out);
     }
     out
 }
@@ -929,6 +1097,60 @@ pub fn apply_captured_ptt_bind(
     app.set_set_ptt_idx(idx as i32);
     app.set_set_ptt_val(SharedString::from(ptt_key_label(bind)));
     app.set_set_ptt_capturing(false);
+    app.set_set_hotkey_capture_slot(-1);
+}
+
+pub fn apply_captured_shortcut_bind(
+    app: &AppWindow,
+    choices: &mut SettingsModalChoices,
+    slot: i32,
+    bind: PttKeyBind,
+    zh: bool,
+) {
+    let target = Some(bind);
+    let idx = if let Some(pos) = choices.shortcut_choices.iter().position(|b| *b == target) {
+        pos
+    } else {
+        choices.shortcut_choices.push(target);
+        let names: Vec<SharedString> = choices
+            .shortcut_choices
+            .iter()
+            .map(|s| match s {
+                None => SharedString::from(tr(zh, "禁用", "Disabled")),
+                Some(b) => SharedString::from(ptt_key_label(*b)),
+            })
+            .collect();
+        sync_model_rc(&app.get_shortcut_key_names(), names, |m| {
+            app.set_shortcut_key_names(m)
+        });
+        choices.shortcut_choices.len() - 1
+    };
+    let label = SharedString::from(ptt_key_label(bind));
+    match slot {
+        1 => {
+            app.set_set_hk_mute_idx(idx as i32);
+            app.set_set_hk_mute_val(label);
+        }
+        2 => {
+            app.set_set_hk_deaf_idx(idx as i32);
+            app.set_set_hk_deaf_val(label);
+        }
+        3 => {
+            app.set_set_hk_whisper_idx(idx as i32);
+            app.set_set_hk_whisper_val(label);
+        }
+        4 => {
+            app.set_set_hk_ptm_idx(idx as i32);
+            app.set_set_hk_ptm_val(label);
+        }
+        5 => {
+            app.set_set_hk_rec_idx(idx as i32);
+            app.set_set_hk_rec_val(label);
+        }
+        _ => {}
+    }
+    app.set_set_ptt_capturing(false);
+    app.set_set_hotkey_capture_slot(-1);
 }
 
 pub fn ptt_bind_from_slint_key_text(text: &str) -> Option<PttKeyBind> {
@@ -940,6 +1162,51 @@ pub fn ptt_bind_from_slint_key_text(text: &str) -> Option<PttKeyBind> {
     }
     if ch == char::from(Key::Escape) {
         return None;
+    }
+    if ch == char::from(Key::Backspace) {
+        return Some(PttKeyBind::CustomVk(0x08));
+    }
+    if ch == char::from(Key::Tab) {
+        return Some(PttKeyBind::CustomVk(0x09));
+    }
+    if ch == char::from(Key::Return) {
+        return Some(PttKeyBind::CustomVk(0x0D));
+    }
+    if ch == char::from(Key::Insert) {
+        return Some(PttKeyBind::CustomVk(0x2D));
+    }
+    if ch == char::from(Key::Delete) {
+        return Some(PttKeyBind::CustomVk(0x2E));
+    }
+    if ch == char::from(Key::Home) {
+        return Some(PttKeyBind::CustomVk(0x24));
+    }
+    if ch == char::from(Key::End) {
+        return Some(PttKeyBind::CustomVk(0x23));
+    }
+    if ch == char::from(Key::PageUp) {
+        return Some(PttKeyBind::CustomVk(0x21));
+    }
+    if ch == char::from(Key::PageDown) {
+        return Some(PttKeyBind::CustomVk(0x22));
+    }
+    if ch == char::from(Key::LeftArrow) {
+        return Some(PttKeyBind::CustomVk(0x25));
+    }
+    if ch == char::from(Key::UpArrow) {
+        return Some(PttKeyBind::CustomVk(0x26));
+    }
+    if ch == char::from(Key::RightArrow) {
+        return Some(PttKeyBind::CustomVk(0x27));
+    }
+    if ch == char::from(Key::DownArrow) {
+        return Some(PttKeyBind::CustomVk(0x28));
+    }
+    if ch == char::from(Key::Pause) {
+        return Some(PttKeyBind::CustomVk(0x13));
+    }
+    if ch == char::from(Key::ScrollLock) {
+        return Some(PttKeyBind::CustomVk(0x91));
     }
     if ch == char::from(Key::F1) {
         return Some(PttKeyBind::F1);
@@ -1160,7 +1427,12 @@ pub fn sync_settings_server_limits(
     preserve_edited_bitrate: bool,
 ) {
     let max_bw = snap.server_info.as_ref().and_then(|s| s.max_bandwidth_bps);
-    let (min_bps, max_bps) = mumble_core::mumble_bitrate_bounds(max_bw, cfg.network.force_tcp);
+    let force_tcp = if app.get_active_modal() == "settings" {
+        app.get_set_force_tcp()
+    } else {
+        cfg.network.force_tcp
+    };
+    let (min_bps, max_bps) = mumble_core::mumble_bitrate_bounds(max_bw, force_tcp);
     let min_kbps = (min_bps / 1000) as f32;
     let max_kbps = (max_bps / 1000) as f32;
     app.set_set_bitrate_min_kbps(min_kbps);
@@ -1253,6 +1525,8 @@ pub fn open_settings_modal(
     app.set_set_cue_error("".into());
     app.set_settings_vol_dragging(false);
     app.set_set_ptt_capturing(false);
+    app.set_set_hotkey_capture_slot(-1);
+    app.set_set_force_tcp(cfg.network.force_tcp);
 
     if let Some(summary) = inspect_client_identity(cfg_dir) {
         app.set_cert_path(summary.cert_path.into());
@@ -1325,7 +1599,7 @@ pub fn open_settings_modal(
     app.set_set_vad_min_db(cfg.audio.vad_min_db.clamp(-60.0, -15.0).round());
     app.set_set_vad_hangover_ms(cfg.audio.vad_hangover_ms.clamp(100, 1500) as f32);
     app.set_set_vad_preroll_ms(cfg.audio.vad_preroll_ms.min(150) as f32);
-    app.set_set_aec_delay_ms(cfg.audio.aec_initial_delay_ms.min(200) as f32);
+    app.set_set_aec_delay_ms(cfg.audio.aec_initial_delay_ms.clamp(0, 200) as f32);
 
     let has_vp = cfg.audio.speaker_profile.is_some();
     app.set_set_vp_has_profile(has_vp);
@@ -1369,12 +1643,11 @@ pub fn open_settings_modal(
     app.set_set_hpf(cfg.audio.enable_hpf);
     app.set_set_rx_lufs(cfg.audio.rx_auto_level_enabled);
 
-    let floor = cfg.audio.auto_level_floor_lufs.clamp(-32.0, -16.0).round();
+    let floor = cfg.audio.auto_level_floor_lufs.clamp(-34.0, -14.0).round();
     let ceil = cfg
         .audio
         .auto_level_ceiling_lufs
-        .clamp(-24.0, -10.0)
-        .max(floor + 2.0)
+        .clamp((floor + 2.0).max(-30.0), -10.0)
         .round();
     app.set_set_lufs_floor(floor);
     app.set_set_lufs_ceil(ceil);
@@ -1390,7 +1663,7 @@ pub fn open_settings_modal(
     app.set_set_deesser_idx(ds_idx as i32);
 
     app.set_set_tx_duck_db(cfg.audio.tx_ducking_db.abs().clamp(0.0, 18.0).round());
-    app.set_set_limiter_ceil(cfg.audio.limiter_ceiling_dbtp.clamp(-6.0, -0.5));
+    app.set_set_limiter_ceil(cfg.audio.limiter_ceiling_dbtp.clamp(-12.0, -0.5));
 
     let eq_idx = RX_EQ_CHOICES
         .iter()
@@ -1630,11 +1903,10 @@ pub fn read_settings_from_ui(
     audio.enable_agc2 = app.get_set_agc();
     audio.enable_hpf = app.get_set_hpf();
 
-    audio.auto_level_floor_lufs = app.get_set_lufs_floor().clamp(-32.0, -16.0);
+    audio.auto_level_floor_lufs = app.get_set_lufs_floor().clamp(-34.0, -14.0);
     audio.auto_level_ceiling_lufs = app
         .get_set_lufs_ceil()
-        .clamp(-24.0, -10.0)
-        .max(audio.auto_level_floor_lufs + 2.0);
+        .clamp((audio.auto_level_floor_lufs + 2.0).max(-30.0), -10.0);
     audio.rx_auto_level_enabled = app.get_set_rx_lufs();
     audio.auto_level_max_boost_db = app.get_set_lufs_boost().clamp(0.0, 24.0);
     audio.target_lufs = (audio.auto_level_floor_lufs + audio.auto_level_ceiling_lufs) * 0.5;
@@ -1650,7 +1922,7 @@ pub fn read_settings_from_ui(
     audio.deesser_mode = DEESSER_CHOICES[ds_i].0;
 
     audio.tx_ducking_db = app.get_set_tx_duck_db().clamp(0.0, 18.0);
-    audio.limiter_ceiling_dbtp = app.get_set_limiter_ceil().clamp(-6.0, -0.5);
+    audio.limiter_ceiling_dbtp = app.get_set_limiter_ceil().clamp(-12.0, -0.5);
 
     let eq_i = app
         .get_set_eq_idx()
@@ -1778,6 +2050,110 @@ pub fn read_settings_from_ui(
     (audio, shortcuts, whisper, network, ui, tts)
 }
 
+pub fn read_audio_preview_from_ui(app: &AppWindow, base_audio: &AudioSettings) -> AudioSettings {
+    let mut audio = base_audio.clone();
+    audio.transmit_mode = match app.get_set_tx_idx() {
+        0 => ConfigTransmitMode::PushToTalk,
+        2 => ConfigTransmitMode::Continuous,
+        _ => ConfigTransmitMode::Vad,
+    };
+    audio.vad_threshold = (app.get_set_vad_thresh_pct() / 100.0).clamp(0.05, 0.95);
+    audio.vad_min_db = app.get_set_vad_min_db().clamp(-60.0, -15.0);
+    audio.vad_hangover_ms = app.get_set_vad_hangover_ms().round().clamp(100.0, 1500.0) as u32;
+    audio.vad_preroll_ms = app.get_set_vad_preroll_ms().round().clamp(0.0, 150.0) as u32;
+    audio.aec_initial_delay_ms = app.get_set_aec_delay_ms().round().clamp(0.0, 200.0) as i32;
+    audio.voiceprint_enabled = audio.speaker_profile.is_some() && app.get_set_vp_enabled();
+    audio.voiceprint_threshold = (app.get_set_vp_thresh_pct() / 100.0).clamp(0.35, 0.85);
+    if app.get_set_bitrate_edited() {
+        let raw_bps = (app.get_set_bitrate_kbps().round() as i32) * 1000;
+        audio.opus_bitrate_bps = raw_bps.clamp(
+            mumble_core::OPUS_MIN_BITRATE_BPS,
+            mumble_core::MUMBLE_20MS_MAX_BITRATE_BPS,
+        );
+    }
+    let tr_i = app
+        .get_set_tx_redundancy_idx()
+        .clamp(0, (TX_REDUNDANCY_CHOICES.len() - 1) as i32) as usize;
+    audio.tx_redundancy_mode = TX_REDUNDANCY_CHOICES[tr_i].0;
+    audio.mic_gain_db = app.get_set_mic_gain_db().clamp(-12.0, 24.0);
+    audio.master_volume = (app.get_master_vol_pct() / 100.0).clamp(0.0, 2.0);
+
+    let aec = app.get_set_aec();
+    audio.enable_aec3 = aec;
+    audio.loopback_aec_enabled = aec;
+    let ns_i = app
+        .get_set_tx_ns_idx()
+        .clamp(0, (TX_NS_CHOICES.len() - 1) as i32) as usize;
+    audio.tx_ns_level = TX_NS_CHOICES[ns_i].0;
+    audio.enable_ns = audio.tx_ns_level != ConfigDeepFilterStrength::Off;
+
+    let rns_i = app
+        .get_set_rx_ns_idx()
+        .clamp(0, (RX_NS_CHOICES.len() - 1) as i32) as usize;
+    audio.rx_denoise_strength = RX_NS_CHOICES[rns_i].0;
+    audio.neteq_time_scale_enabled = app.get_set_neteq_timescale();
+
+    audio.enable_agc2 = app.get_set_agc();
+    audio.enable_hpf = app.get_set_hpf();
+
+    audio.auto_level_floor_lufs = app.get_set_lufs_floor().clamp(-34.0, -14.0);
+    audio.auto_level_ceiling_lufs = app
+        .get_set_lufs_ceil()
+        .clamp((audio.auto_level_floor_lufs + 2.0).max(-30.0), -10.0);
+    audio.rx_auto_level_enabled = app.get_set_rx_lufs();
+    audio.auto_level_max_boost_db = app.get_set_lufs_boost().clamp(0.0, 24.0);
+    audio.target_lufs = (audio.auto_level_floor_lufs + audio.auto_level_ceiling_lufs) * 0.5;
+
+    let sp_i = app
+        .get_set_lufs_speed_idx()
+        .clamp(0, (LUFS_SPEED_CHOICES.len() - 1) as i32) as usize;
+    audio.auto_level_speed = LUFS_SPEED_CHOICES[sp_i].0;
+
+    let ds_i = app
+        .get_set_deesser_idx()
+        .clamp(0, (DEESSER_CHOICES.len() - 1) as i32) as usize;
+    audio.deesser_mode = DEESSER_CHOICES[ds_i].0;
+
+    audio.tx_ducking_db = app.get_set_tx_duck_db().clamp(0.0, 18.0);
+    audio.limiter_ceiling_dbtp = app.get_set_limiter_ceil().clamp(-12.0, -0.5);
+
+    let eq_i = app
+        .get_set_eq_idx()
+        .clamp(0, (RX_EQ_CHOICES.len() - 1) as i32) as usize;
+    audio.rx_eq_preset = RX_EQ_CHOICES[eq_i].0;
+
+    let enhance_i = app
+        .get_set_opus_enhance_idx()
+        .clamp(0, (OPUS_ENHANCE_CHOICES.len() - 1) as i32) as usize;
+    audio.opus_enhance_mode = OPUS_ENHANCE_CHOICES[enhance_i].0;
+    audio.opus_osce_bwe = app.get_set_opus_bwe();
+
+    audio.spatial_pan_enabled = app.get_set_spatial();
+    let sm_i = app
+        .get_set_spatial_mode_idx()
+        .clamp(0, (SPATIAL_MODE_CHOICES.len() - 1) as i32) as usize;
+    audio.spatial_seat_mode = SPATIAL_MODE_CHOICES[sm_i].0;
+    audio.spatial_width_deg = app.get_set_spatial_width_deg().clamp(15.0, 55.0);
+    let ss_i = app
+        .get_set_spatial_strength_idx()
+        .clamp(0, (SPATIAL_STRENGTH_CHOICES.len() - 1) as i32) as usize;
+    audio.spatial_strength = SPATIAL_STRENGTH_CHOICES[ss_i].0;
+    let sc_i = app
+        .get_set_spatial_cooldown_idx()
+        .clamp(0, (SPATIAL_COOLDOWN_CHOICES.len() - 1) as i32) as usize;
+    audio.spatial_cooldown_secs = SPATIAL_COOLDOWN_CHOICES[sc_i].0;
+    audio.dugan_automixer_enabled = app.get_set_dugan();
+    audio.spectral_unmasking_enabled = app.get_set_spectral_unmask();
+
+    let ca_i = app
+        .get_set_comfort_ambience_idx()
+        .clamp(0, (COMFORT_CHOICES.len() - 1) as i32) as usize;
+    audio.comfort_ambience = COMFORT_CHOICES[ca_i].0;
+
+    audio.smart_ducking_db = app.get_set_priority_duck_db().clamp(0.0, 18.0);
+    audio
+}
+
 pub fn open_tofu_modal(app: &AppWindow, prompt: &TofuPrompt) {
     let zh = app.global::<crate::I18n>().get_zh();
     let is_mismatch = matches!(prompt.reason, TofuReason::FingerprintMismatch { .. });
@@ -1832,7 +2208,9 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
         let lo = app.get_set_bitrate_min_kbps();
         let hi = app.get_set_bitrate_max_kbps().max(lo);
         app.set_set_bitrate_kbps(target_kbps.clamp(lo, hi));
-        app.set_set_bitrate_edited(true);
+        if target_kbps <= hi {
+            app.set_set_bitrate_edited(true);
+        }
     };
     let set_redundancy = |i: usize| {
         app.set_set_tx_redundancy_idx(i as i32);
@@ -1985,6 +2363,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             set_rx_ns(0);
             app.set_set_hpf(true);
             app.set_set_agc(true);
+            app.set_set_aec(false);
             app.set_set_neteq_timescale(true);
             set_opus_enh(1);
             app.set_set_opus_bwe(true);
@@ -2889,12 +3268,24 @@ pub fn sync_server_hub_models(
             .map(strip_html_basic)
             .unwrap_or_default();
         app.set_sh_welcome_text(welcome_plain.into());
-        app.set_sh_welcome_links(rich_links_to_model(&si.welcome_links));
-        app.set_sh_welcome_images(rich_images_to_model(&si.welcome_images, avatar_cache));
+        sync_model_rc(
+            &app.get_sh_welcome_links(),
+            rich_links_vec(&si.welcome_links),
+            |m| app.set_sh_welcome_links(m),
+        );
+        sync_model_rc(
+            &app.get_sh_welcome_images(),
+            rich_images_vec(&si.welcome_images, avatar_cache),
+            |m| app.set_sh_welcome_images(m),
+        );
     } else {
         app.set_sh_welcome_text("".into());
-        app.set_sh_welcome_links(ModelRc::new(VecModel::default()));
-        app.set_sh_welcome_images(ModelRc::new(VecModel::default()));
+        sync_model_rc(&app.get_sh_welcome_links(), Vec::new(), |m| {
+            app.set_sh_welcome_links(m)
+        });
+        sync_model_rc(&app.get_sh_welcome_images(), Vec::new(), |m| {
+            app.set_sh_welcome_images(m)
+        });
     }
 
     let tokens: Vec<SharedString> = snap

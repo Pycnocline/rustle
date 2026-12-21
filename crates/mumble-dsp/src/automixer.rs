@@ -220,12 +220,17 @@ impl SpectralUnmasker {
     }
 }
 
+/// Computes smoothed speech energy helper from a precomputed frame RMS.
+#[inline]
+pub fn update_smoothed_rms_val(prev: f32, cur: f32) -> f32 {
+    let alpha = if cur > prev { 0.62 } else { 0.10 };
+    prev + (cur - prev) * alpha
+}
+
 /// Computes smoothed speech energy helper.
 #[inline]
 pub fn update_smoothed_rms(prev: f32, frame: &[f32; FRAME_SAMPLES_10MS]) -> f32 {
-    let cur = frame_rms(frame);
-    let alpha = if cur > prev { 0.62 } else { 0.10 };
-    prev + (cur - prev) * alpha
+    update_smoothed_rms_val(prev, frame_rms(frame))
 }
 
 #[cfg(test)]

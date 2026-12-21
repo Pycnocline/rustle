@@ -368,23 +368,47 @@ pub fn build_tree_rows(snapshot: &UiSnapshot, collapsed: &HashSet<u32>) -> Vec<T
         return rows;
     }
 
-    // Find roots (channels whose parent is None or missing)
-    let mut roots: Vec<&ChannelView> = snapshot
-        .channels
-        .values()
-        .filter(|c| c.parent.is_none_or(|pid| !snapshot.channels.contains_key(&pid)))
-        .collect();
+    let mut children_by_parent: std::collections::HashMap<Option<u32>, Vec<&ChannelView>> =
+        std::collections::HashMap::with_capacity(snapshot.channels.len());
+    let mut users_by_channel: std::collections::HashMap<u32, Vec<&UserView>> =
+        std::collections::HashMap::with_capacity(snapshot.channels.len());
+    let mut roots = Vec::new();
+    for ch in snapshot.channels.values() {
+        if ch.parent.is_none_or(|pid| !snapshot.channels.contains_key(&pid)) {
+            roots.push(ch);
+        } else if ch.parent != Some(ch.id) {
+            children_by_parent.entry(ch.parent).or_default().push(ch);
+        }
+    }
+    for u in snapshot.users.values() {
+        users_by_channel.entry(u.channel_id).or_default().push(u);
+    }
     roots.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.name.cmp(&b.name)));
+    for list in children_by_parent.values_mut() {
+        list.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.name.cmp(&b.name)));
+    }
+    for list in users_by_channel.values_mut() {
+        list.sort_by_key(|a| a.name.to_lowercase());
+    }
 
     let mut visited = HashSet::with_capacity(snapshot.channels.len());
     for root in roots {
-        append_channel_rows(snapshot, collapsed, root.id, 0, &mut visited, &mut rows);
+        append_channel_rows(
+            &children_by_parent,
+            &users_by_channel,
+            collapsed,
+            root.id,
+            0,
+            &mut visited,
+            &mut rows,
+        );
     }
     rows
 }
 
 fn append_channel_rows(
-    snapshot: &UiSnapshot,
+    children_by_parent: &std::collections::HashMap<Option<u32>, Vec<&ChannelView>>,
+    users_by_channel: &std::collections::HashMap<u32, Vec<&UserView>>,
     collapsed: &HashSet<u32>,
     channel_id: u32,
     depth: usize,
@@ -394,19 +418,14 @@ fn append_channel_rows(
     if !visited.insert(channel_id) {
         return;
     }
-    let mut child_channels: Vec<&ChannelView> = snapshot
-        .channels
-        .values()
-        .filter(|c| c.parent == Some(channel_id) && c.id != channel_id)
-        .collect();
-    child_channels.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.name.cmp(&b.name)));
-
-    let mut users_here: Vec<&UserView> = snapshot
-        .users
-        .values()
-        .filter(|u| u.channel_id == channel_id)
-        .collect();
-    users_here.sort_by_key(|a| a.name.to_lowercase());
+    let child_channels = children_by_parent
+        .get(&Some(channel_id))
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let users_here = users_by_channel
+        .get(&channel_id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
     let has_children = !child_channels.is_empty() || !users_here.is_empty();
     let is_collapsed = collapsed.contains(&channel_id);
@@ -429,7 +448,15 @@ fn append_channel_rows(
         });
     }
     for sub in child_channels {
-        append_channel_rows(snapshot, collapsed, sub.id, depth + 1, visited, out);
+        append_channel_rows(
+            children_by_parent,
+            users_by_channel,
+            collapsed,
+            sub.id,
+            depth + 1,
+            visited,
+            out,
+        );
     }
 }
 

@@ -453,9 +453,11 @@ impl CoreEngine {
         let self_voice = Arc::new(Mutex::new(SelfVoiceState::default()));
         let loopback_active = Arc::new(AtomicBool::new(false));
         let tx_loss_hint = Arc::new(AtomicI32::new(0));
+        let net_tx_active = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         let tx_cfg_initial = initial_audio.to_tx_config();
         let wake_gate = CaptureWakeGate {
+            session_connected: Arc::new(AtomicBool::new(false)),
             ptt_active: Arc::clone(&ptt_active),
             whisper_active: Arc::clone(&whisper_active),
             push_to_mute: Arc::clone(&push_to_mute),
@@ -489,6 +491,7 @@ impl CoreEngine {
             let ptm = Arc::clone(&push_to_mute);
             let srv_block = Arc::clone(&server_tx_blocked);
             let loop_act = Arc::clone(&loopback_active);
+            let net_tx_act = Arc::clone(&net_tx_active);
             let rec_flag = Arc::clone(&recording_flag);
             let loss_hint = Arc::clone(&tx_loss_hint);
             let gate_tx = wake_gate.clone();
@@ -514,6 +517,7 @@ impl CoreEngine {
                         ptm,
                         srv_block,
                         loop_act,
+                        net_tx_act,
                         gate_tx,
                         loss_hint,
                         snap,
@@ -533,6 +537,7 @@ impl CoreEngine {
         {
             let rec_flag = Arc::clone(&recording_flag);
             let diag = Arc::clone(&diagnostics);
+            let net_tx_act = Arc::clone(&net_tx_active);
             let snap = Arc::clone(&snapshot);
             let snap_ver = Arc::clone(&snapshot_version);
             let notify = Arc::clone(&ui_notify);
@@ -547,6 +552,7 @@ impl CoreEngine {
                         rec_tx_cons,
                         rec_flag,
                         diag,
+                        net_tx_act,
                         snap,
                         snap_ver,
                         notify,
@@ -763,6 +769,9 @@ impl CoreEngine {
         let clamped = volume.clamp(0.0, 2.0);
         let audio = {
             let mut s = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
+            if (s.audio_settings.master_volume - clamped).abs() < 1e-4 {
+                return;
+            }
             s.audio_settings.master_volume = clamped;
             s.audio_settings.clone()
         };
@@ -909,6 +918,7 @@ fn tx_dsp_thread_main(
     push_to_mute: Arc<AtomicBool>,
     server_tx_blocked: Arc<AtomicBool>,
     loopback_active: Arc<AtomicBool>,
+    net_tx_active: Arc<AtomicBool>,
     wake_gate: CaptureWakeGate,
     tx_loss_hint: Arc<AtomicI32>,
     snapshot: Arc<RwLock<UiSnapshot>>,
@@ -944,6 +954,9 @@ fn tx_dsp_thread_main(
     let mut tx_cleared = true;
     let mut muted_idle_since: Option<Instant> = None;
     let mut pending_enroll = false;
+    let mut post_enroll_hold_frames: u32 = 0;
+    let mut prev_suppressed_tx = false;
+    let mut prev_loopback_tx = false;
 
     while !shutdown.load(Ordering::Acquire) {
         while let Ok(next_streams) = swap_rx.try_recv() {
@@ -965,6 +978,7 @@ fn tx_dsp_thread_main(
                     }
                 }
                 TxThreadMsg::StartEnroll => {
+                    post_enroll_hold_frames = 0;
                     pending_enroll = true;
                     if let Some(p) = pipeline.as_mut() {
                         p.start_voiceprint_enroll();
@@ -973,6 +987,7 @@ fn tx_dsp_thread_main(
                 }
                 TxThreadMsg::CancelEnroll => {
                     pending_enroll = false;
+                    post_enroll_hold_frames = 0;
                     if let Some(p) = pipeline.as_mut() {
                         p.cancel_voiceprint_enroll();
                     }
@@ -995,7 +1010,11 @@ fn tx_dsp_thread_main(
                 diagnostics.clear_tx_processed();
                 tx_cleared = true;
             }
+            net_tx_active.store(false, Ordering::Release);
             prev_silent_alert = false;
+            prev_suppressed_tx = false;
+            prev_loopback_tx = false;
+            post_enroll_hold_frames = 0;
             muted_idle_since = None;
             if prev_self_speaking || prev_self_whispering {
                 prev_self_speaking = false;
@@ -1043,6 +1062,7 @@ fn tx_dsp_thread_main(
             );
         }
 
+        let session_now = wake_gate.session_connected.load(Ordering::Acquire);
         let whisper_down = whisper_active.load(Ordering::Relaxed);
         let ptt_down = ptt_active.load(Ordering::Relaxed) || whisper_down;
         let ptt_idle = tx_cfg.transmit_mode == TransmitMode::PushToTalk && !ptt_down;
@@ -1053,13 +1073,20 @@ fn tx_dsp_thread_main(
         let mic_preview_now = wake_gate.mic_preview.load(Ordering::Acquire);
         let enroll_now = wake_gate.enroll_active.load(Ordering::Acquire) || pending_enroll;
         let pipe_transmitting = pipeline.as_ref().is_some_and(TxPipeline::is_transmitting);
-        let idle_skip = (effective_muted || ptt_idle)
+        let idle_skip = (!session_now || effective_muted || ptt_idle)
             && !pipe_transmitting
             && !loopback_now
             && !mic_preview_now
-            && !enroll_now;
+            && !enroll_now
+            && post_enroll_hold_frames == 0;
 
-        if effective_muted && !loopback_now && !mic_preview_now && !enroll_now && !pipe_transmitting {
+        if (!session_now || effective_muted)
+            && !loopback_now
+            && !mic_preview_now
+            && !enroll_now
+            && post_enroll_hold_frames == 0
+            && !pipe_transmitting
+        {
             if pipeline.is_some()
                 && muted_idle_since.get_or_insert_with(Instant::now).elapsed()
                     >= Duration::from_secs(15)
@@ -1078,7 +1105,10 @@ fn tx_dsp_thread_main(
             && let Ok(chunk) = render_rx.read_chunk(ren_avail)
         {
             if tx_cfg.enable_aec3
-                && ((!effective_muted && !ptt_idle) || loopback_now || mic_preview_now || enroll_now)
+                && ((session_now && !effective_muted && !ptt_idle)
+                    || loopback_now
+                    || mic_preview_now
+                    || enroll_now)
             {
                 let (s1, s2) = chunk.as_slices();
                 ren_resampler.push_interleaved(s1);
@@ -1091,7 +1121,7 @@ fn tx_dsp_thread_main(
             chunk.commit_all();
         }
 
-        // Drain capture microphone input (skip resampling and DSP entirely while muted or PTT-idle)
+        // Drain capture microphone input (skip resampling and DSP entirely while offline/muted/PTT-idle)
         let cap_avail = capture_rx.slots().min(2048);
         if cap_avail > 0
             && let Ok(chunk) = capture_rx.read_chunk(cap_avail)
@@ -1111,6 +1141,7 @@ fn tx_dsp_thread_main(
         if idle_skip && !tx_cleared {
             diagnostics.set_tx_state(0.0, false, false, false);
             diagnostics.clear_tx_processed();
+            net_tx_active.store(false, Ordering::Release);
             tx_cleared = true;
         }
 
@@ -1121,7 +1152,7 @@ fn tx_dsp_thread_main(
                 None => match TxPipeline::new(tx_cfg) {
                     Ok(mut p) => {
                         p.set_packet_loss_hint(last_loss_hint);
-                        if pending_enroll {
+                        if pending_enroll || wake_gate.enroll_active.load(Ordering::Acquire) {
                             p.start_voiceprint_enroll();
                             pending_enroll = false;
                         }
@@ -1137,63 +1168,108 @@ fn tx_dsp_thread_main(
                 },
             };
 
+            if (pending_enroll || wake_gate.enroll_active.load(Ordering::Acquire))
+                && !pipe.is_voiceprint_enrolling()
+                && post_enroll_hold_frames == 0
+            {
+                pipe.start_voiceprint_enroll();
+                pending_enroll = false;
+            }
+
             // Lock render reference 1:1 with each 10 ms capture frame for tight AEC3 alignment
             while cap_resampler.pop_exact(&mut frame_cap) {
                 processed_any = true;
+                let sess_live = wake_gate.session_connected.load(Ordering::Acquire);
                 let whisper_now = whisper_active.load(Ordering::Relaxed);
                 let ptt = ptt_active.load(Ordering::Relaxed) || whisper_now;
                 let muted_now = wake_gate.self_muted.load(Ordering::Acquire)
                     || push_to_mute.load(Ordering::Relaxed)
                     || server_tx_blocked.load(Ordering::Relaxed);
                 let preview_now = wake_gate.mic_preview.load(Ordering::Acquire);
+                let loop_now = loopback_active.load(Ordering::Relaxed);
+                if (pending_enroll || wake_gate.enroll_active.load(Ordering::Acquire))
+                    && !pipe.is_voiceprint_enrolling()
+                    && post_enroll_hold_frames == 0
+                {
+                    pipe.start_voiceprint_enroll();
+                    pending_enroll = false;
+                }
                 let enrolling_now = pipe.is_voiceprint_enrolling();
+                let hold_now = post_enroll_hold_frames > 0;
+                if hold_now {
+                    post_enroll_hold_frames -= 1;
+                }
                 let ptt_is_idle = tx_cfg.transmit_mode == TransmitMode::PushToTalk && !ptt;
-                let frame_idle =
-                    (muted_now || ptt_is_idle) && !loopback_now && !preview_now && !enrolling_now;
+                let frame_idle = (!sess_live || muted_now || ptt_is_idle)
+                    && !loop_now
+                    && !preview_now
+                    && !enrolling_now
+                    && !hold_now;
                 if frame_idle && !pipe.is_transmitting() {
                     cap_resampler.reset();
+                    prev_suppressed_tx = false;
+                    prev_loopback_tx = false;
                     break;
                 }
                 tx_cleared = false;
                 if tx_cfg.enable_aec3
-                    && ((!muted_now && !ptt_is_idle) || loopback_now || preview_now || enrolling_now)
+                    && ((sess_live && !muted_now && !ptt_is_idle)
+                        || loop_now
+                        || preview_now
+                        || enrolling_now
+                        || hold_now)
                     && ren_resampler.pop_exact(&mut frame_ren)
                 {
                     pipe.feed_render_10ms(&frame_ren);
                 }
                 let target_now = if whisper_now { 1u8 } else { 0u8 };
-                let suppress_net_tx =
-                    !loopback_now && (muted_now || enrolling_now || (preview_now && ptt_is_idle));
-                let pipe_ptt = ptt || loopback_now || (preview_now && ptt_is_idle);
-                let pipe_muted = muted_now && !loopback_now && !preview_now;
-                if let Some(pkt) = pipe.process_capture_10ms_with_target(
+                let suppress_net_tx = !loop_now
+                    && (!sess_live || muted_now || enrolling_now || hold_now || (preview_now && ptt_is_idle));
+                let pipe_ptt = ptt || loop_now || (preview_now && ptt_is_idle);
+                let pipe_muted = (muted_now || !sess_live) && !loop_now && !preview_now;
+                let skip_encode = !loop_now && suppress_net_tx;
+                let allow_exit_term = !prev_suppressed_tx && !prev_loopback_tx && sess_live;
+                if let Some(pkt) = pipe.process_capture_10ms_ex(
                     &frame_cap,
                     pipe_ptt,
                     pipe_muted,
                     target_now,
+                    skip_encode,
                     Some(&diagnostics),
                 ) {
-                    if !suppress_net_tx {
+                    let send_pkt = if loop_now {
+                        true
+                    } else if !suppress_net_tx {
+                        true
+                    } else {
+                        pkt.is_last && allow_exit_term
+                    };
+                    if send_pkt {
                         let _ = opus_tx.try_send(pkt);
                     }
                     while let Some(extra) = pipe.take_pending_packet() {
-                        if !suppress_net_tx {
+                        if loop_now || !suppress_net_tx {
                             let _ = opus_tx.try_send(extra);
                         }
                     }
                 } else {
                     while pipe.take_pending_packet().is_some() {}
                 }
+                prev_suppressed_tx = suppress_net_tx;
+                prev_loopback_tx = loop_now;
                 if let Some(vp) = pipe.take_completed_voiceprint() {
+                    post_enroll_hold_frames = 35; // Keep TX muted for 350 ms after enroll finishes
                     wake_gate.enroll_active.store(false, Ordering::Release);
                     let _ = engine_tx.send(EngineCmd::VoiceprintEnrolled(vp));
                 }
                 if recording_flag.load(Ordering::Relaxed)
-                    && !loopback_now
+                    && sess_live
+                    && !loop_now
                     && !muted_now
                     && !enrolling_now
+                    && !hold_now
                     && !ptt_is_idle
-                    && diagnostics.snapshot().tx_active
+                    && diagnostics.is_tx_active()
                     && rec_tx_prod.slots() >= FRAME_SAMPLES_10MS
                     && let Ok(mut chunk) = rec_tx_prod.write_chunk(FRAME_SAMPLES_10MS)
                 {
@@ -1208,7 +1284,10 @@ fn tx_dsp_thread_main(
                 }
             }
             if tx_cfg.enable_aec3
-                && ((!effective_muted && !ptt_idle) || loopback_now || mic_preview_now || enroll_now)
+                && ((session_now && !effective_muted && !ptt_idle)
+                    || loopback_now
+                    || mic_preview_now
+                    || enroll_now)
             {
                 while ren_resampler.available_samples() > FRAME_SAMPLES_10MS * 2
                     && ren_resampler.pop_exact(&mut frame_ren)
@@ -1223,22 +1302,31 @@ fn tx_dsp_thread_main(
             wake_gate.tx_in_flight.store(false, Ordering::Release);
         }
 
-        let diag_snap = diagnostics.snapshot();
-        if diag_snap.capture_silent_alert != prev_silent_alert {
-            prev_silent_alert = diag_snap.capture_silent_alert;
+        let silent_alert_now = diagnostics.capture_silent_alert();
+        if silent_alert_now != prev_silent_alert {
+            prev_silent_alert = silent_alert_now;
             notify_structural(&snapshot_version, &ui_notify);
         }
 
+        let sess_now = wake_gate.session_connected.load(Ordering::Acquire);
         let whisper_now = whisper_active.load(Ordering::Relaxed);
         let ptt_now = ptt_active.load(Ordering::Relaxed) || whisper_now;
         let muted_now = wake_gate.self_muted.load(Ordering::Acquire)
             || push_to_mute.load(Ordering::Relaxed)
             || server_tx_blocked.load(Ordering::Relaxed);
         let enrolling_now = wake_gate.enroll_active.load(Ordering::Acquire);
-        let speaking_now = !muted_now
+        let preview_now = wake_gate.mic_preview.load(Ordering::Acquire);
+        let loop_now = loopback_active.load(Ordering::Relaxed);
+        let ptt_is_idle = tx_cfg.transmit_mode == TransmitMode::PushToTalk && !ptt_now;
+        let speaking_now = sess_now
+            && !muted_now
             && !enrolling_now
-            && !(tx_cfg.transmit_mode == TransmitMode::PushToTalk && !ptt_now)
-            && diag_snap.tx_active;
+            && !loop_now
+            && post_enroll_hold_frames == 0
+            && !(preview_now && ptt_is_idle)
+            && !ptt_is_idle
+            && diagnostics.is_tx_active();
+        net_tx_active.store(speaking_now, Ordering::Release);
         let whispering_now = speaking_now && whisper_now;
         if speaking_now != prev_self_speaking || whispering_now != prev_self_whispering {
             prev_self_speaking = speaking_now;
@@ -1394,6 +1482,7 @@ fn rx_mixer_thread_main(
     mut rec_tx_cons: rtrb::Consumer<f32>,
     recording_flag: Arc<AtomicBool>,
     diagnostics: Arc<AtomicAudioDiagnostics>,
+    net_tx_active: Arc<AtomicBool>,
     snapshot: Arc<RwLock<UiSnapshot>>,
     snapshot_version: Arc<AtomicU64>,
     ui_notify: UiNotifyCallback,
@@ -1418,6 +1507,7 @@ fn rx_mixer_thread_main(
     let mut tx_rec_mono = [0.0f32; FRAME_SAMPLES_10MS];
     let mut out_scratch = [0.0f32; 16_384];
     let mut telemetry_scratch: Vec<RxTrackTelemetry> = Vec::with_capacity(32);
+    let mut had_remote_telemetry = false;
     let mut tick_count: u64 = 0;
     let mut was_idle = true;
     let mut hi_res_timer: Option<HighResTimerGuard> = None;
@@ -1550,7 +1640,7 @@ fn rx_mixer_thread_main(
         let cur_play_rate = diagnostics.playback_sample_rate();
         if cur_play_rate != play_rate && cur_play_rate >= 8_000 {
             play_rate = cur_play_rate;
-            out_resampler = StreamingResampler::new(INTERNAL_SAMPLE_RATE, play_rate, 2, 16_384);
+            out_resampler = StreamingResampler::new(INTERNAL_SAMPLE_RATE, play_rate, 2, 4_096);
         }
 
         if was_idle {
@@ -1679,7 +1769,7 @@ fn rx_mixer_thread_main(
             if mixer.has_pending_work() || cue_player.is_active() {
                 tail_flush_frames = 4;
             }
-            mixer.set_self_tx_active(diagnostics.is_tx_active());
+            mixer.set_self_tx_active(net_tx_active.load(Ordering::Relaxed));
             mixer.mix_10ms(&mut stereo_48k);
 
             if let Some(rec) = recorder.as_mut() {
@@ -1755,54 +1845,57 @@ fn rx_mixer_thread_main(
                 || (!mixer.has_pending_work() && !cue_player.is_active())
             {
                 mixer.collect_telemetry(&mut telemetry_scratch);
-                let mut changed = false;
-                if let Ok(mut snap) = snapshot.write() {
-                    for u in snap.users.values_mut() {
-                        if u.is_self {
-                            continue;
-                        }
-                        if let Some(t) =
-                            telemetry_scratch.iter().find(|t| t.session_id == u.session)
-                        {
-                            if u.is_speaking != t.is_speaking
-                                || u.is_whispering != t.is_whispering
-                                || u.in_comfort_window != t.in_comfort_window
+                let has_tele = !telemetry_scratch.is_empty();
+                if has_tele || had_remote_telemetry {
+                    had_remote_telemetry = has_tele;
+                    let mut changed = false;
+                    if let Ok(mut snap) = snapshot.write() {
+                        for u in snap.users.values_mut() {
+                            if u.is_self {
+                                continue;
+                            }
+                            if let Some(t) =
+                                telemetry_scratch.iter().find(|t| t.session_id == u.session)
                             {
-                                changed = true;
+                                if u.is_speaking != t.is_speaking
+                                    || u.is_whispering != t.is_whispering
+                                {
+                                    changed = true;
+                                }
+                                u.is_speaking = t.is_speaking;
+                                u.is_whispering = t.is_whispering;
+                                u.rms_db = t.rms_db;
+                                u.lufs_gain_db = t.lufs_gain_db;
+                                u.lufs_frozen = t.lufs_frozen;
+                                u.in_comfort_window = t.in_comfort_window;
+                                u.ns_active = t.ns_active;
+                                u.ns_suspended = t.ns_suspended;
+                                u.spatial_pan = t.spatial_pan;
+                            } else if u.is_speaking
+                                || u.is_whispering
+                                || u.rms_db > -95.0
+                                || u.ns_active
+                                || !u.ns_suspended
+                                || u.spatial_pan.abs() > 0.005
+                                || !u.lufs_frozen
+                            {
+                                if u.is_speaking || u.is_whispering {
+                                    changed = true;
+                                }
+                                u.is_speaking = false;
+                                u.is_whispering = false;
+                                u.rms_db = -96.0;
+                                u.lufs_frozen = true;
+                                u.ns_active = false;
+                                u.ns_suspended = true;
+                                u.spatial_pan = 0.0;
+                                u.in_comfort_window = true;
                             }
-                            u.is_speaking = t.is_speaking;
-                            u.is_whispering = t.is_whispering;
-                            u.rms_db = t.rms_db;
-                            u.lufs_gain_db = t.lufs_gain_db;
-                            u.lufs_frozen = t.lufs_frozen;
-                            u.in_comfort_window = t.in_comfort_window;
-                            u.ns_active = t.ns_active;
-                            u.ns_suspended = t.ns_suspended;
-                            u.spatial_pan = t.spatial_pan;
-                        } else if u.is_speaking
-                            || u.is_whispering
-                            || u.rms_db > -95.0
-                            || u.ns_active
-                            || !u.ns_suspended
-                            || u.spatial_pan.abs() > 0.005
-                            || !u.lufs_frozen
-                        {
-                            if u.is_speaking || u.is_whispering || !u.in_comfort_window {
-                                changed = true;
-                            }
-                            u.is_speaking = false;
-                            u.is_whispering = false;
-                            u.rms_db = -96.0;
-                            u.lufs_frozen = true;
-                            u.ns_active = false;
-                            u.ns_suspended = true;
-                            u.spatial_pan = 0.0;
-                            u.in_comfort_window = true;
                         }
                     }
-                }
-                if changed {
-                    notify_structural(&snapshot_version, &ui_notify);
+                    if changed {
+                        notify_structural(&snapshot_version, &ui_notify);
+                    }
                 }
             }
         } else if tail_flush_frames > 0 {
@@ -2339,6 +2432,7 @@ async fn network_control_loop(
     };
     let mut audio_preview = false;
     let mut enroll_active = false;
+    let mut active_preview_audio: Option<AudioSettings> = None;
     let mut stream_ctrl: Option<AudioStreamController> = None;
     let mut loopback_test = false;
     let mut loopback_seq: u64 = 0;
@@ -2499,10 +2593,11 @@ async fn network_control_loop(
                             };
                             tts_engine.speak(msg, applied_tts.volume, applied_tts.rate, true);
                         }
+                        let eff_audio = active_preview_audio.as_ref().unwrap_or(&applied_audio);
                         let bw = server_max_bw.load(Ordering::Acquire);
                         let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
                             effective_tx_config(
-                                &applied_audio,
+                                eff_audio,
                                 (bw > 0).then_some(bw),
                                 applied_force_tcp,
                             ),
@@ -2514,27 +2609,39 @@ async fn network_control_loop(
                         let eff_deaf = self_deaf || server_rx_deaf.load(Ordering::Acquire);
                         effective_deaf.store(eff_deaf, Ordering::Release);
                         let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(
-                            &applied_audio,
+                            eff_audio,
                             eff_deaf,
                         )));
                     }
                     EngineCmd::VoiceprintEnrolled(vp) => {
+                        if !enroll_active {
+                            continue;
+                        }
                         enroll_active = false;
                         wake_gate.enroll_active.store(false, Ordering::Release);
                         diagnostics.set_voiceprint_enroll_state(false, 100);
-                        applied_audio.speaker_profile = Some(vp.into());
+                        let profile = Some(vp.into());
+                        applied_audio.speaker_profile = profile;
                         applied_audio.voiceprint_enabled = true;
+                        if let Some(prev) = active_preview_audio.as_mut() {
+                            prev.speaker_profile = profile;
+                            prev.voiceprint_enabled = true;
+                        }
                         {
                             let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
-                            cfg.audio.speaker_profile = applied_audio.speaker_profile;
+                            cfg.audio.speaker_profile = profile;
                             cfg.audio.voiceprint_enabled = true;
                             let _ = cfg.save_to_dir(&config_dir);
                         }
+                        if !audio_preview && !loopback_test {
+                            active_preview_audio = None;
+                        }
+                        let eff_audio = active_preview_audio.as_ref().unwrap_or(&applied_audio);
                         let (cur_self_muted, _) = read_self_voice();
                         let bw = server_max_bw.load(Ordering::Relaxed);
                         let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
                             effective_tx_config(
-                                &applied_audio,
+                                eff_audio,
                                 (bw > 0).then_some(bw),
                                 applied_force_tcp,
                             ),
@@ -2544,7 +2651,7 @@ async fn network_control_loop(
                             t.unpark();
                         }
                         if let Ok(mut s) = snapshot.write() {
-                            s.audio_settings.speaker_profile = applied_audio.speaker_profile;
+                            s.audio_settings.speaker_profile = profile;
                             s.audio_settings.voiceprint_enabled = true;
                         }
                         sync_audio_streams(
@@ -2556,7 +2663,7 @@ async fn network_control_loop(
                                 || cue_audio_deadline.is_some(),
                             false,
                             &mut stream_ctrl,
-                            &applied_audio,
+                            eff_audio,
                             &diagnostics,
                             &audio_active,
                             &tx_swap_tx,
@@ -2637,12 +2744,13 @@ async fn network_control_loop(
                             &server_rx_deaf,
                             &server_max_bw,
                             &tx_loss_hint,
-                            &audio_cfg,
+                            active_preview_audio.as_ref().unwrap_or(&audio_cfg),
                             &mixer_tx,
                             &snapshot,
                             &tx_wake,
                             true,
                         );
+                        wake_gate.session_connected.store(false, Ordering::Release);
 
                         let req = PendingConnect {
                             host,
@@ -2662,7 +2770,10 @@ async fn network_control_loop(
                         if let Some(jh) = in_flight_connect.take() {
                             jh.abort();
                         }
-                        let audio_cfg = applied_audio.clone();
+                        let audio_cfg = active_preview_audio
+                            .as_ref()
+                            .unwrap_or(&applied_audio)
+                            .clone();
                         let (cur_self_muted, cur_self_deaf) = read_self_voice();
                         reset_session_state(
                             &mut active,
@@ -2693,6 +2804,7 @@ async fn network_control_loop(
                             &tx_wake,
                             true,
                         );
+                        wake_gate.session_connected.store(false, Ordering::Release);
                         if let Ok(mut s) = snapshot.write() {
                             s.status = ConnectionStatus::Disconnected;
                         }
@@ -3358,19 +3470,23 @@ async fn network_control_loop(
                         if !enabled {
                             while tx_opus_rx.try_recv().is_ok() {}
                             let _ = mixer_tx.send(MixerMessage::StopLoopback);
+                            if !audio_preview && !enroll_active {
+                                active_preview_audio = None;
+                            }
                         }
                         if let Some(t) = &tx_wake {
                             t.unpark();
                         }
                         sync_audio_streams(
                             active.is_some()
+                                || in_flight_connect.is_some()
                                 || audio_preview
                                 || loopback_test
                                 || enroll_active
                                 || cue_audio_deadline.is_some(),
                             false,
                             &mut stream_ctrl,
-                            &applied_audio,
+                            active_preview_audio.as_ref().unwrap_or(&applied_audio),
                             &diagnostics,
                             &audio_active,
                             &tx_swap_tx,
@@ -3594,14 +3710,18 @@ async fn network_control_loop(
                     CoreCommand::SetMasterVolume(volume) => {
                         let clamped = volume.clamp(0.0, 2.0);
                         applied_audio.master_volume = clamped;
+                        if let Some(prev) = active_preview_audio.as_mut() {
+                            prev.master_volume = clamped;
+                        }
                         let mut snapshot_audio = applied_audio.clone();
                         if let Ok(mut s) = snapshot.write() {
                             s.audio_settings.master_volume = clamped;
                             snapshot_audio = s.audio_settings.clone();
                         }
+                        let eff_audio = active_preview_audio.as_ref().unwrap_or(&snapshot_audio);
                         let eff_deaf = read_self_voice().1 || server_rx_deaf.load(Ordering::Relaxed);
                         effective_deaf.store(eff_deaf, Ordering::Release);
-                        let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(&snapshot_audio, eff_deaf)));
+                        let _ = mixer_tx.send(MixerMessage::UpdateConfig(mixer_cfg_from(eff_audio, eff_deaf)));
                         if let Ok(mut cfg) = config.lock() {
                             cfg.audio.master_volume = clamped;
                             let _ = cfg.save_to_dir(&config_dir);
@@ -3791,6 +3911,7 @@ async fn network_control_loop(
                             }
                         }
                         applied_audio = new_audio.clone();
+                        active_preview_audio = None;
 
                         {
                             let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
@@ -3844,6 +3965,11 @@ async fn network_control_loop(
                         notify_structural(&snapshot_version, &ui_notify);
                     }
                     CoreCommand::PreviewAudioSettings(preview_audio) => {
+                        active_preview_audio = if audio_preview || loopback_test || enroll_active {
+                            Some(preview_audio.clone())
+                        } else {
+                            None
+                        };
                         let (cur_self_muted, cur_self_deaf) = read_self_voice();
                         let bw = server_max_bw.load(Ordering::Relaxed);
                         let eff_tx = effective_tx_config(
@@ -3869,11 +3995,14 @@ async fn network_control_loop(
                         enroll_active = true;
                         wake_gate.enroll_active.store(true, Ordering::Release);
                         diagnostics.set_voiceprint_enroll_state(true, 0);
+                        // Enqueue StartEnroll BEFORE spinning up/unparking capture streams so the
+                        // very first capture frame cannot overwrite voiceprint_enrolling to false.
+                        let _ = tx_cfg_tx.send(TxThreadMsg::StartEnroll);
                         sync_audio_streams(
                             true,
                             false,
                             &mut stream_ctrl,
-                            &applied_audio,
+                            active_preview_audio.as_ref().unwrap_or(&applied_audio),
                             &diagnostics,
                             &audio_active,
                             &tx_swap_tx,
@@ -3883,7 +4012,6 @@ async fn network_control_loop(
                             &snapshot_version,
                             &ui_notify,
                         );
-                        let _ = tx_cfg_tx.send(TxThreadMsg::StartEnroll);
                         if let Some(t) = &tx_wake {
                             t.unpark();
                         }
@@ -3892,6 +4020,9 @@ async fn network_control_loop(
                         enroll_active = false;
                         wake_gate.enroll_active.store(false, Ordering::Release);
                         diagnostics.set_voiceprint_enroll_state(false, 0);
+                        if !audio_preview && !loopback_test {
+                            active_preview_audio = None;
+                        }
                         let _ = tx_cfg_tx.send(TxThreadMsg::CancelEnroll);
                         if let Some(t) = &tx_wake {
                             t.unpark();
@@ -3904,7 +4035,7 @@ async fn network_control_loop(
                                 || cue_audio_deadline.is_some(),
                             false,
                             &mut stream_ctrl,
-                            &applied_audio,
+                            active_preview_audio.as_ref().unwrap_or(&applied_audio),
                             &diagnostics,
                             &audio_active,
                             &tx_swap_tx,
@@ -3918,17 +4049,22 @@ async fn network_control_loop(
                     CoreCommand::ClearVoiceprint => {
                         applied_audio.speaker_profile = None;
                         applied_audio.voiceprint_enabled = false;
+                        if let Some(prev) = active_preview_audio.as_mut() {
+                            prev.speaker_profile = None;
+                            prev.voiceprint_enabled = false;
+                        }
                         {
                             let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
                             cfg.audio.speaker_profile = None;
                             cfg.audio.voiceprint_enabled = false;
                             let _ = cfg.save_to_dir(&config_dir);
                         }
+                        let eff_audio = active_preview_audio.as_ref().unwrap_or(&applied_audio);
                         let (cur_self_muted, _) = read_self_voice();
                         let bw = server_max_bw.load(Ordering::Relaxed);
                         let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
                             effective_tx_config(
-                                &applied_audio,
+                                eff_audio,
                                 (bw > 0).then_some(bw),
                                 applied_force_tcp,
                             ),
@@ -3958,6 +4094,9 @@ async fn network_control_loop(
                     CoreCommand::SetAudioPreview(preview) => {
                         audio_preview = preview;
                         wake_gate.mic_preview.store(preview, Ordering::Release);
+                        if !preview && !loopback_test && !enroll_active {
+                            active_preview_audio = None;
+                        }
                         if let Some(t) = &tx_wake {
                             t.unpark();
                         }
@@ -3970,7 +4109,7 @@ async fn network_control_loop(
                                 || cue_audio_deadline.is_some(),
                             false,
                             &mut stream_ctrl,
-                            &applied_audio,
+                            active_preview_audio.as_ref().unwrap_or(&applied_audio),
                             &diagnostics,
                             &audio_active,
                             &tx_swap_tx,
@@ -4242,6 +4381,7 @@ async fn network_control_loop(
                         proto_events = Some(next_proto);
                         voice_events = next_voice;
                         active = Some(ActiveSession { handle, voice });
+                        wake_gate.session_connected.store(true, Ordering::Release);
                         sync_audio_streams(
                             true,
                             false,
@@ -4435,12 +4575,21 @@ async fn network_control_loop(
                             &server_rx_deaf,
                             &server_max_bw,
                             &tx_loss_hint,
-                            &applied_audio,
+                            active_preview_audio.as_ref().unwrap_or(&applied_audio),
                             applied_force_tcp,
                             &applied_tts,
                             &mut tts_engine,
                         );
                         if was_active && active.is_none() {
+                            wake_gate.session_connected.store(false, Ordering::Release);
+                            let eff_audio = active_preview_audio.as_ref().unwrap_or(&applied_audio);
+                            let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
+                                effective_tx_config(eff_audio, None, applied_force_tcp),
+                                read_self_voice().0,
+                            ));
+                            if let Some(t) = &tx_wake {
+                                t.unpark();
+                            }
                             if stream_ctrl.is_some()
                                 && applied_audio.audio_cues_enabled
                                 && applied_audio.cue_connect_disconnect
@@ -4472,7 +4621,7 @@ async fn network_control_loop(
                                 audio_preview || loopback_test || enroll_active || cue_audio_deadline.is_some(),
                                 false,
                                 &mut stream_ctrl,
-                                &applied_audio,
+                                eff_audio,
                                 &diagnostics,
                                 &audio_active,
                                 &tx_swap_tx,
@@ -4504,8 +4653,10 @@ async fn network_control_loop(
                         let was_active = active.is_some();
                         proto_events = None;
                         if was_active {
+                            wake_gate.session_connected.store(false, Ordering::Release);
                             let cfg_now = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            let (_, cur_self_deaf) = read_self_voice();
+                            let eff_audio = active_preview_audio.as_ref().unwrap_or(&cfg_now.audio);
+                            let (cur_self_muted, cur_self_deaf) = read_self_voice();
                             reset_session_state(
                                 &mut active,
                                 &mut proto_events,
@@ -4529,12 +4680,19 @@ async fn network_control_loop(
                                 &server_rx_deaf,
                                 &server_max_bw,
                                 &tx_loss_hint,
-                                &cfg_now.audio,
+                                eff_audio,
                                 &mixer_tx,
                                 &snapshot,
                                 &tx_wake,
                                 false,
                             );
+                            let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
+                                effective_tx_config(eff_audio, None, applied_force_tcp),
+                                cur_self_muted,
+                            ));
+                            if let Some(t) = &tx_wake {
+                                t.unpark();
+                            }
                             if let Ok(mut s) = snapshot.write() {
                                 s.status = ConnectionStatus::Disconnected;
                             }
@@ -4542,7 +4700,7 @@ async fn network_control_loop(
                                 audio_preview || loopback_test || enroll_active || cue_audio_deadline.is_some(),
                                 false,
                                 &mut stream_ctrl,
-                                &cfg_now.audio,
+                                eff_audio,
                                 &diagnostics,
                                 &audio_active,
                                 &tx_swap_tx,
@@ -5613,9 +5771,14 @@ fn sync_server_state(
     pending_listener_volumes.retain(|cid, _| state.channels.contains_key(cid));
     pending_listening.retain(|cid, _| state.channels.contains_key(cid));
 
+    let mut user_counts: HashMap<u32, usize> = HashMap::with_capacity(state.channels.len());
+    for u in state.users.values() {
+        *user_counts.entry(u.channel_id).or_insert(0) += 1;
+    }
+
     let mut channels = BTreeMap::new();
     for (&cid, ch) in &state.channels {
-        let user_count = state.users.values().filter(|u| u.channel_id == cid).count();
+        let user_count = user_counts.get(&cid).copied().unwrap_or(0);
         let server_listening = own_user.is_some_and(|ou| ou.listening.contains(&cid));
         let is_listening = if let Some(&(pend_val, ts)) = pending_listening.get(&cid) {
             if server_listening == pend_val || ts.elapsed() >= Duration::from_secs(2) {

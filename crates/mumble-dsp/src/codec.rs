@@ -161,7 +161,7 @@ impl VoiceEncoder {
         let _ = enc.set_packet_loss_perc(packet_loss_perc.min(100));
         let _ = enc.set_dred_duration(0);
         enc.set_dtx(false);
-        enc.set_signal(Signal::Voice);
+        enc.set_signal(Signal::Auto);
         enc.set_max_bandwidth(max_bandwidth);
         Ok(Self { inner: enc })
     }

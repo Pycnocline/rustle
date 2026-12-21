@@ -228,6 +228,32 @@ impl GatedLufsNormalizer {
     pub fn mark_idle(&mut self) {
         self.frozen = true;
         self.speech_hangover = 0;
+        self.noise_floor_lufs += (-60.0 - self.noise_floor_lufs) * 0.01;
+    }
+
+    /// Resets loudness and noise-floor measurements when an upstream denoise stage is toggled
+    /// while preserving `current_gain_db`/`prev_linear_gain` to avoid audible clicks.
+    pub fn on_input_stage_changed(&mut self) {
+        self.noise_floor_lufs = -60.0;
+        self.has_speech_measurement = false;
+        self.ema_speech_ms = 0.0;
+        self.speech_hangover = 0;
+    }
+
+    /// Applies the current frozen LUFS gain without modifying measurements (used during tail drain).
+    pub fn apply_frozen_gain_in_place(&mut self, frame_48k: &mut [f32; FRAME_SAMPLES_10MS]) {
+        if !self.enabled || !self.config.enabled {
+            return;
+        }
+        let next_linear_gain = 10.0f32.powf(self.current_gain_db / 20.0);
+        let start_gain = self.prev_linear_gain;
+        let inv_samples = 1.0 / FRAME_SAMPLES_10MS as f32;
+        for (i, s) in frame_48k.iter_mut().enumerate() {
+            let t = (i + 1) as f32 * inv_samples;
+            let g = start_gain + (next_linear_gain - start_gain) * t;
+            *s = if s.is_finite() { *s * g } else { 0.0 };
+        }
+        self.prev_linear_gain = next_linear_gain;
     }
 
     pub fn set_config(&mut self, cfg: AutoLevelConfig) {
@@ -323,25 +349,48 @@ impl GatedLufsNormalizer {
             0.0
         };
 
-        // 2. Asymmetric noise floor tracker (drops swiftly during pauses, rises quickly for steady <= -40 LUFS noise)
-        if has_active_packet && momentary_lufs > -75.0 {
-            if momentary_lufs < self.noise_floor_lufs {
-                self.noise_floor_lufs += (momentary_lufs - self.noise_floor_lufs) * 0.12;
-            } else if momentary_lufs < self.noise_floor_lufs + 5.0 {
-                self.noise_floor_lufs = (self.noise_floor_lufs + 0.035).min(-35.0);
-            } else if momentary_lufs <= -40.0 {
-                self.noise_floor_lufs =
-                    (self.noise_floor_lufs + 0.30).min(momentary_lufs).min(-35.0);
-            }
-        }
-
+        // 2. Asymmetric noise floor tracker & speech gating (separate raw vs post-DF3 paths).
+        let abs_gate_lufs = if external_lsnr_db.is_some() {
+            -56.0
+        } else {
+            Self::SPEECH_GATE_ABS_LUFS
+        };
         let is_voice = match external_lsnr_db {
             Some(lsnr) => {
-                lsnr > -1.0
-                    && momentary_lufs > Self::SPEECH_GATE_ABS_LUFS
-                    && momentary_lufs > self.noise_floor_lufs + 5.0
+                // Audio is already denoised by DeepFilterNet3; accept softer/lower-LSNR speech
+                // without freezing on distant/reverberant voices.
+                let neural_voice = momentary_lufs > abs_gate_lufs
+                    && momentary_lufs > self.noise_floor_lufs + 4.0
+                    && lsnr > -6.0;
+                let acoustic_voice = momentary_lufs > Self::SPEECH_GATE_ABS_LUFS
+                    && momentary_lufs > self.noise_floor_lufs + 6.5
+                    && speech_band_ratio > 0.35
+                    && lsnr > -14.0;
+                let voice = neural_voice || acoustic_voice;
+                if has_active_packet && momentary_lufs > -75.0 {
+                    if momentary_lufs < self.noise_floor_lufs {
+                        self.noise_floor_lufs += (momentary_lufs - self.noise_floor_lufs) * 0.25;
+                    } else if !voice && lsnr < -6.0 && momentary_lufs < self.noise_floor_lufs + 5.0 {
+                        self.noise_floor_lufs = (self.noise_floor_lufs + 0.035).min(-45.0);
+                    } else if !voice && lsnr < -8.0 && momentary_lufs <= -45.0 {
+                        self.noise_floor_lufs =
+                            (self.noise_floor_lufs + 0.25).min(momentary_lufs).min(-45.0);
+                    }
+                }
+                voice
             }
             None => {
+                // Raw un-denoised path: drops swiftly during pauses, rises quickly for steady <= -40 LUFS noise
+                if has_active_packet && momentary_lufs > -75.0 {
+                    if momentary_lufs < self.noise_floor_lufs {
+                        self.noise_floor_lufs += (momentary_lufs - self.noise_floor_lufs) * 0.12;
+                    } else if momentary_lufs < self.noise_floor_lufs + 5.0 {
+                        self.noise_floor_lufs = (self.noise_floor_lufs + 0.035).min(-35.0);
+                    } else if momentary_lufs <= -40.0 {
+                        self.noise_floor_lufs =
+                            (self.noise_floor_lufs + 0.30).min(momentary_lufs).min(-35.0);
+                    }
+                }
                 momentary_lufs > Self::SPEECH_GATE_ABS_LUFS
                     && momentary_lufs > self.noise_floor_lufs + 6.5
                     && speech_band_ratio > 0.30
@@ -356,7 +405,7 @@ impl GatedLufsNormalizer {
 
         let speech_gate_open = has_active_packet
             && (is_voice || self.speech_hangover > 0)
-            && momentary_lufs > Self::SPEECH_GATE_ABS_LUFS;
+            && momentary_lufs > abs_gate_lufs;
 
         if speech_gate_open {
             self.frozen = false;
@@ -533,6 +582,58 @@ mod tests {
         assert!(
             (norm.current_gain_db() - settled_gain).abs() < 1e-4,
             "gain drifted after floor converged: {settled_gain} -> {}",
+            norm.current_gain_db()
+        );
+    }
+
+    #[test]
+    fn post_df3_quiet_and_low_lsnr_speech_stays_unfrozen_and_reconverges_after_stage_change() {
+        let mut norm = GatedLufsNormalizer::new_with_config(AutoLevelConfig::default());
+        let mut noisy = [0.0f32; FRAME_SAMPLES_10MS];
+        for (i, s) in noisy.iter_mut().enumerate() {
+            *s = (TAU * 900.0 * i as f32 / 48_000.0).sin() * 0.01;
+        }
+        for _ in 0..60 {
+            let mut f = noisy;
+            norm.process_10ms_in_place(&mut f, true, None);
+        }
+
+        norm.on_input_stage_changed();
+
+        // Quiet vocal-band speech (~-38..-42 LUFS) with modest LSNR (-4.0 dB) and low LSNR (-8.5 dB).
+        let mut quiet_speech = [0.0f32; FRAME_SAMPLES_10MS];
+        for (i, s) in quiet_speech.iter_mut().enumerate() {
+            let t = i as f32 / 48_000.0;
+            *s = (TAU * 700.0 * t).sin() * 0.010 + (TAU * 1400.0 * t).sin() * 0.006;
+        }
+        for k in 0..180 {
+            let mut f = quiet_speech;
+            let lsnr = if k < 110 { -4.0 } else { -8.5 };
+            norm.process_10ms_in_place(&mut f, true, Some(lsnr));
+        }
+        assert!(
+            !norm.is_frozen(),
+            "post-DF3 quiet/low-LSNR speech must remain unfrozen"
+        );
+        assert!(
+            norm.current_gain_db() > 5.0,
+            "expected > 5 dB boost for quiet post-DF3 speech, got {}",
+            norm.current_gain_db()
+        );
+
+        let before_sil = norm.current_gain_db();
+        let mut near_sil = [0.0f32; FRAME_SAMPLES_10MS];
+        for (i, s) in near_sil.iter_mut().enumerate() {
+            *s = (TAU * 500.0 * i as f32 / 48_000.0).sin() * 0.0007;
+        }
+        for _ in 0..100 {
+            let mut f = near_sil;
+            norm.process_10ms_in_place(&mut f, true, Some(-15.0));
+        }
+        assert!(norm.is_frozen(), "denoised near-silence must freeze gain");
+        assert!(
+            (norm.current_gain_db() - before_sil).abs() < 0.1,
+            "gain drifted during denoised near-silence: {before_sil} -> {}",
             norm.current_gain_db()
         );
     }

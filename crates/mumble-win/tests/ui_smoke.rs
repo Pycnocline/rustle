@@ -1564,6 +1564,9 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.set_set_tab(6);
     assert!(!app.get_set_diag_line_1().is_empty());
     capture_and_save_png(&app, 1000, 680, "08d_settings_troubleshoot_light_zh.png");
+    app.set_set_tab(7);
+    assert_eq!(app.get_known_certs().row_count(), 2);
+    capture_and_save_png(&app, 1000, 680, "08e_settings_network_light_zh.png");
 
     app.invoke_apply_theme(true);
     app.set_set_tab(2);
@@ -1593,8 +1596,9 @@ fn slint_ui_interactive_and_visual_screenshots() {
     update_chat_target_ui(&app, &snap, ChatSendTarget::CurrentChannel, false);
     app.set_set_tab(4);
     assert!(!app.get_cert_sha256().is_empty());
-    assert_eq!(app.get_known_certs().row_count(), 2);
     capture_and_save_png(&app, 1000, 680, "09_settings_profile_dark_en.png");
+    app.set_set_tab(7);
+    assert_eq!(app.get_known_certs().row_count(), 2);
 
     app.invoke_apply_language(true);
     sync_structural(
@@ -1886,11 +1890,12 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert!(saved.5.announce_mute_deaf);
     assert!(saved.5.announce_channel_switch);
 
-    // Verify LeftAlt shortcut index == 1 and roundtrips cleanly
-    assert_eq!(hotkey_idx_from_bind(Some(PttKeyBind::LeftAlt)), 1);
+    // Verify LeftAlt shortcut index == 4 and roundtrips cleanly
+    let left_alt_idx = hotkey_idx_from_bind(Some(PttKeyBind::LeftAlt));
+    assert_eq!(left_alt_idx, 4);
     *settings_choices.borrow_mut() =
         open_settings_modal(&app, &cfg, &snap.devices, &snap, &cert_tmp_dir);
-    app.set_set_hk_mute_idx(1);
+    app.set_set_hk_mute_idx(left_alt_idx as i32);
     app.invoke_save_settings_clicked();
     let saved_alt = captured_settings
         .borrow()
@@ -2821,6 +2826,11 @@ fn slint_ui_interactive_and_visual_screenshots() {
         live_app.set_set_show_user_count(false);
         live_app.set_set_tts_rate(4.0);
         live_app.set_set_hk_mute_idx(hotkey_idx_from_bind(Some(PttKeyBind::F2)) as i32);
+        live_app.invoke_start_hotkey_capture(2);
+        assert_eq!(live_app.get_set_hotkey_capture_slot(), 2);
+        assert!(live_app.invoke_ptt_capture_key_event("k".into()));
+        assert_eq!(live_app.get_set_hotkey_capture_slot(), -1);
+        assert_eq!(live_app.get_set_hk_deaf_val().as_str(), "K");
         live_app.set_set_hk_ptm_idx(hotkey_idx_from_bind(Some(PttKeyBind::KeyB)) as i32);
         live_app.set_set_hk_rec_idx(hotkey_idx_from_bind(Some(PttKeyBind::F4)) as i32);
         live_app.invoke_save_settings_clicked();
@@ -2870,8 +2880,35 @@ fn slint_ui_interactive_and_visual_screenshots() {
         assert!(!persisted.ui.show_user_count);
         assert_eq!(persisted.tts.rate, 4);
         assert_eq!(persisted.shortcuts.toggle_mute, Some(PttKeyBind::F2));
+        assert_eq!(
+            persisted.shortcuts.toggle_deaf,
+            Some(PttKeyBind::CustomVk(b'K' as u16))
+        );
         assert_eq!(persisted.shortcuts.push_to_mute, Some(PttKeyBind::KeyB));
         assert_eq!(persisted.shortcuts.toggle_record, Some(PttKeyBind::F4));
+
+        // 9d-clamp. Verify expanded limiter / LUFS bounds round-trip without silent clamping
+        let mut clamp_cfg = persisted.clone();
+        clamp_cfg.audio.limiter_ceiling_dbtp = -10.0;
+        clamp_cfg.audio.auto_level_floor_lufs = -34.0;
+        clamp_cfg.audio.auto_level_ceiling_lufs = -28.0;
+        let clamp_snap = UiSnapshot::default();
+        let clamp_choices =
+            open_settings_modal(&live_app, &clamp_cfg, &clamp_snap.devices, &clamp_snap, &e2e_dir);
+        assert!((live_app.get_set_limiter_ceil() - (-10.0)).abs() < 0.01);
+        assert!((live_app.get_set_lufs_floor() - (-34.0)).abs() < 0.01);
+        assert!((live_app.get_set_lufs_ceil() - (-28.0)).abs() < 0.01);
+        let (clamp_audio, _, _, _, _, _) = read_settings_from_ui(
+            &live_app,
+            &clamp_cfg,
+            &clamp_snap.devices,
+            &clamp_snap,
+            &clamp_choices,
+        );
+        assert!((clamp_audio.limiter_ceiling_dbtp - (-10.0)).abs() < 0.01);
+        assert!((clamp_audio.auto_level_floor_lufs - (-34.0)).abs() < 0.01);
+        assert!((clamp_audio.auto_level_ceiling_lufs - (-28.0)).abs() < 0.01);
+        live_app.invoke_close_modal();
 
         // 9e. Regenerate client cert updates both disk identity and modal fingerprint
         live_app.invoke_open_settings();

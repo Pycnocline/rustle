@@ -316,7 +316,7 @@ impl SileroVadV6 {
             for t in 0..T_STFT {
                 let re = self.stft_conv[i * T_STFT + t];
                 let im = self.stft_conv[(N_BINS + i) * T_STFT + t];
-                self.mag[i * T_STFT + t] = re.hypot(im);
+                self.mag[i * T_STFT + t] = (re * re + im * im).sqrt();
             }
         }
 

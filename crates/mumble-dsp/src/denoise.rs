@@ -36,24 +36,38 @@ impl DeepFilterStrength {
     #[inline]
     pub const fn post_filter_beta(self) -> f32 {
         match self {
-            Self::Off | Self::Light12dB => 0.0,
-            Self::Balanced18dB => 0.02,
-            Self::Strong30dB => 0.03,
-            Self::Max => 0.04,
+            Self::Off | Self::Light12dB | Self::Balanced18dB => 0.0,
+            Self::Strong30dB => 0.012,
+            Self::Max => 0.02,
         }
     }
 }
 
-static DF_TEMPLATE: Mutex<Option<Weak<Mutex<DfTract>>>> = Mutex::new(None);
+struct SharedDfTemplate {
+    template: Mutex<DfTract>,
+    /// Serializes `DfTract::process` across clones derived from the same template.
+    /// `deep-filter-rt 0.2.0` derives `Clone` on `DfTract`, which shallow-clones
+    /// `erb_buf`/`cplx_buf` (`TValue(Arc<Tensor>)`) and mutates them in place inside
+    /// `DfTract::encode` via raw pointer cast. Holding this lock around `process()`
+    /// eliminates cross-thread data races (e.g. TX vs RX audio threads) while keeping
+    /// the compiled ONNX weights (~15-20 MB) shared across instances.
+    process_lock: Mutex<()>,
+}
 
-fn acquire_shared_df_tract() -> Result<(DfTract, Arc<Mutex<DfTract>>), String> {
+static DF_TEMPLATE: Mutex<Option<Weak<SharedDfTemplate>>> = Mutex::new(None);
+
+fn acquire_shared_df_tract() -> Result<(DfTract, Arc<SharedDfTemplate>), String> {
     if let Some(arc) = DF_TEMPLATE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(Weak::upgrade)
     {
-        let cloned = arc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let cloned = arc
+            .template
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         return Ok((cloned, arc));
     }
 
@@ -62,7 +76,10 @@ fn acquire_shared_df_tract() -> Result<(DfTract, Arc<Mutex<DfTract>>), String> {
         .with_post_filter(0.02);
     let df_params = DfParams::default();
     let built = DfTract::new(df_params, &r_params).map_err(|e| format!("{e:#}"))?;
-    let built_arc = Arc::new(Mutex::new(built));
+    let built_arc = Arc::new(SharedDfTemplate {
+        template: Mutex::new(built),
+        process_lock: Mutex::new(()),
+    });
 
     let chosen = {
         let mut slot = DF_TEMPLATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -73,7 +90,11 @@ fn acquire_shared_df_tract() -> Result<(DfTract, Arc<Mutex<DfTract>>), String> {
             built_arc
         }
     };
-    let cloned = chosen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let cloned = chosen
+        .template
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     Ok((cloned, chosen))
 }
 
@@ -131,7 +152,7 @@ impl Hpf80Hz {
 pub struct DeepFilterEngine {
     hpf: Option<Hpf80Hz>,
     df: DfTract,
-    _template_keepalive: Arc<Mutex<DfTract>>,
+    shared_template: Arc<SharedDfTemplate>,
     strength: DeepFilterStrength,
     in_arr: Array2<f32>,
     out_arr: Array2<f32>,
@@ -140,7 +161,7 @@ pub struct DeepFilterEngine {
 
 impl DeepFilterEngine {
     pub fn new(strength: DeepFilterStrength, enable_hpf: bool) -> Result<Self, String> {
-        let (mut df, keepalive) = acquire_shared_df_tract()?;
+        let (mut df, shared_template) = acquire_shared_df_tract()?;
         let ch = df.ch;
         let hop = df.hop_size;
         df.set_atten_lim(strength.atten_lim_db());
@@ -148,7 +169,7 @@ impl DeepFilterEngine {
         Ok(Self {
             hpf: enable_hpf.then(Hpf80Hz::new),
             df,
-            _template_keepalive: keepalive,
+            shared_template,
             strength,
             in_arr: Array2::zeros((ch, hop)),
             out_arr: Array2::zeros((ch, hop)),
@@ -174,7 +195,8 @@ impl DeepFilterEngine {
 
     pub fn reset(&mut self) {
         let mut fresh = self
-            ._template_keepalive
+            .shared_template
+            .template
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
@@ -214,7 +236,15 @@ impl DeepFilterEngine {
                 };
             }
         }
-        match self.df.process(self.in_arr.view(), self.out_arr.view_mut()) {
+        let res = {
+            let _guard = self
+                .shared_template
+                .process_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.df.process(self.in_arr.view(), self.out_arr.view_mut())
+        };
+        match res {
             Ok(lsnr) => {
                 self.last_lsnr_db = lsnr;
                 if let Some(src) = self.out_arr.as_slice() {
@@ -318,5 +348,85 @@ mod tests {
         }
         let rms = (out_rms / count as f32).sqrt();
         assert!(rms > 0.04, "speech-like harmonics should pass cleanly, got rms={rms}");
+    }
+
+    #[test]
+    fn deepfilternet3_concurrent_clones_stay_isolated_and_deterministic() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let make_speech_frames = || -> Vec<[f32; FRAME_SAMPLES_10MS]> {
+            let mut frames = Vec::with_capacity(50);
+            let mut phase = 0usize;
+            for _ in 0..50usize {
+                let mut frame = [0.0f32; FRAME_SAMPLES_10MS];
+                for s in &mut frame {
+                    let t = phase as f32 / 48_000.0;
+                    phase += 1;
+                    let f0 = 165.0 + 15.0 * (TAU * 3.0 * t).sin();
+                    *s = (TAU * f0 * t).sin() * 0.14
+                        + (TAU * 2.0 * f0 * t).sin() * 0.09
+                        + (TAU * 3.0 * f0 * t).sin() * 0.05;
+                }
+                frames.push(frame);
+            }
+            frames
+        };
+
+        let run_speech = move |mut engine: DeepFilterEngine| -> (Vec<[f32; FRAME_SAMPLES_10MS]>, f32) {
+            let mut frames = make_speech_frames();
+            let mut last_lsnr = 0.0f32;
+            for f in &mut frames {
+                last_lsnr = engine.process_10ms(f);
+            }
+            (frames[40..].to_vec(), last_lsnr)
+        };
+
+        let ref_engine = DeepFilterEngine::new(DeepFilterStrength::Balanced18dB, false).unwrap();
+        let (ref_tail, ref_lsnr) = run_speech(ref_engine);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let eng_a = DeepFilterEngine::new(DeepFilterStrength::Balanced18dB, false).unwrap();
+        let eng_b = DeepFilterEngine::new(DeepFilterStrength::Strong30dB, false).unwrap();
+
+        let b_a = Arc::clone(&barrier);
+        let handle_a = thread::spawn(move || {
+            b_a.wait();
+            run_speech(eng_a)
+        });
+
+        let b_b = Arc::clone(&barrier);
+        let handle_b = thread::spawn(move || {
+            let mut engine = eng_b;
+            let mut seed = 0xDEAD_BEEFu32;
+            b_b.wait();
+            for step in 0..60usize {
+                let mut f = if step % 2 == 0 {
+                    lcg_noise_frame(&mut seed, 0.08)
+                } else {
+                    [0.0f32; FRAME_SAMPLES_10MS]
+                };
+                let _ = engine.process_10ms(&mut f);
+            }
+        });
+
+        let (conc_tail, conc_lsnr) = handle_a.join().expect("thread A panicked");
+        handle_b.join().expect("thread B panicked");
+
+        let mut max_sample_diff = 0.0f32;
+        for (rf, cf) in ref_tail.iter().zip(conc_tail.iter()) {
+            for (&r, &c) in rf.iter().zip(cf.iter()) {
+                max_sample_diff = max_sample_diff.max((r - c).abs());
+            }
+        }
+        let lsnr_diff = (ref_lsnr - conc_lsnr).abs();
+        assert!(
+            max_sample_diff < 1e-6,
+            "concurrent DfTract clones corrupted output: max_sample_diff={max_sample_diff}"
+        );
+        assert!(
+            lsnr_diff < 1e-5,
+            "concurrent DfTract clones corrupted LSNR: ref={ref_lsnr}, conc={conc_lsnr}"
+        );
     }
 }

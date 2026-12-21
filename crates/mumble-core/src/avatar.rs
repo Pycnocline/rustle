@@ -89,7 +89,7 @@ pub fn prepare_upload_avatar_bytes(raw: &[u8], max_bytes: usize) -> Result<Vec<u
     let budget = if max_bytes == 0 {
         512 * 1024
     } else {
-        max_bytes.clamp(8 * 1024, 4 * 1024 * 1024)
+        max_bytes.clamp(1024, 4 * 1024 * 1024)
     };
     let has_alpha = img.color().has_alpha() && img.to_rgba8().pixels().any(|p| p[3] < 255);
     let dims: &[u32] = if budget > 160 * 1024 {

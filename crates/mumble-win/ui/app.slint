@@ -536,6 +536,7 @@ export component AppWindow inherits Window {
     in-out property <int> set-ptt-idx: 0;
     in-out property <string> set-ptt-val: "Right Ctrl";
     in-out property <bool> set-ptt-capturing: false;
+    in-out property <int> set-hotkey-capture-slot: -1;
     in-out property <bool> set-mic-advanced: false;
     in-out property <bool> set-rx-advanced: false;
     in-out property <bool> set-cues-custom-expanded: false;
@@ -809,6 +810,9 @@ export component AppWindow inherits Window {
     callback clear-known-certs();
     callback start-ptt-capture();
     callback cancel-ptt-capture();
+    callback start-hotkey-capture(int);
+    callback cancel-hotkey-capture();
+    callback force-tcp-toggled(bool);
     callback ptt-capture-key-event(string) -> bool;
 
     forward-focus: root-keys;
@@ -818,9 +822,9 @@ export component AppWindow inherits Window {
         width: 100%;
         height: 100%;
         capture-key-pressed(event) => {
-            if (root.set-ptt-capturing && root.active-modal == "settings") {
+            if ((root.set-hotkey-capture-slot >= 0 || root.set-ptt-capturing) && root.active-modal == "settings") {
                 if (event.text == Key.Escape) {
-                    root.cancel-ptt-capture();
+                    root.cancel-hotkey-capture();
                 } else {
                     root.ptt-capture-key-event(event.text);
                 }
@@ -3028,6 +3032,7 @@ export component AppWindow inherits Window {
         set-ptt-idx <=> root.set-ptt-idx;
         set-ptt-val <=> root.set-ptt-val;
         set-ptt-capturing <=> root.set-ptt-capturing;
+        set-hotkey-capture-slot <=> root.set-hotkey-capture-slot;
         set-mic-advanced <=> root.set-mic-advanced;
         set-rx-advanced <=> root.set-rx-advanced;
         set-cues-custom-expanded <=> root.set-cues-custom-expanded;
@@ -3193,6 +3198,13 @@ export component AppWindow inherits Window {
             root.start-ptt-capture();
         }
         cancel-ptt-capture => { root.cancel-ptt-capture(); }
+        start-hotkey-capture(slot) => {
+            ComboPopup.close();
+            root.clear-input-focus();
+            root.start-hotkey-capture(slot);
+        }
+        cancel-hotkey-capture => { root.cancel-hotkey-capture(); }
+        force-tcp-toggled(v) => { root.force-tcp-toggled(v); }
         set-master-volume(v) => { root.set-master-volume(v); }
         set-master-volume-live(v) => { root.set-master-volume-live(v); }
         refresh-devices-clicked => { root.refresh-devices-clicked(); }

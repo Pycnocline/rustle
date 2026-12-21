@@ -217,7 +217,7 @@ export component SettingsModal inherits Rectangle {
     in property <length> host-width: 1000px;
     in property <length> host-height: 680px;
 
-    // 0=Audio Devices, 1=Mic, 2=Listen & Mix, 3=Hotkeys & UI, 4=Profile & Net, 5=Sounds & Speech, 6=Troubleshooting
+    // 0=Audio Devices, 1=Mic, 2=Listen & Mix, 3=Hotkeys & UI, 4=Profile, 5=Sounds & Speech, 6=Troubleshooting, 7=Network
     in-out property <int> set-tab: 0;
 
     // Tab 0: Presets, Devices & Master
@@ -243,6 +243,7 @@ export component SettingsModal inherits Rectangle {
     in-out property <int> set-ptt-idx: 0;
     in-out property <string> set-ptt-val: "Right Ctrl";
     in-out property <bool> set-ptt-capturing: false;
+    in-out property <int> set-hotkey-capture-slot: -1;
     in-out property <float> set-mic-gain-db: 0.0;
     in-out property <float> set-vad-min-db: -42.0;
     in-out property <float> set-vad-thresh-pct: 45.0;
@@ -411,6 +412,9 @@ export component SettingsModal inherits Rectangle {
     callback clear-known-certs();
     callback start-ptt-capture();
     callback cancel-ptt-capture();
+    callback start-hotkey-capture(int);
+    callback cancel-hotkey-capture();
+    callback force-tcp-toggled(bool);
     callback preview-cue-clicked(int);
     callback pick-custom-cue(int);
     callback reset-custom-cue(int);
@@ -420,8 +424,8 @@ export component SettingsModal inherits Rectangle {
         set-scroll.content-y = 0px;
         ComboPopup.close();
         Tooltip.hide();
-        if (root.set-ptt-capturing) {
-            root.cancel-ptt-capture();
+        if (root.set-hotkey-capture-slot >= 0 || root.set-ptt-capturing) {
+            root.cancel-hotkey-capture();
         }
     }
 
@@ -533,10 +537,16 @@ export component SettingsModal inherits Rectangle {
                             clicked => { root.set-tab = 3; }
                         }
                         NavRailItem {
-                            icon-name: "shield";
-                            label: I18n.zh ? "资料与网络" : "Profile & Net";
+                            icon-name: "user";
+                            label: I18n.zh ? "个人资料" : "Profile";
                             selected: root.set-tab == 4;
                             clicked => { root.set-tab = 4; }
+                        }
+                        NavRailItem {
+                            icon-name: "globe";
+                            label: I18n.zh ? "网络" : "Network";
+                            selected: root.set-tab == 7;
+                            clicked => { root.set-tab = 7; }
                         }
 
                         Rectangle { vertical-stretch: 1; min-height: 8px; }
@@ -983,15 +993,15 @@ export component SettingsModal inherits Rectangle {
                                         }
                                         AppButton {
                                             horizontal-stretch: 0;
-                                            text: root.set-ptt-capturing
+                                            text: root.set-hotkey-capture-slot == 0
                                                 ? (I18n.zh ? "请按键… (Esc)" : "Press key… (Esc)")
                                                 : (I18n.zh ? "按键绑定" : "Record Key");
-                                            primary: root.set-ptt-capturing;
+                                            primary: root.set-hotkey-capture-slot == 0;
                                             clicked => {
-                                                if (root.set-ptt-capturing) {
-                                                    root.cancel-ptt-capture();
+                                                if (root.set-hotkey-capture-slot == 0) {
+                                                    root.cancel-hotkey-capture();
                                                 } else {
-                                                    root.start-ptt-capture();
+                                                    root.start-hotkey-capture(0);
                                                 }
                                             }
                                         }
@@ -1083,66 +1093,67 @@ export component SettingsModal inherits Rectangle {
                                             color: root.set-vp-has-profile ? Theme.ok-text : Theme.text-muted;
                                             wrap: word-wrap;
                                         }
-                                        if root.set-vp-enrolling : Rectangle {
-                                            border-radius: Theme.radius-sm;
-                                            border-width: 1px;
-                                            border-color: Theme.accent-border;
-                                            background: Theme.accent-soft;
+                                    }
+                                }
+
+                                if root.set-vp-enrolling : Rectangle {
+                                    border-radius: Theme.radius-sm;
+                                    border-width: 1px;
+                                    border-color: Theme.accent-border;
+                                    background: Theme.accent-soft;
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 6px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                text: I18n.zh
+                                                    ? "请用平时说话的音量连续朗读任意句子…"
+                                                    : "Please speak naturally for a few seconds…";
+                                                font-size: Theme.fs-label-sm;
+                                                font-weight: 500;
+                                                color: Theme.accent-soft-text;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            AppButton {
+                                                btn-height: 26px;
+                                                ghost: true;
+                                                text: I18n.zh ? "取消录制" : "Cancel";
+                                                clicked => { root.cancel-voiceprint-enroll(); }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
                                             VerticalLayout {
-                                                padding: 10px;
-                                                spacing: 6px;
-                                                HorizontalLayout {
-                                                    spacing: 8px;
-                                                    Text {
-                                                        horizontal-stretch: 1;
-                                                        min-width: 0px;
-                                                        text: I18n.zh
-                                                            ? "请用平时说话的音量连续朗读任意句子…"
-                                                            : "Please speak naturally for a few seconds…";
-                                                        font-size: Theme.fs-label-sm;
-                                                        font-weight: 500;
-                                                        color: Theme.accent-soft-text;
-                                                        vertical-alignment: center;
-                                                        wrap: word-wrap;
-                                                    }
-                                                    AppButton {
-                                                        btn-height: 26px;
-                                                        ghost: true;
-                                                        text: I18n.zh ? "取消录制" : "Cancel";
-                                                        clicked => { root.cancel-voiceprint-enroll(); }
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                alignment: center;
+                                                Rectangle {
+                                                    height: 6px;
+                                                    border-radius: 3px;
+                                                    background: Theme.surface-modal;
+                                                    clip: true;
+                                                    Rectangle {
+                                                        x: 0px;
+                                                        y: 0px;
+                                                        width: parent.width * clamp(root.set-vp-enroll-pct / 100.0, 0.0, 1.0);
+                                                        height: parent.height;
+                                                        border-radius: 3px;
+                                                        background: Theme.accent;
                                                     }
                                                 }
-                                                HorizontalLayout {
-                                                    spacing: 8px;
-                                                    VerticalLayout {
-                                                        horizontal-stretch: 1;
-                                                        min-width: 0px;
-                                                        alignment: center;
-                                                        Rectangle {
-                                                            height: 6px;
-                                                            border-radius: 3px;
-                                                            background: Theme.surface-modal;
-                                                            clip: true;
-                                                            Rectangle {
-                                                                x: 0px;
-                                                                y: 0px;
-                                                                width: parent.width * clamp(root.set-vp-enroll-pct / 100.0, 0.0, 1.0);
-                                                                height: parent.height;
-                                                                border-radius: 3px;
-                                                                background: Theme.accent;
-                                                            }
-                                                        }
-                                                    }
-                                                    Text {
-                                                        width: 40px;
-                                                        text: Math.round(root.set-vp-enroll-pct) + "%";
-                                                        font-family: Theme.font-mono;
-                                                        font-size: Theme.fs-mono-sm;
-                                                        color: Theme.accent-soft-text;
-                                                        horizontal-alignment: right;
-                                                        vertical-alignment: center;
-                                                    }
-                                                }
+                                            }
+                                            Text {
+                                                width: 40px;
+                                                text: Math.round(root.set-vp-enroll-pct) + "%";
+                                                font-family: Theme.font-mono;
+                                                font-size: Theme.fs-mono-sm;
+                                                color: Theme.accent-soft-text;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
                                             }
                                         }
                                     }
@@ -1153,7 +1164,7 @@ export component SettingsModal inherits Rectangle {
 
                             VerticalLayout {
                                 spacing: 10px;
-                                SectionLabel { text: I18n.zh ? "降噪与基础处理" : "Noise & Processing"; }
+                                SectionLabel { text: I18n.zh ? "降噪与音质" : "Noise & Quality"; }
 
                                 HorizontalLayout {
                                     spacing: 12px;
@@ -1167,6 +1178,45 @@ export component SettingsModal inherits Rectangle {
                                         current-index <=> root.set-tx-ns-idx;
                                         current-value <=> root.set-tx-ns-val;
                                         selected(_v) => { root.preview-audio-changed(); }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        Text { width: 96px; text: I18n.zh ? "音质码率" : "Bitrate"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            alignment: center;
+                                            AppSlider {
+                                                minimum: root.set-bitrate-min-kbps;
+                                                maximum: root.set-bitrate-max-kbps;
+                                                step: 2.0;
+                                                value <=> root.set-bitrate-kbps;
+                                                changed(_v) => {
+                                                    root.set-bitrate-edited = true;
+                                                    root.preview-audio-changed();
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            width: 68px;
+                                            text: Math.round(root.set-bitrate-kbps) + " kbps";
+                                            font-family: Theme.font-mono;
+                                            font-size: Theme.fs-mono-sm;
+                                            color: Theme.text;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    if root.set-bitrate-hint != "" : Text {
+                                        width: 100%;
+                                        text: root.set-bitrate-hint;
+                                        font-size: Theme.fs-label-sm;
+                                        color: Theme.text-muted;
+                                        wrap: word-wrap;
                                     }
                                 }
 
@@ -1195,7 +1245,7 @@ export component SettingsModal inherits Rectangle {
                                 title: I18n.zh ? "高级输入设置" : "Advanced Input Settings";
                                 summary: root.set-mic-advanced
                                     ? (I18n.zh ? "收起" : "Hide")
-                                    : (I18n.zh ? "触发阈值、尾音、预录、码率" : "VAD, hangover, pre-roll, bitrate");
+                                    : (I18n.zh ? "触发阈值、尾音、预录、抗丢包" : "VAD, hangover, pre-roll, redundancy");
                                 expanded <=> root.set-mic-advanced;
                             }
 
@@ -1291,11 +1341,11 @@ export component SettingsModal inherits Rectangle {
                                     }
                                 }
 
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
+                                if root.set-tx-idx == 1 : Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                 VerticalLayout {
                                     spacing: 10px;
-                                    SectionLabel { text: I18n.zh ? "滤波与回声" : "Filter & Echo"; }
+                                    SectionLabel { text: I18n.zh ? "滤波与传输" : "Filter & Transport"; }
 
                                     AppCheckBox {
                                         text: I18n.zh ? "高通低切（80 Hz）" : "High-pass filter (80 Hz)";
@@ -1317,52 +1367,6 @@ export component SettingsModal inherits Rectangle {
                                             }
                                         }
                                         Text { width: 64px; text: Math.round(root.set-aec-delay-ms) + " ms"; font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
-                                    }
-                                }
-
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
-
-                                VerticalLayout {
-                                    spacing: 10px;
-                                    SectionLabel { text: I18n.zh ? "语音编码" : "Encoding"; }
-
-                                    VerticalLayout {
-                                        spacing: 4px;
-                                        HorizontalLayout {
-                                            spacing: 12px;
-                                            Text { width: 96px; text: I18n.zh ? "音质码率" : "Bitrate"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
-                                            VerticalLayout {
-                                                horizontal-stretch: 1;
-                                                min-width: 0px;
-                                                alignment: center;
-                                                AppSlider {
-                                                    minimum: root.set-bitrate-min-kbps;
-                                                    maximum: root.set-bitrate-max-kbps;
-                                                    step: 2.0;
-                                                    value <=> root.set-bitrate-kbps;
-                                                    changed(_v) => {
-                                                        root.set-bitrate-edited = true;
-                                                        root.preview-audio-changed();
-                                                    }
-                                                }
-                                            }
-                                            Text {
-                                                width: 68px;
-                                                text: Math.round(root.set-bitrate-kbps) + " kbps";
-                                                font-family: Theme.font-mono;
-                                                font-size: Theme.fs-mono-sm;
-                                                color: Theme.text;
-                                                horizontal-alignment: right;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                        if root.set-bitrate-hint != "" : Text {
-                                            width: 100%;
-                                            text: root.set-bitrate-hint;
-                                            font-size: Theme.fs-label-sm;
-                                            color: Theme.text-muted;
-                                            wrap: word-wrap;
-                                        }
                                     }
 
                                     HorizontalLayout {
@@ -1901,57 +1905,192 @@ export component SettingsModal inherits Rectangle {
                                 spacing: 10px;
                                 SectionLabel { text: I18n.zh ? "快捷键" : "Hotkeys"; }
 
-                                GridLayout {
-                                    spacing-horizontal: 12px;
-                                    spacing-vertical: 10px;
-                                    Row {
+                                VerticalLayout {
+                                    spacing: 8px;
+
+                                    // Slot 0: Push-to-Talk
+                                    HorizontalLayout {
+                                        spacing: 12px;
                                         Text { width: 96px; text: I18n.zh ? "按键说话" : "PTT Key"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
-                                        HorizontalLayout {
-                                            colspan: 3;
-                                            spacing: 8px;
-                                            AppComboBox {
-                                                combo-id: "set-ptt-key-hk";
-                                                horizontal-stretch: 1;
-                                                min-width: 0px;
-                                                preferred-width: 0px;
-                                                model: root.set-ptt-options;
-                                                current-index <=> root.set-ptt-idx;
-                                                current-value <=> root.set-ptt-val;
-                                            }
-                                            AppButton {
-                                                horizontal-stretch: 0;
-                                                text: root.set-ptt-capturing
-                                                    ? (I18n.zh ? "请按键… (Esc)" : "Press key… (Esc)")
-                                                    : (I18n.zh ? "按键绑定" : "Record Key");
-                                                primary: root.set-ptt-capturing;
-                                                clicked => {
-                                                    if (root.set-ptt-capturing) {
-                                                        root.cancel-ptt-capture();
-                                                    } else {
-                                                        root.start-ptt-capture();
-                                                    }
+                                        AppComboBox {
+                                            combo-id: "set-ptt-key-hk";
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            preferred-width: 0px;
+                                            model: root.set-ptt-options;
+                                            current-index <=> root.set-ptt-idx;
+                                            current-value <=> root.set-ptt-val;
+                                        }
+                                        AppButton {
+                                            horizontal-stretch: 0;
+                                            text: root.set-hotkey-capture-slot == 0
+                                                ? (I18n.zh ? "请按键… (Esc)" : "Press key… (Esc)")
+                                                : (I18n.zh ? "按键绑定" : "Record Key");
+                                            primary: root.set-hotkey-capture-slot == 0;
+                                            clicked => {
+                                                if (root.set-hotkey-capture-slot == 0) {
+                                                    root.cancel-hotkey-capture();
+                                                } else {
+                                                    root.start-hotkey-capture(0);
                                                 }
                                             }
                                         }
                                     }
-                                    Row {
+
+                                    // Slot 1: Mute
+                                    HorizontalLayout {
+                                        spacing: 12px;
                                         Text { width: 96px; text: I18n.zh ? "静音" : "Mute"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
-                                        AppComboBox { combo-id: "set-hk-mute"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; model: root.shortcut-key-names; current-index <=> root.set-hk-mute-idx; current-value <=> root.set-hk-mute-val; }
-                                        Text { width: 88px; text: I18n.zh ? "拒听" : "Deafen"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
-                                        AppComboBox { combo-id: "set-hk-deaf"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; model: root.shortcut-key-names; current-index <=> root.set-hk-deaf-idx; current-value <=> root.set-hk-deaf-val; }
+                                        AppComboBox {
+                                            combo-id: "set-hk-mute";
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            preferred-width: 0px;
+                                            model: root.shortcut-key-names;
+                                            current-index <=> root.set-hk-mute-idx;
+                                            current-value <=> root.set-hk-mute-val;
+                                        }
+                                        AppButton {
+                                            horizontal-stretch: 0;
+                                            text: root.set-hotkey-capture-slot == 1
+                                                ? (I18n.zh ? "请按键… (Esc)" : "Press key… (Esc)")
+                                                : (I18n.zh ? "按键绑定" : "Record Key");
+                                            primary: root.set-hotkey-capture-slot == 1;
+                                            clicked => {
+                                                if (root.set-hotkey-capture-slot == 1) {
+                                                    root.cancel-hotkey-capture();
+                                                } else {
+                                                    root.start-hotkey-capture(1);
+                                                }
+                                            }
+                                        }
                                     }
-                                    Row {
-                                        Text { text: I18n.zh ? "按住耳语" : "Whisper"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
-                                        AppComboBox { combo-id: "set-hk-whisper"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; model: root.shortcut-key-names; current-index <=> root.set-hk-whisper-idx; current-value <=> root.set-hk-whisper-val; }
-                                        Text { text: I18n.zh ? "按住静音" : "Push-to-Mute"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
-                                        AppComboBox { combo-id: "set-hk-ptm"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; model: root.shortcut-key-names; current-index <=> root.set-hk-ptm-idx; current-value <=> root.set-hk-ptm-val; }
+
+                                    // Slot 2: Deafen
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        Text { width: 96px; text: I18n.zh ? "拒听" : "Deafen"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        AppComboBox {
+                                            combo-id: "set-hk-deaf";
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            preferred-width: 0px;
+                                            model: root.shortcut-key-names;
+                                            current-index <=> root.set-hk-deaf-idx;
+                                            current-value <=> root.set-hk-deaf-val;
+                                        }
+                                        AppButton {
+                                            horizontal-stretch: 0;
+                                            text: root.set-hotkey-capture-slot == 2
+                                                ? (I18n.zh ? "请按键… (Esc)" : "Press key… (Esc)")
+                                                : (I18n.zh ? "按键绑定" : "Record Key");
+                                            primary: root.set-hotkey-capture-slot == 2;
+                                            clicked => {
+                                                if (root.set-hotkey-capture-slot == 2) {
+                                                    root.cancel-hotkey-capture();
+                                                } else {
+                                                    root.start-hotkey-capture(2);
+                                                }
+                                            }
+                                        }
                                     }
-                                    Row {
-                                        Text { text: I18n.zh ? "切换录音" : "Record"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
-                                        AppComboBox { combo-id: "set-hk-rec"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; model: root.shortcut-key-names; current-index <=> root.set-hk-rec-idx; current-value <=> root.set-hk-rec-val; }
-                                        Rectangle { width: 88px; }
-                                        Rectangle { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; }
+
+                                    // Slot 3: Whisper
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        Text { width: 96px; text: I18n.zh ? "按住耳语" : "Whisper"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        AppComboBox {
+                                            combo-id: "set-hk-whisper";
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            preferred-width: 0px;
+                                            model: root.shortcut-key-names;
+                                            current-index <=> root.set-hk-whisper-idx;
+                                            current-value <=> root.set-hk-whisper-val;
+                                        }
+                                        AppButton {
+                                            horizontal-stretch: 0;
+                                            text: root.set-hotkey-capture-slot == 3
+                                                ? (I18n.zh ? "请按键… (Esc)" : "Press key… (Esc)")
+                                                : (I18n.zh ? "按键绑定" : "Record Key");
+                                            primary: root.set-hotkey-capture-slot == 3;
+                                            clicked => {
+                                                if (root.set-hotkey-capture-slot == 3) {
+                                                    root.cancel-hotkey-capture();
+                                                } else {
+                                                    root.start-hotkey-capture(3);
+                                                }
+                                            }
+                                        }
                                     }
+
+                                    // Slot 4: Push-to-Mute
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        Text { width: 96px; text: I18n.zh ? "按住静音" : "Push-to-Mute"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        AppComboBox {
+                                            combo-id: "set-hk-ptm";
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            preferred-width: 0px;
+                                            model: root.shortcut-key-names;
+                                            current-index <=> root.set-hk-ptm-idx;
+                                            current-value <=> root.set-hk-ptm-val;
+                                        }
+                                        AppButton {
+                                            horizontal-stretch: 0;
+                                            text: root.set-hotkey-capture-slot == 4
+                                                ? (I18n.zh ? "请按键… (Esc)" : "Press key… (Esc)")
+                                                : (I18n.zh ? "按键绑定" : "Record Key");
+                                            primary: root.set-hotkey-capture-slot == 4;
+                                            clicked => {
+                                                if (root.set-hotkey-capture-slot == 4) {
+                                                    root.cancel-hotkey-capture();
+                                                } else {
+                                                    root.start-hotkey-capture(4);
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Slot 5: Record
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        Text { width: 96px; text: I18n.zh ? "切换录音" : "Record"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        AppComboBox {
+                                            combo-id: "set-hk-rec";
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            preferred-width: 0px;
+                                            model: root.shortcut-key-names;
+                                            current-index <=> root.set-hk-rec-idx;
+                                            current-value <=> root.set-hk-rec-val;
+                                        }
+                                        AppButton {
+                                            horizontal-stretch: 0;
+                                            text: root.set-hotkey-capture-slot == 5
+                                                ? (I18n.zh ? "请按键… (Esc)" : "Press key… (Esc)")
+                                                : (I18n.zh ? "按键绑定" : "Record Key");
+                                            primary: root.set-hotkey-capture-slot == 5;
+                                            clicked => {
+                                                if (root.set-hotkey-capture-slot == 5) {
+                                                    root.cancel-hotkey-capture();
+                                                } else {
+                                                    root.start-hotkey-capture(5);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    width: 100%;
+                                    text: I18n.zh
+                                        ? "可直接下拉选择，或点击“按键绑定”录入任意键盘键 / 鼠标中键或侧键（Esc 取消）。"
+                                        : "Pick from the list or click Record Key to bind any keyboard key or Mouse 3/4/5 (Esc cancels).";
+                                    font-size: Theme.fs-label-sm;
+                                    color: Theme.text-muted;
+                                    wrap: word-wrap;
                                 }
                             }
 
@@ -2049,7 +2188,7 @@ export component SettingsModal inherits Rectangle {
                             }
                         }
 
-                        // ---- TAB 4: PROFILE & NETWORK ----
+                        // ---- TAB 4: PROFILE ----
                         if root.set-tab == 4 : VerticalLayout {
                             spacing: 16px;
 
@@ -2174,40 +2313,6 @@ export component SettingsModal inherits Rectangle {
                             Rectangle { height: 1px; background: Theme.border; }
 
                             VerticalLayout {
-                                spacing: 10px;
-                                SectionLabel { text: I18n.zh ? "网络与重连" : "Network & Reconnect"; }
-                                GridLayout {
-                                    spacing-horizontal: 12px;
-                                    spacing-vertical: 4px;
-                                    Row {
-                                        AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "强制使用 TCP" : "Force TCP"; checked <=> root.set-force-tcp; }
-                                        AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "断线自动重连" : "Auto-reconnect"; checked <=> root.set-auto-reconnect; }
-                                    }
-                                    Row {
-                                        AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "启动时连接首个书签" : "Auto-connect on startup"; checked <=> root.set-auto-connect-startup; }
-                                        HorizontalLayout {
-                                            horizontal-stretch: 1;
-                                            min-width: 0px;
-                                            preferred-width: 0px;
-                                            spacing: 8px;
-                                            Text {
-                                                horizontal-stretch: 1;
-                                                min-width: 0px;
-                                                text: I18n.zh ? "重连间隔（秒）" : "Retry delay (s)";
-                                                font-size: Theme.fs-label-md;
-                                                color: Theme.text;
-                                                vertical-alignment: center;
-                                                overflow: elide;
-                                            }
-                                            AppLineEdit { width: 64px; text <=> root.set-reconnect-secs; }
-                                        }
-                                    }
-                                }
-                            }
-
-                            Rectangle { height: 1px; background: Theme.border; }
-
-                            VerticalLayout {
                                 spacing: 8px;
                                 HorizontalLayout {
                                     spacing: 8px;
@@ -2239,6 +2344,50 @@ export component SettingsModal inherits Rectangle {
                                             font-weight: 500;
                                             color: Theme.ok;
                                             wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ---- TAB 7: NETWORK ----
+                        if root.set-tab == 7 : VerticalLayout {
+                            spacing: 16px;
+
+                            VerticalLayout {
+                                spacing: 10px;
+                                SectionLabel { text: I18n.zh ? "网络与重连" : "Network & Reconnect"; }
+                                GridLayout {
+                                    spacing-horizontal: 12px;
+                                    spacing-vertical: 4px;
+                                    Row {
+                                        AppCheckBox {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            preferred-width: 0px;
+                                            text: I18n.zh ? "强制使用 TCP" : "Force TCP";
+                                            checked <=> root.set-force-tcp;
+                                            toggled(v) => { root.force-tcp-toggled(v); }
+                                        }
+                                        AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "断线自动重连" : "Auto-reconnect"; checked <=> root.set-auto-reconnect; }
+                                    }
+                                    Row {
+                                        AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "启动时连接首个书签" : "Auto-connect on startup"; checked <=> root.set-auto-connect-startup; }
+                                        HorizontalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            preferred-width: 0px;
+                                            spacing: 8px;
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                text: I18n.zh ? "重连间隔（秒）" : "Retry delay (s)";
+                                                font-size: Theme.fs-label-md;
+                                                color: Theme.text;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            AppLineEdit { width: 64px; text <=> root.set-reconnect-secs; }
                                         }
                                     }
                                 }
@@ -2393,8 +2542,8 @@ export component SettingsModal inherits Rectangle {
                                 Rectangle { height: 1px; background: Theme.border-subtle; }
                                 DiagJumpRow {
                                     symptom: I18n.zh ? "声音卡顿、丢包或断线" : "Choppy voice, packet loss, or drops";
-                                    target-label: I18n.zh ? "切换 TCP" : "Profile & Net";
-                                    clicked => { root.set-tab = 4; }
+                                    target-label: I18n.zh ? "切换 TCP" : "Network";
+                                    clicked => { root.set-tab = 7; }
                                 }
                                 Rectangle { height: 1px; background: Theme.border-subtle; }
                                 DiagJumpRow {

@@ -262,7 +262,7 @@ fn blackman_sinc(x: f64, cutoff: f64) -> f64 {
 /// 21-tap linear-phase FIR anti-aliasing decimator for exact 48 kHz -> 16 kHz conversion.
 /// Cutoff at ~7.0 kHz (0.145 * 48 kHz), zero heap allocation.
 pub struct Decimator3to1 {
-    history: [f32; Self::TAPS],
+    history: [f32; Self::TAPS * 2],
     pos: usize,
     phase: usize,
 }
@@ -302,7 +302,7 @@ impl Decimator3to1 {
 
     pub fn new() -> Self {
         Self {
-            history: [0.0; Self::TAPS],
+            history: [0.0; Self::TAPS * 2],
             pos: 0,
             phase: 0,
         }
@@ -321,17 +321,19 @@ impl Decimator3to1 {
         let mut out_idx = 0usize;
         for &sample in input {
             let s = if sample.is_finite() { sample } else { 0.0 };
-            self.history[self.pos] = s;
-            self.pos = (self.pos + 1) % Self::TAPS;
+            let p = self.pos;
+            self.history[p] = s;
+            self.history[p + Self::TAPS] = s;
+            self.pos = if p + 1 == Self::TAPS { 0 } else { p + 1 };
             self.phase += 1;
             if self.phase == 3 {
                 self.phase = 0;
                 if out_idx < output.len() {
+                    let window = &self.history[self.pos + 1..self.pos + Self::TAPS - 1];
+                    let coeffs = &Self::COEFFS[1..Self::TAPS - 1];
                     let mut acc = 0.0f32;
-                    let mut idx = self.pos;
-                    for &c in &Self::COEFFS {
-                        acc += self.history[idx] * c;
-                        idx = (idx + 1) % Self::TAPS;
+                    for (&h, &c) in window.iter().zip(coeffs.iter()) {
+                        acc += h * c;
                     }
                     output[out_idx] = acc;
                     out_idx += 1;

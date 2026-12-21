@@ -505,6 +505,72 @@ impl SpeakerExternalizer {
         };
         let inv_n = 1.0 / FRAME_SAMPLES_10MS as f32;
 
+        if !externalize {
+            for (i, &sample_raw) in mono.iter().enumerate() {
+                let sample = if sample_raw.is_finite() { sample_raw } else { 0.0 };
+                let t = (i + 1) as f32 * inv_n;
+                let gain = start_gain + (end_gain - start_gain) * t;
+                let w = self.delay_w;
+                let ew = self.er_w;
+                self.delay_w = (w + 1) & 63;
+                self.er_w = (ew + 1) & 511;
+                self.delay_ring[w] = 0.0;
+                self.er_ring[ew] = 0.0;
+                let s = sample * gain;
+                out_stereo[i * 2] += s;
+                out_stereo[i * 2 + 1] += s;
+            }
+            return;
+        }
+
+        #[derive(Clone, Copy)]
+        struct AngleCoeffs {
+            delay_samples: f32,
+            ipsi_lo_g: f32,
+            contra_lo_g: f32,
+            ipsi_hi_g: f32,
+            contra_hi_g: f32,
+            norm: f32,
+            er_w_l: f32,
+            er_w_r: f32,
+        }
+
+        let eval_angle = |raw_deg: f32| -> AngleCoeffs {
+            let angle_deg = raw_deg.clamp(-MAX_SPATIAL_ANGLE_DEG, MAX_SPATIAL_ANGLE_DEG);
+            let abs_deg = angle_deg.abs();
+            let theta = abs_deg.to_radians();
+            let sin_t = theta.sin();
+            let abs_norm = abs_deg / MAX_SPATIAL_ANGLE_DEG;
+            let delay_samples =
+                ((0.0875 / 343.0) * (theta + sin_t) * INTERNAL_SAMPLE_RATE as f32 * itd_scale)
+                    .clamp(0.0, 34.0);
+            let ipsi_lo_g = 1.0 + 0.08 * sin_t;
+            let contra_lo_g = 1.0 - 0.14 * sin_t;
+            let ipsi_hi_g = 10.0f32.powf((abs_norm * 0.8 * shadow_scale).min(1.2) / 20.0);
+            let contra_hi_g = 10.0f32.powf(-(abs_norm * 5.0 * shadow_scale).min(7.5) / 20.0);
+            let norm = (2.0 / (ipsi_lo_g * ipsi_lo_g + contra_lo_g * contra_lo_g)).sqrt();
+            let (er_w_l, er_w_r) = if angle_deg < 0.0 {
+                (1.0 - 0.15 * abs_norm, 1.0 + 0.30 * abs_norm)
+            } else {
+                (1.0 + 0.30 * abs_norm, 1.0 - 0.15 * abs_norm)
+            };
+            AngleCoeffs {
+                delay_samples,
+                ipsi_lo_g,
+                contra_lo_g,
+                ipsi_hi_g,
+                contra_hi_g,
+                norm,
+                er_w_l,
+                er_w_r,
+            }
+        };
+
+        let c0 = eval_angle(start_deg);
+        let moving = (end_deg - start_deg).abs() >= 1e-4;
+        let c1 = if moving { eval_angle(end_deg) } else { c0 };
+        let same_side = (start_deg < 0.0) == (end_deg < 0.0);
+
         for (i, &sample_raw) in mono.iter().enumerate() {
             let sample = if sample_raw.is_finite() { sample_raw } else { 0.0 };
             let t = (i + 1) as f32 * inv_n;
@@ -515,28 +581,51 @@ impl SpeakerExternalizer {
             self.delay_w = (w + 1) & 63;
             self.er_w = (ew + 1) & 511;
 
-            if !externalize {
-                self.delay_ring[w] = 0.0;
-                self.er_ring[ew] = 0.0;
-                let s = sample * gain;
-                out_stereo[i * 2] += s;
-                out_stereo[i * 2 + 1] += s;
-                continue;
-            }
-
             self.delay_ring[w] = sample;
             self.er_ring[ew] = sample;
 
-            let angle_deg =
-                (start_deg + (end_deg - start_deg) * t).clamp(-MAX_SPATIAL_ANGLE_DEG, MAX_SPATIAL_ANGLE_DEG);
-            let abs_deg = angle_deg.abs();
-            let theta = abs_deg.to_radians();
-            let abs_norm = abs_deg / MAX_SPATIAL_ANGLE_DEG;
+            let (delay_samples, ipsi_lo_g, contra_lo_g, ipsi_hi_g, contra_hi_g, norm, er_w_l, er_w_r, is_left) =
+                if !moving {
+                    (
+                        c0.delay_samples,
+                        c0.ipsi_lo_g,
+                        c0.contra_lo_g,
+                        c0.ipsi_hi_g,
+                        c0.contra_hi_g,
+                        c0.norm,
+                        c0.er_w_l,
+                        c0.er_w_r,
+                        start_deg < 0.0,
+                    )
+                } else {
+                    let angle_deg = start_deg + (end_deg - start_deg) * t;
+                    let c = if same_side {
+                        AngleCoeffs {
+                            delay_samples: c0.delay_samples + (c1.delay_samples - c0.delay_samples) * t,
+                            ipsi_lo_g: c0.ipsi_lo_g + (c1.ipsi_lo_g - c0.ipsi_lo_g) * t,
+                            contra_lo_g: c0.contra_lo_g + (c1.contra_lo_g - c0.contra_lo_g) * t,
+                            ipsi_hi_g: c0.ipsi_hi_g + (c1.ipsi_hi_g - c0.ipsi_hi_g) * t,
+                            contra_hi_g: c0.contra_hi_g + (c1.contra_hi_g - c0.contra_hi_g) * t,
+                            norm: c0.norm + (c1.norm - c0.norm) * t,
+                            er_w_l: c0.er_w_l + (c1.er_w_l - c0.er_w_l) * t,
+                            er_w_r: c0.er_w_r + (c1.er_w_r - c0.er_w_r) * t,
+                        }
+                    } else {
+                        eval_angle(angle_deg)
+                    };
+                    (
+                        c.delay_samples,
+                        c.ipsi_lo_g,
+                        c.contra_lo_g,
+                        c.ipsi_hi_g,
+                        c.contra_hi_g,
+                        c.norm,
+                        c.er_w_l,
+                        c.er_w_r,
+                        angle_deg < 0.0,
+                    )
+                };
 
-            // Contralateral Woodworth ITD (~0..34 samples @ 48 kHz)
-            let delay_samples =
-                ((0.0875 / 343.0) * (theta + theta.sin()) * INTERNAL_SAMPLE_RATE as f32 * itd_scale)
-                    .clamp(0.0, 34.0);
             let d_floor = delay_samples.floor() as usize;
             let frac = delay_samples - d_floor as f32;
             let idx0 = (w.wrapping_sub(d_floor)) & 63;
@@ -550,13 +639,6 @@ impl SpeakerExternalizer {
             self.contra_lp += self.lp_alpha * (delayed_contra - self.contra_lp);
             let contra_hi = delayed_contra - self.contra_lp;
 
-            let sin_t = theta.sin();
-            let ipsi_lo_g = 1.0 + 0.08 * sin_t;
-            let contra_lo_g = 1.0 - 0.14 * sin_t;
-            let ipsi_hi_g = 10.0f32.powf((abs_norm * 0.8 * shadow_scale).min(1.2) / 20.0);
-            let contra_hi_g = 10.0f32.powf(-(abs_norm * 5.0 * shadow_scale).min(7.5) / 20.0);
-            let norm = (2.0 / (ipsi_lo_g * ipsi_lo_g + contra_lo_g * contra_lo_g)).sqrt();
-
             let ipsi_sig = (self.ipsi_lp * ipsi_lo_g + ipsi_hi * ipsi_hi_g) * norm;
             let contra_sig = (self.contra_lp * contra_lo_g + contra_hi * contra_hi_g) * norm;
 
@@ -568,20 +650,10 @@ impl SpeakerExternalizer {
             self.er_lp_l += Self::ER_LP_ALPHA * (er_raw_l - self.er_lp_l);
             self.er_lp_r += Self::ER_LP_ALPHA * (er_raw_r - self.er_lp_r);
 
-            let (direct_l, direct_r, er_w_l, er_w_r) = if angle_deg < 0.0 {
-                (
-                    ipsi_sig,
-                    contra_sig,
-                    1.0 - 0.15 * abs_norm,
-                    1.0 + 0.30 * abs_norm,
-                )
+            let (direct_l, direct_r) = if is_left {
+                (ipsi_sig, contra_sig)
             } else {
-                (
-                    contra_sig,
-                    ipsi_sig,
-                    1.0 + 0.30 * abs_norm,
-                    1.0 - 0.15 * abs_norm,
-                )
+                (contra_sig, ipsi_sig)
             };
 
             out_stereo[i * 2] += (direct_l + self.er_lp_l * er_wet * er_w_l) * gain;

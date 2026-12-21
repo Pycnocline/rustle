@@ -61,6 +61,7 @@ impl HighResTimerGuard {
 /// Shared atomic gate letting the capture thread skip DSP pushing/unparking when muted or PTT-idle.
 #[derive(Debug, Clone, Default)]
 pub struct CaptureWakeGate {
+    pub session_connected: Arc<AtomicBool>,
     pub ptt_active: Arc<AtomicBool>,
     pub whisper_active: Arc<AtomicBool>,
     pub push_to_mute: Arc<AtomicBool>,
@@ -82,6 +83,9 @@ impl CaptureWakeGate {
             || self.mic_preview.load(Ordering::Relaxed)
         {
             return true;
+        }
+        if !self.session_connected.load(Ordering::Relaxed) {
+            return false;
         }
         let muted = self.self_muted.load(Ordering::Relaxed)
             || self.push_to_mute.load(Ordering::Relaxed)

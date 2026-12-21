@@ -68,20 +68,10 @@ pub struct VoiceprintVerifyResult {
 }
 
 #[derive(Clone, Copy)]
-struct MelFilter {
-    start_bin: usize,
-    end_bin: usize, // exclusive
-    weights: [f32; FFT_BINS],
-}
-
-impl MelFilter {
-    const fn empty() -> Self {
-        Self {
-            start_bin: 0,
-            end_bin: 0,
-            weights: [0.0; FFT_BINS],
-        }
-    }
+struct MelSpan {
+    start_bin: u16,
+    len: u16,
+    offset: u16,
 }
 
 #[derive(Clone, Copy)]
@@ -104,11 +94,14 @@ pub struct VoiceprintEngine {
     bit_rev: [u16; FFT_SIZE],
     twiddle_cos: [f32; FFT_SIZE / 2],
     twiddle_sin: [f32; FFT_SIZE / 2],
-    mel_filters: Box<[MelFilter; N_MEL_BANDS]>,
+    mel_spans: [MelSpan; N_MEL_BANDS],
+    mel_weights: Vec<f32>,
     dct: [[f32; N_MEL_BANDS]; VOICEPRINT_MFCC_DIMS],
     // Reusable scratch buffers (zero heap alloc on hot path)
     dc_buf: [f32; FFT_SIZE],
-    yin_diff: [f32; YIN_MAX_LAG + 1],
+    dc_even: [f32; FFT_SIZE / 2],
+    dc_odd: [f32; FFT_SIZE / 2],
+    cmndf_buf: [f32; YIN_MAX_LAG + 1],
     fft_re: [f32; FFT_SIZE],
     fft_im: [f32; FFT_SIZE],
     power: [f32; FFT_BINS],
@@ -164,7 +157,12 @@ impl VoiceprintEngine {
             twiddle_sin[k] = angle.sin();
         }
 
-        let mut mel_filters = Box::new([MelFilter::empty(); N_MEL_BANDS]);
+        let mut mel_spans = [MelSpan {
+            start_bin: 0,
+            len: 0,
+            offset: 0,
+        }; N_MEL_BANDS];
+        let mut mel_weights = Vec::with_capacity(640);
         let mel_min = hz_to_mel(100.0);
         let mel_max = hz_to_mel(7_400.0);
         let mut mel_pts = [0.0f32; N_MEL_BANDS + 2];
@@ -178,9 +176,7 @@ impl VoiceprintEngine {
             let right = mel_pts[m + 2];
             let start = (left.floor() as isize).max(0) as usize;
             let end = ((right.ceil() as usize) + 1).min(FFT_BINS);
-            let mut filter = MelFilter::empty();
-            filter.start_bin = start;
-            filter.end_bin = end;
+            let offset = mel_weights.len() as u16;
             for b in start..end {
                 let bf = b as f32;
                 let w = if bf >= left && bf <= center && center > left {
@@ -190,9 +186,13 @@ impl VoiceprintEngine {
                 } else {
                     0.0
                 };
-                filter.weights[b] = w;
+                mel_weights.push(w);
             }
-            mel_filters[m] = filter;
+            mel_spans[m] = MelSpan {
+                start_bin: start as u16,
+                len: (end - start) as u16,
+                offset,
+            };
         }
 
         // DCT-II matrix for k = 1..=16 (skips c0 so MFCCs are invariant to overall loudness).
@@ -213,10 +213,13 @@ impl VoiceprintEngine {
             bit_rev,
             twiddle_cos,
             twiddle_sin,
-            mel_filters,
+            mel_spans,
+            mel_weights,
             dct,
             dc_buf: [0.0; FFT_SIZE],
-            yin_diff: [0.0; YIN_MAX_LAG + 1],
+            dc_even: [0.0; FFT_SIZE / 2],
+            dc_odd: [0.0; FFT_SIZE / 2],
+            cmndf_buf: [1.0; YIN_MAX_LAG + 1],
             fft_re: [0.0; FFT_SIZE],
             fft_im: [0.0; FFT_SIZE],
             power: [0.0; FFT_BINS],
@@ -303,27 +306,37 @@ impl VoiceprintEngine {
     }
 
     fn extract_features(&mut self, min_clarity: f32) -> FrameFeatures {
-        // 1. DC-remove into scratch buffer
+        // 1. DC-remove into scratch buffer and deinterleave for unit-stride YIN
         let mean: f32 = self.buf_16k.iter().copied().sum::<f32>() / FFT_SIZE as f32;
-        for (dst, &src) in self.dc_buf.iter_mut().zip(&self.buf_16k) {
-            *dst = src - mean;
+        for (idx, (dst, &src)) in self.dc_buf.iter_mut().zip(&self.buf_16k).enumerate() {
+            let v = src - mean;
+            *dst = v;
+            if (idx & 1) == 0 {
+                self.dc_even[idx >> 1] = v;
+            } else {
+                self.dc_odd[idx >> 1] = v;
+            }
         }
 
         // 2. YIN CMNDF pitch & voicing clarity over lags 42..=228 (70..380 Hz)
-        self.yin_diff[0] = 1.0;
+        const YIN_COUNT: usize = YIN_WINDOW / YIN_STRIDE; // 128
+        self.cmndf_buf[0] = 1.0;
         let mut running_sum = 0.0f32;
-        let mut cmndf_vals = [1.0f32; YIN_MAX_LAG + 1];
+        let even_a = &self.dc_even[..YIN_COUNT];
         for tau in 1..=YIN_MAX_LAG {
+            let half = tau >> 1;
+            let rhs = if (tau & 1) == 0 {
+                &self.dc_even[half..half + YIN_COUNT]
+            } else {
+                &self.dc_odd[half..half + YIN_COUNT]
+            };
             let mut sum = 0.0f32;
-            let mut i = 0usize;
-            while i < YIN_WINDOW {
-                let d = self.dc_buf[i] - self.dc_buf[i + tau];
+            for (&a, &b) in even_a.iter().zip(rhs.iter()) {
+                let d = a - b;
                 sum += d * d;
-                i += YIN_STRIDE;
             }
-            self.yin_diff[tau] = sum;
             running_sum += sum;
-            cmndf_vals[tau] = if running_sum > 1e-12 {
+            self.cmndf_buf[tau] = if running_sum > 1e-12 {
                 sum * (tau as f32) / running_sum
             } else {
                 1.0
@@ -335,8 +348,8 @@ impl VoiceprintEngine {
         let mut found_thresh = false;
         let mut tau = YIN_MIN_LAG;
         while tau <= YIN_MAX_LAG {
-            if cmndf_vals[tau] < 0.35 {
-                while tau + 1 <= YIN_MAX_LAG && cmndf_vals[tau + 1] < cmndf_vals[tau] {
+            if self.cmndf_buf[tau] < 0.35 {
+                while tau + 1 <= YIN_MAX_LAG && self.cmndf_buf[tau + 1] < self.cmndf_buf[tau] {
                     tau += 1;
                 }
                 best_tau = tau;
@@ -347,7 +360,8 @@ impl VoiceprintEngine {
         }
         if !found_thresh {
             let mut min_val = f32::MAX;
-            for (t, &v) in cmndf_vals
+            for (t, &v) in self
+                .cmndf_buf
                 .iter()
                 .enumerate()
                 .take(YIN_MAX_LAG + 1)
@@ -359,11 +373,11 @@ impl VoiceprintEngine {
                 }
             }
         }
-        let min_cmndf = cmndf_vals[best_tau];
+        let min_cmndf = self.cmndf_buf[best_tau];
         let refined_tau = if best_tau > YIN_MIN_LAG && best_tau < YIN_MAX_LAG {
-            let a = cmndf_vals[best_tau - 1];
-            let b = cmndf_vals[best_tau];
-            let c = cmndf_vals[best_tau + 1];
+            let a = self.cmndf_buf[best_tau - 1];
+            let b = self.cmndf_buf[best_tau];
+            let c = self.cmndf_buf[best_tau + 1];
             let denom = a - 2.0 * b + c;
             if denom.abs() > 1e-9 {
                 let shift = (0.5 * (a - c) / denom).clamp(-0.5, 0.5);
@@ -432,15 +446,20 @@ impl VoiceprintEngine {
             self.power[b] = p;
             total_pow += p;
         }
-        let norm = (total_pow / FFT_BINS as f32).max(1e-12);
+        let inv_norm = 1.0 / (total_pow / FFT_BINS as f32).max(1e-12);
 
-        // 4. 24 Mel filterbanks -> log energy
-        for (m, filter) in self.mel_filters.iter().enumerate() {
+        // 4. 24 packed Mel filterbanks -> log energy
+        for (m, span) in self.mel_spans.iter().enumerate() {
+            let sb = span.start_bin as usize;
+            let l = span.len as usize;
+            let off = span.offset as usize;
+            let p_slice = &self.power[sb..sb + l];
+            let w_slice = &self.mel_weights[off..off + l];
             let mut e = 0.0f32;
-            for b in filter.start_bin..filter.end_bin {
-                e += (self.power[b] / norm) * filter.weights[b];
+            for (&p, &w) in p_slice.iter().zip(w_slice.iter()) {
+                e += p * w;
             }
-            self.log_mel[m] = (e + 1e-10).ln();
+            self.log_mel[m] = (e * inv_norm + 1e-10).ln();
         }
 
         // 5. 16 MFCCs (c1..=c16)
@@ -458,14 +477,15 @@ impl VoiceprintEngine {
         let mid_e: f32 = self.power[16..=102].iter().copied().sum();
         let prox = ((low_e + 1e-10) / (mid_e + 1e-10)).ln();
 
-        let mut weighted_f = 0.0f32;
+        const BIN_HZ: f32 = SAMPLE_RATE_16K / FFT_SIZE as f32;
+        let mut weighted_b = 0.0f32;
         let mut sum_f = 0.0f32;
         for b in 3..=240 {
             let p = self.power[b];
-            weighted_f += (b as f32 * (SAMPLE_RATE_16K / FFT_SIZE as f32)) * p;
+            weighted_b += b as f32 * p;
             sum_f += p;
         }
-        let centroid_hz = (weighted_f / (sum_f + 1e-10)).max(100.0);
+        let centroid_hz = ((weighted_b * BIN_HZ) / (sum_f + 1e-10)).max(100.0);
 
         FrameFeatures {
             mfcc,

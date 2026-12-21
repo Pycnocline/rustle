@@ -240,12 +240,13 @@ fn build_linear_pipeline(cfg: &TxConfig) -> Result<LinearPipeline, String> {
 /// Post-gate AGC2 (only on transmitted frames) -> 5 ms onset/offset ramp -> Opus 1.6.1 (Adaptive FEC + DRED).
 pub struct TxPipeline {
     config: TxConfig,
+    mic_gain_lin: f32,
     aec_chain: Option<LinearPipeline>,
     df_engine: Option<Box<DeepFilterEngine>>,
     direct_agc: Option<Box<DirectAgc2>>,
     simple_hpf: SimpleHpf80Hz,
     vad: Option<SileroVadGate>,
-    voiceprint: Box<VoiceprintEngine>,
+    voiceprint: Option<Box<VoiceprintEngine>>,
     completed_voiceprint: Option<SpeakerVoiceprint>,
     encoder: VoiceEncoder,
     hpf_10ms: [f32; FRAME_SAMPLES_10MS],
@@ -268,6 +269,15 @@ pub struct TxPipeline {
 impl TxPipeline {
     const RAMP_SAMPLES_5MS: usize = 240;
 
+    #[inline]
+    fn calc_mic_gain_lin(mic_gain_db: f32) -> f32 {
+        if mic_gain_db.abs() > 0.05 {
+            10.0f32.powf(mic_gain_db.clamp(-12.0, 24.0) / 20.0)
+        } else {
+            1.0
+        }
+    }
+
     pub fn new(config: TxConfig) -> Result<Self, String> {
         let aec_chain = if config.enable_aec3 {
             Some(build_linear_pipeline(&config)?)
@@ -288,12 +298,19 @@ impl TxPipeline {
                 config.vad_preroll_ms,
             )
         });
-        let mut voiceprint = Box::new(VoiceprintEngine::new());
-        voiceprint.set_profile(config.speaker_profile);
+        let voiceprint = if config.voiceprint_enabled && config.speaker_profile.is_some() {
+            let mut vp = Box::new(VoiceprintEngine::new());
+            vp.set_profile(config.speaker_profile);
+            Some(vp)
+        } else {
+            None
+        };
         let encoder = VoiceEncoder::new(config.bitrate_bps).map_err(|e| e.to_string())?;
+        let mic_gain_lin = Self::calc_mic_gain_lin(config.mic_gain_db);
 
         let mut pipe = Self {
             config,
+            mic_gain_lin,
             aec_chain,
             df_engine,
             direct_agc,
@@ -346,8 +363,14 @@ impl TxPipeline {
 
     pub fn start_voiceprint_enroll(&mut self) {
         self.completed_voiceprint = None;
-        self.voiceprint.start_enroll();
-        if self.vad.is_none() {
+        let vp = self
+            .voiceprint
+            .get_or_insert_with(|| Box::new(VoiceprintEngine::new()));
+        vp.set_profile(self.config.speaker_profile);
+        vp.start_enroll();
+        if let Some(vad) = self.vad.as_mut() {
+            vad.reset();
+        } else {
             self.vad = Some(SileroVadGate::new(
                 self.config.vad_threshold,
                 self.config.vad_hangover_ms,
@@ -357,7 +380,15 @@ impl TxPipeline {
     }
 
     pub fn cancel_voiceprint_enroll(&mut self) {
-        self.voiceprint.cancel_enroll();
+        if let Some(vp) = self.voiceprint.as_mut() {
+            vp.cancel_enroll();
+        }
+        if !(self.config.voiceprint_enabled && self.config.speaker_profile.is_some()) {
+            self.voiceprint = None;
+        }
+        if let Some(vad) = self.vad.as_mut() {
+            vad.reset();
+        }
         if self.config.transmit_mode != TransmitMode::Vad {
             self.vad = None;
         }
@@ -365,7 +396,9 @@ impl TxPipeline {
 
     #[inline]
     pub fn is_voiceprint_enrolling(&self) -> bool {
-        self.voiceprint.is_enrolling()
+        self.voiceprint
+            .as_deref()
+            .is_some_and(VoiceprintEngine::is_enrolling)
     }
 
     #[inline]
@@ -408,16 +441,29 @@ impl TxPipeline {
         let red_changed = self.config.redundancy_mode != config.redundancy_mode;
         let profile_changed = self.config.speaker_profile != config.speaker_profile;
         self.config = config;
+        self.mic_gain_lin = Self::calc_mic_gain_lin(config.mic_gain_db);
 
-        if profile_changed {
-            self.voiceprint.set_profile(config.speaker_profile);
+        let enrolling = self.is_voiceprint_enrolling();
+        if config.voiceprint_enabled && config.speaker_profile.is_some() {
+            let vp = self
+                .voiceprint
+                .get_or_insert_with(|| Box::new(VoiceprintEngine::new()));
+            if profile_changed || vp.profile() != config.speaker_profile {
+                vp.set_profile(config.speaker_profile);
+            }
+        } else if !enrolling {
+            self.voiceprint = None;
+        } else if profile_changed && let Some(vp) = self.voiceprint.as_mut() {
+            vp.set_profile(config.speaker_profile);
         }
 
-        if config.transmit_mode == TransmitMode::Vad || self.voiceprint.is_enrolling() {
+        if config.transmit_mode == TransmitMode::Vad || enrolling {
             if let Some(vad) = self.vad.as_mut() {
                 if mode_changed {
                     vad.reset();
-                    self.voiceprint.reset_utterance();
+                    if let Some(vp) = self.voiceprint.as_mut() {
+                        vp.reset_utterance();
+                    }
                 }
                 vad.set_params(config.vad_threshold, config.vad_hangover_ms, config.vad_preroll_ms);
             } else {
@@ -426,11 +472,15 @@ impl TxPipeline {
                     config.vad_hangover_ms,
                     config.vad_preroll_ms,
                 ));
-                self.voiceprint.reset_utterance();
+                if let Some(vp) = self.voiceprint.as_mut() {
+                    vp.reset_utterance();
+                }
             }
         } else {
             self.vad = None;
-            self.voiceprint.reset_utterance();
+            if let Some(vp) = self.voiceprint.as_mut() {
+                vp.reset_utterance();
+            }
         }
 
         if config.enable_aec3 {
@@ -492,20 +542,25 @@ impl TxPipeline {
                 self.encoder.set_dred_duration(0);
             }
             TxRedundancyMode::AutoAdaptive => {
-                self.encoder.set_inband_fec(true);
-                self.encoder.set_packet_loss_perc(loss.clamp(2, 40));
-                let dred = if bps < 20_000 {
-                    0
-                } else if loss >= 15 {
-                    12
-                } else if loss >= 5 {
-                    8
-                } else if loss >= 1 {
-                    4
+                if loss == 0 {
+                    // Disable FEC at 0% loss so Opus can enter fullband CELT-only at high bitrates.
+                    self.encoder.set_inband_fec(false);
+                    self.encoder.set_packet_loss_perc(0);
+                    self.encoder.set_dred_duration(0);
                 } else {
-                    0
-                };
-                self.encoder.set_dred_duration(dred);
+                    self.encoder.set_inband_fec(true);
+                    self.encoder.set_packet_loss_perc(loss.clamp(2, 40));
+                    let dred = if bps < 20_000 {
+                        0
+                    } else if loss >= 15 {
+                        12
+                    } else if loss >= 5 {
+                        8
+                    } else {
+                        4
+                    };
+                    self.encoder.set_dred_duration(dred);
+                }
             }
             TxRedundancyMode::AlwaysOn => {
                 self.encoder.set_inband_fec(true);
@@ -584,15 +639,38 @@ impl TxPipeline {
         target: u8,
         diagnostics: Option<&AtomicAudioDiagnostics>,
     ) -> Option<TxEncodedPacket> {
+        self.process_capture_10ms_ex(
+            capture_48k_mono,
+            ptt_active,
+            self_muted,
+            target,
+            false,
+            diagnostics,
+        )
+    }
+
+    /// Extended capture step allowing `skip_encode` (e.g. mic preview / muted preview) so
+    /// AGC2 and Opus encoding are bypassed while live metering/VAD/voiceprint stay active.
+    pub fn process_capture_10ms_ex(
+        &mut self,
+        capture_48k_mono: &[f32; FRAME_SAMPLES_10MS],
+        ptt_active: bool,
+        self_muted: bool,
+        target: u8,
+        skip_encode: bool,
+        diagnostics: Option<&AtomicAudioDiagnostics>,
+    ) -> Option<TxEncodedPacket> {
         self.frame_counter = self.frame_counter.wrapping_add(1);
 
         let ptt_idle = self.config.transmit_mode == TransmitMode::PushToTalk && !ptt_active;
-        let enrolling = self.voiceprint.is_enrolling();
+        let enrolling = self.is_voiceprint_enrolling();
         if (self_muted || ptt_idle) && !enrolling {
             self.pending_packets.clear();
             self.smoothed_ns_reduction_db = 0.0;
             self.gate_env_rms = 0.0;
-            self.voiceprint.reset_utterance();
+            if let Some(vp) = self.voiceprint.as_mut() {
+                vp.reset_utterance();
+            }
             self.processed_10ms.fill(0.0);
             if let Some(vad) = self.vad.as_mut() {
                 vad.reset();
@@ -630,7 +708,7 @@ impl TxPipeline {
 
         // Stage 2: Mic pre-gain with smooth soft-knee saturation
         if self.config.mic_gain_db.abs() > 0.05 {
-            let gain = 10.0f32.powf(self.config.mic_gain_db.clamp(-12.0, 24.0) / 20.0);
+            let gain = self.mic_gain_lin;
             for (dst, &src) in self.gained_10ms.iter_mut().zip(self.hpf_10ms.iter()) {
                 *dst = soft_knee_saturate(src * gain);
             }
@@ -660,23 +738,22 @@ impl TxPipeline {
         // Stage 3b: Continuous DeepFilterNet3 AI Denoise + Dereverb so room noise floor
         // stays tracked and Silero VAD / voiceprint always evaluate clean speech.
         let mut inst_ns_reduction_db = 0.0f32;
-        if let Some(df) = self.df_engine.as_mut() {
+        let inst_rms = if let Some(df) = self.df_engine.as_mut() {
             let pre_rms = frame_rms(&self.processed_10ms);
             let _lsnr = df.process_10ms(&mut self.processed_10ms);
-            if pre_rms > 1e-5 {
-                let post_rms = frame_rms(&self.processed_10ms);
-                if post_rms > 1e-9 && post_rms < pre_rms {
-                    inst_ns_reduction_db = (20.0 * (pre_rms / post_rms).log10()).clamp(0.0, 40.0);
-                }
+            let post_rms = frame_rms(&self.processed_10ms);
+            if pre_rms > 1e-5 && post_rms > 1e-9 && post_rms < pre_rms {
+                inst_ns_reduction_db = (20.0 * (pre_rms / post_rms).log10()).clamp(0.0, 40.0);
             }
             self.smoothed_ns_reduction_db =
                 self.smoothed_ns_reduction_db * 0.90 + inst_ns_reduction_db * 0.10;
+            post_rms
         } else {
             self.smoothed_ns_reduction_db = 0.0;
-        }
+            frame_rms(&self.processed_10ms)
+        };
 
         // Stage 3c: Post-DF3, pre-AGC RMS envelope (fast attack, ~40 ms decay) for near-field gate
-        let inst_rms = frame_rms(&self.processed_10ms);
         self.gate_env_rms = if inst_rms >= self.gate_env_rms {
             inst_rms
         } else {
@@ -684,7 +761,7 @@ impl TxPipeline {
         };
         let gate_rms_db = linear_to_dbfs(self.gate_env_rms, -96.0);
 
-        // Speaker voiceprint enrollment branch (never transmits audio while enrolling)
+        // Speaker voiceprint enrollment branch (never transmits live speech while enrolling)
         if enrolling {
             let vad = self.vad.get_or_insert_with(|| {
                 SileroVadGate::new(
@@ -694,21 +771,21 @@ impl TxPipeline {
                 )
             });
             let (vad_prob, pcm_16k) = vad.feed_and_score_10ms(&self.processed_10ms);
-            if let Some(done) = self
-                .voiceprint
-                .push_enroll_frame(pcm_16k, vad_prob, gate_rms_db)
-            {
-                self.completed_voiceprint = Some(done);
-                self.voiceprint.set_profile(Some(done));
-            }
+            let (still_enrolling, enroll_pct) = if let Some(vp) = self.voiceprint.as_mut() {
+                if let Some(done) = vp.push_enroll_frame(pcm_16k, vad_prob, gate_rms_db) {
+                    self.completed_voiceprint = Some(done);
+                    vp.set_profile(Some(done));
+                    vad.reset();
+                }
+                (vp.is_enrolling(), vp.enroll_progress_pct())
+            } else {
+                (false, 0)
+            };
             if let Some(diag) = diagnostics {
                 diag.observe_tx_processed(&self.processed_10ms, self.smoothed_ns_reduction_db);
                 diag.set_tx_state(vad_prob, false, false, false);
                 diag.set_tx_gate_metrics(gate_rms_db, VadGateReason::Idle as u8, -1.0);
-                diag.set_voiceprint_enroll_state(
-                    self.voiceprint.is_enrolling(),
-                    self.voiceprint.enroll_progress_pct(),
-                );
+                diag.set_voiceprint_enroll_state(still_enrolling, enroll_pct);
             }
             if self.was_transmitting {
                 self.was_transmitting = false;
@@ -736,7 +813,9 @@ impl TxPipeline {
                     });
                     if target > 0 {
                         vad.reset();
-                        self.voiceprint.reset_utterance();
+                        if let Some(vp) = self.voiceprint.as_mut() {
+                            vp.reset_utterance();
+                        }
                         (true, 1.0, true, false, VadGateReason::Open, -1.0)
                     } else {
                         let (vad_prob, pcm_16k) = vad.feed_and_score_10ms(&self.processed_10ms);
@@ -749,9 +828,11 @@ impl TxPipeline {
                             )
                         };
                         let (spk_onset_ok, spk_hold_ok, vp_score) =
-                            if self.config.voiceprint_enabled && self.config.speaker_profile.is_some()
+                            if self.config.voiceprint_enabled
+                                && self.config.speaker_profile.is_some()
+                                && let Some(vp_eng) = self.voiceprint.as_mut()
                             {
-                                let vp = self.voiceprint.evaluate_16k(
+                                let vp = vp_eng.evaluate_16k(
                                     pcm_16k,
                                     vad_prob,
                                     gate_rms_db,
@@ -796,9 +877,26 @@ impl TxPipeline {
             };
 
         if let Some(diag) = diagnostics {
-            diag.set_tx_state(vad_prob, vad_open, ptt_active, should_tx);
+            diag.set_tx_state(vad_prob, vad_open, ptt_active, should_tx && !skip_encode);
             diag.set_tx_gate_metrics(gate_rms_db, gate_reason as u8, vp_score);
             diag.set_voiceprint_enroll_state(false, 0);
+        }
+
+        if skip_encode {
+            if let Some(diag) = diagnostics {
+                diag.observe_tx_processed(&self.processed_10ms, self.smoothed_ns_reduction_db);
+            }
+            if self.was_transmitting {
+                self.was_transmitting = false;
+                self.pending_packets.clear();
+                let term = self.flush_fade_out_terminator();
+                self.active_target = target;
+                return term;
+            }
+            self.active_target = target;
+            self.accum_samples = 0;
+            self.last_tx_sample = 0.0;
+            return None;
         }
 
         // Transition: Target changed mid-stream (e.g. whisper released while VAD/PTT stays live)
@@ -1602,5 +1700,45 @@ mod tests {
         }
         assert!(owner_emitted > 0, "enrolled owner voice should transmit");
         assert_eq!(diag.snapshot().vad_gate_reason, VadGateReason::Open as u8);
+    }
+
+    #[test]
+    fn tx_pipeline_auto_adaptive_uses_celt_at_high_bitrate_when_loss_zero() {
+        let cfg = TxConfig {
+            transmit_mode: TransmitMode::Continuous,
+            denoise_strength: DeepFilterStrength::Off,
+            enable_hpf: false,
+            enable_agc2: false,
+            redundancy_mode: TxRedundancyMode::AutoAdaptive,
+            bitrate_bps: 128_000,
+            ..TxConfig::default()
+        };
+        let mut tx = TxPipeline::new(cfg).unwrap();
+        assert_eq!(tx.dred_duration_frames(), 0);
+
+        let speech = synth_speaker_48k(160.0, (600.0, 1400.0, 2600.0), 1400.0, 0.25, 0.8);
+        let mut celt_count = 0usize;
+        let mut checked = 0usize;
+        for arr in speech.as_chunks::<FRAME_SAMPLES_10MS>().0 {
+            if let Some(pkt) = tx.process_capture_10ms(arr, false, false, None) {
+                assert!(
+                    !crate::codec::VoiceDecoder::packet_has_fec(&pkt.payload),
+                    "expected FEC disabled at 0% loss in AutoAdaptive mode"
+                );
+                let toc_cfg = pkt.payload[0] >> 3;
+                if toc_cfg >= 16 {
+                    celt_count += 1;
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 10, "expected >=10 encoded packets, got {checked}");
+        assert!(
+            celt_count * 2 >= checked,
+            "expected CELT-only TOC configs (>=16) at 128 kbps and 0% loss, got {celt_count}/{checked}"
+        );
+
+        tx.set_packet_loss_hint(5);
+        assert_eq!(tx.dred_duration_frames(), 8);
     }
 }
