@@ -4,7 +4,9 @@
 
 A lightweight Windows-native Mumble voice client with **0 MB GPU VRAM** usage, built with Rust and Slint pure-CPU software rendering as a single standalone binary (`rustle.exe`).
 
-Current version: `v1.2.1` · MSRV: Rust `1.98` (Edition 2024) · License: [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)
+Current version: `v1.2.1` · MSRV: Rust `1.98` (Edition 2024) · License: [MIT](LICENSE)
+
+[![#MadeWithSlint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg#gh-light-mode-only)![#MadeWithSlint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-dark.svg#gh-dark-mode-only)](https://slint.dev)
 
 ---
 
@@ -89,6 +91,7 @@ See [CHANGELOG.md](CHANGELOG.md).
 
 ## License & Acknowledgments
 
-- Dual-licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE).
+- Licensed under the [MIT License](LICENSE).
+- The UI is built with [Slint](https://slint.dev), used under the Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0.
 - Embedded Silero VAD v6.2 16 kHz weights are sourced from [snakers4/silero-vad](https://github.com/snakers4/silero-vad) under the MIT License (see [`crates/mumble-dsp/assets/SILERO_VAD_LICENSE.txt`](crates/mumble-dsp/assets/SILERO_VAD_LICENSE.txt)).
 - Thanks to the authors of `opus1`, `deep-filter-rt`, `aec3`, `mumble-client-protocol`, and `slint`.

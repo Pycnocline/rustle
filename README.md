@@ -4,7 +4,9 @@
 
 轻量级、**0 MB GPU 显存占用**的 Windows 原生 Mumble 语音客户端，使用 Rust + Slint 纯 CPU 软件渲染构建，单文件分发（`rustle.exe`）。
 
-当前版本：`v1.2.1` · 最低 Rust 版本：`1.98` (Edition 2024) · 协议：[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)
+当前版本：`v1.2.1` · 最低 Rust 版本：`1.98` (Edition 2024) · 协议：[MIT](LICENSE)
+
+[![#MadeWithSlint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg#gh-light-mode-only)![#MadeWithSlint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-dark.svg#gh-dark-mode-only)](https://slint.dev)
 
 ---
 
@@ -89,6 +91,7 @@ crates/
 
 ## 协议与致谢
 
-- 本项目代码采用 [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE) 双协议许可。
+- 本项目代码采用 [MIT](LICENSE) 协议开源。
+- 界面基于 [Slint](https://slint.dev) 构建，依据 Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0 使用。
 - 内嵌的 Silero VAD v6.2 16 kHz 模型权重来自 [snakers4/silero-vad](https://github.com/snakers4/silero-vad)，遵循 MIT 许可（详见 [`crates/mumble-dsp/assets/SILERO_VAD_LICENSE.txt`](crates/mumble-dsp/assets/SILERO_VAD_LICENSE.txt)）。
 - 感谢 `opus1`、`deep-filter-rt`、`aec3`、`mumble-client-protocol` 与 `slint` 等开源项目。

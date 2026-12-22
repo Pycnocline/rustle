@@ -8,7 +8,7 @@
 - 全部 6 组快捷键支持自定义按键与鼠标按键捕获（含中键/侧键及 Escape 取消）。
 - 修复 TX/RX 码率带宽联动问题，以及开启接收端 DeepFilterNet3 后与门控响度均衡（Gated LUFS）冲突导致音量明显偏小的问题。
 - 修复 `deep-filter-rt 0.2.0` 在多线程克隆使用时的内部数据竞争问题（为 `SharedDfTemplate` 增加进程锁）。
-- 仓库整理：支持 MSVC（`rc.exe` / `llvm-rc`）与 GNU（`windres`）双构建脚本路径、修复右键自身头像后设置缓存重置与切换热键下拉取消捕获、补充双协议许可证与文档、跟踪 `Cargo.lock` 并新增 CI / Release 工作流（未修改版本号）。
+- 仓库整理：支持 MSVC（`rc.exe` / `llvm-rc`）与 GNU（`windres`）双构建脚本路径、修复右键自身头像后设置缓存重置与切换热键下拉取消捕获、改用 MIT 许可证（README 附 #MadeWithSlint 徽章）与文档、跟踪 `Cargo.lock` 并新增 CI / Release 工作流（未修改版本号）。
 
 ## [v1.2.0]
 - 将 VAD 灵敏度与尾音保持等离散项改为连续滑块，精简输入设置布局。
