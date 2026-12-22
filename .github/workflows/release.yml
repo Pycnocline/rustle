@@ -1,0 +1,165 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (defaults to v<version> from Cargo.toml)'
+        required: false
+        type: string
+      prerelease:
+        description: 'Mark release as prerelease'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Workspace Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libfontconfig1-dev \
+            libxkbcommon-dev
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+  release-windows:
+    name: Build & Publish Windows Release
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            TAG="$GITHUB_REF_NAME"
+          elif [[ -n "${INPUT_TAG:-}" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="v${CARGO_VER}"
+          fi
+
+          if [[ "$TAG" != v* ]]; then
+            echo "Error: tag '$TAG' must start with 'v'." >&2
+            exit 1
+          fi
+
+          TAG_VER="${TAG#v}"
+          IS_PRERELEASE="false"
+          if [[ "${INPUT_PRERELEASE:-false}" == "true" || "$TAG" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          if [[ "$IS_PRERELEASE" == "false" && "$TAG_VER" != "$CARGO_VER" ]]; then
+            echo "Error: tag version '$TAG_VER' does not match Cargo.toml version '$CARGO_VER'." >&2
+            exit 1
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "cargo_version=$CARGO_VER" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: $TAG (prerelease=$IS_PRERELEASE, Cargo.toml=$CARGO_VER)"
+
+      - name: Install MinGW and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-mingw-w64-x86-64 \
+            zip
+
+      - name: Setup Rust toolchain (x86_64-pc-windows-gnu)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-gnu-release
+
+      - name: Build Windows release binary
+        run: cargo build --release --locked --target x86_64-pc-windows-gnu -p mumble-win --bin rustle
+
+      - name: Package archive and checksums
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          BIN="target/x86_64-pc-windows-gnu/release/rustle.exe"
+          ZIP_NAME="rustle-${TAG}-windows-x86_64.zip"
+          rm -rf dist
+          mkdir -p dist
+          zip -j -9 "dist/${ZIP_NAME}" "$BIN"
+          cp "$BIN" "dist/rustle.exe"
+          (cd dist && sha256sum "${ZIP_NAME}" "rustle.exe" > SHA256SUMS.txt)
+          rm -f "dist/rustle.exe"
+          cat dist/SHA256SUMS.txt
+          ls -lh dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          ZIP_PATH="dist/rustle-${TAG}-windows-x86_64.zip"
+          SUMS_PATH="dist/SHA256SUMS.txt"
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading assets with --clobber..."
+            gh release upload "$TAG" "$ZIP_PATH" "$SUMS_PATH" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            ARGS=(release create "$TAG" "$ZIP_PATH" "$SUMS_PATH"
+              --repo "$GITHUB_REPOSITORY"
+              --title "Rustle ${TAG}"
+              --generate-notes)
+            if [[ "$PRERELEASE" == "true" ]]; then
+              ARGS+=(--prerelease)
+            fi
+            if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              ARGS+=(--target "$GITHUB_SHA")
+            fi
+            gh "${ARGS[@]}"
+          fi

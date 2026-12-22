@@ -3815,6 +3815,8 @@ pub fn bind_app_window(
                         app.set_sh_tab(0);
                     }
                     "self_avatar" => {
+                        let diag = c.diagnostics_snapshot();
+                        let active = c.is_audio_active();
                         let choices = open_settings_modal(
                             &app,
                             &cfg,
@@ -3824,15 +3826,23 @@ pub fn bind_app_window(
                         );
                         sync_troubleshooting_summary(
                             &app,
-                            &c.diagnostics_snapshot(),
-                            c.is_audio_active(),
+                            &diag,
+                            active,
                             &snap,
                             is_zh(cfg.ui.language),
+                        );
+                        let dev_sig = (
+                            snap.devices.inputs.iter().map(|d| d.id.clone()).collect(),
+                            snap.devices.outputs.iter().map(|d| d.id.clone()).collect(),
                         );
                         {
                             let mut st = rt.state.borrow_mut();
                             st.settings_choices = choices;
                             st.pending_custom_cues = cfg.audio.custom_cue_paths.clone();
+                            st.mic_monitor_cache = MicMonitorCache::default();
+                            st.last_preview_audio = None;
+                            st.vp_enroll_seen_active = diag.voiceprint_enrolling;
+                            st.last_settings_devices = dev_sig;
                             st.settings_snapshot_before_open = Some(SettingsOpenSnapshot {
                                 theme: cfg.ui.theme,
                                 language: cfg.ui.language,
@@ -3840,7 +3850,7 @@ pub fn bind_app_window(
                             });
                         }
                         app.set_set_tab(4);
-                        rt.sync_diag_timer(&app, c.is_audio_active());
+                        rt.sync_diag_timer(&app, active);
                     }
                     "self_clear_avatar" => {
                         c.send(CoreCommand::SetOwnAvatar(None));

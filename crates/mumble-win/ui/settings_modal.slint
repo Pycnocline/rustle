@@ -944,7 +944,12 @@ export component SettingsModal inherits Rectangle {
                                         model: root.set-tx-modes;
                                         current-index <=> root.set-tx-idx;
                                         current-value <=> root.set-tx-val;
-                                        selected(_v) => { root.preview-audio-changed(); }
+                                        selected(_v) => {
+                                            if (root.set-hotkey-capture-slot >= 0 || root.set-ptt-capturing) {
+                                                root.cancel-hotkey-capture();
+                                            }
+                                            root.preview-audio-changed();
+                                        }
                                     }
                                 }
 
@@ -990,6 +995,11 @@ export component SettingsModal inherits Rectangle {
                                             model: root.set-ptt-options;
                                             current-index <=> root.set-ptt-idx;
                                             current-value <=> root.set-ptt-val;
+                                            selected(_v) => {
+                                                if (root.set-hotkey-capture-slot >= 0 || root.set-ptt-capturing) {
+                                                    root.cancel-hotkey-capture();
+                                                }
+                                            }
                                         }
                                         AppButton {
                                             horizontal-stretch: 0;
@@ -1920,6 +1930,11 @@ export component SettingsModal inherits Rectangle {
                                             model: root.set-ptt-options;
                                             current-index <=> root.set-ptt-idx;
                                             current-value <=> root.set-ptt-val;
+                                            selected(_v) => {
+                                                if (root.set-hotkey-capture-slot >= 0 || root.set-ptt-capturing) {
+                                                    root.cancel-hotkey-capture();
+                                                }
+                                            }
                                         }
                                         AppButton {
                                             horizontal-stretch: 0;
@@ -1949,6 +1964,11 @@ export component SettingsModal inherits Rectangle {
                                             model: root.shortcut-key-names;
                                             current-index <=> root.set-hk-mute-idx;
                                             current-value <=> root.set-hk-mute-val;
+                                            selected(_v) => {
+                                                if (root.set-hotkey-capture-slot >= 0 || root.set-ptt-capturing) {
+                                                    root.cancel-hotkey-capture();
+                                                }
+                                            }
                                         }
                                         AppButton {
                                             horizontal-stretch: 0;
@@ -1978,6 +1998,11 @@ export component SettingsModal inherits Rectangle {
                                             model: root.shortcut-key-names;
                                             current-index <=> root.set-hk-deaf-idx;
                                             current-value <=> root.set-hk-deaf-val;
+                                            selected(_v) => {
+                                                if (root.set-hotkey-capture-slot >= 0 || root.set-ptt-capturing) {
+                                                    root.cancel-hotkey-capture();
+                                                }
+                                            }
                                         }
                                         AppButton {
                                             horizontal-stretch: 0;
@@ -2007,6 +2032,11 @@ export component SettingsModal inherits Rectangle {
                                             model: root.shortcut-key-names;
                                             current-index <=> root.set-hk-whisper-idx;
                                             current-value <=> root.set-hk-whisper-val;
+                                            selected(_v) => {
+                                                if (root.set-hotkey-capture-slot >= 0 || root.set-ptt-capturing) {
+                                                    root.cancel-hotkey-capture();
+                                                }
+                                            }
                                         }
                                         AppButton {
                                             horizontal-stretch: 0;
@@ -2036,6 +2066,11 @@ export component SettingsModal inherits Rectangle {
                                             model: root.shortcut-key-names;
                                             current-index <=> root.set-hk-ptm-idx;
                                             current-value <=> root.set-hk-ptm-val;
+                                            selected(_v) => {
+                                                if (root.set-hotkey-capture-slot >= 0 || root.set-ptt-capturing) {
+                                                    root.cancel-hotkey-capture();
+                                                }
+                                            }
                                         }
                                         AppButton {
                                             horizontal-stretch: 0;
@@ -2065,6 +2100,11 @@ export component SettingsModal inherits Rectangle {
                                             model: root.shortcut-key-names;
                                             current-index <=> root.set-hk-rec-idx;
                                             current-value <=> root.set-hk-rec-val;
+                                            selected(_v) => {
+                                                if (root.set-hotkey-capture-slot >= 0 || root.set-ptt-capturing) {
+                                                    root.cancel-hotkey-capture();
+                                                }
+                                            }
                                         }
                                         AppButton {
                                             horizontal-stretch: 0;

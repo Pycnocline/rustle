@@ -256,7 +256,7 @@ export component AppWindow inherits Window {
         } else if (id == "collapse-all") {
             root.collapse-all-channels();
         } else if (id == "update") {
-            root.chat-link-clicked("https://github.com/Pycnocline/mumble-lite/releases");
+            root.chat-link-clicked("https://github.com/Pycnocline/rustle/releases");
         } else if (id == "about") {
             root.dismiss-overlays();
             root.active-modal = "about";
@@ -3413,7 +3413,7 @@ export component AppWindow inherits Window {
                                 text: "GitHub";
                                 icon-name: "link";
                                 ghost: true;
-                                clicked => { root.chat-link-clicked("https://github.com/Pycnocline/mumble-lite"); }
+                                clicked => { root.chat-link-clicked("https://github.com/Pycnocline/rustle"); }
                             }
                         }
                         VerticalLayout {

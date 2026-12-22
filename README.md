@@ -1,49 +1,94 @@
-# Mumble Lite
+# Rustle
 
-Ultra-low-footprint, cross-platform (**Windows & Linux**) Mumble client written in Rust using **Slint 1.19 (CPU software renderer, Fluent Light & Dark) + WASAPI / Cross-platform Audio + WebRTC AEC3 / Earshot 2.0**, preserving the minimalist Mumble channel-tree / chat / real-time telemetry interface with **0 MB GPU VRAM** and **0 Hz idle UI wakeups**.
+简体中文 | [English](README_EN.md)
 
-## Workspace Architecture
+轻量级、**0 MB GPU 显存占用**的 Windows 原生 Mumble 语音客户端，使用 Rust + Slint 纯 CPU 软件渲染构建，单文件分发（`rustle.exe`）。
 
-- **`crates/mumble-dsp`** — Pure-Rust real-time audio & DSP pipeline:
-  - **Resampling**: Precomputed 256-phase polyphase Blackman-sinc LUT (`StreamingResampler`, zero per-sample trig, passthrough skip when sample rates match) and 48 kHz -> 16 kHz anti-aliasing decimator (`Decimator3to1`).
-  - **Codec**: Pure-Rust `rusty-opus` (`codec-rusty-opus` at 40 kbps default, complexity 5, zero C dependencies) or optional native C `libopus 1.5/1.6` (`codec-libopus` / `codec-libopus-dred` with Deep PLC / NoLACE / DRED).
-  - **Zero-Calibration VAD**: `earshot` 2.0 minGRU VAD (`EarshotVad`) with pre-roll and hangover, skipped automatically in Push-To-Talk and Continuous modes.
-  - **TX Chain**: Configurable mic pre-gain (`mic_gain_db`), TX high-pass filter (`enable_hpf`), WebRTC `aec3::pipelines::linear` (HPF -> AEC3 -> WebRTC NS -> AGC2, automatically bypassed when toggled off) + fast-path mute / PTT-idle / Push-to-Mute skip + `EarshotVad` + 20 ms Opus framing.
-  - **Per-User RX Tracks & Comfort DSP**: Adaptive jitter buffer (`AdaptiveJitterBuffer`), Opus PLC/FEC, **Lazy Noise Suppression** (off by default, WebRTC NS or optional DeepFilterNet3 `deep-filter`, auto-suspended after 200 ms idle), **Comfort Auto-Level Window** (Gated LUFS with configurable `floor`/`ceiling` deadband, max boost limit, and adaptation speed), **Voice Clarity / Warm Soft EQ** (`RxEqPreset`), and configurable **Anti-Blast Lookahead Limiter** (`-1` / `-3` / `-6 dBTP`).
-  - **Multi-User Spatial Mixer**: Automatic stereo panning (`±15%–25%`) across concurrent speakers, **Priority Speaker Smart Ducking** (`-6` to `-8 dB`), **Self-TX Ducking** (smoothly attenuates remote speakers while you talk), idle-tail zero-CPU gating (`has_pending_work()`), master lookahead soft limiter, synthesized non-blocking audio cues (`CuePlayer`), stereo WAV recording (`WavRecorder`), and loopback self-test bypass (`LOOPBACK_SESSION_ID`).
-  - **Lock-Free Diagnostics**: `AtomicAudioDiagnostics` with continuous zero-buffer capture monitoring (triggers silent warning after 1.5 s of pure `0.0` / `AUDCLNT_BUFFERFLAGS_SILENT` frames).
+当前版本：`v1.2.1` · 最低 Rust 版本：`1.98` (Edition 2024) · 协议：[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)
 
-- **`crates/mumble-core`** — Headless protocol, configuration, TOFU, avatars, and audio I/O:
-  - Single-threaded Tokio runtime + `mpsc` control channel (`mumble-client-protocol` TLS control channel, TOFU certificate pinning & trusted cert management, persistent `rcgen` P-256 client identity with inspect/regenerate support, OCB2-AES128 UDP voice with automatic TCP tunnel fallback, force-TCP option, and configurable auto-reconnect).
-  - **Mumble Parity State & Administration**: `mumble://` URL parsing with credentials and channel-path auto-join, saved bookmarks with auto UDP ping & startup auto-connect, own/remote **circular avatars** (`prepare_upload_avatar_png` / `decode_avatar_rgba` / `RequestBlobs`), channel listener toggle & listener volume, channel CRUD / linking / ACL editor, VoiceTarget #1 Whisper/Shout (`ChannelTree` or user sessions), multi-target text chat (`Channel` / `Tree` / `Direct DM` / `Ignore Messages` / `Clear Chat`), server info / access tokens / `Add Ban` & ban list / registered users / **Server `ContextActions`**, user stats / remote & local comments / continuous `0..200%` per-user volume / self-registration / server moderation (mute, deaf, suppress, priority speaker, move, kick, ban).
-  - **Lazy Audio Activation**: WASAPI capture/loopback/playback streams only spin up when connecting, connected, recording, looping back, or when **Live Mic Preview** is toggled in Settings; offline TX DSP parks and idle RX mixer blocks at 0% CPU.
-  - Windows WASAPI Shared Event-Driven capture, Automatic Stream Routing, and render loopback capture (`wasapi` + `AvSetMmThreadCharacteristicsW("Pro Audio")`), enforcing zero heap allocation, zero mutexes, and zero file/network I/O on audio threads.
+---
 
-- **`crates/mumble-win`** — Cross-platform **Slint (`backend-winit` + `renderer-software`, Fluent Light & Dark)** UI + Windows Tray/Raw Input:
-  - Unified design system with runtime **Light / Dark theme** toggle, runtime **Simplified Chinese / English (`中文 / EN`)** switch, 32 inline vector SVG icons (zero external icon assets), searchable channel tree with **Expand All / Collapse All**, mouse hover hints, double-click actions (connect bookmark / join channel / DM user / inspect self), clickable chat links & sender DM, and floating right-click **`ContextMenu`**.
-  - **Bottom Audio Dock & Multi-Zone Studio Meter**: Unified Mute Mic / Deafen / Record / Whisper controls paired alongside a multi-zone dBFS + peak-hold meter, VAD/TX pill, telemetry readout, and wrapped silent-mic alert banner; 6 responsive modals (`Connect & Bookmarks`, 4-tab `Settings`, `User`, `Channel & ACL`, `Server Hub`, `TOFU`) plus native `GetOpenFileNameW` avatar picker.
-  - **0 Hz Idle Timer & 0 MB GPU VRAM**: Pure CPU software rendering (`softbuffer`, zero Direct3D/Direct2D/OpenGL/Vulkan DLL imports); meter timer activates strictly while audio streams are active.
-  - **Zero-VRAM System Tray Residency (Windows)**: Minimizing to tray drops the Slint window and pixel buffer while keeping a dedicated `HWND_MESSAGE` tray host (`PostMessageW`-only communication) with status/recording/whisper indicators + conditional Raw Input shortcuts (`PTT`, `Toggle Mute`, `Toggle Deafen`, `Push-to-Whisper`, `Push-to-Mute`, `Toggle Record`).
-  - **Automatic Crash Diagnostics**: Logs Rust panics and unhandled Win32 SEH exceptions to `crash.log` (`%APPDATA%\mumble-lite\crash.log` on Windows / `~/.config/mumble-lite/crash.log` on Linux).
+## 核心特性
 
-## Build & Verify
+### 语音与实时 DSP（`mumble-dsp`）
+- **Opus 1.6.1 纯 Rust 实现（`opus1`）**：集成 Deep PLC、OSCE（语音增强）、BBWENet BWE（带宽扩展）与 DRED（深度冗余），并与 Mumble 协议协商的码率上下限动态联动（兼容原版客户端的自适应 FEC / DRED）。
+- **神经降噪与去混响（DeepFilterNet3）**：支持发送端（TX）前置降噪，以及接收端（RX）全局或按用户独立挂载。
+- **Silero VAD v6.2 智能发言检测**：内置 16 kHz 推理权重与默认 `120 ms` 预录防吞字（可调 `0–150 ms`），支持连续灵敏度滑块、可调尾音保持、近场音量门槛与说话人声纹门控，降低远场轻人声误触发。
+- **回声消除与抖动缓冲**：集成 WebRTC AEC3 回声消除与 WebRTC NetEQ 思路的 WSOLA 不变调变速自适应抖动缓冲。
+- **响度与听感保护**：按用户独立的门控响度标准化（Gated LUFS）+ 5–8 kHz 去齿音（De-esser）+ 软限幅（Soft Limiter）。
+- **空间音频与多人混音**：
+  - 轻量化颅外化（恒功率声相 + ITD 延迟 + 头部遮蔽高架衰减）与防跳变智能自动分座。
+  - Dan Dugan 增益共享自动混音（Gain-Sharing Automixer）与动态频谱避让（Spectral Unmasking）。
+  - 可选统一舒适底噪（Comfort Noise），消除降噪门限带来的瞬间死寂感。
+- **提示音与语音播报**：13 种内置重新设计的提示音（支持开关与自定义 WAV 替换）及可选的 Windows SAPI 语音播报。
 
+### 界面与桌面功能（`mumble-win`）
+- **纯 CPU 软件渲染**：基于 Slint `renderer-software` + 自绘无边框窗口，零 GPU / D3D / OpenGL / Vulkan 依赖，最小化至系统托盘后极低驻留。
+- **主题与多语言**：Fluent Light / Dark 主题与简体中文 / English 双语切换。
+- **频道与富媒体聊天**：支持频道搜索/隐藏空频道、频道详情/备注悬停卡片（含多媒体与已读状态）、图片与多媒体拖拽/粘贴发送（可取消发送）、本地时区时间戳与图片灯箱缩放查看。
+- **全部 6 组快捷键**：PTT、静音、拒听、耳语、按住静音、录音均支持预设与自定义按键绑定（含鼠标侧键/中键及 Escape 取消）。
+- **8 页偏好设置与管理**：音频设备、麦克风、听感与混音、快捷键与界面、个人资料、提示音与播报、故障排查、网络设置；内置 TOFU 证书校验、身份证书注册、频道编辑、ACL 与封禁管理。
+
+---
+
+## 下载与运行
+
+前往 [GitHub Releases](https://github.com/Pycnocline/rustle/releases) 下载 `rustle-v<版本>-windows-x86_64.zip` 与 `SHA256SUMS.txt`，解压后直接运行 `rustle.exe`。
+
+- 仅依赖 Windows 系统自带 DLL，无需安装额外运行库。
+- 配置与证书默认保存于 `%APPDATA%\rustle`（兼容旧版 `%APPDATA%\mumble-lite` 目录）。
+
+---
+
+## 从源码构建与测试
+
+### 前置依赖
+- Rust `1.98+`（Edition 2024），`opus1` 为纯 Rust 实现，无需 C 编译器即可编译编解码器。
+- Windows 原生构建（MSVC）：需要 Visual Studio Build Tools（含 `rc.exe` / Windows SDK）。
+- Linux 下测试或交叉编译 Windows 二进制：
+  ```bash
+  sudo apt-get install -y pkg-config libfontconfig1-dev libxkbcommon-dev gcc-mingw-w64-x86-64 zip
+  rustup target add x86_64-pc-windows-gnu
+  ```
+
+### 常用命令
 ```bash
-# Run all workspace unit tests + headless Slint software-renderer UI tests (Windows or Linux)
-cargo test --workspace
+# 运行全部工作区测试（含 Slint 软件渲染冒烟测试 ui_smoke）
+cargo test --workspace --locked
 
-# Run only the Slint headless interactive & PNG snapshot UI test suite
-cargo test -p mumble-win --test ui_smoke
+# 在 Linux 上交叉检查 / 构建 Windows 单文件发布版
+cargo check --target x86_64-pc-windows-gnu -p mumble-win --bin rustle --locked
+cargo build --release --locked --target x86_64-pc-windows-gnu -p mumble-win --bin rustle
 
-# Verify optional DeepFilterNet3 feature compilation
-cargo check -p mumble-dsp --features deep-filter
-
-# Cross-compile optimized Windows x86_64 executable from Linux (requires mingw-w64)
-cargo build --release --target x86_64-pc-windows-gnu --bin mumble-lite
-
-# Native Windows / Linux release build (optionally with libopus Deep PLC / DRED or DeepFilterNet3)
-cargo build --release --bin mumble-lite
-# Optional features:
-# cargo build --release --bin mumble-lite --no-default-features --features codec-libopus
-# cargo build --release --bin mumble-lite --features deep-filter
+# 在 Windows (MSVC) 上构建发布版
+cargo build --release --locked -p mumble-win --bin rustle
 ```
+
+Release 输出位于 `target/<triple>/release/rustle.exe`（已启用 `opt-level = "s"`、DSP 热路径 `opt-level = 3`、Fat LTO、`codegen-units = 1` 与 `strip = true`）。
+
+---
+
+## 仓库结构
+
+```text
+crates/
+  mumble-dsp/   # 实时音频 DSP（Opus 1.6.1、DeepFilterNet3、Silero VAD v6.2、AEC3、NetEQ、空间混音、提示音）
+  mumble-core/  # Mumble 协议会话、WASAPI 后端、配置、证书、头像与 Windows SAPI TTS
+  mumble-win/   # Windows 桌面客户端（Slint 软件渲染、自绘窗口、托盘、全局热键、8 页设置）
+.github/
+  workflows/    # ci.yml（Linux 测试 + Windows MSVC 检查）与 release.yml（Tag 自动打包发布）
+```
+
+---
+
+## 更新日志
+
+详见 [CHANGELOG.md](CHANGELOG.md)。
+
+---
+
+## 协议与致谢
+
+- 本项目代码采用 [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE) 双协议许可。
+- 内嵌的 Silero VAD v6.2 16 kHz 模型权重来自 [snakers4/silero-vad](https://github.com/snakers4/silero-vad)，遵循 MIT 许可（详见 [`crates/mumble-dsp/assets/SILERO_VAD_LICENSE.txt`](crates/mumble-dsp/assets/SILERO_VAD_LICENSE.txt)）。
+- 感谢 `opus1`、`deep-filter-rt`、`aec3`、`mumble-client-protocol` 与 `slint` 等开源项目。
