@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::net::UdpSocket;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,7 +37,12 @@ use mumble_win::{AppWindow, ComboPopup, I18n, RichHover, Theme, Tooltip};
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, Model, PhysicalSize};
 
-const SCREENSHOT_DIR: &str = "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/95fee02e-ab02-4803-9b22-e337d0fbdfed/scratch/screenshots";
+fn screenshot_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("RUSTLE_UI_SCREENSHOT_DIR").filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    std::env::temp_dir().join("rustle-ui-smoke-screenshots")
+}
 
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
@@ -178,8 +183,8 @@ fn capture_and_save_png(app: &AppWindow, width: u32, height: u32, filename: &str
     );
 
     let png = encode_rgba8_png(shot.width(), shot.height(), bytes);
-    let out_dir = Path::new(SCREENSHOT_DIR);
-    fs::create_dir_all(out_dir).expect("create screenshots dir");
+    let out_dir = screenshot_dir();
+    fs::create_dir_all(&out_dir).expect("create screenshots dir");
     let out_path = out_dir.join(filename);
     fs::write(&out_path, &png).expect("write PNG screenshot");
     assert!(
@@ -1031,8 +1036,9 @@ fn slint_ui_interactive_and_visual_screenshots() {
     }
     let _ = fs::remove_dir_all(&tmp_dir);
 
-    // Clear stale PNGs in SCREENSHOT_DIR so only current run's 15 PNGs remain
-    if let Ok(entries) = fs::read_dir(SCREENSHOT_DIR) {
+    // Clear stale PNGs in screenshot dir so only current run's PNGs remain
+    let shot_dir = screenshot_dir();
+    if let Ok(entries) = fs::read_dir(&shot_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) == Some("png") {
