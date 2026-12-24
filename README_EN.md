@@ -8,6 +8,8 @@ Current version: `v1.2.1` · MSRV: Rust `1.98` (Edition 2024) · License: [MIT](
 
 [![#MadeWithSlint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg#gh-light-mode-only)![#MadeWithSlint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-dark.svg#gh-dark-mode-only)](https://slint.dev)
 
+![Rustle UI Preview](docs/assets/rustle-hero-cover.png)
+
 ---
 
 ## Highlights

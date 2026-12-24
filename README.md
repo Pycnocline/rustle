@@ -8,6 +8,8 @@
 
 [![#MadeWithSlint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg#gh-light-mode-only)![#MadeWithSlint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-dark.svg#gh-dark-mode-only)](https://slint.dev)
 
+![Rustle 主界面预览](docs/assets/rustle-hero-cover.png)
+
 ---
 
 ## 核心特性
