@@ -61,7 +61,7 @@ impl Default for TxConfig {
             aec_initial_delay_ms: 40,
             transmit_mode: TransmitMode::Vad,
             vad_threshold: 0.45,
-            vad_min_db: -42.0,
+            vad_min_db: -60.0,
             vad_hangover_ms: 420,
             vad_preroll_ms: DEFAULT_PREROLL_MS,
             bitrate_bps: 40_000,
@@ -678,7 +678,6 @@ impl TxPipeline {
             if let Some(diag) = diagnostics {
                 diag.set_tx_state(0.0, false, ptt_active, false);
                 diag.clear_tx_processed();
-                diag.set_voiceprint_enroll_state(false, 0);
             }
             if self.was_transmitting {
                 self.was_transmitting = false;
@@ -753,11 +752,11 @@ impl TxPipeline {
             frame_rms(&self.processed_10ms)
         };
 
-        // Stage 3c: Post-DF3, pre-AGC RMS envelope (fast attack, ~40 ms decay) for near-field gate
+        // Stage 3c: Post-DF3, pre-AGC RMS envelope (fast attack, ~80 ms decay) for near-field gate
         self.gate_env_rms = if inst_rms >= self.gate_env_rms {
             inst_rms
         } else {
-            self.gate_env_rms * 0.78 + inst_rms * 0.22
+            self.gate_env_rms * 0.88 + inst_rms * 0.12
         };
         let gate_rms_db = linear_to_dbfs(self.gate_env_rms, -96.0);
 
@@ -776,8 +775,11 @@ impl TxPipeline {
                     self.completed_voiceprint = Some(done);
                     vp.set_profile(Some(done));
                     vad.reset();
+                    // Keep enrolling=true at 100% until EngineCmd::VoiceprintEnrolled commits cfg.
+                    (true, 100)
+                } else {
+                    (vp.is_enrolling(), vp.enroll_progress_pct())
                 }
-                (vp.is_enrolling(), vp.enroll_progress_pct())
             } else {
                 (false, 0)
             };
@@ -818,13 +820,14 @@ impl TxPipeline {
                         }
                         (true, 1.0, true, false, VadGateReason::Open, -1.0)
                     } else {
+                        let gate_was_open = vad.is_open();
                         let (vad_prob, pcm_16k) = vad.feed_and_score_10ms(&self.processed_10ms);
                         let (level_onset_ok, level_hold_ok) = if self.config.vad_min_db <= -59.5 {
                             (true, true)
                         } else {
                             (
                                 gate_rms_db >= self.config.vad_min_db,
-                                gate_rms_db >= self.config.vad_min_db - 8.0,
+                                gate_rms_db >= self.config.vad_min_db - 10.0,
                             )
                         };
                         let (spk_onset_ok, spk_hold_ok, vp_score) =
@@ -837,7 +840,7 @@ impl TxPipeline {
                                     vad_prob,
                                     gate_rms_db,
                                     self.config.voiceprint_threshold,
-                                    self.was_transmitting,
+                                    gate_was_open,
                                 );
                                 (vp.onset_ok, vp.hold_ok, vp.score)
                             } else {
@@ -879,7 +882,6 @@ impl TxPipeline {
         if let Some(diag) = diagnostics {
             diag.set_tx_state(vad_prob, vad_open, ptt_active, should_tx && !skip_encode);
             diag.set_tx_gate_metrics(gate_rms_db, gate_reason as u8, vp_score);
-            diag.set_voiceprint_enroll_state(false, 0);
         }
 
         if skip_encode {
@@ -1740,5 +1742,83 @@ mod tests {
 
         tx.set_packet_loss_hint(5);
         assert_eq!(tx.dred_duration_frames(), 8);
+    }
+
+    #[test]
+    fn tx_pipeline_default_config_transmits_quiet_clean_speech_without_chopping() {
+        let cfg = TxConfig::default();
+        assert!(cfg.vad_min_db <= -59.5);
+        let mut tx = TxPipeline::new(cfg).unwrap();
+        let diag = AtomicAudioDiagnostics::new();
+        tx.set_vad_prob_override(Some(0.90));
+
+        // Build ~1.5 s of quiet clean multi-vowel speech at -42 dBFS RMS (~0.00794)
+        const VOWELS: [(f32, f32, f32); 5] = [
+            (730.0, 1090.0, 2440.0),
+            (530.0, 1840.0, 2480.0),
+            (270.0, 2290.0, 3010.0),
+            (570.0, 840.0, 2410.0),
+            (300.0, 870.0, 2240.0),
+        ];
+        let mut phase = 0.0f32;
+        let mut sample_idx = 0usize;
+        let mut emitted_packets = 0usize;
+        let mut gate_open_frames = 0usize;
+        let mut blocked_frames = 0usize;
+
+        for step in 0..150usize {
+            let mut frame = [0.0f32; FRAME_SAMPLES_10MS];
+            let mut sq = 0.0f32;
+            for s in &mut frame {
+                let t = sample_idx as f32 / 48_000.0;
+                let (f1, f2, f3) = VOWELS[(sample_idx / 12_000) % VOWELS.len()];
+                sample_idx += 1;
+                let f0 = 140.0 + 16.0 * (TAU * 2.2 * t).sin();
+                phase += f0 / 48_000.0;
+                if phase >= 1.0 {
+                    phase -= 1.0;
+                }
+                let mut v = 0.0f32;
+                for h in 1..28 {
+                    let f = f0 * h as f32;
+                    if f >= 7_800.0 {
+                        break;
+                    }
+                    let g1 = (-((f - f1) / 95.0).powi(2)).exp();
+                    let g2 = 0.65 * (-((f - f2) / 140.0).powi(2)).exp();
+                    let g3 = 0.30 * (-((f - f3) / 190.0).powi(2)).exp();
+                    let tilt = 1.0 / (1.0 + f / 1200.0);
+                    v += (g1 + g2 + g3) * tilt * (TAU * h as f32 * phase).sin();
+                }
+                *s = v;
+                sq += v * v;
+            }
+            let rms = (sq / FRAME_SAMPLES_10MS as f32).sqrt().max(1e-6);
+            let gain = 0.00794 / rms; // -42 dBFS RMS
+            for s in &mut frame {
+                *s = (*s * gain).clamp(-0.95, 0.95);
+            }
+            if tx.process_capture_10ms(&frame, false, false, Some(&diag)).is_some() {
+                emitted_packets += 1;
+                while tx.take_pending_packet().is_some() {
+                    emitted_packets += 1;
+                }
+            }
+            if step >= 15 {
+                let d = diag.snapshot();
+                if d.tx_active {
+                    gate_open_frames += 1;
+                }
+                if d.vad_gate_reason == VadGateReason::BlockedByLevel as u8 {
+                    blocked_frames += 1;
+                }
+            }
+        }
+        assert_eq!(blocked_frames, 0, "default TxConfig must never block -42 dBFS clean speech");
+        assert!(
+            gate_open_frames >= 130,
+            "expected continuous transmission of quiet clean speech, got {gate_open_frames}/135"
+        );
+        assert!(emitted_packets >= 60, "expected >=60 Opus packets, got {emitted_packets}");
     }
 }

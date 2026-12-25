@@ -726,6 +726,18 @@ impl CoreEngine {
             CoreCommand::ToggleSelfDeaf => {
                 self.toggle_self_deaf();
             }
+            CoreCommand::StartVoiceprintEnroll => {
+                self.diagnostics.set_voiceprint_enroll_state(true, 0);
+                let _ = self
+                    .cmd_tx
+                    .send(EngineCmd::Public(CoreCommand::StartVoiceprintEnroll));
+            }
+            CoreCommand::CancelVoiceprintEnroll => {
+                self.diagnostics.set_voiceprint_enroll_state(false, 0);
+                let _ = self
+                    .cmd_tx
+                    .send(EngineCmd::Public(CoreCommand::CancelVoiceprintEnroll));
+            }
             other => {
                 let _ = self.cmd_tx.send(EngineCmd::Public(other));
             }
@@ -2619,7 +2631,6 @@ async fn network_control_loop(
                         }
                         enroll_active = false;
                         wake_gate.enroll_active.store(false, Ordering::Release);
-                        diagnostics.set_voiceprint_enroll_state(false, 100);
                         let profile = Some(vp.into());
                         applied_audio.speaker_profile = profile;
                         applied_audio.voiceprint_enabled = true;
@@ -2654,6 +2665,9 @@ async fn network_control_loop(
                             s.audio_settings.speaker_profile = profile;
                             s.audio_settings.voiceprint_enabled = true;
                         }
+                        // Clear enrolling AFTER config & snapshot commit so UI never sees
+                        // enrolling=false before speaker_profile is readable.
+                        diagnostics.set_voiceprint_enroll_state(false, 100);
                         sync_audio_streams(
                             active.is_some()
                                 || in_flight_connect.is_some()

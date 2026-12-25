@@ -35,7 +35,9 @@ pub struct SpeakerVoiceprint {
 
 impl SpeakerVoiceprint {
     pub fn is_valid(&self) -> bool {
-        if self.version != 1 || self.sample_frames < MIN_VALID_ENROLL_FRAMES {
+        if (self.version != 1 && self.version != 2)
+            || self.sample_frames < MIN_VALID_ENROLL_FRAMES
+        {
             return false;
         }
         for i in 0..VOICEPRINT_MFCC_DIMS {
@@ -79,6 +81,7 @@ struct FrameFeatures {
     mfcc: [f32; VOICEPRINT_MFCC_DIMS],
     log_f0: f32,
     prox: f32,
+    prox_v1: f32,
     log_centroid: f32,
     clarity: f32,
     voiced: bool,
@@ -94,6 +97,7 @@ pub struct VoiceprintEngine {
     bit_rev: [u16; FFT_SIZE],
     twiddle_cos: [f32; FFT_SIZE / 2],
     twiddle_sin: [f32; FFT_SIZE / 2],
+    deemph_pow_inv: [f32; FFT_BINS],
     mel_spans: [MelSpan; N_MEL_BANDS],
     mel_weights: Vec<f32>,
     dct: [[f32; N_MEL_BANDS]; VOICEPRINT_MFCC_DIMS],
@@ -117,6 +121,12 @@ pub struct VoiceprintEngine {
     burst_unvoiced_wait: u32,
     burst_score: f32,
     last_display_score: f32,
+    // Rolling voiced feature EMA to average out cross-vowel articulation swings
+    ema_valid: bool,
+    ema_mfcc: [f32; VOICEPRINT_MFCC_DIMS],
+    ema_log_f0: f32,
+    ema_prox: f32,
+    ema_centroid: f32,
 }
 
 impl Default for VoiceprintEngine {
@@ -155,6 +165,14 @@ impl VoiceprintEngine {
             let angle = -TAU * k as f32 / FFT_SIZE as f32;
             twiddle_cos[k] = angle.cos();
             twiddle_sin[k] = angle.sin();
+        }
+
+        // Inverse power response of pre-emphasis filter H(z) = 1 - 0.97 z^-1
+        let mut deemph_pow_inv = [1.0f32; FFT_BINS];
+        for (b, slot) in deemph_pow_inv.iter_mut().enumerate() {
+            let omega = TAU * b as f32 / FFT_SIZE as f32;
+            let resp = (1.0 + 0.97 * 0.97 - 2.0 * 0.97 * omega.cos()).max(1e-4);
+            *slot = 1.0 / resp;
         }
 
         let mut mel_spans = [MelSpan {
@@ -213,6 +231,7 @@ impl VoiceprintEngine {
             bit_rev,
             twiddle_cos,
             twiddle_sin,
+            deemph_pow_inv,
             mel_spans,
             mel_weights,
             dct,
@@ -233,6 +252,11 @@ impl VoiceprintEngine {
             burst_unvoiced_wait: 0,
             burst_score: 0.0,
             last_display_score: -1.0,
+            ema_valid: false,
+            ema_mfcc: [0.0; VOICEPRINT_MFCC_DIMS],
+            ema_log_f0: 0.0,
+            ema_prox: 0.0,
+            ema_centroid: 0.0,
         }
     }
 
@@ -285,6 +309,11 @@ impl VoiceprintEngine {
         self.burst_unvoiced_wait = 0;
         self.burst_score = 0.0;
         self.last_display_score = -1.0;
+        self.ema_valid = false;
+        self.ema_mfcc.fill(0.0);
+        self.ema_log_f0 = 0.0;
+        self.ema_prox = 0.0;
+        self.ema_centroid = 0.0;
     }
 
     fn push_16k(&mut self, pcm_16k: &[f32]) {
@@ -318,17 +347,18 @@ impl VoiceprintEngine {
             }
         }
 
-        // 2. YIN CMNDF pitch & voicing clarity over lags 42..=228 (70..380 Hz)
+        // 2. Newest-window YIN CMNDF: compare [256..512] against [256-tau..512-tau]
+        //    so pitch tracking follows newest audio without 16-32 ms lag.
         const YIN_COUNT: usize = YIN_WINDOW / YIN_STRIDE; // 128
         self.cmndf_buf[0] = 1.0;
         let mut running_sum = 0.0f32;
-        let even_a = &self.dc_even[..YIN_COUNT];
+        let even_a = &self.dc_even[YIN_COUNT..FFT_SIZE / 2]; // samples 256, 258, ..., 510
         for tau in 1..=YIN_MAX_LAG {
-            let half = tau >> 1;
+            let k = tau >> 1;
             let rhs = if (tau & 1) == 0 {
-                &self.dc_even[half..half + YIN_COUNT]
+                &self.dc_even[YIN_COUNT - k..FFT_SIZE / 2 - k]
             } else {
-                &self.dc_odd[half..half + YIN_COUNT]
+                &self.dc_odd[(YIN_COUNT - 1) - k..(FFT_SIZE / 2 - 1) - k]
             };
             let mut sum = 0.0f32;
             for (&a, &b) in even_a.iter().zip(rhs.iter()) {
@@ -343,12 +373,12 @@ impl VoiceprintEngine {
             };
         }
 
-        // Find first local minimum below 0.35, else global minimum
+        // Find first local minimum below 0.15 (standard YIN threshold), else global minimum
         let mut best_tau = YIN_MIN_LAG;
         let mut found_thresh = false;
         let mut tau = YIN_MIN_LAG;
         while tau <= YIN_MAX_LAG {
-            if self.cmndf_buf[tau] < 0.35 {
+            if self.cmndf_buf[tau] < 0.15 {
                 while tau + 1 <= YIN_MAX_LAG && self.cmndf_buf[tau + 1] < self.cmndf_buf[tau] {
                     tau += 1;
                 }
@@ -372,6 +402,21 @@ impl VoiceprintEngine {
                     best_tau = t;
                 }
             }
+        }
+        // Guard against octave-up locking on strong 2nd harmonics by checking 2 * best_tau
+        let dbl = best_tau * 2;
+        if dbl <= YIN_MAX_LAG {
+            let lo = dbl.saturating_sub(2).max(YIN_MIN_LAG);
+            let hi = (dbl + 2).min(YIN_MAX_LAG);
+            let mut sub_tau = best_tau;
+            let mut sub_val = self.cmndf_buf[best_tau] * 0.85;
+            for (t, &v) in self.cmndf_buf.iter().enumerate().take(hi + 1).skip(lo) {
+                if v < sub_val {
+                    sub_val = v;
+                    sub_tau = t;
+                }
+            }
+            best_tau = sub_tau;
         }
         let min_cmndf = self.cmndf_buf[best_tau];
         let refined_tau = if best_tau > YIN_MIN_LAG && best_tau < YIN_MAX_LAG {
@@ -397,6 +442,7 @@ impl VoiceprintEngine {
                 mfcc: [0.0; VOICEPRINT_MFCC_DIMS],
                 log_f0: 0.0,
                 prox: 0.0,
+                prox_v1: 0.0,
                 log_centroid: 0.0,
                 clarity,
                 voiced: false,
@@ -472,9 +518,20 @@ impl VoiceprintEngine {
             *out = sum;
         }
 
-        // 6. Near-field warmth ratio (bins 3..=16 vs 16..=102) & log2 spectral centroid
-        let low_e: f32 = self.power[3..=16].iter().copied().sum();
-        let mid_e: f32 = self.power[16..=102].iter().copied().sum();
+        // 6. Near-field warmth ratio: un-preemphasized disjoint bins (3..=15 vs 16..=102)
+        //    plus legacy v1 formula for backwards compatibility with saved v1 profiles.
+        let low_e_v1: f32 = self.power[3..=16].iter().copied().sum();
+        let mid_e_v1: f32 = self.power[16..=102].iter().copied().sum();
+        let prox_v1 = ((low_e_v1 + 1e-10) / (mid_e_v1 + 1e-10)).ln();
+
+        let mut low_e = 0.0f32;
+        for b in 3..=15 {
+            low_e += self.power[b] * self.deemph_pow_inv[b];
+        }
+        let mut mid_e = 0.0f32;
+        for b in 16..=102 {
+            mid_e += self.power[b] * self.deemph_pow_inv[b];
+        }
         let prox = ((low_e + 1e-10) / (mid_e + 1e-10)).ln();
 
         const BIN_HZ: f32 = SAMPLE_RATE_16K / FFT_SIZE as f32;
@@ -491,6 +548,7 @@ impl VoiceprintEngine {
             mfcc,
             log_f0: f0_hz.log2(),
             prox,
+            prox_v1,
             log_centroid: centroid_hz.log2(),
             clarity,
             voiced: true,
@@ -507,11 +565,11 @@ impl VoiceprintEngine {
         if !self.enrolling {
             return None;
         }
-        if vad_prob < 0.65 || clean_rms_db < -48.0 {
+        if vad_prob < 0.60 || clean_rms_db < -55.0 {
             return None;
         }
-        let feat = self.extract_features(0.52);
-        if !feat.voiced || feat.clarity < 0.52 {
+        let feat = self.extract_features(0.48);
+        if !feat.voiced || feat.clarity < 0.48 {
             return None;
         }
 
@@ -539,22 +597,22 @@ impl VoiceprintEngine {
             for i in 0..VOICEPRINT_MFCC_DIMS {
                 mfcc_mean[i] = self.welford_mean[i] as f32;
                 let std = (self.welford_m2[i] / denom).max(0.0).sqrt() as f32;
-                mfcc_std[i] = std.clamp(1.2, 8.0);
+                mfcc_std[i] = std.clamp(1.6, 8.0);
             }
             let log_f0_mean = self.welford_mean[VOICEPRINT_MFCC_DIMS] as f32;
             let log_f0_std = ((self.welford_m2[VOICEPRINT_MFCC_DIMS] / denom).max(0.0).sqrt() as f32)
-                .clamp(0.18, 0.55);
+                .clamp(0.24, 0.55);
             let prox_mean = self.welford_mean[VOICEPRINT_MFCC_DIMS + 1] as f32;
             let prox_std = ((self.welford_m2[VOICEPRINT_MFCC_DIMS + 1] / denom).max(0.0).sqrt()
                 as f32)
-                .clamp(0.45, 2.5);
+                .clamp(0.55, 2.5);
             let centroid_mean = self.welford_mean[VOICEPRINT_MFCC_DIMS + 2] as f32;
             let centroid_std = ((self.welford_m2[VOICEPRINT_MFCC_DIMS + 2] / denom).max(0.0).sqrt()
                 as f32)
-                .clamp(0.30, 1.5);
+                .clamp(0.35, 1.5);
 
             let profile = SpeakerVoiceprint {
-                version: 1,
+                version: 2,
                 mfcc_mean,
                 mfcc_std,
                 log_f0_mean,
@@ -573,6 +631,47 @@ impl VoiceprintEngine {
             }
         }
         None
+    }
+
+    #[inline]
+    fn score_features(
+        profile: &SpeakerVoiceprint,
+        mfcc: &[f32; VOICEPRINT_MFCC_DIMS],
+        log_f0: f32,
+        prox: f32,
+        log_centroid: f32,
+    ) -> f32 {
+        let mut d_mfcc_sq = 0.0f32;
+        let mut dot = 0.0f32;
+        let mut norm_a = 0.0f32;
+        let mut norm_b = 0.0f32;
+        for i in 0..VOICEPRINT_MFCC_DIMS {
+            let c = mfcc[i];
+            let mu = profile.mfcc_mean[i];
+            let std = profile.mfcc_std[i];
+            let z = ((c - mu) / std).clamp(-3.5, 3.5);
+            d_mfcc_sq += z * z;
+            dot += c * mu;
+            norm_a += c * c;
+            norm_b += mu * mu;
+        }
+        d_mfcc_sq /= VOICEPRINT_MFCC_DIMS as f32;
+        let cos_sim = if norm_a > 1e-12 && norm_b > 1e-12 {
+            (dot / (norm_a.sqrt() * norm_b.sqrt())).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let s_mfcc = 0.60 * (-0.22 * d_mfcc_sq).exp() + 0.40 * ((cos_sim + 1.0) * 0.5);
+
+        let d_f0 = (log_f0 - profile.log_f0_mean).abs() / profile.log_f0_std;
+        let s_f0 = (-0.22 * d_f0 * d_f0).exp();
+
+        let dp = ((prox - profile.prox_mean) / profile.prox_std).clamp(-3.5, 3.5);
+        let dc = ((log_centroid - profile.centroid_mean) / profile.centroid_std).clamp(-3.5, 3.5);
+        let d_shape = 0.5 * dp * dp + 0.5 * dc * dc;
+        let s_shape = (-0.18 * d_shape).exp();
+
+        (0.60 * s_mfcc + 0.30 * s_f0 + 0.10 * s_shape).clamp(0.0, 1.0)
     }
 
     pub fn evaluate_16k(
@@ -607,41 +706,54 @@ impl VoiceprintEngine {
             let feat = self.extract_features(0.48);
             if feat.voiced {
                 is_voiced = true;
-                let mut d_mfcc_sq = 0.0f32;
-                let mut dot = 0.0f32;
-                let mut norm_a = 0.0f32;
-                let mut norm_b = 0.0f32;
-                for i in 0..VOICEPRINT_MFCC_DIMS {
-                    let c = feat.mfcc[i];
-                    let mu = profile.mfcc_mean[i];
-                    let std = profile.mfcc_std[i];
-                    let z = (c - mu) / std;
-                    d_mfcc_sq += z * z;
-                    dot += c * mu;
-                    norm_a += c * c;
-                    norm_b += mu * mu;
-                }
-                d_mfcc_sq /= VOICEPRINT_MFCC_DIMS as f32;
-                let cos_sim = if norm_a > 1e-12 && norm_b > 1e-12 {
-                    (dot / (norm_a.sqrt() * norm_b.sqrt())).clamp(-1.0, 1.0)
+                let prox_val = if profile.version == 1 {
+                    feat.prox_v1
                 } else {
-                    0.0
+                    feat.prox
                 };
-                let s_mfcc = 0.55 * (-0.28 * d_mfcc_sq).exp() + 0.45 * ((cos_sim + 1.0) * 0.5);
-
-                let d_f0 = (feat.log_f0 - profile.log_f0_mean).abs() / profile.log_f0_std;
-                let s_f0 = (-0.25 * d_f0 * d_f0).exp();
-
-                let dp = (feat.prox - profile.prox_mean) / profile.prox_std;
-                let dc = (feat.log_centroid - profile.centroid_mean) / profile.centroid_std;
-                let d_shape = 0.5 * dp * dp + 0.5 * dc * dc;
-                let s_shape = (-0.20 * d_shape).exp();
-
-                let frame_score = (0.55 * s_mfcc + 0.30 * s_f0 + 0.15 * s_shape).clamp(0.0, 1.0);
-                if self.burst_voiced_frames == 0 {
-                    self.burst_score = frame_score;
+                if !self.ema_valid {
+                    self.ema_mfcc = feat.mfcc;
+                    self.ema_log_f0 = feat.log_f0;
+                    self.ema_prox = prox_val;
+                    self.ema_centroid = feat.log_centroid;
+                    self.ema_valid = true;
                 } else {
-                    self.burst_score = self.burst_score * 0.65 + frame_score * 0.35;
+                    const A: f32 = 0.35;
+                    for i in 0..VOICEPRINT_MFCC_DIMS {
+                        self.ema_mfcc[i] = self.ema_mfcc[i] * (1.0 - A) + feat.mfcc[i] * A;
+                    }
+                    self.ema_log_f0 = self.ema_log_f0 * (1.0 - A) + feat.log_f0 * A;
+                    self.ema_prox = self.ema_prox * (1.0 - A) + prox_val * A;
+                    self.ema_centroid = self.ema_centroid * (1.0 - A) + feat.log_centroid * A;
+                }
+
+                let frame_score = Self::score_features(
+                    &profile,
+                    &feat.mfcc,
+                    feat.log_f0,
+                    prox_val,
+                    feat.log_centroid,
+                );
+                let ema_score = Self::score_features(
+                    &profile,
+                    &self.ema_mfcc,
+                    self.ema_log_f0,
+                    self.ema_prox,
+                    self.ema_centroid,
+                );
+                let effective_score = if self.burst_voiced_frames >= 2 {
+                    frame_score.max(ema_score)
+                } else {
+                    frame_score
+                };
+
+                if self.burst_voiced_frames == 0 {
+                    self.burst_score = effective_score;
+                } else if effective_score > self.burst_score {
+                    // Fast upward recovery so owner is not dragged down by a prior bystander.
+                    self.burst_score = self.burst_score * 0.50 + effective_score * 0.50;
+                } else {
+                    self.burst_score = self.burst_score * 0.65 + effective_score * 0.35;
                 }
                 self.burst_voiced_frames = self.burst_voiced_frames.saturating_add(1);
                 self.burst_unvoiced_wait = 0;
@@ -718,6 +830,52 @@ mod tests {
         out
     }
 
+    fn synth_multi_vowel_speaker_16k(
+        base_f0: f32,
+        formant_scale: f32,
+        tilt_hz: f32,
+        amp: f32,
+        vowels: &[(f32, f32, f32)],
+        frames_per_vowel: usize,
+        cycles: usize,
+    ) -> Vec<[f32; 160]> {
+        let mut out = Vec::with_capacity(vowels.len() * frames_per_vowel * cycles);
+        let mut phase = 0.0f32;
+        let mut sample_idx = 0usize;
+        for _ in 0..cycles {
+            for &(f1, f2, f3) in vowels {
+                let sf = (f1 * formant_scale, f2 * formant_scale, f3 * formant_scale);
+                for _ in 0..frames_per_vowel {
+                    let mut frame = [0.0f32; 160];
+                    for s in &mut frame {
+                        let t = sample_idx as f32 / SAMPLE_RATE_16K;
+                        sample_idx += 1;
+                        let f0 = base_f0 + (base_f0 * 0.08) * (TAU * 1.4 * t).sin();
+                        phase += f0 / SAMPLE_RATE_16K;
+                        if phase >= 1.0 {
+                            phase -= 1.0;
+                        }
+                        let mut v = 0.0f32;
+                        for h in 1..30 {
+                            let f = f0 * h as f32;
+                            if f >= 7_800.0 {
+                                break;
+                            }
+                            let g1 = (-((f - sf.0) / 110.0).powi(2)).exp();
+                            let g2 = 0.70 * (-((f - sf.1) / 160.0).powi(2)).exp();
+                            let g3 = 0.35 * (-((f - sf.2) / 220.0).powi(2)).exp();
+                            let tilt = 1.0 / (1.0 + f / tilt_hz);
+                            v += (g1 + g2 + g3) * tilt * (TAU * h as f32 * phase).sin();
+                        }
+                        *s = (v * amp).clamp(-0.95, 0.95);
+                    }
+                    out.push(frame);
+                }
+            }
+        }
+        out
+    }
+
     #[test]
     fn enroll_and_verify_separates_distinct_speakers_and_is_level_invariant() {
         let mut eng = VoiceprintEngine::new();
@@ -737,6 +895,7 @@ mod tests {
         }
         let profile = profile.expect("speaker A should finish enrolling");
         assert!(profile.is_valid());
+        assert_eq!(profile.version, 2);
         assert!(!eng.is_enrolling());
         assert_eq!(profile.sample_frames, VOICEPRINT_ENROLL_TARGET_FRAMES);
 
@@ -768,6 +927,98 @@ mod tests {
         let res_b = score_speaker(&mut eng, &spk_b, -24.0);
         assert!(res_b.score < 0.52, "speaker B score too high: {}", res_b.score);
         assert!(!res_b.onset_ok, "speaker B must be rejected at threshold 0.58");
+    }
+
+    #[test]
+    fn yin_avoids_octave_jump_on_strong_second_harmonic() {
+        let mut eng = VoiceprintEngine::new();
+        let f0_true = 130.0f32;
+        let mut buf = [0.0f32; FFT_SIZE];
+        for (i, s) in buf.iter_mut().enumerate() {
+            let t = i as f32 / SAMPLE_RATE_16K;
+            // 2nd harmonic 1.8x stronger than fundamental — classic octave-up failure case
+            *s = 0.25 * (TAU * f0_true * t).sin()
+                + 0.45 * (TAU * 2.0 * f0_true * t).sin()
+                + 0.20 * (TAU * 3.0 * f0_true * t).sin();
+        }
+        eng.push_16k(&buf);
+        let feat = eng.extract_features(0.45);
+        assert!(feat.voiced, "harmonic test signal must be detected as voiced");
+        let f0_est = feat.log_f0.exp2();
+        let rel_err = (f0_est - f0_true).abs() / f0_true;
+        assert!(
+            rel_err < 0.05,
+            "YIN octave error: expected ~{f0_true} Hz, got {f0_est:.1} Hz (rel_err={rel_err:.3})"
+        );
+    }
+
+    #[test]
+    fn enroll_multi_vowel_passes_unseen_single_vowel_and_pitch_inflection_and_rejects_bystander() {
+        let vowels = [
+            (730.0, 1090.0, 2440.0), // /a/
+            (530.0, 1840.0, 2480.0), // /e/
+            (270.0, 2290.0, 3010.0), // /i/
+            (570.0, 840.0, 2410.0),  // /o/
+            (300.0, 870.0, 2240.0),  // /u/
+        ];
+        // Speaker A: baritone, vocal tract scale 1.0
+        let spk_a_enroll =
+            synth_multi_vowel_speaker_16k(125.0, 1.0, 1000.0, 0.14, &vowels, 25, 3);
+        // Owner single vowel /i/ at quiet -48 dBFS and +3 semitone pitch inflection (125 * 2^(3/12) ~= 148.7 Hz)
+        let spk_a_single_i_inflected =
+            synth_multi_vowel_speaker_16k(148.7, 1.0, 1000.0, 0.02, &[vowels[2]], 50, 1);
+        // Bystander Speaker B: distinct pitch & vocal tract
+        let spk_b = synth_multi_vowel_speaker_16k(245.0, 1.35, 2200.0, 0.14, &vowels, 20, 1);
+
+        let mut eng = VoiceprintEngine::new();
+        eng.start_enroll();
+        let mut profile = None;
+        for f in &spk_a_enroll {
+            if let Some(p) = eng.push_enroll_frame(f, 0.90, -48.0) {
+                profile = Some(p);
+                break;
+            }
+        }
+        let profile = profile.expect("quiet -48 dBFS multi-vowel enrollment should complete");
+        assert!(profile.is_valid());
+        eng.set_profile(Some(profile));
+
+        // 1. Single vowel /i/ + +3 semitone pitch shift + quiet -48 dBFS must pass
+        eng.reset_utterance();
+        let mut res_a = VoiceprintVerifyResult {
+            onset_ok: false,
+            hold_ok: false,
+            score: -1.0,
+            is_voiced: false,
+        };
+        for f in &spk_a_single_i_inflected {
+            res_a = eng.evaluate_16k(f, 0.90, -48.0, 0.58, false);
+        }
+        assert!(
+            res_a.onset_ok && res_a.score >= 0.58,
+            "owner single vowel /i/ with +3 st pitch shift failed: {res_a:?}"
+        );
+
+        // 2. Bystander Speaker B must be rejected
+        eng.reset_utterance();
+        let mut res_b = res_a;
+        for f in &spk_b[..50] {
+            res_b = eng.evaluate_16k(f, 0.90, -24.0, 0.58, false);
+        }
+        assert!(
+            !res_b.onset_ok && res_b.score < 0.55,
+            "bystander must be rejected: {res_b:?}"
+        );
+
+        // 3. Owner speaking immediately after bystander (no silence reset) recovers quickly
+        let mut res_recover = res_b;
+        for f in &spk_a_single_i_inflected[..30] {
+            res_recover = eng.evaluate_16k(f, 0.90, -48.0, 0.58, false);
+        }
+        assert!(
+            res_recover.onset_ok && res_recover.score >= 0.58,
+            "owner must recover quickly after bystander: {res_recover:?}"
+        );
     }
 
     #[test]

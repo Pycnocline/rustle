@@ -20,7 +20,7 @@ use slint::{
 
 use crate::file_dialog::{
     MAX_CLIP_IMAGES, is_supported_image_ext, parse_dropped_shortcut_url, pick_audio_file,
-    pick_image_file, read_clipboard_media, save_image_file,
+    pick_image_file, read_clipboard_media, save_image_file, write_clipboard_text,
 };
 use crate::i18n::{
     format_connection_status, format_connection_tooltip, format_diag_line, format_diag_tooltip,
@@ -2799,6 +2799,7 @@ impl UiRuntime {
                             prev && !diag.voiceprint_enrolling
                         };
                         if finished && let Some(frames) = frames_opt {
+                            state_tick.borrow_mut().last_preview_audio = None;
                             app.set_set_vp_has_profile(true);
                             app.set_set_vp_frames(frames);
                             app.set_set_vp_enabled(true);
@@ -4040,7 +4041,7 @@ pub fn bind_app_window(
                     let op_w: Vec<u16> = "open\0".encode_utf16().collect();
                     let url_w: Vec<u16> = raw.encode_utf16().chain(std::iter::once(0)).collect();
                     unsafe {
-                        let _ = ShellExecuteW(
+                        let res = ShellExecuteW(
                             None,
                             PCWSTR(op_w.as_ptr()),
                             PCWSTR(url_w.as_ptr()),
@@ -4048,13 +4049,96 @@ pub fn bind_app_window(
                             PCWSTR::null(),
                             SW_SHOWNORMAL,
                         );
+                        if (res.0 as isize) <= 32 {
+                            tracing::warn!(
+                                "ShellExecuteW failed for URL ({raw}): code={}",
+                                res.0 as isize
+                            );
+                        }
                     }
                 }
                 #[cfg(not(windows))]
                 {
-                    let _ = std::process::Command::new("xdg-open").arg(raw).spawn();
+                    if let Err(e) = std::process::Command::new("xdg-open").arg(raw).spawn() {
+                        tracing::warn!("xdg-open failed for URL ({raw}): {e}");
+                    }
                 }
             }
+        });
+    }
+
+    {
+        app.on_copy_text(move |text| {
+            let _ = write_clipboard_text(text.as_str());
+        });
+    }
+
+    {
+        let app_w = app.as_weak();
+        let in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.on_check_for_updates(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            if in_flight.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return;
+            }
+            let zh = app.global::<crate::I18n>().get_zh();
+            app.set_update_check_state(1);
+            app.set_update_check_text(tr(zh, "正在检查更新…", "Checking for updates…").into());
+
+            let in_flight_done = Arc::clone(&in_flight);
+            let app_w_bg = app.as_weak();
+            let current_ver = env!("CARGO_PKG_VERSION");
+            std::thread::spawn(move || {
+                let outcome = crate::update_check::check_latest_release(current_ver);
+                in_flight_done.store(false, std::sync::atomic::Ordering::Release);
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(app) = app_w_bg.upgrade() else {
+                        return;
+                    };
+                    let zh = app.global::<crate::I18n>().get_zh();
+                    match outcome {
+                        crate::update_check::UpdateCheckOutcome::UpToDate { latest, .. } => {
+                            app.set_update_check_state(2);
+                            app.set_update_check_text(
+                                if zh {
+                                    format!("已是最新版本（v{latest}）")
+                                } else {
+                                    format!("Up to date (v{latest})")
+                                }
+                                .into(),
+                            );
+                        }
+                        crate::update_check::UpdateCheckOutcome::UpdateAvailable {
+                            latest,
+                            url,
+                            ..
+                        } => {
+                            app.set_update_download_url(url.into());
+                            app.set_update_check_state(3);
+                            app.set_update_check_text(
+                                if zh {
+                                    format!("发现新版本 v{latest}，可前往下载。")
+                                } else {
+                                    format!("Update available: v{latest}")
+                                }
+                                .into(),
+                            );
+                        }
+                        crate::update_check::UpdateCheckOutcome::Failed(err) => {
+                            tracing::warn!("update check failed: {err}");
+                            app.set_update_check_state(4);
+                            app.set_update_check_text(
+                                tr(
+                                    zh,
+                                    "检查更新失败，请稍后重试或打开 Releases 页面。",
+                                    "Update check failed. Try again or open Releases.",
+                                )
+                                .into(),
+                            );
+                        }
+                    }
+                });
+            });
         });
     }
 
@@ -4829,6 +4913,7 @@ pub fn bind_app_window(
                 let changed = {
                     let mut st = rt.state.borrow_mut();
                     st.vp_enroll_seen_active = true;
+                    st.mic_monitor_cache.enrolling = Some(true);
                     if st.last_preview_audio.as_ref() != Some(&audio) {
                         st.last_preview_audio = Some(audio.clone());
                         true
@@ -4836,10 +4921,10 @@ pub fn bind_app_window(
                         false
                     }
                 };
+                c.send(CoreCommand::StartVoiceprintEnroll);
                 if changed {
                     c.send(CoreCommand::PreviewAudioSettings(audio));
                 }
-                c.send(CoreCommand::StartVoiceprintEnroll);
             }
             app.set_set_vp_enrolling(true);
             app.set_set_vp_enroll_pct(0.0);
@@ -4928,6 +5013,7 @@ pub fn bind_app_window(
             };
             let (diag, active) = {
                 let c = core.borrow();
+                c.send(CoreCommand::SetAudioPreview(enabled));
                 if enabled && in_settings && let Some(app) = app_w.upgrade() {
                     let base_audio = c.with_config(|cfg| cfg.audio.clone());
                     let audio = read_audio_preview_from_ui(&app, &base_audio);
@@ -4944,7 +5030,6 @@ pub fn bind_app_window(
                         c.send(CoreCommand::PreviewAudioSettings(audio));
                     }
                 }
-                c.send(CoreCommand::SetAudioPreview(enabled));
                 (c.diagnostics_snapshot(), enabled || c.is_audio_active())
             };
             if let Some(app) = app_w.upgrade() {
@@ -4979,6 +5064,7 @@ pub fn bind_app_window(
             };
             let (diag, active) = {
                 let c = core.borrow();
+                c.send(CoreCommand::SetLoopbackTest(enabled));
                 if enabled && in_settings && let Some(app) = app_w.upgrade() {
                     let base_audio = c.with_config(|cfg| cfg.audio.clone());
                     let audio = read_audio_preview_from_ui(&app, &base_audio);
@@ -4995,7 +5081,6 @@ pub fn bind_app_window(
                         c.send(CoreCommand::PreviewAudioSettings(audio));
                     }
                 }
-                c.send(CoreCommand::SetLoopbackTest(enabled));
                 (c.diagnostics_snapshot(), enabled || c.is_audio_active())
             };
             if let Some(app) = app_w.upgrade() {

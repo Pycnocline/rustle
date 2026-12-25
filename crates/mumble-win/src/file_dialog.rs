@@ -677,6 +677,74 @@ pub fn read_clipboard_media() -> Option<ClipboardMedia> {
     None
 }
 
+#[cfg(windows)]
+pub fn write_clipboard_text(text: &str) -> bool {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        let ok = (|| {
+            if EmptyClipboard().is_err() {
+                return false;
+            }
+            let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
+                return false;
+            };
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                let _ = GlobalFree(Some(hmem));
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), ptr.cast::<u8>(), byte_len);
+            let _ = GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))).is_err() {
+                let _ = GlobalFree(Some(hmem));
+                return false;
+            }
+            true
+        })();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+#[cfg(not(windows))]
+pub fn write_clipboard_text(text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    for (prog, args) in [
+        ("wl-copy", &[][..]),
+        ("xclip", &["-selection", "clipboard", "-in"][..]),
+    ] {
+        if let Ok(mut child) = Command::new(prog)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if child.wait().is_ok_and(|s| s.success()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -26,6 +26,7 @@ import {
     RichHoverCard,
     RichImageModel,
     RichLinkModel,
+    SelectableChatText,
     Theme,
     ToolbarChip,
     Tooltip,
@@ -256,7 +257,9 @@ export component AppWindow inherits Window {
         } else if (id == "collapse-all") {
             root.collapse-all-channels();
         } else if (id == "update") {
-            root.chat-link-clicked("https://github.com/Pycnocline/rustle/releases");
+            root.dismiss-overlays();
+            root.active-modal = "about";
+            root.check-for-updates();
         } else if (id == "about") {
             root.dismiss-overlays();
             root.active-modal = "about";
@@ -541,7 +544,7 @@ export component AppWindow inherits Window {
     in-out property <bool> set-rx-advanced: false;
     in-out property <bool> set-cues-custom-expanded: false;
     in-out property <float> set-mic-gain-db: 0.0;
-    in-out property <float> set-vad-min-db: -42.0;
+    in-out property <float> set-vad-min-db: -60.0;
     in-out property <float> set-vad-thresh-pct: 45.0;
     in-out property <float> set-vad-hangover-ms: 420.0;
     in-out property <float> set-vad-preroll-ms: 120.0;
@@ -714,7 +717,13 @@ export component AppWindow inherits Window {
     callback exit-dm-chat();
     callback clear-chat-clicked();
     callback chat-sender-clicked(int);
+    in-out property <int> update-check-state: 0; // 0=idle, 1=checking, 2=up-to-date, 3=available, 4=error
+    in-out property <string> update-check-text: "";
+    in-out property <string> update-download-url: "https://github.com/Pycnocline/rustle/releases";
+
     callback chat-link-clicked(string);
+    callback copy-text(string);
+    callback check-for-updates();
     callback send-chat(string);
     callback try-paste-chat-image() -> bool;
     callback remove-pending-chat-image(int);
@@ -898,6 +907,7 @@ export component AppWindow inherits Window {
                     root.clear-pending-chat-images();
                     return accept;
                 }
+                root-keys.focus();
             }
             if (root.active-modal == "image-viewer") {
                 if (event.text == "+" || event.text == "=") {
@@ -1880,14 +1890,12 @@ export component AppWindow inherits Window {
 
                                             HorizontalLayout {
                                                 spacing: 12px;
-                                                Text {
+                                                SelectableChatText {
                                                     horizontal-stretch: 1;
                                                     min-width: 0px;
                                                     text: msg.sender != "" ? msg.sender : msg.body;
                                                     font-size: Theme.fs-label-sm;
-                                                    font-weight: 500;
-                                                    color: Theme.text-muted;
-                                                    wrap: word-wrap;
+                                                    text-color: Theme.text-muted;
                                                 }
                                                 Text {
                                                     horizontal-stretch: 0;
@@ -1900,11 +1908,10 @@ export component AppWindow inherits Window {
                                                 }
                                             }
 
-                                            if msg.sender != "" && msg.body != "" : Text {
+                                            if msg.sender != "" && msg.body != "" : SelectableChatText {
                                                 text: msg.body;
                                                 font-size: Theme.fs-body-sm;
-                                                color: Theme.text-muted;
-                                                wrap: word-wrap;
+                                                text-color: Theme.text-muted;
                                             }
 
                                             if msg.has-links : VerticalLayout {
@@ -1934,8 +1941,23 @@ export component AppWindow inherits Window {
                                                             overflow: elide;
                                                         }
                                                     }
+                                                    sys-link-ctx := ContextMenuArea {
+                                                        enabled: false;
+                                                        Menu {
+                                                            MenuItem {
+                                                                title: I18n.zh ? "复制链接" : "Copy link";
+                                                                activated => { root.copy-text(lnk.url); }
+                                                            }
+                                                        }
+                                                    }
                                                     sys-link-ta := TouchArea {
                                                         mouse-cursor: pointer;
+                                                        pointer-event(ev) => {
+                                                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                                                Tooltip.hide();
+                                                                sys-link-ctx.show({ x: self.mouse-x, y: self.mouse-y });
+                                                            }
+                                                        }
                                                         clicked => { root.chat-link-clicked(lnk.url); }
                                                     }
                                                 }
@@ -2025,11 +2047,10 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    if !msg.is-system && msg.body != "" : Text {
+                                    if !msg.is-system && msg.body != "" : SelectableChatText {
                                         text: msg.body;
                                         font-size: Theme.fs-body-md;
-                                        color: Theme.text;
-                                        wrap: word-wrap;
+                                        text-color: Theme.text;
                                     }
 
                                     if !msg.is-system && msg.has-inline-image : HorizontalLayout {
@@ -2127,8 +2148,23 @@ export component AppWindow inherits Window {
                                                         overflow: elide;
                                                     }
                                                 }
+                                                link-ctx := ContextMenuArea {
+                                                    enabled: false;
+                                                    Menu {
+                                                        MenuItem {
+                                                            title: I18n.zh ? "复制链接" : "Copy link";
+                                                            activated => { root.copy-text(lnk.url); }
+                                                        }
+                                                    }
+                                                }
                                                 link-ta := TouchArea {
                                                     mouse-cursor: pointer;
+                                                    pointer-event(ev) => {
+                                                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                                            Tooltip.hide();
+                                                            link-ctx.show({ x: self.mouse-x, y: self.mouse-y });
+                                                        }
+                                                    }
                                                     changed has-hover => {
                                                         if (self.has-hover) {
                                                             Tooltip.show(I18n.zh ? "点击打开链接" : "Open URL", lnk.url, self.absolute-position.x, self.absolute-position.y, self.width, self.height);
@@ -3395,6 +3431,17 @@ export component AppWindow inherits Window {
                             color: Theme.text-muted;
                             wrap: word-wrap;
                         }
+                        if root.update-check-state != 0 && root.update-check-text != "" : Text {
+                            text: root.update-check-text;
+                            font-size: Theme.fs-label-sm;
+                            font-weight: root.update-check-state == 3 ? 500 : 400;
+                            color: root.update-check-state == 2
+                                ? Theme.ok-text
+                                : (root.update-check-state == 3
+                                    ? Theme.accent
+                                    : (root.update-check-state == 4 ? Theme.warn-text : Theme.text-muted));
+                            wrap: word-wrap;
+                        }
                     }
                 }
 
@@ -3407,6 +3454,33 @@ export component AppWindow inherits Window {
                         padding-right: 16px;
                         alignment: end;
                         spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            AppButton {
+                                text: I18n.zh ? "检查更新" : "Check Updates";
+                                ghost: true;
+                                disabled: root.update-check-state == 1;
+                                clicked => { root.check-for-updates(); }
+                            }
+                        }
+                        if root.update-check-state == 4 : VerticalLayout {
+                            alignment: center;
+                            AppButton {
+                                text: "Releases";
+                                icon-name: "link";
+                                ghost: true;
+                                clicked => { root.chat-link-clicked("https://github.com/Pycnocline/rustle/releases"); }
+                            }
+                        }
+                        if root.update-check-state == 3 : VerticalLayout {
+                            alignment: center;
+                            AppButton {
+                                text: I18n.zh ? "下载更新" : "Download";
+                                primary: true;
+                                icon-name: "download";
+                                clicked => { root.chat-link-clicked(root.update-download-url); }
+                            }
+                        }
                         VerticalLayout {
                             alignment: center;
                             AppButton {

@@ -2260,7 +2260,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
     let label = match preset_id {
         1 => {
             app.set_set_vad_thresh_pct(35.0);
-            app.set_set_vad_min_db(-44.0);
+            app.set_set_vad_min_db(-60.0);
             app.set_set_vad_hangover_ms(280.0);
             app.set_set_vad_preroll_ms(100.0);
             app.set_set_mic_gain_db(0.0);
@@ -2290,7 +2290,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
         }
         2 => {
             app.set_set_vad_thresh_pct(62.0);
-            app.set_set_vad_min_db(-36.0);
+            app.set_set_vad_min_db(-46.0);
             app.set_set_vad_hangover_ms(480.0);
             app.set_set_vad_preroll_ms(140.0);
             app.set_set_mic_gain_db(0.0);
@@ -2351,7 +2351,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
         }
         _ => {
             app.set_set_vad_thresh_pct(45.0);
-            app.set_set_vad_min_db(-42.0);
+            app.set_set_vad_min_db(-60.0);
             app.set_set_vad_hangover_ms(420.0);
             app.set_set_vad_preroll_ms(120.0);
             app.set_set_mic_gain_db(0.0);

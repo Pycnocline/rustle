@@ -73,7 +73,8 @@ fn acquire_shared_df_tract() -> Result<(DfTract, Arc<SharedDfTemplate>), String>
 
     let r_params = RuntimeParams::default_with_ch(1)
         .with_atten_lim(18.0)
-        .with_post_filter(0.02);
+        .with_post_filter(0.0)
+        .with_thresholds(-15.5, 30.0, 20.0);
     let df_params = DfParams::default();
     let built = DfTract::new(df_params, &r_params).map_err(|e| format!("{e:#}"))?;
     let built_arc = Arc::new(SharedDfTemplate {
@@ -146,6 +147,10 @@ impl Hpf80Hz {
     }
 }
 
+const DF_COND_TARGET_RMS: f32 = 0.12; // ~ -18.5 dBFS operating point for DeepFilterNet3
+const DF_COND_MIN_ACTIVE_RMS: f32 = 1.0e-3; // -60 dBFS floor so silence does not ramp gain
+const DF_COND_MAX_GAIN: f32 = 12.0; // +21.6 dB max pre-conditioning boost
+
 /// Real-time pure-Rust DeepFilterNet3 denoiser + dereverberator (48 kHz / 10 ms frames).
 /// Clones immutable compiled ONNX plan weights from a lazy global cache so multiple
 /// TX/RX instances share weights in RAM while keeping strictly isolated GRU/STFT state.
@@ -154,9 +159,13 @@ pub struct DeepFilterEngine {
     df: DfTract,
     shared_template: Arc<SharedDfTemplate>,
     strength: DeepFilterStrength,
+    raw_arr: Array2<f32>,
     in_arr: Array2<f32>,
     out_arr: Array2<f32>,
     last_lsnr_db: f32,
+    level_env: f32,
+    has_level_env: bool,
+    pre_gain: f32,
 }
 
 impl DeepFilterEngine {
@@ -171,10 +180,21 @@ impl DeepFilterEngine {
             df,
             shared_template,
             strength,
+            raw_arr: Array2::zeros((ch, hop)),
             in_arr: Array2::zeros((ch, hop)),
             out_arr: Array2::zeros((ch, hop)),
             last_lsnr_db: 0.0,
+            level_env: DF_COND_TARGET_RMS,
+            has_level_env: false,
+            pre_gain: 1.0,
         })
+    }
+
+    #[inline]
+    fn reset_conditioning(&mut self) {
+        self.level_env = DF_COND_TARGET_RMS;
+        self.has_level_env = false;
+        self.pre_gain = 1.0;
     }
 
     #[inline]
@@ -184,11 +204,15 @@ impl DeepFilterEngine {
 
     pub fn set_strength(&mut self, strength: DeepFilterStrength) {
         if self.strength != strength {
+            let was_enabled = self.strength.is_enabled();
             self.strength = strength;
             self.df.set_atten_lim(strength.atten_lim_db());
             self.df.set_pf_beta(strength.post_filter_beta());
             if !strength.is_enabled() {
                 self.last_lsnr_db = 35.0;
+                self.reset_conditioning();
+            } else if !was_enabled {
+                self.reset_conditioning();
             }
         }
     }
@@ -206,9 +230,11 @@ impl DeepFilterEngine {
         if self.hpf.is_some() {
             self.hpf = Some(Hpf80Hz::new());
         }
+        self.raw_arr.fill(0.0);
         self.in_arr.fill(0.0);
         self.out_arr.fill(0.0);
         self.last_lsnr_db = if self.strength.is_enabled() { 0.0 } else { 35.0 };
+        self.reset_conditioning();
     }
 
     #[inline]
@@ -226,14 +252,51 @@ impl DeepFilterEngine {
             self.last_lsnr_db = 35.0;
             return 35.0;
         }
-        if let Some(dst) = self.in_arr.as_slice_mut() {
-            let n = dst.len().min(FRAME_SAMPLES_10MS);
-            for (d, &s) in dst[..n].iter_mut().zip(&frame[..n]) {
-                *d = if s.is_finite() {
-                    s.clamp(-0.99, 0.99)
-                } else {
-                    0.0
-                };
+
+        let mut sum_sq = 0.0f32;
+        let mut frame_peak = 0.0f32;
+        for &s in frame.iter() {
+            let x = if s.is_finite() { s } else { 0.0 };
+            sum_sq += x * x;
+            let a = x.abs();
+            if a > frame_peak {
+                frame_peak = a;
+            }
+        }
+        let frame_rms = (sum_sq / FRAME_SAMPLES_10MS as f32).sqrt();
+
+        if frame_rms > DF_COND_MIN_ACTIVE_RMS {
+            let level_meas = frame_rms.max(frame_peak * 0.45);
+            if !self.has_level_env {
+                self.level_env = level_meas;
+                self.has_level_env = true;
+            } else if level_meas > self.level_env {
+                self.level_env = self.level_env * 0.85 + level_meas * 0.15;
+            } else {
+                self.level_env = self.level_env * 0.99 + level_meas * 0.01;
+            }
+        }
+        let target_gain =
+            (DF_COND_TARGET_RMS / self.level_env.max(0.01)).clamp(1.0, DF_COND_MAX_GAIN);
+        let mut next_gain = target_gain
+            .min(self.pre_gain * 1.15)
+            .max(self.pre_gain * 0.80)
+            .clamp(1.0, DF_COND_MAX_GAIN);
+        if frame_peak * next_gain > 0.90 {
+            next_gain = (0.90 / frame_peak.max(1e-6)).max(1.0);
+        }
+        self.pre_gain = next_gain;
+
+        if let (Some(raw_dst), Some(in_dst)) = (self.raw_arr.as_slice_mut(), self.in_arr.as_slice_mut()) {
+            let n = raw_dst.len().min(in_dst.len()).min(FRAME_SAMPLES_10MS);
+            for ((r, d), &s) in raw_dst[..n]
+                .iter_mut()
+                .zip(in_dst[..n].iter_mut())
+                .zip(&frame[..n])
+            {
+                let x = if s.is_finite() { s } else { 0.0 };
+                *r = x.clamp(-0.99, 0.99);
+                *d = (x * self.pre_gain).clamp(-0.99, 0.99);
             }
         }
         let res = {
@@ -242,7 +305,12 @@ impl DeepFilterEngine {
                 .process_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            self.df.process(self.in_arr.view(), self.out_arr.view_mut())
+            self.df.process_with(
+                self.in_arr.view(),
+                Some(self.raw_arr.view()),
+                true,
+                self.out_arr.view_mut(),
+            )
         };
         match res {
             Ok(lsnr) => {
@@ -427,6 +495,141 @@ mod tests {
         assert!(
             lsnr_diff < 1e-5,
             "concurrent DfTract clones corrupted LSNR: ref={ref_lsnr}, conc={conc_lsnr}"
+        );
+    }
+
+    fn synth_syllabic_speech_frames(target_rms: f32, n_frames: usize) -> Vec<[f32; FRAME_SAMPLES_10MS]> {
+        const VOWELS: [(f32, f32, f32); 4] = [
+            (730.0, 1090.0, 2440.0),
+            (270.0, 2290.0, 3010.0),
+            (530.0, 1840.0, 2480.0),
+            (300.0, 870.0, 2240.0),
+        ];
+        let sr = 48_000.0f32;
+        let mut raw = vec![0.0f32; n_frames * FRAME_SAMPLES_10MS];
+        let mut phase = 0.0f32;
+        let mut seed = 0x1357_2468u32;
+        let mut active_sq = 0.0f32;
+        let mut active_n = 0usize;
+
+        for (i, s) in raw.iter_mut().enumerate() {
+            let t = i as f32 / sr;
+            let syl = ((t * 4.0) as usize) % VOWELS.len();
+            let frac = (t * 4.0).fract();
+            let (f1, f2, f3) = VOWELS[syl];
+            let f0 = 125.0 + 25.0 * (TAU * 0.9 * t).sin() + 10.0 * (TAU * 2.3 * t).cos();
+            phase += f0 / sr;
+            if phase >= 1.0 {
+                phase -= 1.0;
+            }
+            let env = if frac < 0.08 {
+                frac / 0.08
+            } else if frac < 0.75 {
+                1.0
+            } else if frac < 0.85 {
+                (0.85 - frac) / 0.10
+            } else {
+                0.0
+            };
+            let mut v = 0.0f32;
+            for h in 1..30 {
+                let f = f0 * h as f32;
+                let g1 = (-((f - f1) / 90.0).powi(2)).exp();
+                let g2 = 0.65 * (-((f - f2) / 130.0).powi(2)).exp();
+                let g3 = 0.30 * (-((f - f3) / 180.0).powi(2)).exp();
+                let tilt = 1.0 / (1.0 + (f / 1200.0));
+                v += (g1 + g2 + g3) * tilt * (TAU * h as f32 * phase).sin();
+            }
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let wn = ((seed >> 8) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+            let fric = if frac < 0.10 { wn * 0.10 * env } else { 0.0 };
+            let sample = v * env + fric;
+            *s = sample;
+            if (0.15..0.70).contains(&frac) {
+                active_sq += sample * sample;
+                active_n += 1;
+            }
+        }
+        let active_rms = (active_sq / active_n.max(1) as f32).sqrt().max(1e-6);
+        let gain = target_rms / active_rms;
+        raw.as_chunks::<FRAME_SAMPLES_10MS>()
+            .0
+            .iter()
+            .map(|c| {
+                let mut f = [0.0f32; FRAME_SAMPLES_10MS];
+                for (dst, &src) in f.iter_mut().zip(c) {
+                    *dst = (src * gain).clamp(-0.95, 0.95);
+                }
+                f
+            })
+            .collect()
+    }
+
+    #[test]
+    fn deepfilternet3_preserves_quiet_clean_speech_without_chopping() {
+        let eval_case = |strength: DeepFilterStrength, target_rms: f32, _label: &str| {
+            let mut df = DeepFilterEngine::new(strength, true).unwrap();
+            let frames = synth_syllabic_speech_frames(target_rms, 200);
+            let mut in_sq = 0.0f32;
+            let mut out_sq = 0.0f32;
+            let mut active_checked = 0usize;
+            let mut dropout_frames = 0usize;
+            let mut lsnr_sum = 0.0f32;
+
+            for (step, mut frame) in frames.into_iter().enumerate() {
+                let frac = ((step as f32 * 0.01) * 4.0).fract();
+                let f_in_rms =
+                    (frame.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES_10MS as f32).sqrt();
+                let lsnr = df.process_10ms(&mut frame);
+                let f_out_rms =
+                    (frame.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES_10MS as f32).sqrt();
+                assert!(frame.iter().all(|s| s.is_finite()));
+
+                // Evaluate steady syllable centers after initial warm-up (accounting for 30 ms DF3 delay)
+                if step >= 25 && (0.25..0.68).contains(&frac) && f_in_rms > target_rms * 0.3 {
+                    in_sq += f_in_rms * f_in_rms;
+                    out_sq += f_out_rms * f_out_rms;
+                    lsnr_sum += lsnr;
+                    active_checked += 1;
+                    if f_out_rms < f_in_rms * 0.15 {
+                        dropout_frames += 1;
+                    }
+                }
+            }
+            let ratio = (out_sq / active_checked.max(1) as f32).sqrt()
+                / (in_sq / active_checked.max(1) as f32).sqrt().max(1e-6);
+            let mean_lsnr = lsnr_sum / active_checked.max(1) as f32;
+            (ratio, mean_lsnr, dropout_frames, active_checked, df.pre_gain)
+        };
+
+        let (ratio_m20, lsnr_m20, drop_m20, _, _) =
+            eval_case(DeepFilterStrength::Balanced18dB, 0.10, "balanced@-20dBFS");
+        let (ratio_m42, lsnr_m42, drop_m42, chk_m42, gain_m42) =
+            eval_case(DeepFilterStrength::Balanced18dB, 0.00794, "balanced@-42dBFS");
+        let (ratio_s32, lsnr_s32, drop_s32, chk_s32, gain_s32) =
+            eval_case(DeepFilterStrength::Strong30dB, 0.02512, "strong@-32dBFS");
+
+        assert!(gain_m42 > 3.0, "expected pre_gain to adapt up for -42 dBFS mic, got {gain_m42:.2}");
+        assert!(gain_s32 > 2.0, "expected pre_gain to adapt up for -32 dBFS mic, got {gain_s32:.2}");
+        assert!(
+            ratio_m42 >= ratio_m20 * 0.80,
+            "quiet -42 dBFS speech degraded vs -20 dBFS ref: m42={ratio_m42:.3}, m20={ratio_m20:.3}"
+        );
+        assert!(
+            lsnr_m42 >= lsnr_m20 - 1.5,
+            "quiet -42 dBFS LSNR dropped vs -20 dBFS ref: m42={lsnr_m42:.2}, m20={lsnr_m20:.2}"
+        );
+        assert!(
+            drop_m42 <= drop_m20 + 5,
+            "quiet -42 dBFS introduced extra dropouts: m42={drop_m42}/{chk_m42}, m20={drop_m20}"
+        );
+        assert!(
+            ratio_s32 >= ratio_m20 * 0.70,
+            "quiet -32 dBFS speech (Strong) degraded vs ref: s32={ratio_s32:.3}, m20={ratio_m20:.3}"
+        );
+        assert!(
+            lsnr_s32 >= lsnr_m20 - 2.0 && drop_s32 <= drop_m20 + 10,
+            "quiet -32 dBFS (Strong) unstable: lsnr={lsnr_s32:.2} (ref {lsnr_m20:.2}), dropouts={drop_s32}/{chk_s32} (ref {drop_m20})"
         );
     }
 }

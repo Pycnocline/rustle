@@ -1418,3 +1418,48 @@ export component RichHoverCard inherits Rectangle {
         }
     }
 }
+
+export component SelectableChatText {
+    in property <string> text: "";
+    in property <length> font-size: Theme.fs-body-md;
+    in property <brush> text-color: Theme.text;
+    in property <string> font-family: "";
+
+    ctx := ContextMenuArea {
+        Menu {
+            MenuItem {
+                title: I18n.zh ? "复制" : "Copy";
+                enabled: st.has-selection;
+                activated => { st.copy(); }
+            }
+            MenuItem {
+                title: I18n.zh ? "复制全文" : "Copy all";
+                enabled: root.text != "";
+                activated => {
+                    st.select-all();
+                    st.copy();
+                    st.clear-selection();
+                }
+            }
+            MenuItem {
+                title: I18n.zh ? "全选" : "Select all";
+                enabled: root.text != "";
+                activated => { st.select-all(); }
+            }
+        }
+    }
+
+    VerticalLayout {
+        padding: 0px;
+        spacing: 0px;
+        st := StyledText {
+            text: @markdown("\{root.text}");
+            default-font-size: root.font-size;
+            default-color: root.text-color;
+            default-font-family: root.font-family;
+            selectable: true;
+            selection-background-color: Theme.accent;
+            selection-foreground-color: #ffffff;
+        }
+    }
+}

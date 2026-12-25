@@ -646,7 +646,7 @@ fn build_rich_snapshot() -> UiSnapshot {
                 },
                 RichLink {
                     label: "GitHub Repo".to_owned(),
-                    url: "https://github.com/Pycnocline/mumble-lite".to_owned(),
+                    url: "https://github.com/Pycnocline/rustle".to_owned(),
                 },
             ],
         },
@@ -837,7 +837,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             welcome_images: Vec::new(),
             welcome_links: vec![RichLink {
                 label: "Project Repo".to_owned(),
-                url: "https://github.com/Pycnocline/mumble-lite".to_owned(),
+                url: "https://github.com/Pycnocline/rustle".to_owned(),
             }],
             cert_sha256: Some(
                 "AB:CD:EF:01:23:45:67:89:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:12:34:56:78:9A:BC:DE:F0".to_owned(),
@@ -1637,7 +1637,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert_eq!(app.get_set_tx_ns_idx(), 2);
     assert_eq!(app.get_set_rx_ns_idx(), 0);
     assert!((app.get_set_vad_thresh_pct() - 45.0).abs() < 0.01);
-    assert!((app.get_set_vad_min_db() - (-42.0)).abs() < 0.01);
+    assert!((app.get_set_vad_min_db() - (-60.0)).abs() < 0.01);
     assert!((app.get_set_vad_hangover_ms() - 420.0).abs() < 0.01);
     assert!((app.get_set_vad_preroll_ms() - 120.0).abs() < 0.01);
     assert!((app.get_set_aec_delay_ms() - 40.0).abs() < 0.01);
@@ -1703,7 +1703,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert_eq!(app.get_set_tx_ns_idx(), 3);
     assert_eq!(app.get_set_rx_ns_idx(), 2);
     assert!((app.get_set_vad_thresh_pct() - 62.0).abs() < 0.01);
-    assert!((app.get_set_vad_min_db() - (-36.0)).abs() < 0.01);
+    assert!((app.get_set_vad_min_db() - (-46.0)).abs() < 0.01);
     assert!((app.get_set_vad_hangover_ms() - 480.0).abs() < 0.01);
     assert!((app.get_set_vad_preroll_ms() - 140.0).abs() < 0.01);
     assert_eq!(app.get_set_tx_redundancy_idx(), 2);
@@ -2798,8 +2798,15 @@ fn slint_ui_interactive_and_visual_screenshots() {
         assert_eq!(live_app.get_set_ptt_val().as_str(), "G");
         live_app.invoke_start_voiceprint_enroll();
         assert!(live_app.get_set_vp_enrolling());
+        assert!(core.borrow().diagnostics_snapshot().voiceprint_enrolling);
+        mock_elapsed_time(Duration::from_millis(80));
+        assert!(
+            live_app.get_set_vp_enrolling(),
+            "voiceprint enroll must not collapse on diag_timer tick before engine processes StartVoiceprintEnroll"
+        );
         live_app.invoke_cancel_voiceprint_enroll();
         assert!(!live_app.get_set_vp_enrolling());
+        assert!(!core.borrow().diagnostics_snapshot().voiceprint_enrolling);
         live_app.set_set_vad_thresh_pct(55.0);
         live_app.set_set_vad_min_db(-37.0);
         live_app.set_set_vad_hangover_ms(640.0);
@@ -3187,8 +3194,49 @@ fn slint_ui_interactive_and_visual_screenshots() {
             "closing Settings without Save must revert previewed master volume"
         );
 
+        // 9n. Right-side chat StyledText drag selection + Ctrl+C + Escape preserves 0 Hz idle timer
+        live_app.window().set_size(PhysicalSize::new(1000, 680));
+        live_app.window().request_redraw();
+        let _ = live_app.window().take_snapshot();
+        let sel_start = slint::LogicalPosition::new(430.0, 220.0);
+        let sel_end = slint::LogicalPosition::new(660.0, 220.0);
+        live_app.window().dispatch_event(WindowEvent::PointerMoved {
+            position: sel_start,
+        });
+        live_app.window().dispatch_event(WindowEvent::PointerPressed {
+            position: sel_start,
+            button: slint::platform::PointerEventButton::Left,
+        });
+        live_app.window().dispatch_event(WindowEvent::PointerMoved {
+            position: sel_end,
+        });
+        live_app.window().dispatch_event(WindowEvent::PointerReleased {
+            position: sel_end,
+            button: slint::platform::PointerEventButton::Left,
+        });
+        live_app.window().dispatch_event(WindowEvent::KeyPressed {
+            text: slint::platform::Key::Control.into(),
+        });
+        live_app.window().dispatch_event(WindowEvent::KeyPressed {
+            text: "c".into(),
+        });
+        live_app.window().dispatch_event(WindowEvent::KeyReleased {
+            text: "c".into(),
+        });
+        live_app.window().dispatch_event(WindowEvent::KeyReleased {
+            text: slint::platform::Key::Control.into(),
+        });
+        live_app.window().dispatch_event(WindowEvent::KeyPressed {
+            text: slint::platform::Key::Escape.into(),
+        });
+        live_app.window().dispatch_event(WindowEvent::KeyReleased {
+            text: slint::platform::Key::Escape.into(),
+        });
         mock_elapsed_time(Duration::from_millis(50));
-        assert!(slint::platform::duration_until_next_timer_update().is_none());
+        assert!(
+            slint::platform::duration_until_next_timer_update().is_none(),
+            "StyledText chat selection must not start a cursor blink timer"
+        );
 
         drop(rt);
         drop(live_app);

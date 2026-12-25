@@ -100,6 +100,11 @@ impl SileroVadGate {
         self.last_prob
     }
 
+    #[inline]
+    pub const fn is_open(&self) -> bool {
+        self.prev_open
+    }
+
     pub fn reset(&mut self) {
         self.vad.reset();
         self.decimator.reset();

@@ -5,5 +5,6 @@ pub mod crash_log;
 pub mod file_dialog;
 pub mod i18n;
 pub mod ui_modals;
+pub mod update_check;
 #[cfg(windows)]
 pub mod win_tray;

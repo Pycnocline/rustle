@@ -1149,7 +1149,7 @@ fn default_vad_thresh() -> f32 {
     0.45
 }
 fn default_vad_min_db() -> f32 {
-    -42.0
+    -60.0
 }
 fn default_voiceprint_threshold() -> f32 {
     0.58
