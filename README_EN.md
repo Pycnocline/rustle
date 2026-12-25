@@ -4,7 +4,7 @@
 
 A lightweight Windows-native Mumble voice client with **0 MB GPU VRAM** usage, built with Rust and Slint pure-CPU software rendering as a single standalone binary (`rustle.exe`).
 
-Current version: `v1.2.2` · MSRV: Rust `1.98` (Edition 2024) · License: [MIT](LICENSE)
+Current version: `v1.3.0` · MSRV: Rust `1.98` (Edition 2024) · License: [MIT](LICENSE)
 
 <a href="https://slint.dev">
   <picture>

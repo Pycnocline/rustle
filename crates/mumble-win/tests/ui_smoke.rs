@@ -1352,13 +1352,13 @@ fn slint_ui_interactive_and_visual_screenshots() {
         &mut last_chat_dark,
         &mut avatar_cache,
     );
-    app.set_app_version("1.2.2".into());
+    app.set_app_version("1.3.0".into());
     app.set_active_modal("about".into());
     capture_and_save_png(&app, 1000, 680, "01f_about_light_zh.png");
     app.set_update_check_state(3);
     app.set_update_can_install(true);
     app.set_update_progress_pct(0.0);
-    app.set_update_check_text("发现新版本 v1.2.2，点击“立即更新”自动下载并校验。".into());
+    app.set_update_check_text("发现新版本 v1.3.0，点击“立即更新”自动下载并校验。".into());
     app.set_update_check_state(5);
     app.set_update_progress_pct(64.0);
     app.set_update_check_text("正在下载更新… 17.2 / 26.9 MB".into());

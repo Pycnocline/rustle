@@ -4,7 +4,7 @@
 
 轻量级、**0 MB GPU 显存占用**的 Windows 原生 Mumble 语音客户端，使用 Rust + Slint 纯 CPU 软件渲染构建，单文件分发（`rustle.exe`）。
 
-当前版本：`v1.2.2` · 最低 Rust 版本：`1.98` (Edition 2024) · 协议：[MIT](LICENSE)
+当前版本：`v1.3.0` · 最低 Rust 版本：`1.98` (Edition 2024) · 协议：[MIT](LICENSE)
 
 <a href="https://slint.dev">
   <picture>
