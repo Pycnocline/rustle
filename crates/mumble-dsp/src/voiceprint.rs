@@ -379,7 +379,7 @@ impl VoiceprintEngine {
         let mut tau = YIN_MIN_LAG;
         while tau <= YIN_MAX_LAG {
             if self.cmndf_buf[tau] < 0.15 {
-                while tau + 1 <= YIN_MAX_LAG && self.cmndf_buf[tau + 1] < self.cmndf_buf[tau] {
+                while tau < YIN_MAX_LAG && self.cmndf_buf[tau + 1] < self.cmndf_buf[tau] {
                     tau += 1;
                 }
                 best_tau = tau;

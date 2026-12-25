@@ -152,11 +152,7 @@ pub fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
         }
         let val_used = skip_json_value(s)?;
         s = s[val_used..].trim_start();
-        if let Some(rest) = s.strip_prefix(',') {
-            s = rest;
-        } else {
-            return None;
-        }
+        s = s.strip_prefix(',')?;
     }
 }
 

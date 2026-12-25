@@ -3422,13 +3422,12 @@ async fn network_control_loop(
                         if !net.auto_reconnect {
                             reconnect_deadline = None;
                         }
-                        let force_tcp_changed = {
+                        let force_tcp_changed = applied_force_tcp != net.force_tcp;
+                        {
                             let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
-                            let changed = cfg.network.force_tcp != net.force_tcp;
                             cfg.network = net.clone();
                             let _ = cfg.save_to_dir(&config_dir);
-                            changed
-                        };
+                        }
                         applied_force_tcp = net.force_tcp;
                         if force_tcp_changed {
                             let bw = server_max_bw.load(Ordering::Acquire);

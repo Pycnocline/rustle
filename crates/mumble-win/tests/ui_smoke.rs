@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use i_slint_backend_testing::{TestingBackend, TestingBackendOptions, mock_elapsed_time};
 use mumble_core::cert::load_or_generate_identity;
@@ -42,6 +42,19 @@ fn screenshot_dir() -> PathBuf {
         return PathBuf::from(dir);
     }
     std::env::temp_dir().join("rustle-ui-smoke-screenshots")
+}
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if pred() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -2300,8 +2313,13 @@ fn slint_ui_interactive_and_visual_screenshots() {
             "Click #2 on bookmark row 0 should fire bookmark_connect_clicked and close modal"
         );
         live_app.invoke_disconnect_clicked();
-        thread::sleep(Duration::from_millis(60));
-        rt.refresh_from_core(&live_app);
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                rt.refresh_from_core(&live_app);
+                !live_app.get_connected()
+            }),
+            "timed out waiting for disconnected state"
+        );
         assert!(!live_app.get_connected());
         live_app.invoke_status_pill_clicked();
         assert_eq!(live_app.get_active_modal().as_str(), "connect");
@@ -2584,7 +2602,15 @@ fn slint_ui_interactive_and_visual_screenshots() {
         live_app.invoke_send_chat("看这张图".into());
         assert_eq!(live_app.get_pending_chat_images().row_count(), 0);
         assert_eq!(live_app.get_chat_draft().as_str(), "");
-        thread::sleep(Duration::from_millis(60));
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                core.borrow().snapshot().chat_log.iter().any(|e| {
+                    e.is_system
+                        && (e.text.contains("Not connected") || e.text.contains("未连接"))
+                })
+            }),
+            "sending rich message without live TCP session should emit offline system notice"
+        );
         rt.refresh_from_core(&live_app);
         assert!(
             core.borrow()
@@ -2747,7 +2773,13 @@ fn slint_ui_interactive_and_visual_screenshots() {
         let (_, ch2_menu) = build_context_menu_for_channel(&pre_snap, 2, true);
         assert!(ch2_menu.iter().any(|i| i.id == "ch:link_toggle:2"));
         live_app.invoke_context_menu_action("u:whisper:11".into());
-        thread::sleep(Duration::from_millis(60));
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                let wh = core.borrow().config_copy().whisper;
+                wh.mode == WhisperTargetMode::Users && wh.target_sessions == vec![11]
+            }),
+            "timed out waiting for whisper config update"
+        );
         let wh_cfg = core.borrow().config_copy().whisper;
         assert_eq!(wh_cfg.mode, WhisperTargetMode::Users);
         assert_eq!(wh_cfg.target_sessions, vec![11]);
@@ -2772,7 +2804,16 @@ fn slint_ui_interactive_and_visual_screenshots() {
         live_app.invoke_context_menu_action("u:mute:11".into());
         live_app.invoke_context_menu_action("u:ignore:11".into());
         live_app.invoke_context_menu_action("u:ns:11".into());
-        thread::sleep(Duration::from_millis(80));
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                core.borrow().snapshot().users.get(&11).is_some_and(|u| {
+                    u.prefs.local_mute
+                        && u.ignore_messages
+                        && u.prefs.ns_mode == alice_ns_expected
+                })
+            }),
+            "timed out waiting for Alice context menu actions"
+        );
         rt.refresh_from_core(&live_app);
         let live_snap = core.borrow().snapshot();
         let live_alice = live_snap.users.get(&11).expect("seeded Alice");
@@ -2783,7 +2824,12 @@ fn slint_ui_interactive_and_visual_screenshots() {
         // Clear chat clears live CoreEngine chat_log
         assert!(!live_snap.chat_log.is_empty());
         live_app.invoke_clear_chat_clicked();
-        thread::sleep(Duration::from_millis(80));
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                core.borrow().snapshot().chat_log.is_empty()
+            }),
+            "timed out waiting for clear_chat_clicked"
+        );
         rt.refresh_from_core(&live_app);
         assert!(core.borrow().snapshot().chat_log.is_empty());
 
@@ -2850,7 +2896,15 @@ fn slint_ui_interactive_and_visual_screenshots() {
         assert_eq!(live_app.get_active_modal().as_str(), "");
         assert_eq!(live_app.get_ptt_key_name().as_str(), "G");
 
-        thread::sleep(Duration::from_millis(80));
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                let cfg = AppConfig::load_from_dir(&e2e_dir);
+                cfg.network.force_tcp
+                    && cfg.shortcuts.toggle_record == Some(PttKeyBind::F4)
+                    && cfg.tts.rate == 4
+            }),
+            "timed out waiting for saved settings to persist to config.toml"
+        );
         let persisted = AppConfig::load_from_dir(&e2e_dir);
         assert_eq!(persisted.audio.transmit_mode, ConfigTransmitMode::PushToTalk);
         assert_eq!(persisted.audio.ptt_key, PttKeyBind::CustomVk(0x47));
@@ -2959,7 +3013,12 @@ fn slint_ui_interactive_and_visual_screenshots() {
         live_app.invoke_toggle_mute();
         live_app.invoke_toggle_deaf();
         live_app.invoke_set_master_volume(1.45);
-        thread::sleep(Duration::from_millis(80));
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                (AppConfig::load_from_dir(&e2e_dir).audio.master_volume - 1.45).abs() < 0.02
+            }),
+            "timed out waiting for persisted master_volume=1.45"
+        );
         rt.refresh_from_core(&live_app);
         assert!(live_app.get_self_muted());
         assert!(live_app.get_self_deafened());
@@ -2970,10 +3029,15 @@ fn slint_ui_interactive_and_visual_screenshots() {
         // 9g. Loopback test activates audio streams and closes cleanly back to 0 Hz timer
         live_app.invoke_open_settings();
         live_app.invoke_toggle_loopback_test(true);
-        thread::sleep(Duration::from_millis(60));
-        assert!(core.borrow().is_audio_active());
+        assert!(
+            wait_until(Duration::from_secs(2), || core.borrow().is_audio_active()),
+            "timed out waiting for loopback test audio streams to activate"
+        );
         live_app.invoke_close_modal();
-        thread::sleep(Duration::from_millis(80));
+        assert!(
+            wait_until(Duration::from_secs(2), || !core.borrow().is_audio_active()),
+            "timed out waiting for loopback test audio streams to stop"
+        );
         rt.refresh_from_core(&live_app);
         mock_elapsed_time(Duration::from_millis(50));
         assert!(!core.borrow().is_audio_active());
@@ -3072,7 +3136,12 @@ fn slint_ui_interactive_and_visual_screenshots() {
 
         // 9l. Anti-bounce sliders (Settings, User, Dock) + shared ComboPopupOverlay Escape handling
         live_app.invoke_set_master_volume(1.0);
-        thread::sleep(Duration::from_millis(40));
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                (core.borrow().config_copy().audio.master_volume - 1.0).abs() < 0.02
+            }),
+            "timed out waiting for master_volume=1.0 in section 9l"
+        );
         rt.refresh_from_core(&live_app);
 
         live_app.invoke_open_settings();
@@ -3130,10 +3199,14 @@ fn slint_ui_interactive_and_visual_screenshots() {
             "user_vol_dragging must prevent live user slider bounce"
         );
         live_app.invoke_apply_user_prefs(11, false, 1.25, 0, true, true, false, 2);
-        thread::sleep(Duration::from_millis(60));
-        assert_eq!(
-            core.borrow().snapshot().users[&11].prefs.spatial_seat,
-            UserSpatialSeatOverride::FrontLeft,
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                core.borrow()
+                    .snapshot()
+                    .users
+                    .get(&11)
+                    .is_some_and(|u| u.prefs.spatial_seat == UserSpatialSeatOverride::FrontLeft)
+            }),
             "8-arg apply_user_prefs must persist spatial_seat override"
         );
         live_app.invoke_close_modal();
@@ -3167,7 +3240,12 @@ fn slint_ui_interactive_and_visual_screenshots() {
         live_app.invoke_theme_toggled(false);
         live_app.invoke_language_toggled(true);
         live_app.invoke_set_master_volume(1.0);
-        thread::sleep(Duration::from_millis(40));
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                (core.borrow().config_copy().audio.master_volume - 1.0).abs() < 0.02
+            }),
+            "timed out waiting for master_volume=1.0 in section 9m"
+        );
         rt.refresh_from_core(&live_app);
         assert!(!live_app.global::<Theme>().get_dark());
         assert!(live_app.global::<I18n>().get_zh());

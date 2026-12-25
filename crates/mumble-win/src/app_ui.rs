@@ -4723,6 +4723,11 @@ pub fn bind_app_window(
                 let c = core.borrow();
                 c.update_ui_settings(|cfg_mut| {
                     cfg_mut.ui = new_ui;
+                    cfg_mut.audio = new_audio.clone();
+                    cfg_mut.tts = new_tts.clone();
+                    cfg_mut.shortcuts = new_shortcuts;
+                    cfg_mut.whisper = new_whisper.clone();
+                    cfg_mut.network = new_network.clone();
                 });
                 c.update_audio_config(new_audio.clone());
                 c.send(CoreCommand::UpdateTtsSettings(new_tts));
