@@ -234,6 +234,17 @@ pub(crate) fn sha256_digest(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Computes the lowercase 64-character hexadecimal SHA-256 digest of `data`.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let digest = sha256_digest(data);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 fn format_colon_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().saturating_mul(3));
     for (idx, b) in bytes.iter().enumerate() {

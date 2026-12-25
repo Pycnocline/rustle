@@ -181,10 +181,14 @@ export component AppWindow inherits Window {
     callback quit-app();
     callback open-self-stats();
 
+    in-out property <float> splitter-ratio: 0.42;
+    callback splitter-ratio-changed(float);
     property <string> mono-font: "Consolas";
     property <length> content-w: max(0px, root.width - (root.window-maximized ? 0px : 2px));
-    // Exact 5:7 split matching Stitch lg:col-span-5 / lg:col-span-7
-    property <length> tree-w: root.compact-mode ? root.content-w : clamp(root.content-w * 5 / 12, 260px, 460px);
+    property <length> min-tree-w: min(220px, root.content-w * 0.4);
+    property <length> max-tree-w: max(root.min-tree-w, root.content-w - min(260px, root.content-w * 0.4) - 1px);
+    // User-draggable split ratio (default 0.42 ≈ 5:7 split)
+    property <length> tree-w: root.compact-mode ? root.content-w : clamp(root.content-w * root.splitter-ratio, root.min-tree-w, root.max-tree-w);
     property <string> tx-mode-label: root.tx-mode-idx == 0
         ? (I18n.zh ? "按 " + root.ptt-key-name + " 说话" : "Hold " + root.ptt-key-name)
         : (root.tx-mode-idx == 1 ? (I18n.zh ? "自由麦" : "Voice activity") : (I18n.zh ? "连续发送" : "Continuous"));
@@ -485,10 +489,14 @@ export component AppWindow inherits Window {
     in-out property <string> cm-edit-name: "";
     in-out property <string> cm-edit-desc: "";
     in-out property <bool> cm-edit-desc-dirty: false;
+    in-out property <bool> cm-edit-desc-html-mode: false;
+    in-out property <bool> cm-edit-desc-preview: false;
+    in property <[RichBlockModel]> cm-edit-desc-preview-blocks: [];
     in-out property <string> cm-edit-pos: "0";
     in-out property <string> cm-edit-max-users: "0";
     in-out property <bool> cm-edit-temp: false;
     in property <bool> cm-acl-loaded: false;
+    in property <string> cm-acl-error: "";
     in-out property <bool> cm-acl-inherit: true;
     in property <[AclRuleModel]> acl-rules: [];
     in-out property <string> acl-new-target: "@all";
@@ -502,6 +510,10 @@ export component AppWindow inherits Window {
     in-out property <bool> acl-perm-text: true;
     in-out property <bool> acl-perm-listen: false;
     in-out property <bool> acl-perm-write: false;
+    in-out property <bool> acl-perm-traverse: false;
+    in-out property <bool> acl-perm-link: false;
+    in-out property <bool> acl-perm-whisper: false;
+    in-out property <bool> acl-perm-temp: false;
 
     // ---- Server Hub Modal Props ----
     in-out property <int> sh-tab: 0;
@@ -717,13 +729,16 @@ export component AppWindow inherits Window {
     callback exit-dm-chat();
     callback clear-chat-clicked();
     callback chat-sender-clicked(int);
-    in-out property <int> update-check-state: 0; // 0=idle, 1=checking, 2=up-to-date, 3=available, 4=error
+    in-out property <int> update-check-state: 0; // 0=idle, 1=checking, 2=up-to-date, 3=available, 4=error, 5=downloading, 6=restarting/done
     in-out property <string> update-check-text: "";
     in-out property <string> update-download-url: "https://github.com/Pycnocline/rustle/releases";
+    in-out property <float> update-progress-pct: 0.0;
+    in-out property <bool> update-can-install: false;
 
     callback chat-link-clicked(string);
     callback copy-text(string);
     callback check-for-updates();
+    callback install-update();
     callback send-chat(string);
     callback try-paste-chat-image() -> bool;
     callback remove-pending-chat-image(int);
@@ -776,6 +791,10 @@ export component AppWindow inherits Window {
     callback channel-tab-changed(int);
     callback channel-create-mode-toggled(bool);
     callback submit-channel-edit();
+    callback cm-desc-format(string);
+    callback cm-desc-toggle-html(bool);
+    callback cm-desc-preview-toggled(bool);
+    callback cm-desc-changed(string);
     callback refresh-acl(int);
     callback remove-acl-rule(int);
     callback add-acl-rule(bool);
@@ -1085,14 +1104,19 @@ export component AppWindow inherits Window {
                             background: status-pill-ta.has-hover ? Theme.surface-hover : transparent;
 
                             HorizontalLayout {
-                                padding-left: 6px;
-                                padding-right: 6px;
+                                padding-left: 8px;
+                                padding-right: 8px;
                                 spacing: 8px;
 
-                                VerticalLayout {
-                                    alignment: center;
+                                Rectangle {
                                     horizontal-stretch: 0;
+                                    width: 8px;
+                                    height: 100%;
+                                    background: transparent;
+
                                     Rectangle {
+                                        x: 0px;
+                                        y: (parent.height - self.height) / 2;
                                         width: 8px;
                                         height: 8px;
                                         border-radius: 4px;
@@ -1105,9 +1129,9 @@ export component AppWindow inherits Window {
 
                                 Text {
                                     min-width: 0px;
+                                    height: 100%;
                                     text: root.status-text;
-                                    font-family: root.mono-font;
-                                    font-size: Theme.fs-mono-sm;
+                                    font-size: Theme.fs-label-sm;
                                     font-weight: 500;
                                     vertical-alignment: center;
                                     overflow: elide;
@@ -1280,9 +1304,15 @@ export component AppWindow inherits Window {
             // ============================================================
             // 2. SPLIT WORKSPACE: CHANNEL TREE (5/12) + CHAT (7/12)
             // ============================================================
-            HorizontalLayout {
+            Rectangle {
                 vertical-stretch: 1;
-                spacing: 0px;
+
+                HorizontalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: 100%;
+                    height: 100%;
+                    spacing: 0px;
 
                 // ---- LEFT PANE: CHANNEL TREE ----
                 Rectangle {
@@ -2294,11 +2324,12 @@ export component AppWindow inherits Window {
                             Rectangle { x: 0; y: 0; width: 100%; height: 1px; background: Theme.border; }
 
                             HorizontalLayout {
-                                padding-left: 16px;
-                                padding-right: 16px;
-                                padding-top: 9px;
-                                padding-bottom: 8px;
-                                spacing: 6px;
+                                x: 0px;
+                                y: 1px;
+                                width: 100%;
+                                height: max(0px, parent.height - 1px);
+                                padding: 8px;
+                                spacing: 8px;
 
                                 // Send-target chip (频道 / 子树 / 私聊)
                                 Rectangle {
@@ -2416,6 +2447,50 @@ export component AppWindow inherits Window {
                                 font-weight: 600;
                                 color: Theme.accent-soft-text;
                             }
+                        }
+                    }
+                }
+            }
+
+                // Draggable vertical pane splitter handle (9px hit zone centered on 1px divider)
+                if !root.compact-mode : Rectangle {
+                    x: root.tree-w - 4px;
+                    y: 0px;
+                    width: 9px;
+                    height: 100%;
+                    background: transparent;
+
+                    Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: 0px;
+                        width: splitter-ta.has-hover || splitter-ta.pressed ? 2px : 0px;
+                        height: 100%;
+                        background: Theme.accent;
+                        opacity: splitter-ta.pressed ? 0.9 : 0.6;
+                    }
+
+                    splitter-ta := TouchArea {
+                        property <length> start-tree-w: 0px;
+                        property <length> start-abs-x: 0px;
+                        mouse-cursor: MouseCursor.ew-resize;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                self.start-tree-w = root.tree-w;
+                                self.start-abs-x = self.absolute-position.x + self.mouse-x;
+                                Tooltip.hide();
+                                RichHover.hide();
+                            } else if (ev.kind == PointerEventKind.move && self.pressed) {
+                                let cur-abs-x = self.absolute-position.x + self.mouse-x;
+                                let total-w = max(1px, root.content-w);
+                                let target-w = clamp(self.start-tree-w + (cur-abs-x - self.start-abs-x), root.min-tree-w, root.max-tree-w);
+                                root.splitter-ratio = (target-w / total-w).clamp(0.15, 0.85);
+                            } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) {
+                                root.splitter-ratio-changed(root.splitter-ratio);
+                            }
+                        }
+                        double-clicked => {
+                            root.splitter-ratio = 0.42;
+                            root.splitter-ratio-changed(0.42);
                         }
                     }
                 }
@@ -2973,10 +3048,14 @@ export component AppWindow inherits Window {
         cm-edit-name <=> root.cm-edit-name;
         cm-edit-desc <=> root.cm-edit-desc;
         cm-edit-desc-dirty <=> root.cm-edit-desc-dirty;
+        cm-edit-desc-html-mode <=> root.cm-edit-desc-html-mode;
+        cm-edit-desc-preview <=> root.cm-edit-desc-preview;
+        cm-edit-desc-preview-blocks: root.cm-edit-desc-preview-blocks;
         cm-edit-pos <=> root.cm-edit-pos;
         cm-edit-max-users <=> root.cm-edit-max-users;
         cm-edit-temp <=> root.cm-edit-temp;
         cm-acl-loaded: root.cm-acl-loaded;
+        cm-acl-error: root.cm-acl-error;
         cm-acl-inherit <=> root.cm-acl-inherit;
         acl-rules: root.acl-rules;
         acl-new-target <=> root.acl-new-target;
@@ -2990,6 +3069,10 @@ export component AppWindow inherits Window {
         acl-perm-text <=> root.acl-perm-text;
         acl-perm-listen <=> root.acl-perm-listen;
         acl-perm-write <=> root.acl-perm-write;
+        acl-perm-traverse <=> root.acl-perm-traverse;
+        acl-perm-link <=> root.acl-perm-link;
+        acl-perm-whisper <=> root.acl-perm-whisper;
+        acl-perm-temp <=> root.acl-perm-temp;
         close-clicked => { root.close-modal(); }
         channel-tab-changed(t) => { root.channel-tab-changed(t); }
         channel-create-mode-toggled(v) => { root.channel-create-mode-toggled(v); }
@@ -3001,6 +3084,10 @@ export component AppWindow inherits Window {
         link-channel(cid, ti, link) => { root.link-channel(cid, ti, link); }
         remove-channel-clicked(cid) => { root.remove-channel-clicked(cid); }
         submit-channel-edit => { root.submit-channel-edit(); }
+        cm-desc-format(op) => { root.cm-desc-format(op); }
+        cm-desc-toggle-html(h) => { root.cm-desc-toggle-html(h); }
+        cm-desc-preview-toggled(p) => { root.cm-desc-preview-toggled(p); }
+        cm-desc-changed(txt) => { root.cm-desc-changed(txt); }
         refresh-acl(cid) => { root.refresh-acl(cid); }
         remove-acl-rule(i) => { root.remove-acl-rule(i); }
         add-acl-rule(g) => { root.add-acl-rule(g); }
@@ -3349,7 +3436,7 @@ export component AppWindow inherits Window {
         Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            width: min(400px, parent.width - 32px);
+            width: min(500px, parent.width - 32px);
             height: about-layout.preferred-height;
             border-radius: Theme.radius-md;
             border-width: 1px;
@@ -3434,13 +3521,27 @@ export component AppWindow inherits Window {
                         if root.update-check-state != 0 && root.update-check-text != "" : Text {
                             text: root.update-check-text;
                             font-size: Theme.fs-label-sm;
-                            font-weight: root.update-check-state == 3 ? 500 : 400;
-                            color: root.update-check-state == 2
+                            font-weight: root.update-check-state == 3 || root.update-check-state == 5 ? 500 : 400;
+                            color: root.update-check-state == 2 || root.update-check-state == 6
                                 ? Theme.ok-text
-                                : (root.update-check-state == 3
+                                : (root.update-check-state == 3 || root.update-check-state == 5
                                     ? Theme.accent
                                     : (root.update-check-state == 4 ? Theme.warn-text : Theme.text-muted));
                             wrap: word-wrap;
+                        }
+                        if root.update-check-state == 5 : Rectangle {
+                            height: 6px;
+                            border-radius: 3px;
+                            background: Theme.slider-track;
+                            clip: true;
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width * clamp(root.update-progress-pct / 100.0, 0.0, 1.0);
+                                height: 100%;
+                                border-radius: 3px;
+                                background: Theme.accent;
+                            }
                         }
                     }
                 }
@@ -3459,26 +3560,34 @@ export component AppWindow inherits Window {
                             AppButton {
                                 text: I18n.zh ? "检查更新" : "Check Updates";
                                 ghost: true;
-                                disabled: root.update-check-state == 1;
+                                disabled: root.update-check-state == 1 || root.update-check-state == 5 || root.update-check-state == 6;
                                 clicked => { root.check-for-updates(); }
                             }
                         }
-                        if root.update-check-state == 4 : VerticalLayout {
+                        if root.update-check-state == 3 || root.update-check-state == 4 : VerticalLayout {
                             alignment: center;
                             AppButton {
                                 text: "Releases";
                                 icon-name: "link";
                                 ghost: true;
-                                clicked => { root.chat-link-clicked("https://github.com/Pycnocline/rustle/releases"); }
+                                clicked => { root.chat-link-clicked(root.update-check-state == 3 ? root.update-download-url : "https://github.com/Pycnocline/rustle/releases"); }
                             }
                         }
                         if root.update-check-state == 3 : VerticalLayout {
                             alignment: center;
                             AppButton {
-                                text: I18n.zh ? "下载更新" : "Download";
+                                text: root.update-can-install
+                                    ? (I18n.zh ? "立即更新" : "Update Now")
+                                    : (I18n.zh ? "下载更新" : "Download");
                                 primary: true;
                                 icon-name: "download";
-                                clicked => { root.chat-link-clicked(root.update-download-url); }
+                                clicked => {
+                                    if (root.update-can-install) {
+                                        root.install-update();
+                                    } else {
+                                        root.chat-link-clicked(root.update-download-url);
+                                    }
+                                }
                             }
                         }
                         VerticalLayout {

@@ -62,16 +62,17 @@ pub use crate::ui_modals::{
     RX_NS_CHOICES, SHORTCUT_KEY_CHOICES, SPATIAL_COOLDOWN_CHOICES, SPATIAL_MODE_CHOICES,
     SPATIAL_STRENGTH_CHOICES, TX_MODE_LABELS, TX_NS_CHOICES, TX_REDUNDANCY_CHOICES,
     USER_NS_LABELS, USER_SPATIAL_SEAT_CHOICES, USER_VOL_CHOICES, apply_audio_preset_to_ui,
-    apply_captured_shortcut_bind, bind_from_hotkey_idx, build_rich_block_models,
-    chat_image_to_slint, child_channel_ids, decoded_avatar_to_slint,
+    apply_captured_shortcut_bind, apply_desc_format_snippet, bind_from_hotkey_idx,
+    build_rich_block_models, chat_image_to_slint, child_channel_ids, decoded_avatar_to_slint,
     fill_connect_fields_from_bookmark, format_acl_rule_model, format_ban_duration,
     format_user_badges_summary, format_user_badges_summary_i18n, format_user_stats,
     format_user_telemetry, format_user_telemetry_i18n, hotkey_idx_from_bind, name_initial,
     open_channel_modal, open_connect_modal, open_server_hub_modal, open_settings_modal,
     open_tofu_modal, open_user_modal, ordered_channels, parse_ban_inputs, parse_channel_path,
-    parse_connect_inputs, parse_tokens_csv, perm_mask_labels, read_audio_preview_from_ui,
-    read_new_acl_rule_from_ui, read_settings_from_ui, rich_images_to_model, rich_links_to_model,
-    sync_acl_model, sync_ban_list_model, sync_bookmarks_model, sync_channel_modal_live,
+    parse_connect_inputs, parse_tokens_csv, perm_mask_labels, populate_channel_edit_desc,
+    read_audio_preview_from_ui, read_new_acl_rule_from_ui, read_settings_from_ui,
+    rich_images_to_model, rich_links_to_model, sync_acl_model, sync_acl_model_with_names,
+    sync_ban_list_model, sync_bookmarks_model, sync_channel_desc_preview, sync_channel_modal_live,
     sync_channel_modal_other_list, sync_cue_rows, sync_detail_modal, sync_known_certs_model,
     sync_mic_monitor, sync_mic_monitor_cached, sync_server_hub_models, sync_settings_channel_list,
     sync_settings_choice_labels, sync_settings_device_models, sync_settings_server_limits,
@@ -189,6 +190,13 @@ pub struct SettingsOpenSnapshot {
     pub audio: AudioSettings,
 }
 
+#[derive(Clone)]
+struct PendingUpdate {
+    version: String,
+    zip_asset: Option<crate::update_check::ReleaseAssetInfo>,
+    checksums_asset: Option<crate::update_check::ReleaseAssetInfo>,
+}
+
 pub struct UiState {
     pub selected: Option<(bool, u32)>,
     pub selected_bookmark: Option<usize>,
@@ -201,6 +209,8 @@ pub struct UiState {
     pub link_other_ids: Vec<u32>,
     pub editing_acl: Option<AclView>,
     pub last_acl_snapshot: Option<AclView>,
+    pub last_acl_seq: u64,
+    pub last_acl_names_len: usize,
     pub editing_bans: Vec<BanView>,
     pub last_ban_snapshot: Vec<BanView>,
     pub bans_dirty: bool,
@@ -249,6 +259,8 @@ impl Default for UiState {
             link_other_ids: Vec::new(),
             editing_acl: None,
             last_acl_snapshot: None,
+            last_acl_seq: 0,
+            last_acl_names_len: 0,
             editing_bans: Vec::new(),
             last_ban_snapshot: Vec::new(),
             bans_dirty: false,
@@ -2358,6 +2370,8 @@ impl UiRuntime {
                     st.hover_note = None;
                     st.context_target = None;
                     st.last_acl_snapshot = None;
+                    st.last_acl_seq = 0;
+                    st.last_acl_names_len = 0;
                     st.editing_acl = None;
                     app.set_ctx_menu_open(false);
                     app.global::<RichHover>().invoke_hide();
@@ -2633,19 +2647,56 @@ impl UiRuntime {
                 if ch.description_hash.is_some() && ch.description_html.is_none() {
                     request_missing_channel_desc(&self.core.borrow(), snap, cid);
                 }
-                if let Some(acl) = snap.active_acl.as_ref().filter(|a| a.channel_id == cid) {
-                    let need_sync = {
+                if let Some((_, err_msg)) = snap.acl_error.as_ref().filter(|(ecid, _)| *ecid == cid)
+                {
+                    let display_err = if err_msg.contains("Not connected") {
+                        tr(
+                            zh,
+                            "未连接到服务器，无法加载权限规则。",
+                            "Not connected to server; cannot load ACL rules.",
+                        )
+                        .to_owned()
+                    } else if err_msg.contains("Write") || err_msg.contains("Permission") {
+                        if zh {
+                            format!("没有查看或修改该频道权限的权限（需要 Write 权限）：{err_msg}")
+                        } else {
+                            format!(
+                                "Insufficient permission to inspect/edit ACL (Write required): {err_msg}"
+                            )
+                        }
+                    } else if zh {
+                        format!("加载权限规则失败：{err_msg}")
+                    } else {
+                        format!("Failed to load ACL rules: {err_msg}")
+                    };
+                    app.set_cm_acl_error(display_err.into());
+                    {
                         let mut st = self.state.borrow_mut();
-                        if st.last_acl_snapshot.as_ref() != Some(acl) {
+                        st.editing_acl = None;
+                        st.last_acl_snapshot = None;
+                    }
+                    sync_acl_model_with_names(app, None, Some(snap));
+                } else if let Some(acl) = snap.active_acl.as_ref().filter(|a| a.channel_id == cid) {
+                    let sync_target: Option<AclView> = {
+                        let mut st = self.state.borrow_mut();
+                        if st.last_acl_seq != snap.acl_seq
+                            || st.last_acl_snapshot.as_ref() != Some(acl)
+                            || !app.get_cm_acl_loaded()
+                        {
+                            st.last_acl_seq = snap.acl_seq;
                             st.last_acl_snapshot = Some(acl.clone());
                             st.editing_acl = Some(acl.clone());
-                            true
+                            st.last_acl_names_len = snap.acl_user_names.len();
+                            Some(acl.clone())
+                        } else if st.last_acl_names_len != snap.acl_user_names.len() {
+                            st.last_acl_names_len = snap.acl_user_names.len();
+                            Some(st.editing_acl.clone().unwrap_or_else(|| acl.clone()))
                         } else {
-                            false
+                            None
                         }
                     };
-                    if need_sync {
-                        sync_acl_model(app, Some(acl));
+                    if let Some(to_show) = sync_target {
+                        sync_acl_model_with_names(app, Some(&to_show), Some(snap));
                     }
                 }
             } else {
@@ -2956,6 +3007,17 @@ pub fn bind_app_window(
         app.invoke_apply_language(is_zh(cfg.ui.language));
         app.set_compact_mode(cfg.ui.compact_mode);
         app.set_hide_empty_channels(cfg.ui.hide_empty_channels);
+        app.set_splitter_ratio(cfg.ui.splitter_ratio.clamp(0.15, 0.85));
+    }
+
+    {
+        let core = Rc::clone(&core);
+        app.on_splitter_ratio_changed(move |ratio| {
+            let r = ratio.clamp(0.15, 0.85);
+            core.borrow().update_ui_settings(|cfg| {
+                cfg.ui.splitter_ratio = r;
+            });
+        });
     }
 
     // ---- Top Bar & Theme / Language / Tray ----
@@ -3657,10 +3719,12 @@ pub fn bind_app_window(
                             let others = {
                                 let mut st = rt.state.borrow_mut();
                                 st.last_acl_snapshot = None;
+                                st.last_acl_seq = 0;
                                 st.editing_acl = None;
                                 open_channel_modal(&app, &snap, ch, &mut st.avatar_cache)
                             };
                             rt.state.borrow_mut().link_other_ids = others;
+                            app.set_cm_acl_error("".into());
                             request_missing_channel_desc(&c, &snap, cid);
                             c.send(CoreCommand::QueryAcl(cid));
                         }
@@ -3670,6 +3734,7 @@ pub fn bind_app_window(
                             let others = {
                                 let mut st = rt.state.borrow_mut();
                                 st.last_acl_snapshot = None;
+                                st.last_acl_seq = 0;
                                 st.editing_acl = None;
                                 open_channel_modal(&app, &snap, ch, &mut st.avatar_cache)
                             };
@@ -3677,11 +3742,15 @@ pub fn bind_app_window(
                             app.set_cm_tab(1);
                             app.set_cm_create_mode(true);
                             app.set_cm_edit_name("".into());
+                            app.set_cm_edit_desc_html_mode(false);
                             app.set_cm_edit_desc("".into());
                             app.set_cm_edit_desc_dirty(false);
+                            app.set_cm_edit_desc_preview(false);
                             app.set_cm_edit_pos("0".into());
                             app.set_cm_edit_max_users("0".into());
                             app.set_cm_edit_temp(false);
+                            app.set_cm_acl_error("".into());
+                            c.send(CoreCommand::QueryAcl(cid));
                         }
                     }
                     "del" => c.send(CoreCommand::RemoveChannel(cid)),
@@ -4076,20 +4145,44 @@ pub fn bind_app_window(
     {
         let app_w = app.as_weak();
         let in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let in_flight_install = Arc::clone(&in_flight);
+        let pending_update_arc = Arc::new(std::sync::Mutex::new(None::<PendingUpdate>));
+        let pending_for_check = Arc::clone(&pending_update_arc);
+        let pending_for_install = Arc::clone(&pending_update_arc);
         app.on_check_for_updates(move || {
             let Some(app) = app_w.upgrade() else { return };
             if in_flight.swap(true, std::sync::atomic::Ordering::AcqRel) {
                 return;
             }
             let zh = app.global::<crate::I18n>().get_zh();
+            if let Ok(mut guard) = pending_for_check.lock() {
+                *guard = None;
+            }
+            app.set_update_can_install(false);
+            app.set_update_progress_pct(0.0);
             app.set_update_check_state(1);
             app.set_update_check_text(tr(zh, "正在检查更新…", "Checking for updates…").into());
 
             let in_flight_done = Arc::clone(&in_flight);
             let app_w_bg = app.as_weak();
+            let pending_bg = Arc::clone(&pending_for_check);
             let current_ver = env!("CARGO_PKG_VERSION");
             std::thread::spawn(move || {
                 let outcome = crate::update_check::check_latest_release(current_ver);
+                if let crate::update_check::UpdateCheckOutcome::UpdateAvailable {
+                    ref latest,
+                    ref zip_asset,
+                    ref checksums_asset,
+                    ..
+                } = outcome
+                    && let Ok(mut guard) = pending_bg.lock()
+                {
+                    *guard = Some(PendingUpdate {
+                        version: latest.clone(),
+                        zip_asset: zip_asset.clone(),
+                        checksums_asset: checksums_asset.clone(),
+                    });
+                }
                 in_flight_done.store(false, std::sync::atomic::Ordering::Release);
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(app) = app_w_bg.upgrade() else {
@@ -4098,6 +4191,7 @@ pub fn bind_app_window(
                     let zh = app.global::<crate::I18n>().get_zh();
                     match outcome {
                         crate::update_check::UpdateCheckOutcome::UpToDate { latest, .. } => {
+                            app.set_update_can_install(false);
                             app.set_update_check_state(2);
                             app.set_update_check_text(
                                 if zh {
@@ -4111,13 +4205,23 @@ pub fn bind_app_window(
                         crate::update_check::UpdateCheckOutcome::UpdateAvailable {
                             latest,
                             url,
+                            zip_asset,
                             ..
                         } => {
+                            let can_install = zip_asset.is_some();
                             app.set_update_download_url(url.into());
+                            app.set_update_can_install(can_install);
+                            app.set_update_progress_pct(0.0);
                             app.set_update_check_state(3);
                             app.set_update_check_text(
                                 if zh {
-                                    format!("发现新版本 v{latest}，可前往下载。")
+                                    if can_install {
+                                        format!("发现新版本 v{latest}，点击“立即更新”自动下载并校验。")
+                                    } else {
+                                        format!("发现新版本 v{latest}，可前往 Releases 下载。")
+                                    }
+                                } else if can_install {
+                                    format!("Update available: v{latest}. Click Update Now.")
                                 } else {
                                     format!("Update available: v{latest}")
                                 }
@@ -4126,6 +4230,7 @@ pub fn bind_app_window(
                         }
                         crate::update_check::UpdateCheckOutcome::Failed(err) => {
                             tracing::warn!("update check failed: {err}");
+                            app.set_update_can_install(false);
                             app.set_update_check_state(4);
                             app.set_update_check_text(
                                 tr(
@@ -4133,6 +4238,177 @@ pub fn bind_app_window(
                                     "检查更新失败，请稍后重试或打开 Releases 页面。",
                                     "Update check failed. Try again or open Releases.",
                                 )
+                                .into(),
+                            );
+                        }
+                    }
+                });
+            });
+        });
+
+        let app_w2 = app.as_weak();
+        app.on_install_update(move || {
+            let Some(app) = app_w2.upgrade() else { return };
+            if in_flight_install.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return;
+            }
+            let pending = pending_for_install.lock().ok().and_then(|g| g.clone());
+            let zh = app.global::<crate::I18n>().get_zh();
+            app.set_update_progress_pct(0.0);
+            app.set_update_check_state(5);
+            app.set_update_check_text(tr(zh, "正在获取更新信息…", "Fetching update info…").into());
+
+            let in_flight_done = Arc::clone(&in_flight_install);
+            let app_w_bg = app.as_weak();
+            let current_ver = env!("CARGO_PKG_VERSION");
+            std::thread::spawn(move || {
+                let resolved = match pending.and_then(|p| p.zip_asset.map(|z| (p.version, z, p.checksums_asset))) {
+                    Some(tuple) => Ok(tuple),
+                    None => match crate::update_check::check_latest_release(current_ver) {
+                        crate::update_check::UpdateCheckOutcome::UpdateAvailable {
+                            latest,
+                            zip_asset: Some(z),
+                            checksums_asset,
+                            ..
+                        } => Ok((latest, z, checksums_asset)),
+                        crate::update_check::UpdateCheckOutcome::UpdateAvailable { .. } => {
+                            Err("release archive asset not found".to_owned())
+                        }
+                        crate::update_check::UpdateCheckOutcome::UpToDate { latest, .. } => {
+                            Err(format!("already up to date (v{latest})"))
+                        }
+                        crate::update_check::UpdateCheckOutcome::Failed(e) => Err(e),
+                    },
+                };
+
+                let last_pct = std::cell::Cell::new(-1i32);
+                let result = resolved.and_then(|(version, zip_asset, checksums_asset)| {
+                    let app_w_prog = app_w_bg.clone();
+                    let staged = crate::update_check::download_and_stage_update(
+                        &version,
+                        &zip_asset,
+                        checksums_asset.as_ref(),
+                        |prog| {
+                            let (pct, zh_msg, en_msg) = match prog {
+                                crate::update_check::UpdateProgress::FetchingChecksums => {
+                                    (2.0f32, "正在下载校验文件…".to_owned(), "Downloading checksums…".to_owned())
+                                }
+                                crate::update_check::UpdateProgress::Downloading { downloaded, total } => {
+                                    let p = if total > 0 {
+                                        ((downloaded as f64 / total as f64) * 90.0).clamp(2.0, 92.0) as f32
+                                    } else {
+                                        25.0
+                                    };
+                                    let p_int = p as i32;
+                                    if p_int == last_pct.get() && downloaded < total {
+                                        return;
+                                    }
+                                    last_pct.set(p_int);
+                                    let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+                                    let tot_mb = total as f64 / (1024.0 * 1024.0);
+                                    if total > 0 {
+                                        (
+                                            p,
+                                            format!("正在下载更新… {dl_mb:.1} / {tot_mb:.1} MB"),
+                                            format!("Downloading update… {dl_mb:.1} / {tot_mb:.1} MB"),
+                                        )
+                                    } else {
+                                        (
+                                            p,
+                                            format!("正在下载更新… {dl_mb:.1} MB"),
+                                            format!("Downloading update… {dl_mb:.1} MB"),
+                                        )
+                                    }
+                                }
+                                crate::update_check::UpdateProgress::Verifying => (
+                                    94.0,
+                                    "正在校验 SHA-256 完整性…".to_owned(),
+                                    "Verifying SHA-256 checksum…".to_owned(),
+                                ),
+                                crate::update_check::UpdateProgress::Extracting => (
+                                    97.0,
+                                    "正在解压安装包…".to_owned(),
+                                    "Extracting update…".to_owned(),
+                                ),
+                                crate::update_check::UpdateProgress::Applying => (
+                                    99.0,
+                                    "正在应用更新…".to_owned(),
+                                    "Applying update…".to_owned(),
+                                ),
+                            };
+                            let app_w_u = app_w_prog.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(app) = app_w_u.upgrade() {
+                                    let zh = app.global::<crate::I18n>().get_zh();
+                                    app.set_update_progress_pct(pct);
+                                    app.set_update_check_state(5);
+                                    app.set_update_check_text(
+                                        if zh { zh_msg } else { en_msg }.into(),
+                                    );
+                                }
+                            });
+                        },
+                    )?;
+                    let app_w_apply = app_w_bg.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = app_w_apply.upgrade() {
+                            let zh = app.global::<crate::I18n>().get_zh();
+                            app.set_update_progress_pct(99.0);
+                            app.set_update_check_text(
+                                tr(zh, "正在应用更新…", "Applying update…").into(),
+                            );
+                        }
+                    });
+                    crate::update_check::apply_staged_update(&staged)
+                });
+
+                in_flight_done.store(false, std::sync::atomic::Ordering::Release);
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(app) = app_w_bg.upgrade() else {
+                        return;
+                    };
+                    let zh = app.global::<crate::I18n>().get_zh();
+                    match result {
+                        Ok(crate::update_check::UpdateApplyResult::Restarting) => {
+                            app.set_update_progress_pct(100.0);
+                            app.set_update_check_state(6);
+                            app.set_update_check_text(
+                                tr(zh, "更新完成，正在重启…", "Update installed, restarting…")
+                                    .into(),
+                            );
+                            let app_q = app.as_weak();
+                            slint::Timer::single_shot(
+                                std::time::Duration::from_millis(300),
+                                move || {
+                                    if let Some(a) = app_q.upgrade() {
+                                        a.invoke_quit_app();
+                                    }
+                                },
+                            );
+                        }
+                        Ok(crate::update_check::UpdateApplyResult::DownloadedToDir(dir)) => {
+                            app.set_update_progress_pct(100.0);
+                            app.set_update_check_state(6);
+                            let p = dir.display().to_string();
+                            app.set_update_check_text(
+                                if zh {
+                                    format!("已下载并校验至：{p}（目录无写入权限，请手动替换）")
+                                } else {
+                                    format!("Verified update saved to: {p}")
+                                }
+                                .into(),
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!("update install failed: {err}");
+                            app.set_update_progress_pct(0.0);
+                            app.set_update_check_state(4);
+                            app.set_update_check_text(
+                                if zh {
+                                    format!("自动更新失败：{err}。可打开 Releases 手动下载。")
+                                } else {
+                                    format!("Update failed: {err}. Open Releases to download.")
+                                }
                                 .into(),
                             );
                         }
@@ -4424,12 +4700,14 @@ pub fn bind_app_window(
                             let mut st = rt.state.borrow_mut();
                             st.detail_target = None;
                             st.last_acl_snapshot = None;
+                            st.last_acl_seq = 0;
                             st.editing_acl = None;
                             open_channel_modal(&app, &snap, ch, &mut st.avatar_cache)
                         };
                         rt.state.borrow_mut().link_other_ids = others;
                         app.set_cm_tab(1);
                         app.set_cm_create_mode(false);
+                        app.set_cm_acl_error("".into());
                         request_missing_channel_desc(&c, &snap, id);
                         c.send(CoreCommand::QueryAcl(id));
                     }
@@ -5685,7 +5963,12 @@ pub fn bind_app_window(
             if name.is_empty() {
                 return;
             }
-            let desc = app.get_cm_edit_desc().to_string();
+            let raw_desc = app.get_cm_edit_desc().to_string();
+            let desc = if app.get_cm_edit_desc_html_mode() {
+                raw_desc
+            } else {
+                mumble_core::rich_markdown_to_mumble_html(&raw_desc)
+            };
             let pos = app.get_cm_edit_pos().trim().parse::<i32>().unwrap_or(0);
             let max_u = app.get_cm_edit_max_users().trim().parse::<u32>().unwrap_or(0);
             if app.get_cm_create_mode() {
@@ -5713,14 +5996,85 @@ pub fn bind_app_window(
     }
 
     {
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_cm_desc_format(move |op| {
+            let Some(app) = app_w.upgrade() else { return };
+            let zh = app.global::<crate::I18n>().get_zh();
+            let html_mode = app.get_cm_edit_desc_html_mode();
+            let cur = app.get_cm_edit_desc().to_string();
+            let next = apply_desc_format_snippet(&cur, op.as_str(), html_mode, zh);
+            app.set_cm_edit_desc(next.clone().into());
+            app.set_cm_edit_desc_dirty(true);
+            if app.get_cm_edit_desc_preview() {
+                let mut st = rt.state.borrow_mut();
+                sync_channel_desc_preview(&app, &next, html_mode, &mut st.avatar_cache);
+            }
+        });
+    }
+
+    {
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_cm_desc_toggle_html(move |to_html| {
+            let Some(app) = app_w.upgrade() else { return };
+            let cur = app.get_cm_edit_desc().to_string();
+            let converted = if to_html {
+                mumble_core::rich_markdown_to_mumble_html(&cur)
+            } else {
+                mumble_core::html_to_rich_markdown(&cur)
+            };
+            app.set_cm_edit_desc_html_mode(to_html);
+            app.set_cm_edit_desc(converted.clone().into());
+            if app.get_cm_edit_desc_preview() {
+                let mut st = rt.state.borrow_mut();
+                sync_channel_desc_preview(&app, &converted, to_html, &mut st.avatar_cache);
+            }
+        });
+    }
+
+    {
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_cm_desc_preview_toggled(move |show_preview| {
+            let Some(app) = app_w.upgrade() else { return };
+            app.set_cm_edit_desc_preview(show_preview);
+            if show_preview {
+                let raw = app.get_cm_edit_desc().to_string();
+                let html_mode = app.get_cm_edit_desc_html_mode();
+                let mut st = rt.state.borrow_mut();
+                sync_channel_desc_preview(&app, &raw, html_mode, &mut st.avatar_cache);
+            }
+        });
+    }
+
+    {
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_cm_desc_changed(move |txt| {
+            let Some(app) = app_w.upgrade() else { return };
+            if app.get_cm_edit_desc_preview() {
+                let html_mode = app.get_cm_edit_desc_html_mode();
+                let mut st = rt.state.borrow_mut();
+                sync_channel_desc_preview(&app, txt.as_str(), html_mode, &mut st.avatar_cache);
+            }
+        });
+    }
+
+    {
         let core = Rc::clone(&core);
         let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         app.on_channel_create_mode_toggled(move |create_mode| {
             let Some(app) = app_w.upgrade() else { return };
             app.set_cm_edit_desc_dirty(false);
+            app.set_cm_edit_desc_preview(false);
+            sync_model_rc(&app.get_cm_edit_desc_preview_blocks(), Vec::new(), |m| {
+                app.set_cm_edit_desc_preview_blocks(m)
+            });
             if create_mode {
                 app.set_cm_edit_name("".into());
+                app.set_cm_edit_desc_html_mode(false);
                 app.set_cm_edit_desc("".into());
                 app.set_cm_edit_pos("0".into());
                 app.set_cm_edit_max_users("0".into());
@@ -5730,24 +6084,26 @@ pub fn bind_app_window(
                 {
                     let mut st = rt.state.borrow_mut();
                     st.last_acl_snapshot = None;
+                    st.last_acl_seq = 0;
                     st.editing_acl = None;
                 }
                 let c = core.borrow();
                 let snap = c.snapshot();
                 if let Some(ch) = snap.channels.get(&cid) {
                     app.set_cm_edit_name(ch.name.clone().into());
-                    app.set_cm_edit_desc(
-                        ch.description_html
-                            .as_deref()
-                            .or(ch.description.as_deref())
-                            .unwrap_or_default()
-                            .into(),
-                    );
+                    let raw_src = ch
+                        .description_html
+                        .as_deref()
+                        .or(ch.description.as_deref())
+                        .unwrap_or_default();
+                    populate_channel_edit_desc(&app, raw_src);
                     app.set_cm_edit_pos(ch.position.to_string().into());
                     app.set_cm_edit_max_users(ch.max_users.unwrap_or(0).to_string().into());
                     app.set_cm_edit_temp(false);
                 }
                 request_missing_channel_desc(&c, &snap, cid);
+                app.set_cm_acl_error("".into());
+                sync_acl_model(&app, None);
                 c.send(CoreCommand::QueryAcl(cid));
             }
         });
@@ -5755,6 +6111,7 @@ pub fn bind_app_window(
 
     {
         let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         app.on_channel_tab_changed(move |tab| {
             if tab == 2
@@ -5762,6 +6119,13 @@ pub fn bind_app_window(
                 && !app.get_cm_acl_loaded()
             {
                 let cid = app.get_cm_id() as u32;
+                {
+                    let mut st = rt.state.borrow_mut();
+                    st.last_acl_seq = 0;
+                    st.last_acl_snapshot = None;
+                    st.editing_acl = None;
+                }
+                app.set_cm_acl_error("".into());
                 core.borrow().send(CoreCommand::QueryAcl(cid));
             }
         });
@@ -5770,18 +6134,30 @@ pub fn bind_app_window(
     {
         let core = Rc::clone(&core);
         let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
         app.on_refresh_acl(move |cid| {
-            rt.state.borrow_mut().last_acl_snapshot = None;
+            {
+                let mut st = rt.state.borrow_mut();
+                st.last_acl_snapshot = None;
+                st.last_acl_seq = 0;
+                st.editing_acl = None;
+            }
+            if let Some(app) = app_w.upgrade() {
+                app.set_cm_acl_error("".into());
+                sync_acl_model(&app, None);
+            }
             core.borrow().send(CoreCommand::QueryAcl(cid as u32));
         });
     }
 
     {
+        let core = Rc::clone(&core);
         let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         app.on_remove_acl_rule(move |idx| {
             let Some(app) = app_w.upgrade() else { return };
             let cid = app.get_cm_id() as u32;
+            let snap = core.borrow().snapshot();
             let mut st = rt.state.borrow_mut();
             if st.editing_acl.as_ref().is_some_and(|a| a.channel_id != cid) {
                 st.editing_acl = None;
@@ -5791,12 +6167,13 @@ pub fn bind_app_window(
                 if i < acl.acls.len() && !acl.acls[i].inherited {
                     acl.acls.remove(i);
                 }
-                sync_acl_model(&app, Some(acl));
+                sync_acl_model_with_names(&app, Some(acl), Some(&snap));
             }
         });
     }
 
     {
+        let core = Rc::clone(&core);
         let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         app.on_add_acl_rule(move |is_grant| {
@@ -5804,6 +6181,7 @@ pub fn bind_app_window(
             if let Some(rule) = read_new_acl_rule_from_ui(&app, is_grant) {
                 let cid = app.get_cm_id() as u32;
                 let cname = app.get_cm_name().to_string();
+                let snap = core.borrow().snapshot();
                 let mut st = rt.state.borrow_mut();
                 if st.editing_acl.as_ref().is_some_and(|a| a.channel_id != cid) {
                     st.editing_acl = None;
@@ -5817,7 +6195,7 @@ pub fn bind_app_window(
                 });
                 acl.inherit_acls = app.get_cm_acl_inherit();
                 acl.acls.push(rule);
-                sync_acl_model(&app, Some(acl));
+                sync_acl_model_with_names(&app, Some(acl), Some(&snap));
             }
         });
     }
@@ -5845,7 +6223,12 @@ pub fn bind_app_window(
                 });
             acl.channel_id = cid;
             acl.inherit_acls = app.get_cm_acl_inherit();
-            rt.state.borrow_mut().last_acl_snapshot = None;
+            {
+                let mut st = rt.state.borrow_mut();
+                st.last_acl_snapshot = None;
+                st.last_acl_seq = 0;
+            }
+            app.set_cm_acl_error("".into());
             let c = core.borrow();
             c.send(CoreCommand::SendAcl(acl));
             c.send(CoreCommand::QueryAcl(cid));

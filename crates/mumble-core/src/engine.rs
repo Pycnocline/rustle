@@ -2373,6 +2373,8 @@ fn reset_session_state(
         s.server_info = None;
         s.user_stats = None;
         s.active_acl = None;
+        s.acl_error = None;
+        s.acl_user_names.clear();
         s.ban_list.clear();
         s.registered_users.clear();
         s.access_tokens.clear();
@@ -2465,6 +2467,7 @@ async fn network_control_loop(
     let mut last_channel_roster: Vec<u32> = Vec::new();
     let mut rich_cache = RichParsedCache::new();
     let mut last_rtt_notify = Instant::now();
+    let mut pending_acl_channel: Option<u32> = None;
     let (mut applied_audio, mut applied_tts, mut applied_force_tcp) = {
         let cfg = config.lock().unwrap_or_else(|e| e.into_inner());
         (cfg.audio.clone(), cfg.tts.clone(), cfg.network.force_tcp)
@@ -3318,13 +3321,46 @@ async fn network_control_loop(
                         }
                     }
                     CoreCommand::QueryAcl(channel_id) => {
+                        if let Ok(mut s) = snapshot.write() {
+                            s.acl_error = None;
+                        }
                         if let Some(sess) = &active {
-                            let _ = sess.handle.query_acl(channel_id);
+                            pending_acl_channel = Some(channel_id);
+                            if let Err(err) = sess.handle.query_acl(channel_id) {
+                                pending_acl_channel = None;
+                                if let Ok(mut s) = snapshot.write() {
+                                    s.acl_error = Some((channel_id, err.to_string()));
+                                }
+                                notify_structural(&snapshot_version, &ui_notify);
+                            }
+                        } else {
+                            pending_acl_channel = None;
+                            if let Ok(mut s) = snapshot.write() {
+                                s.acl_error = Some((channel_id, "Not connected".to_owned()));
+                            }
+                            notify_structural(&snapshot_version, &ui_notify);
                         }
                     }
                     CoreCommand::SendAcl(acl) => {
+                        let cid = acl.channel_id;
+                        if let Ok(mut s) = snapshot.write() {
+                            s.acl_error = None;
+                        }
                         if let Some(sess) = &active {
-                            let _ = sess.handle.send_acl(to_proto_acl(&acl));
+                            pending_acl_channel = Some(cid);
+                            if let Err(err) = sess.handle.send_acl(to_proto_acl(&acl)) {
+                                pending_acl_channel = None;
+                                if let Ok(mut s) = snapshot.write() {
+                                    s.acl_error = Some((cid, err.to_string()));
+                                }
+                                notify_structural(&snapshot_version, &ui_notify);
+                            }
+                        } else {
+                            pending_acl_channel = None;
+                            if let Ok(mut s) = snapshot.write() {
+                                s.acl_error = Some((cid, "Not connected".to_owned()));
+                            }
+                            notify_structural(&snapshot_version, &ui_notify);
                         }
                     }
                     CoreCommand::QueryBanList => {
@@ -4386,10 +4422,13 @@ async fn network_control_loop(
                             s.access_tokens = tokens;
                             s.user_stats = None;
                             s.active_acl = None;
+                            s.acl_error = None;
+                            s.acl_user_names.clear();
                             s.ban_list.clear();
                             s.registered_users.clear();
                             s.context_actions.clear();
                         }
+                        pending_acl_channel = None;
 
                         proto_events = Some(next_proto);
                         voice_events = next_voice;
@@ -4592,6 +4631,7 @@ async fn network_control_loop(
                             applied_force_tcp,
                             &applied_tts,
                             &mut tts_engine,
+                            &mut pending_acl_channel,
                         );
                         if was_active && active.is_none() {
                             wake_gate.session_connected.store(false, Ordering::Release);
@@ -5050,6 +5090,7 @@ fn handle_protocol_event(
     force_tcp: bool,
     tts_cfg: &TtsSettings,
     tts_engine: &mut crate::tts::TtsEngine,
+    pending_acl_channel: &mut Option<u32>,
 ) -> Option<DisconnectReason> {
     let (self_muted, self_deaf) = {
         let st = self_voice.lock().unwrap_or_else(|e| e.into_inner());
@@ -5431,15 +5472,59 @@ fn handle_protocol_event(
             notify_structural(snapshot_version, ui_notify);
         }
         Event::Acl(acl) => {
+            *pending_acl_channel = None;
             let ch_name = active
                 .as_ref()
                 .and_then(|s| s.handle.with_state(|st| st.channels.get(&acl.channel_id).map(|c| c.name.clone())))
                 .unwrap_or_else(|| format!("Channel {}", acl.channel_id));
             let view = convert_proto_acl(&acl, ch_name);
+            let mut missing_ids = Vec::new();
             if let Ok(mut s) = snapshot.write() {
+                let mut seen = std::collections::HashSet::new();
+                for r in &view.acls {
+                    if let Some(uid) = r.user_id
+                        && !s.acl_user_names.contains_key(&uid)
+                        && seen.insert(uid)
+                    {
+                        missing_ids.push(uid);
+                    }
+                }
+                for g in &view.groups {
+                    for &uid in g
+                        .add
+                        .iter()
+                        .chain(g.remove.iter())
+                        .chain(g.inherited_members.iter())
+                    {
+                        if !s.acl_user_names.contains_key(&uid) && seen.insert(uid) {
+                            missing_ids.push(uid);
+                        }
+                    }
+                }
                 s.active_acl = Some(view);
+                s.acl_error = None;
+                s.acl_seq = s.acl_seq.saturating_add(1);
+            }
+            if !missing_ids.is_empty()
+                && let Some(sess) = active.as_ref()
+            {
+                let _ = sess.handle.query_users(missing_ids);
             }
             notify_structural(snapshot_version, ui_notify);
+        }
+        Event::UsersQueried(q) => {
+            let mut changed = false;
+            if let Ok(mut s) = snapshot.write() {
+                for (id, name) in q.ids.into_iter().zip(q.names) {
+                    if !name.is_empty() && s.acl_user_names.get(&id) != Some(&name) {
+                        s.acl_user_names.insert(id, name);
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                notify_structural(snapshot_version, ui_notify);
+            }
         }
         Event::BanList(bans) => {
             let views: Vec<crate::model::BanView> = bans
@@ -5534,6 +5619,25 @@ fn handle_protocol_event(
         Event::PermissionDenied(pd) => {
             let msg = format_permission_denied(&pd);
             push_system_log(snapshot, &msg);
+            if let Some(cid) = *pending_acl_channel {
+                let matches_ch = pd.channel_id == Some(cid) || pd.channel_id.is_none();
+                let matches_kind = pd.permission.is_none_or(|p| (p & 0x1) != 0)
+                    || matches!(
+                        pd.kind,
+                        mumble_client_protocol::DenyKind::Permission
+                            | mumble_client_protocol::DenyKind::SuperUser
+                            | mumble_client_protocol::DenyKind::Text
+                    );
+                if matches_ch && matches_kind {
+                    *pending_acl_channel = None;
+                    if let Ok(mut s) = snapshot.write() {
+                        s.acl_error = Some((cid, msg.clone()));
+                        if s.active_acl.as_ref().is_some_and(|a| a.channel_id == cid) {
+                            s.active_acl = None;
+                        }
+                    }
+                }
+            }
             notify_structural(snapshot_version, ui_notify);
         }
         Event::CryptSetup(setup) => {
@@ -6157,7 +6261,7 @@ fn convert_proto_acl(acl: &mumble_client_protocol::proto::Acl, channel_name: Str
             .iter()
             .map(|g| crate::model::AclGroupView {
                 name: g.name.clone(),
-                inherited: g.inherited.unwrap_or(false),
+                inherited: g.inherited.unwrap_or(true),
                 inherit: g.inherit.unwrap_or(true),
                 inheritable: g.inheritable.unwrap_or(true),
                 add: g.add.clone(),
@@ -6171,7 +6275,7 @@ fn convert_proto_acl(acl: &mumble_client_protocol::proto::Acl, channel_name: Str
             .map(|r| crate::model::AclRuleView {
                 apply_here: r.apply_here.unwrap_or(true),
                 apply_subs: r.apply_subs.unwrap_or(true),
-                inherited: r.inherited.unwrap_or(false),
+                inherited: r.inherited.unwrap_or(true),
                 user_id: r.user_id,
                 group: r.group.clone(),
                 grant: r.grant.unwrap_or(0),

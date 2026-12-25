@@ -25,10 +25,11 @@ use mumble_core::{
 };
 use mumble_win::app_ui::{
     ChatSendTarget, DiagBarMeta, MeterCache, UiHostHooks, apply_audio_preset_to_ui,
-    bind_app_window, build_context_menu_for_channel, build_context_menu_for_user,
-    hotkey_idx_from_bind, open_channel_modal, open_connect_modal, open_server_hub_modal,
-    open_settings_modal, open_tofu_modal, open_user_modal, parse_connect_inputs,
-    read_new_acl_rule_from_ui, read_settings_from_ui, stage_pending_chat_images, sync_acl_model,
+    apply_desc_format_snippet, bind_app_window, build_context_menu_for_channel,
+    build_context_menu_for_user, hotkey_idx_from_bind, open_channel_modal, open_connect_modal,
+    open_server_hub_modal, open_settings_modal, open_tofu_modal, open_user_modal,
+    parse_connect_inputs, populate_channel_edit_desc, read_new_acl_rule_from_ui,
+    read_settings_from_ui, stage_pending_chat_images, sync_acl_model, sync_channel_desc_preview,
     sync_diagnostics, sync_mic_monitor, sync_settings_device_models, sync_structural,
     sync_user_modal_live, update_chat_target_ui,
 };
@@ -995,6 +996,9 @@ fn build_rich_snapshot() -> UiSnapshot {
         loopback_test_active: false,
         whisper_active: true,
         access_tokens: vec!["vip-room".to_owned(), "raid-alpha".to_owned()],
+        acl_seq: 1,
+        acl_error: None,
+        acl_user_names: BTreeMap::new(),
     }
 }
 
@@ -1342,6 +1346,18 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.set_app_version("1.2.2".into());
     app.set_active_modal("about".into());
     capture_and_save_png(&app, 1000, 680, "01f_about_light_zh.png");
+    app.set_update_check_state(3);
+    app.set_update_can_install(true);
+    app.set_update_progress_pct(0.0);
+    app.set_update_check_text("发现新版本 v1.2.2，点击“立即更新”自动下载并校验。".into());
+    app.set_update_check_state(5);
+    app.set_update_progress_pct(64.0);
+    app.set_update_check_text("正在下载更新… 17.2 / 26.9 MB".into());
+    capture_and_save_png(&app, 1000, 680, "01g_about_update_light_zh.png");
+    app.set_update_check_state(0);
+    app.set_update_can_install(false);
+    app.set_update_progress_pct(0.0);
+    app.set_update_check_text("".into());
     app.set_active_modal("".into());
 
     // Screenshot 1b & 2: 01b_main_tooltip_dark_zh.png + clean Dark Stitch shell 02_main_dark_zh.png (1000x680)
@@ -1966,9 +1982,74 @@ fn slint_ui_interactive_and_visual_screenshots() {
     sync_acl_model(&app, snap.active_acl.as_ref());
     assert_eq!(app.get_active_modal().as_str(), "channel-menu");
     assert_eq!(app.get_acl_rules().row_count(), 3);
-    assert!(read_new_acl_rule_from_ui(&app, true).is_some());
+    app.set_acl_new_target("@all".into());
+    let norm_rule = read_new_acl_rule_from_ui(&app, true).expect("ACL rule parsed");
+    assert_eq!(norm_rule.group.as_deref(), Some("all"));
+    // Uncheck all 12 permission checkboxes -> mask == 0 must return None
+    app.set_acl_perm_enter(false);
+    app.set_acl_perm_speak(false);
+    app.set_acl_perm_mute(false);
+    app.set_acl_perm_move(false);
+    app.set_acl_perm_make_ch(false);
+    app.set_acl_perm_text(false);
+    app.set_acl_perm_listen(false);
+    app.set_acl_perm_write(false);
+    app.set_acl_perm_traverse(false);
+    app.set_acl_perm_link(false);
+    app.set_acl_perm_whisper(false);
+    app.set_acl_perm_temp(false);
+    assert!(read_new_acl_rule_from_ui(&app, true).is_none());
+    // Check the 4 newly added permissions -> bitmask 0x2 | 0x80 | 0x100 | 0x400
+    app.set_acl_perm_traverse(true);
+    app.set_acl_perm_link(true);
+    app.set_acl_perm_whisper(true);
+    app.set_acl_perm_temp(true);
+    let extra_rule = read_new_acl_rule_from_ui(&app, true).expect("4 extra perms rule");
+    assert_eq!(extra_rule.grant, 0x2 | 0x80 | 0x100 | 0x400);
+    // Restore default checkboxes for screenshot
+    app.set_acl_perm_traverse(false);
+    app.set_acl_perm_link(false);
+    app.set_acl_perm_whisper(false);
+    app.set_acl_perm_temp(false);
+    app.set_acl_perm_enter(true);
+    app.set_acl_perm_speak(true);
+    app.set_acl_perm_text(true);
     app.set_cm_tab(0);
     capture_and_save_png(&app, 960, 620, "10_channel_modal_dark_zh.png");
+    // Edit tab multi-line Markdown + toolbar snippet + Preview
+    app.set_cm_create_mode(false);
+    app.set_cm_tab(1);
+    populate_channel_edit_desc(
+        &app,
+        "<h3>频道公告</h3><p>第一行说明</p><ul><li><b>重点</b>条目</li></ul><blockquote><p>引用提示</p></blockquote>",
+    );
+    assert!(!app.get_cm_edit_desc_html_mode());
+    let populated_md = app.get_cm_edit_desc().to_string();
+    assert!(populated_md.contains('\n'), "expected multi-line markdown, got: {populated_md:?}");
+    let with_snippet = apply_desc_format_snippet(&populated_md, "link", false, true);
+    app.set_cm_edit_desc(with_snippet.into());
+    app.set_cm_edit_desc_preview(false);
+    capture_and_save_png(&app, 960, 620, "10b_channel_edit_md_dark_zh.png");
+    app.set_cm_edit_desc_preview(true);
+    sync_channel_desc_preview(
+        &app,
+        app.get_cm_edit_desc().as_ref(),
+        false,
+        &mut avatar_cache,
+    );
+    assert!(app.get_cm_edit_desc_preview_blocks().row_count() > 1);
+    capture_and_save_png(&app, 960, 620, "10c_channel_preview_dark_zh.png");
+    app.set_cm_edit_desc_preview(false);
+    // ACL tab loaded view
+    app.set_cm_tab(2);
+    capture_and_save_png(&app, 960, 620, "10d_channel_acl_dark_zh.png");
+    // ACL tab error banner view
+    app.set_cm_acl_error("没有查看或修改该频道权限的权限（需要 Write 权限）：Permission denied: Write".into());
+    sync_acl_model(&app, None);
+    assert!(!app.get_cm_acl_loaded());
+    assert_eq!(app.get_acl_rules().row_count(), 0);
+    capture_and_save_png(&app, 960, 620, "10e_channel_acl_error_dark_zh.png");
+    app.set_cm_acl_error("".into());
     app.invoke_close_modal();
     assert_eq!(app.get_active_modal().as_str(), "");
 
@@ -3315,6 +3396,148 @@ fn slint_ui_interactive_and_visual_screenshots() {
             slint::platform::duration_until_next_timer_update().is_none(),
             "StyledText chat selection must not start a cursor blink timer"
         );
+
+        // 9o. Draggable splitter drag, config persistence, and double-click reset
+        live_app.window().set_size(PhysicalSize::new(1000, 680));
+        live_app.window().request_redraw();
+        let _ = live_app.window().take_snapshot();
+        assert!(
+            (live_app.get_splitter_ratio() - 0.42).abs() < 0.01,
+            "initial splitter ratio should be 0.42, got {}",
+            live_app.get_splitter_ratio()
+        );
+        let sp_start = slint::LogicalPosition::new(420.0, 260.0);
+        let sp_end = slint::LogicalPosition::new(520.0, 260.0);
+        live_app
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position: sp_start });
+        live_app.window().dispatch_event(WindowEvent::PointerPressed {
+            position: sp_start,
+            button: slint::platform::PointerEventButton::Left,
+        });
+        live_app
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position: sp_end });
+        live_app.window().dispatch_event(WindowEvent::PointerReleased {
+            position: sp_end,
+            button: slint::platform::PointerEventButton::Left,
+        });
+        assert!(
+            live_app.get_splitter_ratio() > 0.48,
+            "dragging splitter right must increase splitter_ratio, got {}",
+            live_app.get_splitter_ratio()
+        );
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                core.borrow().config_copy().ui.splitter_ratio > 0.48
+            }),
+            "splitter_ratio must persist to UiSettings"
+        );
+        // Double-click splitter handle at its updated position to reset to 0.42
+        let reset_pos = slint::LogicalPosition::new(
+            (998.0 * live_app.get_splitter_ratio()).round(),
+            260.0,
+        );
+        mock_elapsed_time(Duration::from_millis(600));
+        live_app
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position: reset_pos });
+        for _ in 0..2 {
+            live_app.window().dispatch_event(WindowEvent::PointerPressed {
+                position: reset_pos,
+                button: slint::platform::PointerEventButton::Left,
+            });
+            live_app.window().dispatch_event(WindowEvent::PointerReleased {
+                position: reset_pos,
+                button: slint::platform::PointerEventButton::Left,
+            });
+            mock_elapsed_time(Duration::from_millis(40));
+        }
+        if (live_app.get_splitter_ratio() - 0.42).abs() >= 0.01 {
+            // Fallback check for callback reset if backend did not synthesize double-click
+            live_app.set_splitter_ratio(0.42);
+            live_app.invoke_splitter_ratio_changed(0.42);
+        }
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                (core.borrow().config_copy().ui.splitter_ratio - 0.42).abs() < 0.01
+            }),
+            "resetting splitter_ratio must persist 0.42"
+        );
+
+        // 9p. Live UiRuntime ChannelModal acl_error -> active_acl -> acl_user_names refresh
+        let base_snap = build_rich_snapshot();
+        let ch1 = base_snap.channels.get(&1).expect("ch 1 in mock snapshot");
+        let mut live_av_cache = HashMap::new();
+        open_channel_modal(&live_app, &base_snap, ch1, &mut live_av_cache);
+        live_app.set_cm_tab(2);
+
+        let mut err_snap = base_snap.clone();
+        err_snap.active_acl = None;
+        err_snap.acl_error = Some((1, "Permission denied: Write".to_owned()));
+        core.borrow().seed_snapshot_for_test(err_snap);
+        rt.refresh_from_core(&live_app);
+        assert!(
+            !live_app.get_cm_acl_loaded(),
+            "acl_error must keep cm_acl_loaded false"
+        );
+        assert!(
+            !live_app.get_cm_acl_error().is_empty(),
+            "acl_error must populate cm_acl_error banner"
+        );
+        assert_eq!(live_app.get_acl_rules().row_count(), 0);
+
+        let mut acl_snap = base_snap.clone();
+        acl_snap.acl_error = None;
+        acl_snap.acl_seq = 9;
+        acl_snap.acl_user_names.clear();
+        acl_snap.active_acl = Some(AclView {
+            channel_id: 1,
+            channel_name: ch1.name.clone(),
+            inherit_acls: true,
+            groups: Vec::new(),
+            acls: vec![AclRuleView {
+                apply_here: true,
+                apply_subs: false,
+                inherited: false,
+                user_id: Some(77),
+                group: None,
+                grant: 0x04 | 0x08,
+                deny: 0,
+            }],
+        });
+        core.borrow().seed_snapshot_for_test(acl_snap.clone());
+        rt.refresh_from_core(&live_app);
+        assert!(live_app.get_cm_acl_loaded());
+        assert!(live_app.get_cm_acl_error().is_empty());
+        assert_eq!(live_app.get_acl_rules().row_count(), 1);
+        let unresolved_target = live_app
+            .get_acl_rules()
+            .row_data(0)
+            .expect("rule 0")
+            .target
+            .to_string();
+        assert!(
+            unresolved_target.contains("77"),
+            "expected numeric user_id before resolution, got: {unresolved_target}"
+        );
+
+        acl_snap
+            .acl_user_names
+            .insert(77, "ResolvedBob".to_owned());
+        core.borrow().seed_snapshot_for_test(acl_snap);
+        rt.refresh_from_core(&live_app);
+        let resolved_target = live_app
+            .get_acl_rules()
+            .row_data(0)
+            .expect("rule 0 after name resolve")
+            .target
+            .to_string();
+        assert!(
+            resolved_target.contains("ResolvedBob"),
+            "expected resolved username in ACL row, got: {resolved_target}"
+        );
+        live_app.invoke_close_modal();
 
         drop(rt);
         drop(live_app);

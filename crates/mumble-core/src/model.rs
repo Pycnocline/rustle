@@ -242,6 +242,13 @@ pub struct AclView {
     pub acls: Vec<AclRuleView>,
 }
 
+/// Normalizes a user-entered ACL group name for Mumble's wire protocol by stripping a single
+/// leading `@` (e.g. `"@all"` -> `"all"`, `"@~in"` -> `"~in"`, `"admin"` -> `"admin"`).
+pub fn normalize_acl_group_target(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix('@').unwrap_or(trimmed).trim().to_owned()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BanView {
     pub address: String,
@@ -295,6 +302,9 @@ pub struct UiSnapshot {
     pub server_info: Option<ServerInfoView>,
     pub user_stats: Option<UserStatsView>,
     pub active_acl: Option<AclView>,
+    pub acl_seq: u64,
+    pub acl_error: Option<(u32, String)>,
+    pub acl_user_names: BTreeMap<u32, String>,
     pub ban_list: Vec<BanView>,
     pub registered_users: Vec<RegisteredUserView>,
     pub server_pings: BTreeMap<String, ServerPingView>,
@@ -331,6 +341,9 @@ impl Default for UiSnapshot {
             server_info: None,
             user_stats: None,
             active_acl: None,
+            acl_seq: 0,
+            acl_error: None,
+            acl_user_names: BTreeMap::new(),
             ban_list: Vec::new(),
             registered_users: Vec::new(),
             server_pings: BTreeMap::new(),

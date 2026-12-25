@@ -1463,3 +1463,102 @@ export component SelectableChatText {
         }
     }
 }
+
+export component AppTextArea inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder-text: "";
+    in property <length> font-size: Theme.fs-body-sm;
+    in property <string> font-family: "";
+    in property <bool> read-only: false;
+    in property <bool> enabled: true;
+    in property <length> area-height: 150px;
+    out property <bool> has-focus: ti.has-focus;
+
+    callback edited(string);
+
+    public function focus-input() {
+        ti.focus();
+    }
+
+    height: max(80px, root.area-height);
+    border-radius: Theme.radius-sm;
+    border-width: ti.has-focus && root.enabled ? 1.5px : 1px;
+    background: root.enabled ? Theme.surface-modal : Theme.surface-alt;
+    border-color: !root.enabled
+        ? Theme.border-subtle
+        : (ti.has-focus
+            ? Theme.accent
+            : (hover-ta.has-hover ? Theme.outline : Theme.border));
+    clip: true;
+    forward-focus: ti;
+    opacity: root.enabled ? 1.0 : 0.6;
+
+    hover-ta := TouchArea {
+        mouse-cursor: root.enabled ? MouseCursor.text : MouseCursor.default;
+        clicked => {
+            Tooltip.hide();
+            if (root.enabled) {
+                ti.focus();
+            }
+        }
+    }
+
+    sv := ScrollView {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+        content-width: self.visible-width;
+
+        Rectangle {
+            width: max(80px, sv.visible-width - 4px);
+            min-height: max(60px, sv.visible-height);
+            height: max(sv.visible-height, ti.preferred-height + 16px);
+            background: transparent;
+
+            if root.text == "" && ti.preedit-text == "" : Text {
+                x: 8px;
+                y: 8px;
+                width: max(40px, parent.width - 16px);
+                text: root.placeholder-text;
+                font-size: root.font-size;
+                font-family: root.font-family;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+            }
+
+            ti := TextInput {
+                x: 8px;
+                y: 8px;
+                width: max(40px, parent.width - 16px);
+                height: max(sv.visible-height - 16px, self.preferred-height);
+                text <=> root.text;
+                font-size: root.font-size;
+                font-family: root.font-family;
+                read-only: root.read-only;
+                enabled: root.enabled;
+                single-line: false;
+                wrap: word-wrap;
+                color: root.enabled ? Theme.text : Theme.text-subtle;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.on-accent;
+
+                cursor-position-changed(cp) => {
+                    let line-h = max(20px, root.font-size * 1.45);
+                    let cur-y = cp.y + 8px;
+                    if (cur-y + sv.content-y < 8px) {
+                        sv.content-y = min(0px, -cur-y + 8px);
+                    } else if (cur-y + line-h + sv.content-y > sv.visible-height - 8px) {
+                        sv.content-y = max(
+                            min(0px, sv.visible-height - sv.content-height),
+                            sv.visible-height - cur-y - line-h - 8px
+                        );
+                    }
+                }
+
+                edited => { root.edited(self.text); }
+            }
+        }
+    }
+}

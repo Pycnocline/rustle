@@ -635,22 +635,73 @@ fn live_murmur_end_to_end_suite() {
         (!s.self_mute && !s.self_deaf).then_some(())
     });
 
-    // 8. ACL Inherited-Group Preservation
+    // 8. ACL Full Lifecycle: root/channel query, non-admin PermissionDenied, @all normalization,
+    //    registered user_id resolution via query_users, inherit_acls toggle, Write grant to Bob,
+    //    rule removal, and multi-line Markdown channel description round-trip.
+    admin.send(CoreCommand::QueryAcl(0));
+    let root_acl_seq = wait_snap(&admin, Duration::from_secs(5), "Root channel ACL", |s| {
+        s.active_acl
+            .as_ref()
+            .filter(|a| a.channel_id == 0 && s.acl_error.is_none() && s.acl_seq > 0)
+            .map(|_| s.acl_seq)
+    });
+    assert!(root_acl_seq > 0);
+
+    // Non-admin Alice querying RoomA ACL must receive PermissionDenied -> acl_error (never hang)
+    alice.send(CoreCommand::QueryAcl(room_a_id));
+    let alice_acl_err = wait_snap(
+        &alice,
+        Duration::from_secs(5),
+        "Alice QueryAcl(RoomA) reports acl_error",
+        |s| {
+            s.acl_error
+                .as_ref()
+                .filter(|(cid, msg)| *cid == room_a_id && !msg.is_empty())
+                .map(|(_, msg)| msg.clone())
+        },
+    );
+    assert!(
+        alice_acl_err.to_ascii_lowercase().contains("write")
+            || alice_acl_err.to_ascii_lowercase().contains("permission")
+            || alice_acl_err.to_ascii_lowercase().contains("denied"),
+        "expected permission-related ACL error for Alice, got: {alice_acl_err}"
+    );
+
+    // Register Bob first so we can bind a user_id ACL entry and verify query_users name resolution
+    admin.send(CoreCommand::RegisterUser(bob_sid));
+    let bob_uid = wait_snap(&admin, Duration::from_secs(5), "Bob registered", |s| {
+        s.users.get(&bob_sid).and_then(|u| u.user_id)
+    });
+
     admin.send(CoreCommand::QueryAcl(room_a_id));
     let mut acl = wait_snap(&admin, Duration::from_secs(5), "Initial RoomA ACL", |s| {
         s.active_acl
             .as_ref()
-            .filter(|a| a.channel_id == room_a_id)
+            .filter(|a| a.channel_id == room_a_id && s.acl_error.is_none())
             .cloned()
     });
     let orig_group_count = acl.groups.len();
+    let orig_inherit = acl.inherit_acls;
+    let orig_local_count = acl.acls.iter().filter(|r| !r.inherited).count();
+    let all_group = mumble_core::normalize_acl_group_target("@all");
+    assert_eq!(all_group, "all");
+    acl.inherit_acls = false;
     acl.acls.push(AclRuleView {
         apply_here: true,
         apply_subs: true,
         inherited: false,
         user_id: None,
-        group: Some("all".to_owned()),
+        group: Some(all_group),
         grant: 0x04 | 0x08 | 0x200,
+        deny: 0x400,
+    });
+    acl.acls.push(AclRuleView {
+        apply_here: true,
+        apply_subs: false,
+        inherited: false,
+        user_id: Some(bob_uid),
+        group: None,
+        grant: 0x01 | 0x04 | 0x08, // Write + Enter + Speak
         deny: 0,
     });
     admin.send(CoreCommand::SendAcl(acl));
@@ -661,9 +712,16 @@ fn live_murmur_end_to_end_suite() {
             .as_ref()
             .filter(|a| {
                 a.channel_id == room_a_id
-                    && a.acls
-                        .iter()
-                        .any(|r| !r.inherited && r.group.as_deref() == Some("all") && r.grant == 0x20C)
+                    && !a.inherit_acls
+                    && a.acls.iter().any(|r| {
+                        !r.inherited
+                            && r.group.as_deref() == Some("all")
+                            && r.grant == 0x20C
+                            && r.deny == 0x400
+                    })
+                    && a.acls.iter().any(|r| {
+                        !r.inherited && r.user_id == Some(bob_uid) && r.grant == 0x0D
+                    })
             })
             .cloned()
     });
@@ -672,21 +730,137 @@ fn live_murmur_end_to_end_suite() {
         orig_group_count,
         "ACL save must preserve channel ACL groups cleanly"
     );
+    // Verify Event::Acl triggered query_users and resolved Bob's user_id to name
+    wait_snap(
+        &admin,
+        Duration::from_secs(5),
+        "acl_user_names resolves Bob user_id",
+        |s| {
+            s.acl_user_names
+                .get(&bob_uid)
+                .filter(|name| name.as_str() == bob_name)
+                .cloned()
+        },
+    );
+
+    // Bob now has Write permission on RoomA, so QueryAcl(room_a_id) must succeed cleanly
+    bob.send(CoreCommand::QueryAcl(room_a_id));
+    wait_snap(
+        &bob,
+        Duration::from_secs(5),
+        "Bob QueryAcl(RoomA) succeeds after Write grant",
+        |s| {
+            s.active_acl
+                .as_ref()
+                .filter(|a| a.channel_id == room_a_id && s.acl_error.is_none() && s.acl_seq > 0)
+                .map(|_| ())
+        },
+    );
+
+    // Remove the two added local rules and restore inherit_acls
+    let mut cleaned_acl = updated_acl.clone();
+    cleaned_acl.inherit_acls = orig_inherit;
+    cleaned_acl.acls.retain(|r| {
+        r.inherited
+            || !(r.user_id == Some(bob_uid)
+                || (r.group.as_deref() == Some("all") && r.grant == 0x20C && r.deny == 0x400))
+    });
+    admin.send(CoreCommand::SendAcl(cleaned_acl));
+    std::thread::sleep(Duration::from_millis(200));
+    admin.send(CoreCommand::QueryAcl(room_a_id));
+    wait_snap(
+        &admin,
+        Duration::from_secs(5),
+        "Cleaned RoomA ACL removes added rules and restores inherit_acls",
+        |s| {
+            s.active_acl
+                .as_ref()
+                .filter(|a| {
+                    a.channel_id == room_a_id
+                        && a.inherit_acls == orig_inherit
+                        && a.acls.iter().filter(|r| !r.inherited).count() == orig_local_count
+                })
+                .map(|_| ())
+        },
+    );
+
+    // Multi-line Markdown channel description round-trip via live Murmur
+    let md_desc = "# 公告标题\n\n- **规则一**\n- *规则二* `code`\n\n> 重要引用\n\n[查看文档](https://example.com/md-doc)";
+    let md_html = mumble_core::rich_markdown_to_mumble_html(md_desc);
+    assert!(md_html.contains("<h1>"));
+    assert!(md_html.contains("<ul>"));
+    assert!(md_html.contains("<b>"));
+    assert!(md_html.contains("<blockquote>"));
+    assert!(md_html.contains("<a href=\"https://example.com/md-doc\">"));
+    let prev_desc_hash = bob
+        .snapshot()
+        .channels
+        .get(&room_a_id)
+        .and_then(|c| c.description_hash.clone());
+    admin.send(CoreCommand::EditChannel {
+        channel_id: room_a_id,
+        name: None,
+        description: Some(md_html),
+        position: None,
+        max_users: None,
+        add_links: Vec::new(),
+        remove_links: Vec::new(),
+    });
+    wait_snap(
+        &bob,
+        Duration::from_secs(5),
+        "Bob observes updated RoomA description hash or HTML",
+        |s| {
+            let c = s.channels.get(&room_a_id)?;
+            let html_updated = c
+                .description_html
+                .as_deref()
+                .is_some_and(|h| h.contains("公告标题") && h.contains("https://example.com/md-doc"));
+            let hash_changed = c.description_hash.is_some() && c.description_hash != prev_desc_hash;
+            (html_updated || hash_changed).then_some(())
+        },
+    );
+    bob.send(CoreCommand::RequestBlobs {
+        texture_sessions: Vec::new(),
+        comment_sessions: Vec::new(),
+        channel_descriptions: vec![room_a_id],
+    });
+    let bob_desc_html = wait_snap(
+        &bob,
+        Duration::from_secs(5),
+        "Bob receives multi-line RoomA description HTML",
+        |s| {
+            let c = s.channels.get(&room_a_id)?;
+            c.description_html
+                .as_deref()
+                .filter(|h| h.contains("公告标题") && h.contains("https://example.com/md-doc"))
+                .map(ToOwned::to_owned)
+        },
+    );
+    let parsed_blocks = mumble_core::parse_rich_markdown_blocks(&bob_desc_html, None, 0);
+    assert!(
+        parsed_blocks.len() > 1,
+        "expected multiple rich blocks from Murmur channel HTML, got: {parsed_blocks:?}"
+    );
+    let roundtrip_md = mumble_core::html_to_rich_markdown(&bob_desc_html);
+    assert!(
+        roundtrip_md.contains("公告标题")
+            && roundtrip_md.contains("规则一")
+            && roundtrip_md.contains("重要引用")
+            && roundtrip_md.contains("https://example.com/md-doc")
+            && roundtrip_md.contains('\n'),
+        "unexpected html_to_rich_markdown round-trip: {roundtrip_md:?}"
+    );
 
     // 9. Registered Users + BanList raw_start round-trip + Kick
-    admin.send(CoreCommand::RegisterUser(bob_sid));
-    wait_snap(&admin, Duration::from_secs(5), "Bob registered", |s| {
-        s.users
-            .get(&bob_sid)
-            .and_then(|u| u.user_id)
-    });
     admin.send(CoreCommand::QueryUserList);
-    let bob_uid = wait_snap(&admin, Duration::from_secs(5), "UserList shows VoiceBob", |s| {
+    let bob_uid_listed = wait_snap(&admin, Duration::from_secs(5), "UserList shows VoiceBob", |s| {
         s.registered_users
             .iter()
             .find(|u| u.name == bob_name)
             .map(|u| u.user_id)
     });
+    assert_eq!(bob_uid_listed, bob_uid);
     admin.send(CoreCommand::ChangeRegisteredUser {
         user_id: bob_uid,
         name: Some(bob_renamed.clone()),

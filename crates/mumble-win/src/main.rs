@@ -430,6 +430,7 @@ impl AppController {
 fn main() {
     let config_dir = AppConfig::default_config_dir();
     crash_log::install_crash_handlers(&config_dir);
+    mumble_win::update_check::cleanup_old_executable_on_startup();
 
     let _ = tracing_subscriber::fmt()
         .with_env_filter(

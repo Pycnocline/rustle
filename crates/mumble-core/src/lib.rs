@@ -6,17 +6,19 @@ pub mod engine;
 pub mod mem_trim;
 pub mod model;
 pub mod tts;
+pub mod zip_extract;
 
 pub use avatar::{
     ChatImage, DecodedAvatar, ParsedMumbleUrl, RichBlock, RichBlockKind, decode_avatar_rgba,
     decode_chat_image, decode_chat_image_full_rgba, dib_to_bmp_bytes, encode_chat_image_html,
     encode_chat_images_html, extract_inline_chat_images, extract_rich_links,
-    format_outgoing_text_html, parse_mumble_url, parse_rich_markdown_blocks,
-    prepare_upload_avatar_bytes, prepare_upload_avatar_png,
+    format_outgoing_text_html, html_has_complex_markup, html_to_rich_markdown, parse_mumble_url,
+    parse_rich_markdown_blocks, prepare_upload_avatar_bytes, prepare_upload_avatar_png,
+    rich_markdown_to_mumble_html,
 };
 pub use cert::{
     ClientCertSummary, TofuDecision, TofuPrompt, TofuReason, inspect_client_identity,
-    regenerate_client_identity,
+    regenerate_client_identity, sha256_hex,
 };
 pub use config::{
     AppConfig, AudioSettings, ConfigComfortAmbience, ConfigDeEsserMode, ConfigDeepFilterStrength,
@@ -34,8 +36,9 @@ pub use model::{
     ChatEntry, ChatMessageTarget, ChatTargetMode, ConnectionStatus, ContextActionScope,
     ContextActionView, CoreCommand, RegisteredUserView, RichLink, ServerInfoView, ServerPingView,
     TransportKind, TreeRow, UiSnapshot, UserStatsView, UserView, build_tree_rows,
-    strip_chat_html_for_display, strip_html_basic,
+    normalize_acl_group_target, strip_chat_html_for_display, strip_html_basic,
 };
+pub use zip_extract::extract_zip_entry;
 pub use mumble_dsp::{
     AtomicAudioDiagnostics, AudioDiagnosticsSnapshot, AutoLevelConfig, ComfortAmbienceMode,
     CueKind, DEFAULT_PREROLL_MS, DeEsserMode, DeepFilterStrength, MAX_SPATIAL_ANGLE_DEG,

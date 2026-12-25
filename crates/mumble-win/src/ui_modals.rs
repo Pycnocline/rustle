@@ -11,8 +11,9 @@ use mumble_core::{
     DecodedAvatar, NetworkSettings, PttKeyBind, RichBlockKind, RichLink, SavedServer,
     ShortcutsConfig, TofuPrompt, TofuReason, TransportKind, TtsSettings, UiLanguage, UiSettings,
     UiSnapshot, UiTheme, UserRxNsOverride, UserSpatialSeatOverride, UserStatsView, UserView,
-    WhisperConfig, WhisperTargetMode, parse_mumble_url, parse_rich_markdown_blocks,
-    strip_html_basic,
+    WhisperConfig, WhisperTargetMode, extract_inline_chat_images, html_has_complex_markup,
+    html_to_rich_markdown, normalize_acl_group_target, parse_mumble_url,
+    parse_rich_markdown_blocks, rich_markdown_to_mumble_html, strip_html_basic,
 };
 use slint::{ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
@@ -2848,13 +2849,12 @@ pub fn sync_channel_modal_live(
     );
     app.set_cm_desc_loading(ch.description_hash.is_some() && ch.description_html.is_none());
     if !app.get_cm_create_mode() && !app.get_cm_edit_desc_dirty() {
-        app.set_cm_edit_desc(
-            ch.description_html
-                .as_deref()
-                .or(ch.description.as_deref())
-                .unwrap_or_default()
-                .into(),
-        );
+        let raw_src = ch
+            .description_html
+            .as_deref()
+            .or(ch.description.as_deref())
+            .unwrap_or_default();
+        populate_channel_edit_desc(app, raw_src);
     }
 
     let link_names: Vec<String> = ch
@@ -2882,6 +2882,96 @@ pub fn sync_channel_modal_live(
         .unwrap_or(2);
     app.set_cm_listen_vol_idx(lv_idx as i32);
     app.set_cm_listen_vol_val(USER_VOL_CHOICES[lv_idx].1.into());
+}
+
+/// Populates the channel description editor in HTML mode when complex markup is present
+/// (e.g. embedded images or custom styles), otherwise converts standard Mumble HTML to Markdown.
+pub fn populate_channel_edit_desc(app: &AppWindow, raw_src: &str) {
+    let trimmed = raw_src.trim();
+    if trimmed.is_empty() {
+        app.set_cm_edit_desc_html_mode(false);
+        app.set_cm_edit_desc("".into());
+        return;
+    }
+    if html_has_complex_markup(trimmed) {
+        app.set_cm_edit_desc_html_mode(true);
+        app.set_cm_edit_desc(trimmed.into());
+    } else {
+        app.set_cm_edit_desc_html_mode(false);
+        app.set_cm_edit_desc(html_to_rich_markdown(trimmed).into());
+    }
+}
+
+/// Rebuilds the preview blocks model for the channel modal Edit/Create description preview tab.
+pub fn sync_channel_desc_preview(
+    app: &AppWindow,
+    raw: &str,
+    html_mode: bool,
+    avatar_cache: &mut HashMap<String, slint::Image>,
+) {
+    let src = if html_mode {
+        raw.to_owned()
+    } else {
+        rich_markdown_to_mumble_html(raw)
+    };
+    let imgs = if html_mode {
+        extract_inline_chat_images(&src)
+    } else {
+        Vec::new()
+    };
+    let blocks = build_rich_block_models(&src, None, &imgs, avatar_cache);
+    sync_model_rc(&app.get_cm_edit_desc_preview_blocks(), blocks, |m| {
+        app.set_cm_edit_desc_preview_blocks(m)
+    });
+}
+
+/// Appends a rich-text formatting snippet for the channel description toolbar in Markdown or HTML mode.
+pub fn apply_desc_format_snippet(current: &str, op: &str, html_mode: bool, zh: bool) -> String {
+    let snippet = if html_mode {
+        match op {
+            "h3" => tr(zh, "<h3>小标题</h3>", "<h3>Heading</h3>"),
+            "bold" => tr(zh, "<b>粗体文本</b>", "<b>Bold text</b>"),
+            "italic" => tr(zh, "<i>斜体文本</i>", "<i>Italic text</i>"),
+            "code" => "<pre><code>code</code></pre>",
+            "quote" => tr(zh, "<blockquote>引用内容</blockquote>", "<blockquote>Quote</blockquote>"),
+            "list" => tr(zh, "<ul>\n  <li>列表项</li>\n</ul>", "<ul>\n  <li>List item</li>\n</ul>"),
+            "link" => tr(zh, "<a href=\"https://example.com\">链接标题</a>", "<a href=\"https://example.com\">Link label</a>"),
+            "hr" => "<hr/>",
+            _ => return current.to_owned(),
+        }
+    } else {
+        match op {
+            "h3" => tr(zh, "### 小标题", "### Heading"),
+            "bold" => tr(zh, "**粗体文本**", "**Bold text**"),
+            "italic" => tr(zh, "*斜体文本*", "*Italic text*"),
+            "code" => "```\ncode\n```",
+            "quote" => tr(zh, "> 引用内容", "> Quote"),
+            "list" => tr(zh, "- 列表项", "- List item"),
+            "link" => tr(zh, "[链接标题](https://example.com)", "[Link label](https://example.com)"),
+            "hr" => "---",
+            _ => return current.to_owned(),
+        }
+    };
+    let is_block = matches!(op, "h3" | "code" | "quote" | "list" | "hr");
+    let mut out = current.to_owned();
+    if is_block {
+        if !out.trim().is_empty() {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            if !out.ends_with("\n\n") && op != "list" {
+                out.push('\n');
+            }
+        }
+        out.push_str(snippet);
+        out.push('\n');
+    } else {
+        if !out.is_empty() && !out.ends_with([' ', '\n', '\t']) {
+            out.push(' ');
+        }
+        out.push_str(snippet);
+    }
+    out
 }
 
 pub fn sync_channel_modal_other_list(
@@ -2923,6 +3013,11 @@ pub fn open_channel_modal(
     app.set_cm_id(ch.id as i32);
     app.set_cm_create_mode(false);
     app.set_cm_edit_desc_dirty(false);
+    app.set_cm_edit_desc_preview(false);
+    app.set_cm_acl_error("".into());
+    sync_model_rc(&app.get_cm_edit_desc_preview_blocks(), Vec::new(), |m| {
+        app.set_cm_edit_desc_preview_blocks(m)
+    });
     sync_channel_modal_live(app, snap, ch, avatar_cache);
 
     let others: Vec<&ChannelView> = ordered_channels(snap)
@@ -2942,19 +3037,18 @@ pub fn open_channel_modal(
     app.set_cm_link_target_val(first_name);
 
     app.set_cm_edit_name(ch.name.clone().into());
-    app.set_cm_edit_desc(
-        ch.description_html
-            .as_deref()
-            .or(ch.description.as_deref())
-            .unwrap_or_default()
-            .into(),
-    );
+    let raw_src = ch
+        .description_html
+        .as_deref()
+        .or(ch.description.as_deref())
+        .unwrap_or_default();
+    populate_channel_edit_desc(app, raw_src);
     app.set_cm_edit_pos(ch.position.to_string().into());
     app.set_cm_edit_max_users(ch.max_users.unwrap_or(0).to_string().into());
     app.set_cm_edit_temp(false);
 
-    let acl_for_ch = snap.active_acl.as_ref().filter(|a| a.channel_id == ch.id);
-    sync_acl_model(app, acl_for_ch);
+    // Always wait for the fresh server ACL response when opening ChannelModal
+    sync_acl_model(app, None);
 
     app.invoke_dismiss_overlays();
     app.set_active_modal("channel-menu".into());
@@ -3000,16 +3094,55 @@ pub fn perm_mask_labels(mask: u32) -> String {
     perm_mask_labels_i18n(mask, false)
 }
 
-pub fn format_acl_rule_model_i18n(index: usize, r: &AclRuleView, zh: bool) -> AclRuleModel {
-    let target = match (&r.group, r.user_id) {
-        (Some(g), _) => g.clone(),
-        (None, Some(uid)) => {
-            if zh {
-                format!("成员 #{uid}")
-            } else {
-                format!("User #{uid}")
-            }
+fn format_acl_group_label(group: &str) -> String {
+    let trimmed = group.trim();
+    if trimmed.starts_with('@') {
+        return trimmed.to_owned();
+    }
+    let core = trimmed
+        .strip_prefix('!')
+        .unwrap_or(trimmed)
+        .strip_prefix('~')
+        .unwrap_or(trimmed.strip_prefix('!').unwrap_or(trimmed));
+    if matches!(core, "all" | "auth" | "in" | "out" | "sub") {
+        format!("@{trimmed}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn resolve_acl_user_label(uid: u32, snap: Option<&UiSnapshot>, zh: bool) -> String {
+    if let Some(s) = snap {
+        if let Some(name) = s.acl_user_names.get(&uid).filter(|n| !n.is_empty()) {
+            return format!("{name} (#{uid})");
         }
+        if let Some(reg) = s.registered_users.iter().find(|r| r.user_id == uid)
+            && !reg.name.is_empty()
+        {
+            return format!("{} (#{uid})", reg.name);
+        }
+        if let Some(u) = s.users.values().find(|u| u.user_id == Some(uid))
+            && !u.name.is_empty()
+        {
+            return format!("{} (#{uid})", u.name);
+        }
+    }
+    if zh {
+        format!("成员 #{uid}")
+    } else {
+        format!("User #{uid}")
+    }
+}
+
+pub fn format_acl_rule_model_with_names(
+    index: usize,
+    r: &AclRuleView,
+    snap: Option<&UiSnapshot>,
+    zh: bool,
+) -> AclRuleModel {
+    let target = match (&r.group, r.user_id) {
+        (Some(g), _) => format_acl_group_label(g),
+        (None, Some(uid)) => resolve_acl_user_label(uid, snap, zh),
         _ => tr(zh, "所有人", "Everyone").to_owned(),
     };
     let mut flags = Vec::new();
@@ -3049,20 +3182,29 @@ pub fn format_acl_rule_model_i18n(index: usize, r: &AclRuleView, zh: bool) -> Ac
     }
 }
 
+pub fn format_acl_rule_model_i18n(index: usize, r: &AclRuleView, zh: bool) -> AclRuleModel {
+    format_acl_rule_model_with_names(index, r, None, zh)
+}
+
 pub fn format_acl_rule_model(index: usize, r: &AclRuleView) -> AclRuleModel {
     format_acl_rule_model_i18n(index, r, false)
 }
 
-pub fn sync_acl_model(app: &AppWindow, acl: Option<&AclView>) {
+pub fn sync_acl_model_with_names(
+    app: &AppWindow,
+    acl: Option<&AclView>,
+    snap: Option<&UiSnapshot>,
+) {
     let zh = app.global::<crate::I18n>().get_zh();
     if let Some(acl) = acl {
         app.set_cm_acl_loaded(true);
+        app.set_cm_acl_error("".into());
         app.set_cm_acl_inherit(acl.inherit_acls);
         let rules: Vec<AclRuleModel> = acl
             .acls
             .iter()
             .enumerate()
-            .map(|(i, r)| format_acl_rule_model_i18n(i, r, zh))
+            .map(|(i, r)| format_acl_rule_model_with_names(i, r, snap, zh))
             .collect();
         sync_model_rc(&app.get_acl_rules(), rules, |m| app.set_acl_rules(m));
     } else {
@@ -3070,6 +3212,10 @@ pub fn sync_acl_model(app: &AppWindow, acl: Option<&AclView>) {
         app.set_cm_acl_inherit(true);
         sync_model_rc(&app.get_acl_rules(), Vec::new(), |m| app.set_acl_rules(m));
     }
+}
+
+pub fn sync_acl_model(app: &AppWindow, acl: Option<&AclView>) {
+    sync_acl_model_with_names(app, acl, None);
 }
 
 pub fn read_new_acl_rule_from_ui(app: &AppWindow, is_grant: bool) -> Option<AclRuleView> {
@@ -3081,6 +3227,9 @@ pub fn read_new_acl_rule_from_ui(app: &AppWindow, is_grant: bool) -> Option<AclR
     let mut mask = 0u32;
     if app.get_acl_perm_write() {
         mask |= 0x1;
+    }
+    if app.get_acl_perm_traverse() {
+        mask |= 0x2;
     }
     if app.get_acl_perm_enter() {
         mask |= 0x4;
@@ -3097,22 +3246,42 @@ pub fn read_new_acl_rule_from_ui(app: &AppWindow, is_grant: bool) -> Option<AclR
     if app.get_acl_perm_make_ch() {
         mask |= 0x40;
     }
+    if app.get_acl_perm_link() {
+        mask |= 0x80;
+    }
+    if app.get_acl_perm_whisper() {
+        mask |= 0x100;
+    }
     if app.get_acl_perm_text() {
         mask |= 0x200;
     }
+    if app.get_acl_perm_temp() {
+        mask |= 0x400;
+    }
     if app.get_acl_perm_listen() {
         mask |= 0x800;
+    }
+    if mask == 0 {
+        return None;
     }
     let (user_id, group) = if let Some(num) = target.strip_prefix('#') {
         if let Ok(uid) = num.trim().parse::<u32>() {
             (Some(uid), None)
         } else {
-            (None, Some(target.to_owned()))
+            let norm = normalize_acl_group_target(target);
+            if norm.is_empty() {
+                return None;
+            }
+            (None, Some(norm))
         }
     } else if let Ok(uid) = target.parse::<u32>() {
         (Some(uid), None)
     } else {
-        (None, Some(target.to_owned()))
+        let norm = normalize_acl_group_target(target);
+        if norm.is_empty() {
+            return None;
+        }
+        (None, Some(norm))
     };
 
     Some(AclRuleView {

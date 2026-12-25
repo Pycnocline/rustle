@@ -1961,6 +1961,612 @@ pub fn parse_rich_markdown_blocks(
     out
 }
 
+/// Returns true if an HTML snippet contains embedded media, tables, inline styles, or styled spans
+/// that would lose fidelity if converted into plain Markdown for editing.
+pub fn html_has_complex_markup(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    lower.contains("<img")
+        || lower.contains("<table")
+        || lower.contains("style=")
+        || lower.contains("<font")
+        || lower.contains("<span")
+        || lower.contains("<iframe")
+        || lower.contains("<div ")
+}
+
+/// Converts standard Mumble HTML into readable multi-line Markdown for editing.
+/// Already-plain/Markdown inputs pass through with normalized line endings.
+pub fn html_to_rich_markdown(html: &str) -> String {
+    let trimmed = html.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if !(trimmed.contains('<') && trimmed.contains('>')) {
+        return trimmed.replace("\r\n", "\n").replace('\r', "\n");
+    }
+
+    let mut out = String::with_capacity(trimmed.len());
+    let mut skip_tag: Option<&'static str> = None;
+    let mut link_href: Option<String> = None;
+    let mut link_text = String::new();
+    let mut list_stack: Vec<Option<usize>> = Vec::new(); // None = ul, Some(n) = ol counter
+    let mut in_pre = false;
+    let mut in_quote = false;
+    let mut line_start = true;
+    let mut chars = trimmed.char_indices().peekable();
+
+    let push_newline = |out: &mut String, line_start: &mut bool, double: bool| {
+        if double {
+            while out.ends_with(' ') || out.ends_with('\t') {
+                out.pop();
+            }
+            if !out.is_empty() && !out.ends_with("\n\n") {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
+        } else if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        *line_start = true;
+    };
+
+    let ensure_quote_prefix = |out: &mut String, line_start: &mut bool, in_quote: bool, in_pre: bool| {
+        if *line_start && in_quote && !in_pre {
+            out.push_str("> ");
+            *line_start = false;
+        }
+    };
+
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '<' {
+            let mut end_idx = None;
+            for (j, c2) in chars.by_ref() {
+                if c2 == '>' {
+                    end_idx = Some(j);
+                    break;
+                }
+            }
+            let Some(gt) = end_idx else {
+                break;
+            };
+            let raw_tag = trimmed[idx + 1..gt].trim();
+            if raw_tag.is_empty() || raw_tag.starts_with('!') {
+                continue;
+            }
+            let is_close = raw_tag.starts_with('/');
+            let body = if is_close {
+                raw_tag[1..].trim()
+            } else {
+                raw_tag.trim_end_matches('/').trim()
+            };
+            let tag_name = body
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            if let Some(skip) = skip_tag {
+                if is_close && tag_name == skip {
+                    skip_tag = None;
+                }
+                continue;
+            }
+            if !is_close && matches!(tag_name.as_str(), "script" | "style" | "head") {
+                skip_tag = match tag_name.as_str() {
+                    "script" => Some("script"),
+                    "style" => Some("style"),
+                    _ => Some("head"),
+                };
+                continue;
+            }
+
+            match tag_name.as_str() {
+                "br" => {
+                    if link_href.is_some() {
+                        link_text.push(' ');
+                    } else {
+                        push_newline(&mut out, &mut line_start, false);
+                    }
+                }
+                "hr" => {
+                    push_newline(&mut out, &mut line_start, true);
+                    out.push_str("---");
+                    push_newline(&mut out, &mut line_start, true);
+                }
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                    if is_close {
+                        push_newline(&mut out, &mut line_start, true);
+                    } else {
+                        let lvl = tag_name[1..].parse::<usize>().unwrap_or(1).clamp(1, 6);
+                        push_newline(&mut out, &mut line_start, true);
+                        for _ in 0..lvl {
+                            out.push('#');
+                        }
+                        out.push(' ');
+                        line_start = false;
+                    }
+                }
+                "p" | "div" => {
+                    if is_close || (!out.is_empty() && !out.ends_with('\n')) {
+                        push_newline(&mut out, &mut line_start, true);
+                    }
+                }
+                "blockquote" => {
+                    if is_close {
+                        in_quote = false;
+                        push_newline(&mut out, &mut line_start, true);
+                    } else {
+                        push_newline(&mut out, &mut line_start, true);
+                        in_quote = true;
+                    }
+                }
+                "pre" => {
+                    if is_close {
+                        in_pre = false;
+                        if !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        out.push_str("```");
+                        push_newline(&mut out, &mut line_start, true);
+                    } else {
+                        push_newline(&mut out, &mut line_start, true);
+                        out.push_str("```");
+                        push_newline(&mut out, &mut line_start, false);
+                        in_pre = true;
+                    }
+                }
+                "code" => {
+                    if !in_pre {
+                        if link_href.is_some() {
+                            link_text.push('`');
+                        } else {
+                            ensure_quote_prefix(&mut out, &mut line_start, in_quote, false);
+                            out.push('`');
+                        }
+                    }
+                }
+                "b" | "strong" => {
+                    if link_href.is_some() {
+                        link_text.push_str("**");
+                    } else {
+                        ensure_quote_prefix(&mut out, &mut line_start, in_quote, in_pre);
+                        out.push_str("**");
+                    }
+                }
+                "i" | "em" => {
+                    if link_href.is_some() {
+                        link_text.push('*');
+                    } else {
+                        ensure_quote_prefix(&mut out, &mut line_start, in_quote, in_pre);
+                        out.push('*');
+                    }
+                }
+                "ul" => {
+                    if is_close {
+                        list_stack.pop();
+                        push_newline(&mut out, &mut line_start, true);
+                    } else {
+                        push_newline(&mut out, &mut line_start, false);
+                        list_stack.push(None);
+                    }
+                }
+                "ol" => {
+                    if is_close {
+                        list_stack.pop();
+                        push_newline(&mut out, &mut line_start, true);
+                    } else {
+                        push_newline(&mut out, &mut line_start, false);
+                        list_stack.push(Some(1));
+                    }
+                }
+                "li" => {
+                    if is_close {
+                        push_newline(&mut out, &mut line_start, false);
+                    } else {
+                        push_newline(&mut out, &mut line_start, false);
+                        if let Some(last) = list_stack.last_mut() {
+                            match last {
+                                None => out.push_str("- "),
+                                Some(n) => {
+                                    out.push_str(&format!("{n}. "));
+                                    *n += 1;
+                                }
+                            }
+                        } else {
+                            out.push_str("- ");
+                        }
+                        line_start = false;
+                    }
+                }
+                "a" => {
+                    if is_close {
+                        if let Some(href) = link_href.take() {
+                            let label = link_text.trim();
+                            ensure_quote_prefix(&mut out, &mut line_start, in_quote, in_pre);
+                            if label.is_empty() || label == href {
+                                out.push_str(&href);
+                            } else {
+                                out.push('[');
+                                out.push_str(label);
+                                out.push_str("](");
+                                out.push_str(&href);
+                                out.push(')');
+                            }
+                            link_text.clear();
+                        }
+                    } else {
+                        let body_lower = body.to_ascii_lowercase();
+                        let href = extract_tag_attr(body, &body_lower, "href")
+                            .map(|h| unescape_basic_html_entities(&h))
+                            .filter(|h| is_supported_link_url(h.trim()));
+                        link_href = href.map(|h| h.trim().to_owned());
+                        link_text.clear();
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        if skip_tag.is_some() {
+            continue;
+        }
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' {
+            if in_pre {
+                out.push('\n');
+                line_start = true;
+            } else if link_href.is_some() {
+                link_text.push(' ');
+            }
+            continue;
+        }
+        if link_href.is_some() {
+            link_text.push(ch);
+        } else {
+            ensure_quote_prefix(&mut out, &mut line_start, in_quote, in_pre);
+            out.push(ch);
+            line_start = false;
+        }
+    }
+
+    if let Some(href) = link_href.take() {
+        let label = link_text.trim();
+        if label.is_empty() || label == href {
+            out.push_str(&href);
+        } else {
+            out.push('[');
+            out.push_str(label);
+            out.push_str("](");
+            out.push_str(&href);
+            out.push(')');
+        }
+    }
+
+    unescape_basic_html_entities(&out)
+        .lines()
+        .map(|l| l.trim_end_matches([' ', '\t']))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
+}
+
+fn format_markdown_inline_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut i = 0usize;
+    let bytes = text.as_bytes();
+    while i < text.len() {
+        // Inline code: `...`
+        if bytes[i] == b'`'
+            && let Some(rel_end) = text[i + 1..].find('`')
+            && rel_end > 0
+        {
+            out.push_str("<code>");
+            out.push_str(&escape_html_text(&text[i + 1..i + 1 + rel_end]));
+            out.push_str("</code>");
+            i += rel_end + 2;
+            continue;
+        }
+        // Markdown link: [label](url)
+        if bytes[i] == b'['
+            && let Some(close_bracket_rel) = text[i + 1..].find("](")
+        {
+            let label_start = i + 1;
+            let label_end = label_start + close_bracket_rel;
+            let url_start = label_end + 2;
+            if let Some(close_paren_rel) = text[url_start..].find(')') {
+                let raw_label = &text[label_start..label_end];
+                let raw_url = text[url_start..url_start + close_paren_rel].trim();
+                if is_supported_link_url(raw_url) {
+                    let esc_url = escape_html_text(raw_url);
+                    out.push_str("<a href=\"");
+                    out.push_str(&esc_url);
+                    out.push_str("\">");
+                    if raw_label.is_empty() {
+                        out.push_str(&esc_url);
+                    } else {
+                        out.push_str(&format_markdown_inline_html(raw_label));
+                    }
+                    out.push_str("</a>");
+                    i = url_start + close_paren_rel + 1;
+                    continue;
+                }
+            }
+        }
+        // Bold: **...**
+        if text[i..].starts_with("**")
+            && let Some(rel_end) = text[i + 2..].find("**")
+            && rel_end > 0
+        {
+            out.push_str("<b>");
+            out.push_str(&format_markdown_inline_html(&text[i + 2..i + 2 + rel_end]));
+            out.push_str("</b>");
+            i += rel_end + 4;
+            continue;
+        }
+        // Italic: *...*
+        if bytes[i] == b'*'
+            && !text[i + 1..].starts_with(' ')
+            && let Some(rel_end) = text[i + 1..].find('*')
+            && rel_end > 0
+            && !text[i + 1..i + 1 + rel_end].ends_with(' ')
+        {
+            out.push_str("<i>");
+            out.push_str(&format_markdown_inline_html(&text[i + 1..i + 1 + rel_end]));
+            out.push_str("</i>");
+            i += rel_end + 2;
+            continue;
+        }
+        // Bare URL auto-link
+        let rest_lower = text[i..].to_ascii_lowercase();
+        let at_scheme = rest_lower.starts_with("https://")
+            || rest_lower.starts_with("http://")
+            || rest_lower.starts_with("mumble://");
+        let prev_is_alnum = i > 0
+            && text[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if at_scheme && !prev_is_alnum {
+            let raw_end = text[i..]
+                .char_indices()
+                .find(|&(_, c)| is_bare_url_stop(c))
+                .map_or(text.len(), |(r, _)| i + r);
+            let slice = &text[i..raw_end];
+            let trimmed_len = slice
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| !matches!(c, '.' | ',' | ';' | ')' | ']' | '>'))
+                .map_or(0, |(r, c)| r + c.len_utf8());
+            let core = &slice[..trimmed_len];
+            let trail = &slice[trimmed_len..];
+            if is_supported_link_url(core) {
+                let esc_url = escape_html_text(core);
+                out.push_str("<a href=\"");
+                out.push_str(&esc_url);
+                out.push_str("\">");
+                out.push_str(&esc_url);
+                out.push_str("</a>");
+                out.push_str(&escape_html_text(trail));
+                i = raw_end;
+                continue;
+            }
+        }
+
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => {}
+            _ => out.push(ch),
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Converts multi-line Markdown into clean, safe Mumble HTML suitable for channel descriptions
+/// and comments. Empty or whitespace-only input returns an empty string.
+pub fn rich_markdown_to_mumble_html(input: &str) -> String {
+    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.trim().is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::with_capacity(normalized.len() + 64);
+    let mut in_fence = false;
+    let mut code_lines: Vec<&str> = Vec::new();
+    let mut para_lines: Vec<&str> = Vec::new();
+    let mut quote_lines: Vec<&str> = Vec::new();
+    let mut ul_items: Vec<&str> = Vec::new();
+    let mut ol_items: Vec<&str> = Vec::new();
+
+    let flush_para = |para: &mut Vec<&str>, out: &mut String| {
+        if para.is_empty() {
+            return;
+        }
+        out.push_str("<p>");
+        for (i, line) in para.iter().enumerate() {
+            if i > 0 {
+                out.push_str("<br/>");
+            }
+            out.push_str(&format_markdown_inline_html(line));
+        }
+        out.push_str("</p>");
+        para.clear();
+    };
+    let flush_quote = |quote: &mut Vec<&str>, out: &mut String| {
+        if quote.is_empty() {
+            return;
+        }
+        out.push_str("<blockquote>");
+        for (i, line) in quote.iter().enumerate() {
+            if i > 0 {
+                out.push_str("<br/>");
+            }
+            out.push_str(&format_markdown_inline_html(line));
+        }
+        out.push_str("</blockquote>");
+        quote.clear();
+    };
+    let flush_ul = |items: &mut Vec<&str>, out: &mut String| {
+        if items.is_empty() {
+            return;
+        }
+        out.push_str("<ul>");
+        for item in items.drain(..) {
+            out.push_str("<li>");
+            out.push_str(&format_markdown_inline_html(item));
+            out.push_str("</li>");
+        }
+        out.push_str("</ul>");
+    };
+    let flush_ol = |items: &mut Vec<&str>, out: &mut String| {
+        if items.is_empty() {
+            return;
+        }
+        out.push_str("<ol>");
+        for item in items.drain(..) {
+            out.push_str("<li>");
+            out.push_str(&format_markdown_inline_html(item));
+            out.push_str("</li>");
+        }
+        out.push_str("</ol>");
+    };
+    let flush_all = |para: &mut Vec<&str>,
+                     quote: &mut Vec<&str>,
+                     ul: &mut Vec<&str>,
+                     ol: &mut Vec<&str>,
+                     out: &mut String| {
+        flush_para(para, out);
+        flush_quote(quote, out);
+        flush_ul(ul, out);
+        flush_ol(ol, out);
+    };
+
+    for raw_line in normalized.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            if in_fence {
+                out.push_str("<pre><code>");
+                out.push_str(&escape_html_text(&code_lines.join("\n")));
+                out.push_str("</code></pre>");
+                code_lines.clear();
+                in_fence = false;
+            } else {
+                flush_all(
+                    &mut para_lines,
+                    &mut quote_lines,
+                    &mut ul_items,
+                    &mut ol_items,
+                    &mut out,
+                );
+                in_fence = true;
+            }
+            continue;
+        }
+        if in_fence {
+            code_lines.push(raw_line);
+            continue;
+        }
+        if trimmed.is_empty() {
+            flush_all(
+                &mut para_lines,
+                &mut quote_lines,
+                &mut ul_items,
+                &mut ol_items,
+                &mut out,
+            );
+            continue;
+        }
+        if trimmed.len() >= 3
+            && (trimmed.chars().all(|c| c == '-' || c == ' ')
+                || trimmed.chars().all(|c| c == '*' || c == ' ')
+                || trimmed.chars().all(|c| c == '_' || c == ' '))
+            && trimmed.chars().filter(|c| !c.is_whitespace()).count() >= 3
+        {
+            flush_all(
+                &mut para_lines,
+                &mut quote_lines,
+                &mut ul_items,
+                &mut ol_items,
+                &mut out,
+            );
+            out.push_str("<hr/>");
+            continue;
+        }
+        let hash_count = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hash_count) && trimmed.as_bytes().get(hash_count) == Some(&b' ') {
+            flush_all(
+                &mut para_lines,
+                &mut quote_lines,
+                &mut ul_items,
+                &mut ol_items,
+                &mut out,
+            );
+            let body = trimmed[hash_count + 1..].trim();
+            out.push_str(&format!("<h{hash_count}>"));
+            out.push_str(&format_markdown_inline_html(body));
+            out.push_str(&format!("</h{hash_count}>"));
+            continue;
+        }
+        if let Some(q) = trimmed.strip_prefix("> ").or_else(|| (trimmed == ">").then_some("")) {
+            flush_para(&mut para_lines, &mut out);
+            flush_ul(&mut ul_items, &mut out);
+            flush_ol(&mut ol_items, &mut out);
+            quote_lines.push(q.trim());
+            continue;
+        }
+        if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            flush_para(&mut para_lines, &mut out);
+            flush_quote(&mut quote_lines, &mut out);
+            flush_ol(&mut ol_items, &mut out);
+            ul_items.push(item.trim());
+            continue;
+        }
+        let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 && digits <= 3 && trimmed[digits..].starts_with(". ") {
+            flush_para(&mut para_lines, &mut out);
+            flush_quote(&mut quote_lines, &mut out);
+            flush_ul(&mut ul_items, &mut out);
+            ol_items.push(trimmed[digits + 2..].trim());
+            continue;
+        }
+        flush_quote(&mut quote_lines, &mut out);
+        flush_ul(&mut ul_items, &mut out);
+        flush_ol(&mut ol_items, &mut out);
+        para_lines.push(trimmed);
+    }
+
+    if in_fence {
+        out.push_str("<pre><code>");
+        out.push_str(&escape_html_text(&code_lines.join("\n")));
+        out.push_str("</code></pre>");
+    } else {
+        flush_all(
+            &mut para_lines,
+            &mut quote_lines,
+            &mut ul_items,
+            &mut ol_items,
+            &mut out,
+        );
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2475,5 +3081,41 @@ mod tests {
             .expect("5.76 MB BMP should decode cleanly");
         assert_eq!((decoded.orig_width, decoded.orig_height), (1600, 900));
         assert_eq!(decoded.width, CHAT_THUMB_MAX_DIM);
+    }
+
+    #[test]
+    fn rich_markdown_html_roundtrip_and_xss_safety() {
+        assert!(rich_markdown_to_mumble_html("   \n\t ").is_empty());
+        assert!(!html_has_complex_markup("<h3>Title</h3><p>Hello</p>"));
+        assert!(html_has_complex_markup("<p><img src=\"data:image/png;base64,abc\"/></p>"));
+        assert!(html_has_complex_markup("<span style=\"color:red\">hi</span>"));
+
+        let md = "# 频道公告\n\n第一行 <script>alert(1)</script>\n第二行 **加粗** *斜体* `code`\n\n> 引用提示\n\n- 条目 A\n- [文档](https://mumble.info/docs)\n\n---\n\n```\nfn main() {}\n```";
+        let html = rich_markdown_to_mumble_html(md);
+        assert!(html.contains("<h1>频道公告</h1>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("<br/>"));
+        assert!(html.contains("<b>加粗</b>"));
+        assert!(html.contains("<i>斜体</i>"));
+        assert!(html.contains("<code>code</code>"));
+        assert!(html.contains("<blockquote>引用提示</blockquote>"));
+        assert!(html.contains("<ul><li>条目 A</li><li><a href=\"https://mumble.info/docs\">文档</a></li></ul>"));
+        assert!(html.contains("<hr/>"));
+        assert!(html.contains("<pre><code>fn main() {}</code></pre>"));
+
+        let back = html_to_rich_markdown(&html);
+        assert!(back.contains("# 频道公告"));
+        assert!(back.contains("> 引用提示"));
+        assert!(back.contains("- 条目 A"));
+        assert!(back.contains("[文档](https://mumble.info/docs)"));
+        assert!(back.contains("---"));
+        assert!(back.contains("```\nfn main() {}\n```"));
+
+        let blocks = parse_rich_markdown_blocks(&html, None, 0);
+        assert!(blocks.iter().any(|b| b.kind == RichBlockKind::Heading && b.text == "频道公告"));
+        assert!(blocks.iter().any(|b| b.kind == RichBlockKind::Quote));
+        assert!(blocks.iter().any(|b| b.kind == RichBlockKind::ListItem));
+        assert!(blocks.iter().any(|b| b.kind == RichBlockKind::Code));
+        assert!(blocks.iter().any(|b| b.kind == RichBlockKind::Link && b.url.as_deref() == Some("https://mumble.info/docs")));
     }
 }
