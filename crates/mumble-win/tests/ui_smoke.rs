@@ -24,14 +24,15 @@ use mumble_core::{
     decode_avatar_rgba, decode_chat_image,
 };
 use mumble_win::app_ui::{
-    ChatSendTarget, DiagBarMeta, MeterCache, UiHostHooks, apply_audio_preset_to_ui,
-    apply_desc_format_snippet, bind_app_window, build_context_menu_for_channel,
-    build_context_menu_for_user, hotkey_idx_from_bind, open_channel_modal, open_connect_modal,
-    open_server_hub_modal, open_settings_modal, open_tofu_modal, open_user_modal,
-    parse_connect_inputs, populate_channel_edit_desc, read_new_acl_rule_from_ui,
+    ChatSendTarget, DiagBarMeta, MeterCache, TreeDragAction, UiHostHooks,
+    apply_audio_preset_to_ui, apply_desc_format_snippet, bind_app_window,
+    build_context_menu_for_channel, build_context_menu_for_user, evaluate_tree_drag_target,
+    hit_test_tree_row_index, hotkey_idx_from_bind, is_channel_descendant, open_channel_modal,
+    open_connect_modal, open_server_hub_modal, open_settings_modal, open_tofu_modal,
+    open_user_modal, parse_connect_inputs, populate_channel_edit_desc, read_new_acl_rule_from_ui,
     read_settings_from_ui, stage_pending_chat_images, sync_acl_model, sync_channel_desc_preview,
-    sync_diagnostics, sync_mic_monitor, sync_settings_device_models, sync_structural,
-    sync_user_modal_live, update_chat_target_ui,
+    sync_diagnostics, sync_mic_monitor, sync_server_hub_models, sync_settings_device_models,
+    sync_structural, sync_user_modal_live, update_chat_target_ui,
 };
 use mumble_win::ui_modals::SettingsModalChoices;
 use mumble_win::{AppWindow, ComboPopup, I18n, RichHover, Theme, Tooltip};
@@ -971,6 +972,14 @@ fn build_rich_snapshot() -> UiSnapshot {
                 last_channel: Some(1),
             },
         ],
+        ban_list_seq: 1,
+        ban_list_loaded: true,
+        ban_list_loading: false,
+        ban_list_error: None,
+        registered_users_seq: 1,
+        registered_users_loaded: true,
+        registered_users_loading: false,
+        registered_users_error: None,
         server_pings,
         context_actions: vec![
             ContextActionView {
@@ -1411,6 +1420,43 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.set_ctx_menu_open(true);
     capture_and_save_png(&app, 1000, 680, "02c_context_menu_dark_zh.png");
     app.set_ctx_menu_open(false);
+
+    // Screenshot 2d: simulated tree drag-and-drop highlight + floating ghost pill (Light, ZH)
+    app.invoke_apply_theme(false);
+    app.invoke_apply_language(true);
+    sync_structural(
+        &app,
+        &snap,
+        &collapsed,
+        Some((false, 11)),
+        true,
+        "",
+        true,
+        true,
+        false,
+        &empty_seen,
+        &empty_recent,
+        &mut last_chat_seq,
+        &mut last_chat_zh,
+        &mut last_chat_dark,
+        &mut avatar_cache,
+    );
+    app.set_tree_drag_src_is_channel(false);
+    app.set_tree_drag_src_id(11);
+    app.set_tree_drag_src_name("Alice_优先指挥官".into());
+    app.set_tree_drag_src_is_self(false);
+    app.set_tree_drag_target_channel_id(3);
+    app.set_tree_drag_valid(true);
+    app.set_tree_drag_action_text("移动 Alice_优先指挥官 → 暂离挂机 AFK".into());
+    let afk_y = tree_row_center_y(&app, true, 3);
+    app.set_tree_drag_x(180.0);
+    app.set_tree_drag_y(afk_y);
+    app.set_tree_drag_active(true);
+    capture_and_save_png(&app, 1000, 680, "02d_tree_drag_light_zh.png");
+    app.set_tree_drag_active(false);
+    app.set_tree_drag_target_channel_id(-1);
+    app.set_tree_drag_valid(false);
+    app.set_tree_drag_action_text("".into());
 
     // Screenshot 3: 03_main_light_en.png (1000x680, Light, EN, DM header + Exit DM + silent-mic banner)
     app.invoke_apply_theme(false);
@@ -1999,6 +2045,18 @@ fn slint_ui_interactive_and_visual_screenshots() {
     let ch1 = snap.channels.get(&1).expect("Channel 1 in mock snapshot");
     let other_ids = open_channel_modal(&app, &snap, ch1, &mut avatar_cache);
     assert!(!other_ids.is_empty());
+    let parent_names = app.get_cm_parent_names();
+    assert!(
+        parent_names.row_count() >= 2,
+        "channel 1 parent selector should list Root and AFK (not self or descendant Sub-Channel)"
+    );
+    let parent_vec: Vec<String> = (0..parent_names.row_count())
+        .filter_map(|i| parent_names.row_data(i).map(|s| s.to_string()))
+        .collect();
+    assert!(parent_vec.iter().any(|n| n.contains("#0")));
+    assert!(parent_vec.iter().any(|n| n.contains("#3")));
+    assert!(!parent_vec.iter().any(|n| n.contains("#1")));
+    assert!(!parent_vec.iter().any(|n| n.contains("#2")));
     sync_acl_model(&app, snap.active_acl.as_ref());
     assert_eq!(app.get_active_modal().as_str(), "channel-menu");
     assert_eq!(app.get_acl_rules().row_count(), 3);
@@ -2073,27 +2131,74 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.invoke_close_modal();
     assert_eq!(app.get_active_modal().as_str(), "");
 
-    // 7. Server Hub modal: verify tokens/bans/registered/context-actions & screenshot 11 (Tab 2 Bans Light ZH)
+    // 7. Server Hub modal: verify info/welcome/tokens/bans/registered/context-actions & screenshots 11a, 11, 11b, 11c
     app.invoke_apply_theme(false);
     app.invoke_apply_language(true);
     open_server_hub_modal(&app, &snap, &mut avatar_cache);
     assert_eq!(app.get_active_modal().as_str(), "server");
     let srv_info = app.get_server_info_text();
-    assert!(srv_info.contains("Welcome to Pycnocline Mumble"));
+    assert!(srv_info.contains("Mumble 测试主服"));
+    assert!(srv_info.contains("4 / 64"));
+    assert!(srv_info.contains("3 人"));
     assert!(srv_info.contains("5000"));
     assert!(srv_info.contains("128 KB"));
     assert!(!srv_info.contains("<p>") && !srv_info.contains("<b>"));
+    assert!(
+        app.get_sh_welcome_text()
+            .contains("Welcome to Pycnocline Mumble")
+    );
+    assert!(app.get_sh_welcome_blocks().row_count() > 0);
     assert_eq!(app.get_access_tokens().row_count(), 2);
     assert_eq!(app.get_ban_entries().row_count(), 2);
     assert_eq!(app.get_registered_users().row_count(), 3);
     assert_eq!(app.get_context_actions().row_count(), 3);
+    let b0 = app.get_ban_entries().row_data(0).expect("ban entry 0");
+    assert!(!b0.start_text.is_empty());
+    assert!(!b0.hash.is_empty());
+    let ru0 = app
+        .get_registered_users()
+        .row_data(0)
+        .expect("registered user 0");
+    assert!(ru0.online);
+    assert!(ru0.last_channel.contains("游戏开黑大厅"));
+    capture_and_save_png(&app, 960, 620, "11a_server_info_light_zh.png");
+
     app.set_sh_tab(2);
+    app.set_sh_ban_dirty(true);
     app.set_sh_ban_name("BadActor".into());
     app.set_sh_ban_addr("203.0.113.88".into());
     app.set_sh_ban_mask("32".into());
     app.set_sh_ban_reason("Spamming TTS".into());
     app.set_sh_ban_mins("120".into());
     capture_and_save_png(&app, 960, 620, "11_server_modal_light_zh.png");
+    app.set_sh_ban_dirty(false);
+
+    // Tab 3: Registered Users populated + search filter check
+    app.set_sh_tab(3);
+    capture_and_save_png(&app, 960, 620, "11b_server_users_light_zh.png");
+    app.set_sh_reg_filter("alice".into());
+    sync_server_hub_models(&app, &snap, false, &mut avatar_cache);
+    assert_eq!(app.get_registered_users().row_count(), 1);
+    assert_eq!(app.get_sh_reg_total_count(), 3);
+    app.set_sh_reg_filter("".into());
+    sync_server_hub_models(&app, &snap, false, &mut avatar_cache);
+    assert_eq!(app.get_registered_users().row_count(), 3);
+
+    // Tab 3: Non-admin PermissionDenied + online registered users fallback (Dark ZH)
+    app.invoke_apply_theme(true);
+    let mut snap_denied = snap.clone();
+    snap_denied.registered_users.clear();
+    snap_denied.registered_users_loaded = false;
+    snap_denied.registered_users_loading = false;
+    snap_denied.registered_users_error = Some("Permission denied: Register".to_owned());
+    sync_server_hub_models(&app, &snap_denied, false, &mut avatar_cache);
+    assert!(!app.get_sh_reg_error().is_empty());
+    assert_eq!(app.get_registered_users().row_count(), 0);
+    assert!(
+        app.get_online_registered_users().row_count() >= 3,
+        "online registered fallback must list online users with user_id"
+    );
+    capture_and_save_png(&app, 960, 620, "11c_server_users_denied_dark_zh.png");
     app.invoke_close_modal();
     assert_eq!(app.get_active_modal().as_str(), "");
 
@@ -2864,15 +2969,79 @@ fn slint_ui_interactive_and_visual_screenshots() {
         // Verify enriched self, remote user, and channel context menus + whisper routing action
         let pre_snap = core.borrow().snapshot();
         let (_, self_menu) = build_context_menu_for_user(&pre_snap, 10, true);
+        assert!(self_menu.iter().any(|i| i.id == "u:self_mute:10"));
+        assert!(self_menu.iter().any(|i| i.id == "u:self_deaf:10"));
         assert!(self_menu.iter().any(|i| i.id == "u:self_comment:10"));
         assert!(self_menu.iter().any(|i| i.id == "u:self_avatar:10"));
         let (_, remote_menu) = build_context_menu_for_user(&pre_snap, 11, true);
         assert!(remote_menu.iter().any(|i| i.id == "u:whisper:11"));
         assert!(remote_menu.iter().any(|i| i.id == "u:ns:11"));
         assert!(remote_menu.iter().any(|i| i.id == "u:reset_lufs:11"));
+        assert!(remote_menu.iter().any(|i| i.id == "u:srv_mute:11"));
+        assert!(remote_menu.iter().any(|i| i.id == "u:srv_deaf:11"));
+        assert!(remote_menu.iter().any(|i| i.id == "u:srv_prio:11"));
         assert!(remote_menu.iter().any(|i| i.id == "u:admin:11"));
         let (_, ch2_menu) = build_context_menu_for_channel(&pre_snap, 2, true);
         assert!(ch2_menu.iter().any(|i| i.id == "ch:link_toggle:2"));
+        assert!(ch2_menu.iter().any(|i| i.id == "ch:chat_ch:2"));
+        assert!(ch2_menu.iter().any(|i| i.id == "ch:toggle_expand:2"));
+
+        // Verify pure tree drag helpers & ChatSendTarget::Channel
+        assert!(is_channel_descendant(&pre_snap, 2, 1));
+        assert!(is_channel_descendant(&pre_snap, 2, 0));
+        assert!(!is_channel_descendant(&pre_snap, 1, 2));
+        assert!(!is_channel_descendant(&pre_snap, 1, 1));
+        assert_eq!(
+            evaluate_tree_drag_target(&pre_snap, false, 10, 2, false, true).action,
+            Some(TreeDragAction::JoinChannel(2))
+        );
+        assert_eq!(
+            evaluate_tree_drag_target(&pre_snap, false, 11, 2, false, true).action,
+            Some(TreeDragAction::MoveUser {
+                session: 11,
+                channel_id: 2,
+            })
+        );
+        assert!(
+            !evaluate_tree_drag_target(&pre_snap, false, 11, 1, false, true).valid,
+            "dropping peer onto their current channel must be invalid"
+        );
+        assert!(
+            !evaluate_tree_drag_target(&pre_snap, true, 1, 2, false, true).valid,
+            "reparenting channel into its own descendant must be rejected"
+        );
+        assert_eq!(
+            evaluate_tree_drag_target(&pre_snap, true, 2, 0, false, true).action,
+            Some(TreeDragAction::ReparentChannel {
+                channel_id: 2,
+                new_parent: 0,
+            })
+        );
+        let link_out = evaluate_tree_drag_target(&pre_snap, true, 1, 2, true, true);
+        assert!(link_out.valid);
+        assert!(matches!(
+            link_out.action,
+            Some(TreeDragAction::ToggleChannelLink {
+                channel_a: 1,
+                channel_b: 2,
+                ..
+            })
+        ));
+        let rows_vec: Vec<_> = (0..live_app.get_tree_rows().row_count())
+            .filter_map(|i| live_app.get_tree_rows().row_data(i))
+            .collect();
+        assert_eq!(
+            hit_test_tree_row_index(&rows_vec, 100.0, 20.0, 0.0, 0.0, 300.0, 500.0, 0.0),
+            Some(0)
+        );
+        assert_eq!(
+            hit_test_tree_row_index(&rows_vec, -5.0, 20.0, 0.0, 0.0, 300.0, 500.0, 0.0),
+            None
+        );
+        update_chat_target_ui(&live_app, &pre_snap, ChatSendTarget::Channel(2), true);
+        assert_eq!(live_app.get_chat_target_mode(), 3);
+        live_app.invoke_exit_dm_chat();
+        assert_eq!(live_app.get_chat_target_mode(), 0);
         live_app.invoke_context_menu_action("u:whisper:11".into());
         assert!(
             wait_until(Duration::from_secs(2), || {

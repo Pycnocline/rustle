@@ -9,12 +9,12 @@ pub mod tts;
 pub mod zip_extract;
 
 pub use avatar::{
-    ChatImage, DecodedAvatar, ParsedMumbleUrl, RichBlock, RichBlockKind, decode_avatar_rgba,
-    decode_chat_image, decode_chat_image_full_rgba, dib_to_bmp_bytes, encode_chat_image_html,
-    encode_chat_images_html, extract_inline_chat_images, extract_rich_links,
-    format_outgoing_text_html, html_has_complex_markup, html_to_rich_markdown, parse_mumble_url,
-    parse_rich_markdown_blocks, prepare_upload_avatar_bytes, prepare_upload_avatar_png,
-    rich_markdown_to_mumble_html,
+    ChatImage, DecodedAvatar, ParsedMumbleUrl, RichBlock, RichBlockKind, build_mumble_url,
+    decode_avatar_rgba, decode_chat_image, decode_chat_image_full_rgba, dib_to_bmp_bytes,
+    encode_chat_image_html, encode_chat_images_html, extract_inline_chat_images,
+    extract_rich_links, format_outgoing_text_html, html_has_complex_markup, html_to_rich_markdown,
+    parse_mumble_url, parse_rich_markdown_blocks, prepare_upload_avatar_bytes,
+    prepare_upload_avatar_png, rich_markdown_to_mumble_html,
 };
 pub use cert::{
     ClientCertSummary, TofuDecision, TofuPrompt, TofuReason, inspect_client_identity,

@@ -237,6 +237,7 @@ fn live_murmur_end_to_end_suite() {
     let desc_b64 = mumble_core::avatar::encode_base64_ascii(&desc_png);
     admin.send(CoreCommand::EditChannel {
         channel_id: room_a_id,
+        parent: None,
         name: None,
         description: Some(format!(
             r#"<p>RoomA Updated Desc <a href="https://example.com/room-doc">Room Doc</a></p><img src="data:image/png;base64,{desc_b64}"/>"#
@@ -799,6 +800,7 @@ fn live_murmur_end_to_end_suite() {
         .and_then(|c| c.description_hash.clone());
     admin.send(CoreCommand::EditChannel {
         channel_id: room_a_id,
+        parent: None,
         name: None,
         description: Some(md_html),
         position: None,
@@ -852,15 +854,46 @@ fn live_murmur_end_to_end_suite() {
         "unexpected html_to_rich_markdown round-trip: {roundtrip_md:?}"
     );
 
-    // 9. Registered Users + BanList raw_start round-trip + Kick
+    // 9. Registered Users + BanList raw_start round-trip + Reparent + MoveUser + ResetComment/Avatar + Kick
+    // 9a. Non-admin (Alice) must receive explicit permission errors instead of silent empty lists
+    alice.send(CoreCommand::QueryUserList);
+    alice.send(CoreCommand::QueryBanList);
+    wait_snap(
+        &alice,
+        Duration::from_secs(5),
+        "Alice sees permission denied for QueryUserList and QueryBanList",
+        |s| {
+            (!s.registered_users_loading
+                && !s.registered_users_loaded
+                && s.registered_users_error.is_some()
+                && !s.ban_list_loading
+                && !s.ban_list_loaded
+                && s.ban_list_error.is_some())
+            .then_some(())
+        },
+    );
+
+    // 9b. Admin (SuperUser) sees populated UserList with loaded/seq/last_channel
     admin.send(CoreCommand::QueryUserList);
     let bob_uid_listed = wait_snap(&admin, Duration::from_secs(5), "UserList shows VoiceBob", |s| {
+        if !s.registered_users_loaded || s.registered_users_loading || s.registered_users_seq == 0 {
+            return None;
+        }
+        assert!(
+            s.registered_users_error.is_none(),
+            "unexpected UserList error for SuperUser: {:?}",
+            s.registered_users_error
+        );
         s.registered_users
             .iter()
             .find(|u| u.name == bob_name)
-            .map(|u| u.user_id)
+            .map(|u| (u.user_id, u.last_channel))
     });
-    assert_eq!(bob_uid_listed, bob_uid);
+    assert_eq!(bob_uid_listed.0, bob_uid);
+    assert!(
+        bob_uid_listed.1.is_some(),
+        "expected Murmur to report last_channel for registered user: {bob_uid_listed:?}"
+    );
     admin.send(CoreCommand::ChangeRegisteredUser {
         user_id: bob_uid,
         name: Some(bob_renamed.clone()),
@@ -880,7 +913,9 @@ fn live_murmur_end_to_end_suite() {
     );
 
     admin.send(CoreCommand::QueryBanList);
-    std::thread::sleep(Duration::from_millis(150));
+    wait_snap(&admin, Duration::from_secs(5), "Initial BanList loaded", |s| {
+        (s.ban_list_loaded && !s.ban_list_loading && s.ban_list_seq > 0).then_some(())
+    });
     let mut bans = admin.snapshot().ban_list;
     bans.push(BanView {
         address: "198.51.100.42".to_owned(),
@@ -928,6 +963,57 @@ fn live_murmur_end_to_end_suite() {
     assert_eq!(roundtrip_ban.raw_start, first_ban.raw_start);
     // Clean up ban rule
     admin.send(CoreCommand::SendBanList(Vec::new()));
+
+    // 9c. Channel reparenting (move SubA from RoomA to RoomB)
+    admin.send(CoreCommand::EditChannel {
+        channel_id: sub_a_id,
+        parent: Some(room_b_id),
+        name: None,
+        description: None,
+        position: None,
+        max_users: None,
+        add_links: Vec::new(),
+        remove_links: Vec::new(),
+    });
+    wait_snap(&admin, Duration::from_secs(5), "Admin sees SubA reparented to RoomB", |s| {
+        s.channels
+            .get(&sub_a_id)
+            .is_some_and(|c| c.parent == Some(room_b_id))
+            .then_some(())
+    });
+    wait_snap(&bob, Duration::from_secs(5), "Bob sees SubA reparented to RoomB", |s| {
+        s.channels
+            .get(&sub_a_id)
+            .is_some_and(|c| c.parent == Some(room_b_id))
+            .then_some(())
+    });
+
+    // 9d. MoveUser (admin drags/moves Alice into SubA)
+    admin.send(CoreCommand::MoveUser {
+        session: alice_sid,
+        channel_id: sub_a_id,
+    });
+    wait_snap(&alice, Duration::from_secs(5), "Alice moved to SubA by admin", |s| {
+        s.users
+            .get(&alice_sid)
+            .is_some_and(|u| u.channel_id == sub_a_id)
+            .then_some(())
+    });
+
+    // 9e. Admin ResetUserComment & RemoveUserAvatar
+    admin.send(CoreCommand::ResetUserComment(alice_sid));
+    admin.send(CoreCommand::RemoveUserAvatar(alice_sid));
+    wait_snap(
+        &bob,
+        Duration::from_secs(5),
+        "Bob sees Alice comment and avatar cleared by admin",
+        |s| {
+            let u = s.users.get(&alice_sid)?;
+            let cmt_cleared = u.comment.is_none() && u.comment_hash.is_none();
+            let av_cleared = u.avatar.is_none() && u.texture_hash.is_none();
+            (cmt_cleared && av_cleared).then_some(())
+        },
+    );
 
     // Kick VoiceBob
     admin.send(CoreCommand::KickBanUser {

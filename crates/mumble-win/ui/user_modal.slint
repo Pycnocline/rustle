@@ -74,6 +74,8 @@ export component UserModal inherits Rectangle {
     callback apply-admin-user-state(int, bool, bool, bool, bool);
     callback move-user-to-channel(int, int);
     callback register-other-user(int);
+    callback reset-user-comment(int);
+    callback remove-user-avatar(int);
     callback open-url(string);
     callback open-comment-image(int);
 
@@ -669,6 +671,16 @@ export component UserModal inherits Rectangle {
                             if !root.um-registered : AppButton {
                                 text: I18n.zh ? "注册此用户" : "Register User";
                                 clicked => { root.register-other-user(root.um-session); }
+                            }
+                            AppButton {
+                                ghost: true;
+                                text: I18n.zh ? "清空签名" : "Reset Comment";
+                                clicked => { root.reset-user-comment(root.um-session); }
+                            }
+                            AppButton {
+                                ghost: true;
+                                text: I18n.zh ? "清除头像" : "Remove Avatar";
+                                clicked => { root.remove-user-avatar(root.um-session); }
                             }
                         }
 

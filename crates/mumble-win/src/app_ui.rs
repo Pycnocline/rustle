@@ -9,7 +9,7 @@ use mumble_core::{
     ChatImage, ChatMessageTarget, ChatTargetMode, ConfigTransmitMode, ContextActionScope,
     CoreCommand, CoreEngine, CueKind, DecodedAvatar, PttKeyBind, SavedServer, ShortcutsConfig,
     TofuDecision, UiLanguage, UiSnapshot, UiTheme, UserRxNsOverride, UserRxPrefs,
-    UserSpatialSeatOverride, UserView, WhisperTargetMode, decode_chat_image,
+    UserSpatialSeatOverride, UserView, WhisperTargetMode, build_mumble_url, decode_chat_image,
     decode_chat_image_full_rgba, parse_mumble_url, prepare_upload_avatar_png,
 };
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
@@ -66,23 +66,25 @@ pub use crate::ui_modals::{
     build_rich_block_models, chat_image_to_slint, child_channel_ids, decoded_avatar_to_slint,
     fill_connect_fields_from_bookmark, format_acl_rule_model, format_ban_duration,
     format_user_badges_summary, format_user_badges_summary_i18n, format_user_stats,
-    format_user_telemetry, format_user_telemetry_i18n, hotkey_idx_from_bind, name_initial,
-    open_channel_modal, open_connect_modal, open_server_hub_modal, open_settings_modal,
+    format_user_telemetry, format_user_telemetry_i18n, hotkey_idx_from_bind,
+    is_channel_descendant, localize_server_list_error, name_initial, open_channel_modal,
+    open_connect_modal, open_server_hub_modal, open_server_hub_modal_tab, open_settings_modal,
     open_tofu_modal, open_user_modal, ordered_channels, parse_ban_inputs, parse_channel_path,
     parse_connect_inputs, parse_tokens_csv, perm_mask_labels, populate_channel_edit_desc,
     read_audio_preview_from_ui, read_new_acl_rule_from_ui, read_settings_from_ui,
     rich_images_to_model, rich_links_to_model, sync_acl_model, sync_acl_model_with_names,
     sync_ban_list_model, sync_bookmarks_model, sync_channel_desc_preview, sync_channel_modal_live,
-    sync_channel_modal_other_list, sync_cue_rows, sync_detail_modal, sync_known_certs_model,
-    sync_mic_monitor, sync_mic_monitor_cached, sync_server_hub_models, sync_settings_channel_list,
-    sync_settings_choice_labels, sync_settings_device_models, sync_settings_server_limits,
-    sync_troubleshooting_summary, sync_user_modal_channel_list, sync_user_modal_live,
-    sync_user_stats_text,
+    sync_channel_modal_other_list, sync_channel_modal_parent_list, sync_cue_rows,
+    sync_detail_modal, sync_known_certs_model, sync_mic_monitor, sync_mic_monitor_cached,
+    sync_server_hub_models, sync_settings_channel_list, sync_settings_choice_labels,
+    sync_settings_device_models, sync_settings_server_limits, sync_troubleshooting_summary,
+    sync_user_modal_channel_list, sync_user_modal_live, sync_user_stats_text,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatSendTarget {
     CurrentChannel,
+    Channel(u32),
     ChannelTree(u32),
     DirectUser(u32),
 }
@@ -207,13 +209,16 @@ pub struct UiState {
     pub tree_filter: String,
     pub move_channel_ids: Vec<u32>,
     pub link_other_ids: Vec<u32>,
+    pub edit_parent_ids: Vec<u32>,
     pub editing_acl: Option<AclView>,
     pub last_acl_snapshot: Option<AclView>,
     pub last_acl_seq: u64,
     pub last_acl_names_len: usize,
     pub editing_bans: Vec<BanView>,
     pub last_ban_snapshot: Vec<BanView>,
+    pub last_ban_seq: u64,
     pub bans_dirty: bool,
+    pub own_comment_dirty: bool,
     pub pending_tofu_id: Option<u64>,
     pub answered_tofu_id: Option<u64>,
     pub last_chat_seq: u64,
@@ -257,13 +262,16 @@ impl Default for UiState {
             tree_filter: String::new(),
             move_channel_ids: Vec::new(),
             link_other_ids: Vec::new(),
+            edit_parent_ids: Vec::new(),
             editing_acl: None,
             last_acl_snapshot: None,
             last_acl_seq: 0,
             last_acl_names_len: 0,
             editing_bans: Vec::new(),
             last_ban_snapshot: Vec::new(),
+            last_ban_seq: 0,
             bans_dirty: false,
+            own_comment_dirty: false,
             pending_tofu_id: None,
             answered_tofu_id: None,
             last_chat_seq: 0,
@@ -295,6 +303,211 @@ impl Default for UiState {
             was_connected: false,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TreeDragAction {
+    JoinChannel(u32),
+    MoveUser { session: u32, channel_id: u32 },
+    ReparentChannel { channel_id: u32, new_parent: u32 },
+    ToggleChannelLink {
+        channel_a: u32,
+        channel_b: u32,
+        link: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeDragOutcome {
+    pub valid: bool,
+    pub action: Option<TreeDragAction>,
+    pub label: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hit_test_tree_row_index(
+    rows: &[TreeRowModel],
+    ptr_x: f32,
+    ptr_y: f32,
+    scroll_abs_x: f32,
+    scroll_abs_y: f32,
+    scroll_w: f32,
+    scroll_h: f32,
+    content_y: f32,
+) -> Option<usize> {
+    let rel_x = ptr_x - scroll_abs_x;
+    let rel_y = ptr_y - scroll_abs_y;
+    if rel_x < 0.0 || rel_x > scroll_w || rel_y < 0.0 || rel_y > scroll_h {
+        return None;
+    }
+    let y_in_content = rel_y - content_y;
+    let mut y = 8.0f32;
+    for (idx, row) in rows.iter().enumerate() {
+        let is_active_ch = row.is_channel && (row.is_current_channel || row.is_active_channel);
+        let h = if is_active_ch { 40.0 } else { 38.0 };
+        if y_in_content >= y && y_in_content < y + h {
+            return Some(idx);
+        }
+        y += h;
+    }
+    None
+}
+
+pub fn evaluate_tree_drag_target(
+    snap: &UiSnapshot,
+    src_is_channel: bool,
+    src_id: u32,
+    target_channel_id: u32,
+    link_modifier: bool,
+    zh: bool,
+) -> TreeDragOutcome {
+    let Some(target_ch) = snap.channels.get(&target_channel_id) else {
+        return TreeDragOutcome {
+            valid: false,
+            action: None,
+            label: tr(zh, "目标频道不存在", "Target channel not found").to_owned(),
+        };
+    };
+    if !src_is_channel {
+        let Some(u) = snap.users.get(&src_id) else {
+            return TreeDragOutcome {
+                valid: false,
+                action: None,
+                label: tr(zh, "源成员不存在", "User not found").to_owned(),
+            };
+        };
+        if u.channel_id == target_channel_id {
+            return TreeDragOutcome {
+                valid: false,
+                action: None,
+                label: if zh {
+                    format!("已在「{}」中", target_ch.name)
+                } else {
+                    format!("Already in {}", target_ch.name)
+                },
+            };
+        }
+        if u.is_self {
+            return TreeDragOutcome {
+                valid: true,
+                action: Some(TreeDragAction::JoinChannel(target_channel_id)),
+                label: if zh {
+                    format!("切换到：{}", target_ch.name)
+                } else {
+                    format!("Join: {}", target_ch.name)
+                },
+            };
+        }
+        return TreeDragOutcome {
+            valid: true,
+            action: Some(TreeDragAction::MoveUser {
+                session: src_id,
+                channel_id: target_channel_id,
+            }),
+            label: if zh {
+                format!("移动 {} → {}", u.name, target_ch.name)
+            } else {
+                format!("Move {} → {}", u.name, target_ch.name)
+            },
+        };
+    }
+
+    let Some(src_ch) = snap.channels.get(&src_id) else {
+        return TreeDragOutcome {
+            valid: false,
+            action: None,
+            label: tr(zh, "源频道不存在", "Channel not found").to_owned(),
+        };
+    };
+    if src_id == 0 {
+        return TreeDragOutcome {
+            valid: false,
+            action: None,
+            label: tr(zh, "根频道不可拖动", "Root channel cannot be moved").to_owned(),
+        };
+    }
+    if src_id == target_channel_id {
+        return TreeDragOutcome {
+            valid: false,
+            action: None,
+            label: tr(zh, "无法拖到自身", "Cannot drop on itself").to_owned(),
+        };
+    }
+    if link_modifier {
+        let already_linked =
+            src_ch.links.contains(&target_channel_id) || target_ch.links.contains(&src_id);
+        let label = if already_linked {
+            if zh {
+                format!("断开链接：{} ⇄ {}", src_ch.name, target_ch.name)
+            } else {
+                format!("Unlink: {} ⇄ {}", src_ch.name, target_ch.name)
+            }
+        } else if zh {
+            format!("链接频道：{} ⇄ {}", src_ch.name, target_ch.name)
+        } else {
+            format!("Link: {} ⇄ {}", src_ch.name, target_ch.name)
+        };
+        return TreeDragOutcome {
+            valid: true,
+            action: Some(TreeDragAction::ToggleChannelLink {
+                channel_a: src_id,
+                channel_b: target_channel_id,
+                link: !already_linked,
+            }),
+            label,
+        };
+    }
+    if is_channel_descendant(snap, target_channel_id, src_id) {
+        return TreeDragOutcome {
+            valid: false,
+            action: None,
+            label: tr(zh, "无法移入自身子频道", "Cannot move into descendant").to_owned(),
+        };
+    }
+    if src_ch.parent == Some(target_channel_id) {
+        return TreeDragOutcome {
+            valid: false,
+            action: None,
+            label: if zh {
+                format!("已在「{}」下", target_ch.name)
+            } else {
+                format!("Already under {}", target_ch.name)
+            },
+        };
+    }
+    TreeDragOutcome {
+        valid: true,
+        action: Some(TreeDragAction::ReparentChannel {
+            channel_id: src_id,
+            new_parent: target_channel_id,
+        }),
+        label: if zh {
+            format!("移入：{}", target_ch.name)
+        } else {
+            format!("Move into: {}", target_ch.name)
+        },
+    }
+}
+
+pub fn channel_ancestry_path(snap: &UiSnapshot, cid: u32) -> Vec<String> {
+    if cid == 0 {
+        return Vec::new();
+    }
+    let mut path = Vec::new();
+    let mut cur = cid;
+    let mut seen = HashSet::new();
+    while let Some(ch) = snap.channels.get(&cur) {
+        if !seen.insert(cur) || cur == 0 {
+            break;
+        }
+        path.push(ch.name.clone());
+        match ch.parent {
+            Some(pid) if pid != cur => cur = pid,
+            _ => break,
+        }
+    }
+    path.reverse();
+    path
 }
 
 pub struct UiRuntime {
@@ -990,8 +1203,8 @@ pub fn build_filtered_tree_rows(
                 u_sub.push(
                     tr(
                         zh,
-                        "双击查看资料 · 右键修改签名/头像/状态",
-                        "Double-click profile · Right-click self menu",
+                        "双击查看资料 · 拖动切换频道 · 右键菜单",
+                        "Double-click profile · Drag to join · Right-click",
                     )
                     .to_owned(),
                 );
@@ -1006,8 +1219,8 @@ pub fn build_filtered_tree_rows(
                 u_sub.push(
                     tr(
                         zh,
-                        "双击私聊 · 右键调音/耳语/静音",
-                        "Double-click DM · Right-click options",
+                        "双击私聊 · 拖动可移动频道 · 右键菜单",
+                        "Double-click DM · Drag to move · Right-click",
                     )
                     .to_owned(),
                 );
@@ -1569,6 +1782,15 @@ pub fn update_chat_target_ui(app: &AppWindow, snap: &UiSnapshot, target: ChatSen
             app.set_chat_target_sublabel(tr(zh, "发送到所在频道", "To current channel").into());
             app.set_chat_target_mode(0);
         }
+        ChatSendTarget::Channel(cid) => {
+            let name = snap
+                .channels
+                .get(&cid)
+                .map_or_else(|| format!("#{cid}"), |c| c.name.clone());
+            app.set_chat_target_label(format!("# {name}").into());
+            app.set_chat_target_sublabel(tr(zh, "发送到指定频道", "To specific channel").into());
+            app.set_chat_target_mode(3);
+        }
         ChatSendTarget::ChannelTree(cid) => {
             let name = snap
                 .channels
@@ -1932,11 +2154,32 @@ pub fn build_context_menu_for_channel(
         });
     }
 
+    if ch.is_some_and(|c| !c.links.is_empty()) {
+        items.push(ContextMenuItemModel {
+            id: SharedString::from(format!("ch:unlink_all:{cid}")),
+            label: SharedString::from(tr(zh, "断开全部频道链接", "Unlink All Channels")),
+            icon: SharedString::from("clear"),
+            separator_before: false,
+            checked: false,
+            danger: true,
+            disabled: false,
+        });
+    }
+
     items.extend([
+        ContextMenuItemModel {
+            id: SharedString::from(format!("ch:chat_ch:{cid}")),
+            label: SharedString::from(tr(zh, "发消息到此频道", "Message Channel")),
+            icon: SharedString::from("send"),
+            separator_before: true,
+            checked: false,
+            danger: false,
+            disabled: false,
+        },
         ContextMenuItemModel {
             id: SharedString::from(format!("ch:chat_tree:{cid}")),
             label: SharedString::from(tr(zh, "发消息到子树", "Message Subtree")),
-            icon: SharedString::from("send"),
+            icon: SharedString::from("expand-all"),
             separator_before: false,
             checked: false,
             danger: false,
@@ -1951,6 +2194,48 @@ pub fn build_context_menu_for_channel(
             danger: false,
             disabled: false,
         },
+    ]);
+
+    if ch.is_some_and(|c| channel_comment_key_sig(c).is_some()) {
+        items.push(ContextMenuItemModel {
+            id: SharedString::from(format!("ch:view_desc:{cid}")),
+            label: SharedString::from(tr(zh, "查看频道描述", "View Description")),
+            icon: SharedString::from("note"),
+            separator_before: false,
+            checked: false,
+            danger: false,
+            disabled: false,
+        });
+    }
+    if snap.server_info.is_some() {
+        items.push(ContextMenuItemModel {
+            id: SharedString::from(format!("ch:copy_url:{cid}")),
+            label: SharedString::from(tr(zh, "复制频道链接", "Copy Channel URL")),
+            icon: SharedString::from("link"),
+            separator_before: false,
+            checked: false,
+            danger: false,
+            disabled: false,
+        });
+    }
+    let has_children = snap
+        .channels
+        .values()
+        .any(|c| c.parent == Some(cid) && c.id != cid)
+        || snap.users.values().any(|u| u.channel_id == cid);
+    if has_children && cid != 0 {
+        items.push(ContextMenuItemModel {
+            id: SharedString::from(format!("ch:toggle_expand:{cid}")),
+            label: SharedString::from(tr(zh, "展开 / 收起子项", "Expand / Collapse")),
+            icon: SharedString::from("expand-all"),
+            separator_before: false,
+            checked: false,
+            danger: false,
+            disabled: false,
+        });
+    }
+
+    items.extend([
         ContextMenuItemModel {
             id: SharedString::from(format!("ch:props:{cid}")),
             label: SharedString::from(tr(zh, "编辑频道 / ACL 权限...", "Edit / Permissions...")),
@@ -2010,18 +2295,59 @@ pub fn build_context_menu_for_user(
     let user = snap.users.get(&sid);
     let name = user.map_or_else(|| format!("Session #{sid}"), |u| u.name.clone());
     let is_self = user.is_some_and(|u| u.is_self);
+    let own_cid = snapshot_own_channel_id(snap);
     let mut items = Vec::new();
 
     if is_self {
+        let self_muted = snap.self_mute || user.is_some_and(|u| u.self_mute);
+        let self_deaf = snap.self_deaf || user.is_some_and(|u| u.self_deaf);
+        items.push(ContextMenuItemModel {
+            id: SharedString::from(format!("u:self_mute:{sid}")),
+            label: SharedString::from(tr(zh, "静音麦克风", "Mute Self")),
+            icon: SharedString::from(if self_muted { "mic-off" } else { "mic" }),
+            separator_before: false,
+            checked: self_muted,
+            danger: false,
+            disabled: false,
+        });
+        items.push(ContextMenuItemModel {
+            id: SharedString::from(format!("u:self_deaf:{sid}")),
+            label: SharedString::from(tr(zh, "拒听音频", "Deafen Self")),
+            icon: SharedString::from(if self_deaf { "headset-off" } else { "headset" }),
+            separator_before: false,
+            checked: self_deaf,
+            danger: false,
+            disabled: false,
+        });
         items.push(ContextMenuItemModel {
             id: SharedString::from(format!("u:self_comment:{sid}")),
             label: SharedString::from(tr(zh, "修改个人签名...", "Edit Own Comment...")),
             icon: SharedString::from("note"),
-            separator_before: false,
+            separator_before: true,
             checked: false,
             danger: false,
             disabled: false,
         });
+        if user.is_some_and(|u| user_comment_key_sig(u).is_some()) {
+            items.push(ContextMenuItemModel {
+                id: SharedString::from(format!("u:view_comment:{sid}")),
+                label: SharedString::from(tr(zh, "查看个人签名", "View Comment")),
+                icon: SharedString::from("note"),
+                separator_before: false,
+                checked: false,
+                danger: false,
+                disabled: false,
+            });
+            items.push(ContextMenuItemModel {
+                id: SharedString::from(format!("u:self_clear_comment:{sid}")),
+                label: SharedString::from(tr(zh, "清空个人签名", "Clear Own Comment")),
+                icon: SharedString::from("clear"),
+                separator_before: false,
+                checked: false,
+                danger: false,
+                disabled: false,
+            });
+        }
         items.push(ContextMenuItemModel {
             id: SharedString::from(format!("u:self_avatar:{sid}")),
             label: SharedString::from(tr(zh, "更换个人头像...", "Change Avatar...")),
@@ -2031,6 +2357,19 @@ pub fn build_context_menu_for_user(
             danger: false,
             disabled: false,
         });
+        if user.is_some_and(|u| u.avatar.is_some() || u.texture_hash.is_some())
+            || snap.own_avatar.is_some()
+        {
+            items.push(ContextMenuItemModel {
+                id: SharedString::from(format!("u:self_clear_avatar:{sid}")),
+                label: SharedString::from(tr(zh, "清除个人头像", "Remove Avatar")),
+                icon: SharedString::from("clear"),
+                separator_before: false,
+                checked: false,
+                danger: false,
+                disabled: false,
+            });
+        }
         if user.is_some_and(|u| u.user_id.is_none()) {
             items.push(ContextMenuItemModel {
                 id: SharedString::from(format!("u:self_register:{sid}")),
@@ -2081,8 +2420,41 @@ pub fn build_context_menu_for_user(
         danger: false,
         disabled: false,
     });
+    if user.is_some_and(|u| user_comment_key_sig(u).is_some()) {
+        items.push(ContextMenuItemModel {
+            id: SharedString::from(format!("u:view_comment:{sid}")),
+            label: SharedString::from(tr(zh, "查看对方签名", "View Comment")),
+            icon: SharedString::from("note"),
+            separator_before: false,
+            checked: false,
+            danger: false,
+            disabled: false,
+        });
+    }
 
     if let Some(u) = user {
+        if let Some(oc) = own_cid
+            && oc != u.channel_id
+        {
+            items.push(ContextMenuItemModel {
+                id: SharedString::from(format!("u:pull_here:{sid}")),
+                label: SharedString::from(tr(zh, "拉到当前频道", "Move to My Channel")),
+                icon: SharedString::from("channel"),
+                separator_before: true,
+                checked: false,
+                danger: false,
+                disabled: false,
+            });
+            items.push(ContextMenuItemModel {
+                id: SharedString::from(format!("u:join_their_ch:{sid}")),
+                label: SharedString::from(tr(zh, "进入所在频道", "Join User's Channel")),
+                icon: SharedString::from("connect"),
+                separator_before: false,
+                checked: false,
+                danger: false,
+                disabled: false,
+            });
+        }
         items.push(ContextMenuItemModel {
             id: SharedString::from(format!("u:mute:{sid}")),
             label: SharedString::from(tr(zh, "本地静音", "Local Mute")),
@@ -2157,11 +2529,73 @@ pub fn build_context_menu_for_user(
         danger: false,
         disabled: false,
     });
+    if let Some(u) = user {
+        items.push(ContextMenuItemModel {
+            id: SharedString::from(format!("u:srv_mute:{sid}")),
+            label: SharedString::from(tr(zh, "服务器静音", "Server Mute")),
+            icon: SharedString::from("mic-off"),
+            separator_before: true,
+            checked: u.server_mute,
+            danger: false,
+            disabled: false,
+        });
+        items.push(ContextMenuItemModel {
+            id: SharedString::from(format!("u:srv_deaf:{sid}")),
+            label: SharedString::from(tr(zh, "服务器拒听", "Server Deafen")),
+            icon: SharedString::from("headset-off"),
+            separator_before: false,
+            checked: u.server_deaf,
+            danger: false,
+            disabled: false,
+        });
+        items.push(ContextMenuItemModel {
+            id: SharedString::from(format!("u:srv_prio:{sid}")),
+            label: SharedString::from(tr(zh, "服务器优先发言", "Server Priority Speaker")),
+            icon: SharedString::from("star"),
+            separator_before: false,
+            checked: u.server_priority,
+            danger: false,
+            disabled: false,
+        });
+        if u.user_id.is_none() {
+            items.push(ContextMenuItemModel {
+                id: SharedString::from(format!("u:register:{sid}")),
+                label: SharedString::from(tr(zh, "注册此成员", "Register User")),
+                icon: SharedString::from("shield"),
+                separator_before: false,
+                checked: false,
+                danger: false,
+                disabled: false,
+            });
+        }
+        if user_comment_key_sig(u).is_some() {
+            items.push(ContextMenuItemModel {
+                id: SharedString::from(format!("u:reset_comment:{sid}")),
+                label: SharedString::from(tr(zh, "清空对方签名", "Reset Comment")),
+                icon: SharedString::from("clear"),
+                separator_before: false,
+                checked: false,
+                danger: true,
+                disabled: false,
+            });
+        }
+        if u.avatar.is_some() || u.texture_hash.is_some() {
+            items.push(ContextMenuItemModel {
+                id: SharedString::from(format!("u:remove_avatar:{sid}")),
+                label: SharedString::from(tr(zh, "清除对方头像", "Remove Avatar")),
+                icon: SharedString::from("clear"),
+                separator_before: false,
+                checked: false,
+                danger: true,
+                disabled: false,
+            });
+        }
+    }
     items.push(ContextMenuItemModel {
         id: SharedString::from(format!("u:admin:{sid}")),
         label: SharedString::from(tr(zh, "管理与踢出/封禁...", "Moderation...")),
         icon: SharedString::from("shield"),
-        separator_before: false,
+        separator_before: user.is_none(),
         checked: false,
         danger: false,
         disabled: false,
@@ -2373,7 +2807,15 @@ impl UiRuntime {
                     st.last_acl_seq = 0;
                     st.last_acl_names_len = 0;
                     st.editing_acl = None;
+                    st.last_ban_seq = 0;
+                    st.bans_dirty = false;
+                    st.own_comment_dirty = false;
+                    st.edit_parent_ids.clear();
                     app.set_ctx_menu_open(false);
+                    app.set_tree_drag_active(false);
+                    app.set_tree_drag_target_channel_id(-1);
+                    app.set_tree_drag_valid(false);
+                    app.set_tree_drag_action_text("".into());
                     app.global::<RichHover>().invoke_hide();
                 }
                 st.was_connected = false;
@@ -2422,6 +2864,7 @@ impl UiRuntime {
             let stale_target = !connected_now
                 || match st.chat_target {
                     ChatSendTarget::CurrentChannel => false,
+                    ChatSendTarget::Channel(cid) => !snap.channels.contains_key(&cid),
                     ChatSendTarget::ChannelTree(cid) => !snap.channels.contains_key(&cid),
                     ChatSendTarget::DirectUser(sid) => !snap.users.contains_key(&sid),
                 };
@@ -2657,6 +3100,7 @@ impl UiRuntime {
                     let mut st = self.state.borrow_mut();
                     sync_channel_modal_live(app, snap, ch, &mut st.avatar_cache);
                     sync_channel_modal_other_list(app, snap, cid, &mut st.link_other_ids);
+                    sync_channel_modal_parent_list(app, snap, cid, &mut st.edit_parent_ids, true);
                 }
                 if ch.description_hash.is_some() && ch.description_html.is_none() {
                     request_missing_channel_desc(&self.core.borrow(), snap, cid);
@@ -2717,17 +3161,34 @@ impl UiRuntime {
                 app.set_active_modal("".into());
             }
         } else if modal == "server" || modal == "server-hub" {
-            let editing_bans = {
+            let (editing_bans, dirty) = {
                 let mut st = self.state.borrow_mut();
-                if !st.bans_dirty && st.last_ban_snapshot != snap.ban_list {
+                if !st.bans_dirty
+                    && (st.last_ban_seq != snap.ban_list_seq
+                        || st.last_ban_snapshot != snap.ban_list)
+                {
+                    st.last_ban_seq = snap.ban_list_seq;
                     st.last_ban_snapshot = snap.ban_list.clone();
                     st.editing_bans = snap.ban_list.clone();
+                    if snap.ban_list_error.is_none() {
+                        app.set_sh_ban_error("".into());
+                    }
                 }
                 let bans = st.editing_bans.clone();
-                sync_server_hub_models(app, snap, &mut st.avatar_cache);
-                bans
+                let own_dirty = st.own_comment_dirty;
+                let bans_dirty = st.bans_dirty;
+                sync_server_hub_models(app, snap, own_dirty, &mut st.avatar_cache);
+                (bans, bans_dirty)
             };
+            app.set_sh_ban_dirty(dirty);
             sync_ban_list_model(app, &editing_bans);
+            if let Some(own_sid) = snap.own_session
+                && let Some(me) = snap.users.get(&own_sid)
+                && me.comment_hash.is_some()
+                && me.comment_html.is_none()
+            {
+                request_missing_user_comment(&self.core.borrow(), snap, own_sid);
+            }
         } else if modal == "detail" {
             let detail_tgt = self.state.borrow().detail_target.clone();
             if let Some((kind, id)) = detail_tgt {
@@ -3012,6 +3473,56 @@ impl UiRuntime {
     }
 }
 
+fn open_server_hub_at_tab(
+    app: &AppWindow,
+    core: &Rc<RefCell<CoreEngine>>,
+    rt: &Rc<UiRuntime>,
+    tab: i32,
+) {
+    let clamped = tab.clamp(0, 4);
+    let c = core.borrow();
+    c.with_snapshot(|snap| {
+        if let Some(sid) = snap.own_session {
+            request_missing_user_comment(&c, snap, sid);
+        }
+        {
+            let mut st = rt.state.borrow_mut();
+            st.bans_dirty = false;
+            st.own_comment_dirty = false;
+            st.last_ban_snapshot = snap.ban_list.clone();
+            st.last_ban_seq = if clamped == 2 { 0 } else { snap.ban_list_seq };
+            st.editing_bans = snap.ban_list.clone();
+            open_server_hub_modal_tab(app, snap, clamped, &mut st.avatar_cache);
+        }
+        if clamped == 2 {
+            c.send(CoreCommand::QueryBanList);
+        } else if clamped == 3
+            || (clamped == 0
+                && snap.root_permissions.is_some_and(|p| (p & 0x4_0000) != 0)
+                && !snap.registered_users_loaded
+                && !snap.registered_users_loading)
+        {
+            c.send(CoreCommand::QueryUserList);
+        }
+    });
+}
+
+fn copy_server_url_from_snap(snap: &UiSnapshot) -> Option<String> {
+    let si = snap.server_info.as_ref()?;
+    let url = build_mumble_url(&si.host, si.port, &[]);
+    let _ = write_clipboard_text(&url);
+    Some(url)
+}
+
+fn copy_channel_url_from_snap(snap: &UiSnapshot, cid: u32) -> Option<String> {
+    let si = snap.server_info.as_ref()?;
+    let path_owned = channel_ancestry_path(snap, cid);
+    let path_refs: Vec<&str> = path_owned.iter().map(String::as_str).collect();
+    let url = build_mumble_url(&si.host, si.port, &path_refs);
+    let _ = write_clipboard_text(&url);
+    Some(url)
+}
+
 pub fn bind_app_window(
     app: &AppWindow,
     core: Rc<RefCell<CoreEngine>>,
@@ -3121,18 +3632,17 @@ pub fn bind_app_window(
         let app_w = app.as_weak();
         app.on_open_server_hub(move || {
             let Some(app) = app_w.upgrade() else { return };
-            let c = core.borrow();
-            c.with_snapshot(|snap| {
-                if let Some(sid) = snap.own_session {
-                    request_missing_user_comment(&c, snap, sid);
-                }
-                let mut st = rt.state.borrow_mut();
-                st.bans_dirty = false;
-                st.last_ban_snapshot = snap.ban_list.clone();
-                st.editing_bans = snap.ban_list.clone();
-                app.set_sh_ban_error("".into());
-                open_server_hub_modal(&app, snap, &mut st.avatar_cache);
-            });
+            open_server_hub_at_tab(&app, &core, &rt, 0);
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_open_server_hub_tab(move |tab| {
+            let Some(app) = app_w.upgrade() else { return };
+            open_server_hub_at_tab(&app, &core, &rt, tab);
         });
     }
 
@@ -3143,18 +3653,7 @@ pub fn bind_app_window(
         app.on_status_pill_clicked(move || {
             let Some(app) = app_w.upgrade() else { return };
             if app.get_connected() {
-                let c = core.borrow();
-                c.with_snapshot(|snap| {
-                    if let Some(sid) = snap.own_session {
-                        request_missing_user_comment(&c, snap, sid);
-                    }
-                    let mut st = rt.state.borrow_mut();
-                    st.bans_dirty = false;
-                    st.last_ban_snapshot = snap.ban_list.clone();
-                    st.editing_bans = snap.ban_list.clone();
-                    app.set_sh_ban_error("".into());
-                    open_server_hub_modal(&app, snap, &mut st.avatar_cache);
-                });
+                open_server_hub_at_tab(&app, &core, &rt, 0);
             } else {
                 app.invoke_open_connect();
             }
@@ -3648,6 +4147,121 @@ pub fn bind_app_window(
 
     {
         let core = Rc::clone(&core);
+        let app_w = app.as_weak();
+        app.on_tree_drag_hover(
+            move |src_is_ch, src_id, ptr_x, ptr_y, sx, sy, sw, sh, content_y, link_mod| {
+                let Some(app) = app_w.upgrade() else { return };
+                if src_id < 0 {
+                    app.set_tree_drag_target_channel_id(-1);
+                    app.set_tree_drag_valid(false);
+                    return;
+                }
+                let rows_rc = app.get_tree_rows();
+                let rows: Vec<TreeRowModel> =
+                    (0..rows_rc.row_count()).filter_map(|i| rows_rc.row_data(i)).collect();
+                let Some(idx) = hit_test_tree_row_index(&rows, ptr_x, ptr_y, sx, sy, sw, sh, content_y)
+                else {
+                    app.set_tree_drag_target_channel_id(-1);
+                    app.set_tree_drag_valid(false);
+                    app.set_tree_drag_action_text(app.get_tree_drag_src_name());
+                    return;
+                };
+                let row = &rows[idx];
+                let c = core.borrow();
+                let snap = c.snapshot();
+                let zh = c.is_zh();
+                let target_cid = if row.is_channel {
+                    Some(row.id.max(0) as u32)
+                } else {
+                    snap.users
+                        .get(&(row.id.max(0) as u32))
+                        .map(|u| u.channel_id)
+                };
+                let Some(tcid) = target_cid else {
+                    app.set_tree_drag_target_channel_id(-1);
+                    app.set_tree_drag_valid(false);
+                    app.set_tree_drag_action_text(app.get_tree_drag_src_name());
+                    return;
+                };
+                let outcome = evaluate_tree_drag_target(
+                    &snap,
+                    src_is_ch,
+                    src_id as u32,
+                    tcid,
+                    link_mod,
+                    zh,
+                );
+                app.set_tree_drag_target_channel_id(tcid as i32);
+                app.set_tree_drag_valid(outcome.valid);
+                app.set_tree_drag_action_text(outcome.label.into());
+            },
+        );
+    }
+
+    {
+        let core = Rc::clone(&core);
+        app.on_tree_drag_drop(move |src_is_ch, src_id, tgt_cid, link_mod| {
+            if src_id < 0 || tgt_cid < 0 {
+                return;
+            }
+            let c = core.borrow();
+            let snap = c.snapshot();
+            let zh = c.is_zh();
+            let outcome = evaluate_tree_drag_target(
+                &snap,
+                src_is_ch,
+                src_id as u32,
+                tgt_cid as u32,
+                link_mod,
+                zh,
+            );
+            if !outcome.valid {
+                return;
+            }
+            if let Some(action) = outcome.action {
+                match action {
+                    TreeDragAction::JoinChannel(cid) => c.send(CoreCommand::JoinChannel(cid)),
+                    TreeDragAction::MoveUser {
+                        session,
+                        channel_id,
+                    } => c.send(CoreCommand::MoveUser {
+                        session,
+                        channel_id,
+                    }),
+                    TreeDragAction::ReparentChannel {
+                        channel_id,
+                        new_parent,
+                    } => c.send(CoreCommand::EditChannel {
+                        channel_id,
+                        parent: Some(new_parent),
+                        name: None,
+                        description: None,
+                        position: None,
+                        max_users: None,
+                        add_links: Vec::new(),
+                        remove_links: Vec::new(),
+                    }),
+                    TreeDragAction::ToggleChannelLink {
+                        channel_a,
+                        channel_b,
+                        link,
+                    } => c.send(CoreCommand::EditChannel {
+                        channel_id: channel_a,
+                        parent: None,
+                        name: None,
+                        description: None,
+                        position: None,
+                        max_users: None,
+                        add_links: if link { vec![channel_b] } else { Vec::new() },
+                        remove_links: if link { Vec::new() } else { vec![channel_b] },
+                    }),
+                }
+            }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
         let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         app.on_bookmark_context_requested(move |idx, ax, ay| {
@@ -3712,6 +4326,7 @@ pub fn bind_app_window(
                                     .is_some_and(|ch| ch.links.contains(&own));
                             c.send(CoreCommand::EditChannel {
                                 channel_id: own,
+                                parent: None,
                                 name: None,
                                 description: None,
                                 position: None,
@@ -3729,6 +4344,27 @@ pub fn bind_app_window(
                             });
                         }
                     }
+                    "unlink_all" => {
+                        if let Some(ch) = snap.channels.get(&cid)
+                            && !ch.links.is_empty()
+                        {
+                            c.send(CoreCommand::EditChannel {
+                                channel_id: cid,
+                                parent: None,
+                                name: None,
+                                description: None,
+                                position: None,
+                                max_users: None,
+                                add_links: Vec::new(),
+                                remove_links: ch.links.clone(),
+                            });
+                        }
+                    }
+                    "chat_ch" => {
+                        let target = ChatSendTarget::Channel(cid);
+                        rt.state.borrow_mut().chat_target = target;
+                        update_chat_target_ui(&app, &snap, target, zh);
+                    }
                     "chat_tree" => {
                         let target = ChatSendTarget::ChannelTree(cid);
                         rt.state.borrow_mut().chat_target = target;
@@ -3740,6 +4376,55 @@ pub fn bind_app_window(
                         wh.channel_id = Some(cid);
                         c.send(CoreCommand::UpdateWhisperConfig(wh));
                     }
+                    "view_desc" => {
+                        if let Some(ch) = snap.channels.get(&cid) {
+                            if ch.description_hash.is_some() && ch.description_html.is_none() {
+                                request_missing_channel_desc(&c, &snap, cid);
+                            } else if let Some((k, s)) = channel_comment_key_sig(ch)
+                                && cfg.seen_comments.get(&k).map(String::as_str) != Some(s.as_str())
+                            {
+                                c.send(CoreCommand::MarkCommentSeen {
+                                    key: k,
+                                    signature: s,
+                                });
+                            }
+                            {
+                                let mut st = rt.state.borrow_mut();
+                                st.hover_note = None;
+                                st.detail_target = Some(("channel".to_owned(), cid));
+                                sync_detail_modal(
+                                    &app,
+                                    &snap,
+                                    "channel",
+                                    cid,
+                                    zh,
+                                    &mut st.avatar_cache,
+                                );
+                            }
+                            app.invoke_dismiss_overlays();
+                            app.set_active_modal("detail".into());
+                        }
+                    }
+                    "copy_url" => {
+                        if let Some(url) = copy_channel_url_from_snap(&snap, cid) {
+                            let msg = if zh {
+                                format!("已复制频道链接：{url}")
+                            } else {
+                                format!("Copied channel URL: {url}")
+                            };
+                            c.push_system_notice(&msg);
+                        }
+                    }
+                    "toggle_expand" => {
+                        {
+                            let mut st = rt.state.borrow_mut();
+                            if !st.collapsed_channels.remove(&cid) {
+                                st.collapsed_channels.insert(cid);
+                            }
+                        }
+                        drop(c);
+                        rt.refresh_from_core(&app);
+                    }
                     "props" => {
                         if let Some(ch) = snap.channels.get(&cid) {
                             let others = {
@@ -3747,7 +4432,15 @@ pub fn bind_app_window(
                                 st.last_acl_snapshot = None;
                                 st.last_acl_seq = 0;
                                 st.editing_acl = None;
-                                open_channel_modal(&app, &snap, ch, &mut st.avatar_cache)
+                                let o = open_channel_modal(&app, &snap, ch, &mut st.avatar_cache);
+                                sync_channel_modal_parent_list(
+                                    &app,
+                                    &snap,
+                                    cid,
+                                    &mut st.edit_parent_ids,
+                                    false,
+                                );
+                                o
                             };
                             rt.state.borrow_mut().link_other_ids = others;
                             app.set_cm_acl_error("".into());
@@ -3762,7 +4455,15 @@ pub fn bind_app_window(
                                 st.last_acl_snapshot = None;
                                 st.last_acl_seq = 0;
                                 st.editing_acl = None;
-                                open_channel_modal(&app, &snap, ch, &mut st.avatar_cache)
+                                let o = open_channel_modal(&app, &snap, ch, &mut st.avatar_cache);
+                                sync_channel_modal_parent_list(
+                                    &app,
+                                    &snap,
+                                    cid,
+                                    &mut st.edit_parent_ids,
+                                    false,
+                                );
+                                o
                             };
                             rt.state.borrow_mut().link_other_ids = others;
                             app.set_cm_tab(1);
@@ -3797,6 +4498,48 @@ pub fn bind_app_window(
                         wh.mode = WhisperTargetMode::Users;
                         wh.target_sessions = vec![sid];
                         c.send(CoreCommand::UpdateWhisperConfig(wh));
+                    }
+                    "view_comment" => {
+                        if let Some(u) = snap.users.get(&sid) {
+                            if u.comment_hash.is_some() && u.comment_html.is_none() {
+                                request_missing_user_comment(&c, &snap, sid);
+                            } else if let Some((k, s)) = user_comment_key_sig(u)
+                                && cfg.seen_comments.get(&k).map(String::as_str) != Some(s.as_str())
+                            {
+                                c.send(CoreCommand::MarkCommentSeen {
+                                    key: k,
+                                    signature: s,
+                                });
+                            }
+                            {
+                                let mut st = rt.state.borrow_mut();
+                                st.hover_note = None;
+                                st.detail_target = Some(("user".to_owned(), sid));
+                                sync_detail_modal(
+                                    &app,
+                                    &snap,
+                                    "user",
+                                    sid,
+                                    zh,
+                                    &mut st.avatar_cache,
+                                );
+                            }
+                            app.invoke_dismiss_overlays();
+                            app.set_active_modal("detail".into());
+                        }
+                    }
+                    "pull_here" => {
+                        if let Some(own_cid) = snapshot_own_channel_id(&snap) {
+                            c.send(CoreCommand::MoveUser {
+                                session: sid,
+                                channel_id: own_cid,
+                            });
+                        }
+                    }
+                    "join_their_ch" => {
+                        if let Some(u) = snap.users.get(&sid) {
+                            c.send(CoreCommand::JoinChannel(u.channel_id));
+                        }
                     }
                     "props" => {
                         if let Some(u) = snap.users.get(&sid) {
@@ -3848,6 +4591,48 @@ pub fn bind_app_window(
                             });
                         }
                     }
+                    "srv_mute" => {
+                        if let Some(u) = snap.users.get(&sid) {
+                            c.send(CoreCommand::AdminSetUserState {
+                                session: sid,
+                                mute: Some(!u.server_mute),
+                                deaf: None,
+                                suppress: None,
+                                priority_speaker: None,
+                            });
+                        }
+                    }
+                    "srv_deaf" => {
+                        if let Some(u) = snap.users.get(&sid) {
+                            c.send(CoreCommand::AdminSetUserState {
+                                session: sid,
+                                mute: None,
+                                deaf: Some(!u.server_deaf),
+                                suppress: None,
+                                priority_speaker: None,
+                            });
+                        }
+                    }
+                    "srv_prio" => {
+                        if let Some(u) = snap.users.get(&sid) {
+                            c.send(CoreCommand::AdminSetUserState {
+                                session: sid,
+                                mute: None,
+                                deaf: None,
+                                suppress: None,
+                                priority_speaker: Some(!u.server_priority),
+                            });
+                        }
+                    }
+                    "register" => {
+                        c.send(CoreCommand::RegisterUser(sid));
+                    }
+                    "reset_comment" => {
+                        c.send(CoreCommand::ResetUserComment(sid));
+                    }
+                    "remove_avatar" => {
+                        c.send(CoreCommand::RemoveUserAvatar(sid));
+                    }
                     "mute" => {
                         if let Some(u) = snap.users.get(&sid) {
                             c.send(CoreCommand::SetUserLocalMute {
@@ -3897,18 +4682,11 @@ pub fn bind_app_window(
                         c.send(CoreCommand::ResetUserLufs { session: sid });
                     }
                     "self_comment" => {
-                        if let Some(own_sid) = snap.own_session {
-                            request_missing_user_comment(&c, &snap, own_sid);
-                        }
-                        {
-                            let mut st = rt.state.borrow_mut();
-                            st.bans_dirty = false;
-                            st.last_ban_snapshot = snap.ban_list.clone();
-                            st.editing_bans = snap.ban_list.clone();
-                            app.set_sh_ban_error("".into());
-                            open_server_hub_modal(&app, &snap, &mut st.avatar_cache);
-                        }
-                        app.set_sh_tab(0);
+                        drop(c);
+                        open_server_hub_at_tab(&app, &core, &rt, 0);
+                    }
+                    "self_clear_comment" => {
+                        c.send(CoreCommand::SetOwnComment(String::new()));
                     }
                     "self_avatar" => {
                         let diag = c.diagnostics_snapshot();
@@ -4490,6 +5268,7 @@ pub fn bind_app_window(
                             .map(|u| u.channel_id);
                         ChatMessageTarget::Channel(cid)
                     }
+                    ChatSendTarget::Channel(cid) => ChatMessageTarget::Channel(Some(cid)),
                     ChatSendTarget::ChannelTree(cid) => ChatMessageTarget::Tree(cid),
                     ChatSendTarget::DirectUser(sid) => ChatMessageTarget::DirectUser(sid),
                 };
@@ -4507,6 +5286,12 @@ pub fn bind_app_window(
                             .map(|u| u.channel_id);
                         c.send(CoreCommand::SendText {
                             channel_id: cid,
+                            message: body.to_owned(),
+                        });
+                    }
+                    ChatSendTarget::Channel(cid) => {
+                        c.send(CoreCommand::SendText {
+                            channel_id: Some(cid),
                             message: body.to_owned(),
                         });
                     }
@@ -4728,7 +5513,15 @@ pub fn bind_app_window(
                             st.last_acl_snapshot = None;
                             st.last_acl_seq = 0;
                             st.editing_acl = None;
-                            open_channel_modal(&app, &snap, ch, &mut st.avatar_cache)
+                            let o = open_channel_modal(&app, &snap, ch, &mut st.avatar_cache);
+                            sync_channel_modal_parent_list(
+                                &app,
+                                &snap,
+                                id,
+                                &mut st.edit_parent_ids,
+                                false,
+                            );
+                            o
                         };
                         rt.state.borrow_mut().link_other_ids = others;
                         app.set_cm_tab(1);
@@ -4739,17 +5532,9 @@ pub fn bind_app_window(
                     }
                 }
                 "user" if snap.users.get(&id).is_some_and(|u| u.is_self) => {
-                    request_missing_user_comment(&c, &snap, id);
-                    {
-                        let mut st = rt.state.borrow_mut();
-                        st.detail_target = None;
-                        st.bans_dirty = false;
-                        st.last_ban_snapshot = snap.ban_list.clone();
-                        st.editing_bans = snap.ban_list.clone();
-                        app.set_sh_ban_error("".into());
-                        open_server_hub_modal(&app, &snap, &mut st.avatar_cache);
-                    }
-                    app.set_sh_tab(0);
+                    rt.state.borrow_mut().detail_target = None;
+                    drop(c);
+                    open_server_hub_at_tab(&app, &core, &rt, 0);
                 }
                 _ => {}
             }
@@ -5885,6 +6670,22 @@ pub fn bind_app_window(
         });
     }
 
+    {
+        let core = Rc::clone(&core);
+        app.on_reset_user_comment(move |session| {
+            core.borrow()
+                .send(CoreCommand::ResetUserComment(session as u32));
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        app.on_remove_user_avatar(move |session| {
+            core.borrow()
+                .send(CoreCommand::RemoveUserAvatar(session as u32));
+        });
+    }
+
     // ---- Channel Modal ----
     {
         let core = Rc::clone(&core);
@@ -5958,6 +6759,7 @@ pub fn bind_app_window(
             if let Some(other_id) = target {
                 core.borrow().send(CoreCommand::EditChannel {
                     channel_id: cid as u32,
+                    parent: None,
                     name: None,
                     description: None,
                     position: None,
@@ -5965,6 +6767,49 @@ pub fn bind_app_window(
                     add_links: if is_link { vec![other_id] } else { Vec::new() },
                     remove_links: if is_link { Vec::new() } else { vec![other_id] },
                 });
+            }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        app.on_unlink_all_channels(move |cid| {
+            let cid = cid as u32;
+            let c = core.borrow();
+            let links = c.with_snapshot(|snap| {
+                snap.channels
+                    .get(&cid)
+                    .map(|ch| ch.links.clone())
+                    .unwrap_or_default()
+            });
+            if !links.is_empty() {
+                c.send(CoreCommand::EditChannel {
+                    channel_id: cid,
+                    parent: None,
+                    name: None,
+                    description: None,
+                    position: None,
+                    max_users: None,
+                    add_links: Vec::new(),
+                    remove_links: links,
+                });
+            }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        app.on_copy_channel_url(move |cid| {
+            let c = core.borrow();
+            let snap = c.snapshot();
+            let zh = c.is_zh();
+            if let Some(url) = copy_channel_url_from_snap(&snap, cid as u32) {
+                let msg = if zh {
+                    format!("已复制频道链接：{url}")
+                } else {
+                    format!("Copied channel URL: {url}")
+                };
+                c.push_system_notice(&msg);
             }
         });
     }
@@ -5982,6 +6827,7 @@ pub fn bind_app_window(
 
     {
         let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         app.on_submit_channel_edit(move || {
             let Some(app) = app_w.upgrade() else { return };
@@ -6008,8 +6854,23 @@ pub fn bind_app_window(
                     max_users: max_u,
                 });
             } else {
+                let new_parent = if cid != 0 {
+                    let sel_pid = rt
+                        .state
+                        .borrow()
+                        .edit_parent_ids
+                        .get(app.get_cm_parent_idx().max(0) as usize)
+                        .copied();
+                    let cur_parent = core
+                        .borrow()
+                        .with_snapshot(|s| s.channels.get(&cid).and_then(|c| c.parent));
+                    sel_pid.filter(|&pid| Some(pid) != cur_parent)
+                } else {
+                    None
+                };
                 core.borrow().send(CoreCommand::EditChannel {
                     channel_id: cid,
+                    parent: new_parent,
                     name: Some(name),
                     description: app.get_cm_edit_desc_dirty().then_some(desc),
                     position: Some(pos),
@@ -6116,6 +6977,13 @@ pub fn bind_app_window(
                 }
                 let c = core.borrow();
                 let snap = c.snapshot();
+                sync_channel_modal_parent_list(
+                    &app,
+                    &snap,
+                    cid,
+                    &mut rt.state.borrow_mut().edit_parent_ids,
+                    false,
+                );
                 if let Some(ch) = snap.channels.get(&cid) {
                     app.set_cm_edit_name(ch.name.clone().into());
                     let raw_src = ch
@@ -6265,8 +7133,55 @@ pub fn bind_app_window(
     // ---- Server Hub Modal ----
     {
         let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
         app.on_save_own_comment(move |comment| {
-            core.borrow().send(CoreCommand::SetOwnComment(comment.to_string()));
+            rt.state.borrow_mut().own_comment_dirty = false;
+            core.borrow()
+                .send(CoreCommand::SetOwnComment(comment.to_string()));
+        });
+    }
+
+    {
+        let rt = Rc::clone(&runtime);
+        app.on_own_comment_edited(move |_txt| {
+            rt.state.borrow_mut().own_comment_dirty = true;
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        app.on_copy_server_url(move || {
+            let c = core.borrow();
+            let snap = c.snapshot();
+            let zh = c.is_zh();
+            if let Some(url) = copy_server_url_from_snap(&snap) {
+                let msg = if zh {
+                    format!("已复制服务器链接：{url}")
+                } else {
+                    format!("Copied server URL: {url}")
+                };
+                c.push_system_notice(&msg);
+            }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        app.on_copy_server_cert(move || {
+            let c = core.borrow();
+            let snap = c.snapshot();
+            let zh = c.is_zh();
+            if let Some(si) = &snap.server_info
+                && let Some(fp) = si.cert_sha256.as_deref().or(si.cert_sha1.as_deref())
+            {
+                let _ = write_clipboard_text(fp);
+                let msg = if zh {
+                    "已复制服务器证书指纹到剪贴板。"
+                } else {
+                    "Copied server certificate fingerprint to clipboard."
+                };
+                c.push_system_notice(msg);
+            }
         });
     }
 
@@ -6323,9 +7238,11 @@ pub fn bind_app_window(
             {
                 let mut st = rt.state.borrow_mut();
                 st.bans_dirty = false;
+                st.last_ban_seq = 0;
                 st.last_ban_snapshot.clear();
             }
             if let Some(app) = app_w.upgrade() {
+                app.set_sh_ban_dirty(false);
                 app.set_sh_ban_error("".into());
             }
             core.borrow().send(CoreCommand::QueryBanList);
@@ -6343,6 +7260,7 @@ pub fn bind_app_window(
                 st.editing_bans.remove(i);
                 st.bans_dirty = true;
             }
+            app.set_sh_ban_dirty(st.bans_dirty);
             app.set_sh_ban_error("".into());
             sync_ban_list_model(&app, &st.editing_bans);
         });
@@ -6359,6 +7277,7 @@ pub fn bind_app_window(
                     st.editing_bans.push(ban);
                     st.bans_dirty = true;
                     sync_ban_list_model(&app, &st.editing_bans);
+                    app.set_sh_ban_dirty(true);
                     app.set_sh_ban_name("".into());
                     app.set_sh_ban_addr("".into());
                     app.set_sh_ban_reason("".into());
@@ -6379,12 +7298,16 @@ pub fn bind_app_window(
             let bans = {
                 let mut st = rt.state.borrow_mut();
                 st.bans_dirty = false;
+                st.last_ban_seq = 0;
                 st.editing_bans.clone()
             };
             if let Some(app) = app_w.upgrade() {
+                app.set_sh_ban_dirty(false);
                 app.set_sh_ban_error("".into());
             }
-            core.borrow().send(CoreCommand::SendBanList(bans));
+            let c = core.borrow();
+            c.send(CoreCommand::SendBanList(bans));
+            c.send(CoreCommand::QueryBanList);
         });
     }
 
@@ -6392,6 +7315,21 @@ pub fn bind_app_window(
         let core = Rc::clone(&core);
         app.on_refresh_registered_users(move || {
             core.borrow().send(CoreCommand::QueryUserList);
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_reg_filter_changed(move |_filter| {
+            let Some(app) = app_w.upgrade() else { return };
+            let c = core.borrow();
+            c.with_snapshot(|snap| {
+                let mut st = rt.state.borrow_mut();
+                let own_dirty = st.own_comment_dirty;
+                sync_server_hub_models(&app, snap, own_dirty, &mut st.avatar_cache);
+            });
         });
     }
 
@@ -6528,6 +7466,9 @@ pub fn bind_app_window(
                 sync_model_rc(&app.get_sh_welcome_images(), Vec::new(), |m| {
                     app.set_sh_welcome_images(m)
                 });
+                sync_model_rc(&app.get_sh_welcome_blocks(), Vec::new(), |m| {
+                    app.set_sh_welcome_blocks(m)
+                });
                 sync_model_rc(&app.get_detail_images(), Vec::new(), |m| {
                     app.set_detail_images(m)
                 });
@@ -6540,9 +7481,13 @@ pub fn bind_app_window(
                 sync_model_rc(&app.get_registered_users(), Vec::new(), |m| {
                     app.set_registered_users(m)
                 });
+                sync_model_rc(&app.get_online_registered_users(), Vec::new(), |m| {
+                    app.set_online_registered_users(m)
+                });
                 sync_model_rc(&app.get_acl_rules(), Vec::new(), |m| {
                     app.set_acl_rules(m)
                 });
+                rt.state.borrow_mut().own_comment_dirty = false;
                 app.set_iv_image(slint::Image::default());
                 if !app.global::<RichHover>().get_visible() {
                     let mut st = rt.state.borrow_mut();

@@ -205,12 +205,16 @@ export struct BanEntryModel {
     address: string,
     reason: string,
     duration-text: string,
+    hash: string,
+    start-text: string,
 }
 
 export struct RegisteredUserModel {
     user-id: int,
     name: string,
     last-seen: string,
+    last-channel: string,
+    online: bool,
 }
 
 export struct ContextActionRowModel {

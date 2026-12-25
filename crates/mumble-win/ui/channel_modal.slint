@@ -97,6 +97,9 @@ export component ChannelModal inherits Rectangle {
     in-out property <string> cm-edit-pos: "0";
     in-out property <string> cm-edit-max-users: "0";
     in-out property <bool> cm-edit-temp: false;
+    in property <[string]> cm-parent-names: [];
+    in-out property <int> cm-parent-idx: 0;
+    in-out property <string> cm-parent-val: "";
 
     // ACL tab
     in property <bool> cm-acl-loaded: false;
@@ -128,6 +131,8 @@ export component ChannelModal inherits Rectangle {
     callback set-chat-tree(int);
     callback set-whisper-channel(int);
     callback link-channel(int, int, bool);
+    callback unlink-all-channels(int);
+    callback copy-channel-url(int);
     callback remove-channel-clicked(int);
     callback submit-channel-edit();
     callback cm-desc-format(string);
@@ -140,6 +145,10 @@ export component ChannelModal inherits Rectangle {
     callback save-acl-clicked();
     callback open-url(string);
     callback open-desc-image(int);
+
+    changed cm-tab => {
+        cm-scroll.content-y = 0px;
+    }
 
     width: 100%;
     height: 100%;
@@ -256,7 +265,22 @@ export component ChannelModal inherits Rectangle {
                     if root.cm-tab == 0 : VerticalLayout {
                         spacing: 12px;
 
-                        SectionLabel { text: I18n.zh ? "频道详情" : "Channel Details"; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            SectionLabel {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                vertical-alignment: center;
+                                text: I18n.zh ? "频道详情" : "Channel Details";
+                            }
+                            AppButton {
+                                btn-height: 26px;
+                                ghost: true;
+                                icon-name: "link";
+                                text: I18n.zh ? "复制链接" : "Copy URL";
+                                clicked => { root.copy-channel-url(root.cm-id); }
+                            }
+                        }
                         Text {
                             width: 100%;
                             text: root.cm-info-summary;
@@ -408,7 +432,22 @@ export component ChannelModal inherits Rectangle {
                         if root.cm-other-channel-names.length > 0 : VerticalLayout {
                             spacing: 8px;
                             Rectangle { height: 1px; background: Theme.border; }
-                            SectionLabel { text: I18n.zh ? "链接频道" : "Link Channels"; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                SectionLabel {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    vertical-alignment: center;
+                                    text: I18n.zh ? "链接频道" : "Link Channels";
+                                }
+                                if root.cm-links-text != "" : AppButton {
+                                    btn-height: 26px;
+                                    danger: true;
+                                    ghost: true;
+                                    text: I18n.zh ? "全部断开" : "Unlink All";
+                                    clicked => { root.unlink-all-channels(root.cm-id); }
+                                }
+                            }
                             HorizontalLayout {
                                 spacing: 8px;
                                 AppComboBox {
@@ -454,6 +493,26 @@ export component ChannelModal inherits Rectangle {
                                 overflow: elide;
                             }
                             AppLineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.cm-edit-name; clearable: true; }
+                        }
+
+                        if !root.cm-create-mode && root.cm-id != 0 && root.cm-parent-names.length > 0 : HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                width: 72px;
+                                text: I18n.zh ? "上级频道" : "Parent";
+                                font-size: Theme.fs-label-md;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            AppComboBox {
+                                combo-id: "cm-parent";
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                model: root.cm-parent-names;
+                                current-index <=> root.cm-parent-idx;
+                                current-value <=> root.cm-parent-val;
+                            }
                         }
 
                         // Multi-line rich description editor + formatting toolbar + preview

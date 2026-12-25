@@ -311,6 +311,42 @@ pub fn parse_mumble_url(input: &str) -> Option<ParsedMumbleUrl> {
     })
 }
 
+fn percent_encode_path_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for &b in seg.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Builds a `mumble://host[:port][/chan/sub]` link with properly encoded path segments.
+pub fn build_mumble_url(host: &str, port: u16, channel_path: &[&str]) -> String {
+    let trimmed = host.trim();
+    let host_part = if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]")
+    } else {
+        trimmed.to_owned()
+    };
+    let mut url = if port == 0 || port == 64738 {
+        format!("mumble://{host_part}")
+    } else {
+        format!("mumble://{host_part}:{port}")
+    };
+    for seg in channel_path {
+        if !seg.is_empty() {
+            url.push('/');
+            url.push_str(&percent_encode_path_segment(seg));
+        }
+    }
+    url
+}
+
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -2649,6 +2685,30 @@ mod tests {
 
         assert!(parse_mumble_url("https://example.com").is_none());
         assert!(parse_mumble_url("mumble://:64738").is_none());
+    }
+
+    #[test]
+    fn builds_and_round_trips_mumble_urls() {
+        assert_eq!(
+            build_mumble_url("voice.example.com", 64738, &[]),
+            "mumble://voice.example.com"
+        );
+        let custom = build_mumble_url("127.0.0.1", 64740, &["Lobby A", "语音/频道?1#x"]);
+        assert_eq!(
+            custom,
+            "mumble://127.0.0.1:64740/Lobby%20A/%E8%AF%AD%E9%9F%B3%2F%E9%A2%91%E9%81%93%3F1%23x"
+        );
+        let parsed = parse_mumble_url(&custom).unwrap();
+        assert_eq!(parsed.host, "127.0.0.1");
+        assert_eq!(parsed.port, 64740);
+        assert_eq!(parsed.channel_path, vec!["Lobby A", "语音/频道?1#x"]);
+
+        let v6 = build_mumble_url("2001:db8::1", 64738, &["Squad 1"]);
+        assert_eq!(v6, "mumble://[2001:db8::1]/Squad%201");
+        let parsed_v6 = parse_mumble_url(&v6).unwrap();
+        assert_eq!(parsed_v6.host, "2001:db8::1");
+        assert_eq!(parsed_v6.port, 64738);
+        assert_eq!(parsed_v6.channel_path, vec!["Squad 1"]);
     }
 
     #[test]

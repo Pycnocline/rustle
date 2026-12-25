@@ -122,6 +122,10 @@ export component AppWindow inherits Window {
     public function dismiss-overlays() {
         root.ctx-menu-open = false;
         root.bar-menu = "";
+        root.tree-drag-active = false;
+        root.tree-drag-target-channel-id = -1;
+        root.tree-drag-valid = false;
+        root.tree-drag-action-text = "";
         Tooltip.hide();
         RichHover.hide();
         ComboPopup.close();
@@ -229,18 +233,31 @@ export component AppWindow inherits Window {
         if (id == "connect") {
             root.open-connect();
         } else if (id == "server-info") {
-            root.open-server-hub();
+            root.open-server-hub-tab(0);
+        } else if (id == "server-tokens") {
+            root.open-server-hub-tab(1);
+        } else if (id == "server-bans") {
+            root.open-server-hub-tab(2);
+        } else if (id == "server-users") {
+            root.open-server-hub-tab(3);
+        } else if (id == "copy-server-url") {
+            root.copy-server-url();
         } else if (id == "disconnect") {
             root.disconnect-clicked();
         } else if (id == "tray") {
             root.minimize-to-tray();
         } else if (id == "quit") {
             root.quit-app();
+        } else if (id == "self-mute") {
+            root.toggle-mute();
+        } else if (id == "self-deaf") {
+            root.toggle-deaf();
+        } else if (id == "self-record") {
+            root.toggle-record();
         } else if (id == "avatar-manage") {
             root.open-settings-tab(4);
         } else if (id == "comment") {
-            root.open-server-hub();
-            root.sh-tab = 0;
+            root.open-server-hub-tab(0);
         } else if (id == "register") {
             root.register-self();
         } else if (id == "self-stats") {
@@ -288,16 +305,23 @@ export component AppWindow inherits Window {
 
     property <[ContextMenuItemModel]> menu-server: [
         { id: "connect", label: I18n.zh ? "连接服务器…" : "Connect…", icon: "connect", separator-before: false, checked: false, danger: false, disabled: false },
-        { id: "server-info", label: I18n.zh ? "服务器信息与管理…" : "Server info & tools…", icon: "server", separator-before: false, checked: false, danger: false, disabled: !root.connected },
-        { id: "disconnect", label: I18n.zh ? "断开连接" : "Disconnect", icon: "close", separator-before: false, checked: false, danger: true, disabled: !(root.connected || root.connecting) },
+        { id: "server-info", label: I18n.zh ? "服务器信息…" : "Server Info…", icon: "server", separator-before: false, checked: false, danger: false, disabled: !root.connected },
+        { id: "server-tokens", label: I18n.zh ? "访问令牌…" : "Access Tokens…", icon: "lock", separator-before: false, checked: false, danger: false, disabled: !root.connected },
+        { id: "server-bans", label: I18n.zh ? "封禁列表…" : "Ban List…", icon: "block", separator-before: false, checked: false, danger: false, disabled: !root.connected },
+        { id: "server-users", label: I18n.zh ? "已注册用户…" : "Registered Users…", icon: "user", separator-before: false, checked: false, danger: false, disabled: !root.connected },
+        { id: "copy-server-url", label: I18n.zh ? "复制服务器链接" : "Copy Server URL", icon: "link", separator-before: true, checked: false, danger: false, disabled: !root.connected },
+        { id: "disconnect", label: I18n.zh ? "断开连接" : "Disconnect", icon: "close", separator-before: true, checked: false, danger: true, disabled: !(root.connected || root.connecting) },
         { id: "tray", label: I18n.zh ? "最小化到托盘" : "Minimize to tray", icon: "tray", separator-before: true, checked: false, danger: false, disabled: !root.tray-available },
         { id: "quit", label: I18n.zh ? "退出 Rustle" : "Quit Rustle", icon: "close", separator-before: false, checked: false, danger: true, disabled: false },
     ];
     property <[ContextMenuItemModel]> menu-self: [
-        { id: "comment", label: I18n.zh ? "编辑个人签名…" : "Edit comment…", icon: "note", separator-before: false, checked: false, danger: false, disabled: !root.connected },
+        { id: "self-mute", label: I18n.zh ? "静音麦克风" : "Mute Self", icon: root.self-muted ? "mic-off" : "mic", separator-before: false, checked: root.self-muted, danger: false, disabled: false },
+        { id: "self-deaf", label: I18n.zh ? "拒听音频" : "Deafen Self", icon: root.self-deafened ? "headset-off" : "headset", separator-before: false, checked: root.self-deafened, danger: false, disabled: false },
+        { id: "self-record", label: root.recording ? (I18n.zh ? "停止录音" : "Stop Recording") : (I18n.zh ? "开始录音" : "Start Recording"), icon: "record", separator-before: false, checked: root.recording, danger: false, disabled: !root.connected },
+        { id: "comment", label: I18n.zh ? "编辑个人签名…" : "Edit comment…", icon: "note", separator-before: true, checked: false, danger: false, disabled: !root.connected },
         { id: "avatar-manage", label: I18n.zh ? "管理头像与名牌…" : "Avatar & nameplate…", icon: "user", separator-before: false, checked: false, danger: false, disabled: false },
         { id: "register", label: root.self-registered ? (I18n.zh ? "已注册身份证书" : "Registered") : (I18n.zh ? "注册身份证书" : "Register on server"), icon: "shield", separator-before: false, checked: root.self-registered, danger: false, disabled: !root.connected || root.self-registered },
-        { id: "self-stats", label: I18n.zh ? "连接与通话统计…" : "Connection stats…", icon: "volume", separator-before: false, checked: false, danger: false, disabled: !root.connected },
+        { id: "self-stats", label: I18n.zh ? "连接与通话统计…" : "Connection stats…", icon: "volume", separator-before: true, checked: false, danger: false, disabled: !root.connected },
     ];
     property <[ContextMenuItemModel]> menu-config: [
         { id: "settings", label: I18n.zh ? "偏好设置…" : "Preferences…", icon: "settings", separator-before: false, checked: false, danger: false, disabled: false },
@@ -320,7 +344,7 @@ export component AppWindow inherits Window {
     property <[ContextMenuItemModel]> menu-chat-target: [
         { id: "chat-channel", label: I18n.zh ? "发送到当前频道" : "Current channel", icon: "channel", separator-before: false, checked: root.chat-target-mode == 0, danger: false, disabled: false },
         { id: "chat-tree", label: I18n.zh ? "发送到频道子树" : "Channel subtree", icon: "expand-all", separator-before: false, checked: root.chat-target-mode == 1, danger: false, disabled: false },
-        { id: "chat-exit-dm", label: I18n.zh ? "退出私信" : "Exit DM", icon: "user", separator-before: false, checked: root.chat-target-mode == 2, danger: false, disabled: root.chat-target-mode != 2 },
+        { id: "chat-exit-dm", label: root.chat-target-mode == 3 ? (I18n.zh ? "回到当前频道" : "Back to current channel") : (I18n.zh ? "退出私信" : "Exit DM"), icon: root.chat-target-mode == 3 ? "channel" : "user", separator-before: false, checked: root.chat-target-mode == 2 || root.chat-target-mode == 3, danger: false, disabled: root.chat-target-mode != 2 && root.chat-target-mode != 3 },
         { id: "chat-clear", label: I18n.zh ? "清空聊天记录" : "Clear chat history", icon: "clear", separator-before: true, checked: false, danger: true, disabled: false },
     ];
     property <[ContextMenuItemModel]> bar-menu-items:
@@ -340,6 +364,16 @@ export component AppWindow inherits Window {
     // ---- Left Channel & User Tree ----
     in-out property <string> tree-filter: "";
     in property <[TreeRowModel]> tree-rows: [];
+    in-out property <bool> tree-drag-active: false;
+    in-out property <bool> tree-drag-src-is-channel: false;
+    in-out property <int> tree-drag-src-id: -1;
+    in-out property <string> tree-drag-src-name: "";
+    in-out property <bool> tree-drag-src-is-self: false;
+    in-out property <length> tree-drag-x: 0px;
+    in-out property <length> tree-drag-y: 0px;
+    in-out property <int> tree-drag-target-channel-id: -1;
+    in-out property <bool> tree-drag-valid: false;
+    in-out property <string> tree-drag-action-text: "";
 
     // ---- Right Chat Feed ----
     in property <string> chat-target-label: I18n.zh ? "当前频道" : "Channel";
@@ -495,6 +529,9 @@ export component AppWindow inherits Window {
     in-out property <string> cm-edit-pos: "0";
     in-out property <string> cm-edit-max-users: "0";
     in-out property <bool> cm-edit-temp: false;
+    in property <[string]> cm-parent-names: [];
+    in-out property <int> cm-parent-idx: 0;
+    in-out property <string> cm-parent-val: "";
     in property <bool> cm-acl-loaded: false;
     in property <string> cm-acl-error: "";
     in-out property <bool> cm-acl-inherit: true;
@@ -519,9 +556,13 @@ export component AppWindow inherits Window {
     in-out property <int> sh-tab: 0;
     in property <string> server-info-text: "";
     in property <string> sh-welcome-text: "";
+    in property <[RichBlockModel]> sh-welcome-blocks: [];
     in property <[RichLinkModel]> sh-welcome-links: [];
     in property <[RichImageModel]> sh-welcome-images: [];
     in-out property <string> sh-own-comment: "";
+    in property <bool> sh-own-comment-loading: false;
+    in property <bool> sh-self-registered: false;
+    in property <bool> sh-has-cert-fp: false;
     in-out property <string> sh-new-token: "";
     in property <[string]> access-tokens: [];
     in property <[BanEntryModel]> ban-entries: [];
@@ -531,9 +572,19 @@ export component AppWindow inherits Window {
     in-out property <string> sh-ban-reason: "";
     in-out property <string> sh-ban-mins: "0";
     in property <string> sh-ban-error: "";
+    in property <bool> sh-ban-loading: false;
+    in property <bool> sh-ban-loaded: false;
+    in property <bool> sh-ban-dirty: false;
     in property <[RegisteredUserModel]> registered-users: [];
+    in property <[RegisteredUserModel]> online-registered-users: [];
+    in property <bool> sh-reg-loading: false;
+    in property <bool> sh-reg-loaded: false;
+    in property <string> sh-reg-error: "";
+    in-out property <string> sh-reg-filter: "";
+    in property <int> sh-reg-total-count: 0;
     in-out property <int> sh-reg-rename-idx: -1;
     in-out property <string> sh-reg-rename-name: "";
+    in-out property <int> sh-reg-delete-confirm-id: -1;
     in property <[ContextActionRowModel]> context-actions: [];
 
     // ---- Settings Modal Props ----
@@ -713,6 +764,8 @@ export component AppWindow inherits Window {
     callback tree-comment-clicked(bool, int);
     callback tree-comment-hover(bool, int, bool, length, length, length, length);
     callback tree-row-context-requested(bool, int, length, length);
+    callback tree-drag-hover(bool, int, length, length, length, length, length, length, length, bool);
+    callback tree-drag-drop(bool, int, int, bool);
     callback expand-all-channels();
     callback collapse-all-channels();
     callback context-menu-action(string);
@@ -779,6 +832,8 @@ export component AppWindow inherits Window {
     callback apply-admin-user-state(int, bool, bool, bool, bool);
     callback move-user-to-channel(int, int);
     callback register-other-user(int);
+    callback reset-user-comment(int);
+    callback remove-user-avatar(int);
     callback open-user-comment-image(int);
 
     // Channel modal callbacks
@@ -788,6 +843,8 @@ export component AppWindow inherits Window {
     callback set-chat-tree(int);
     callback set-whisper-channel(int);
     callback link-channel(int, int, bool);
+    callback unlink-all-channels(int);
+    callback copy-channel-url(int);
     callback remove-channel-clicked(int);
     callback channel-tab-changed(int);
     callback channel-create-mode-toggled(bool);
@@ -803,7 +860,11 @@ export component AppWindow inherits Window {
     callback open-channel-desc-image(int);
 
     // Server hub callbacks
+    callback open-server-hub-tab(int);
     callback save-own-comment(string);
+    callback own-comment-edited(string);
+    callback copy-server-url();
+    callback copy-server-cert();
     callback register-self();
     callback add-access-token(string);
     callback remove-access-token(int);
@@ -813,6 +874,7 @@ export component AppWindow inherits Window {
     callback add-ban-clicked(string, string, string, string, string);
     callback save-ban-list();
     callback refresh-registered-users();
+    callback reg-filter-changed(string);
     callback rename-registered-user(int, string);
     callback delete-registered-user(int);
     callback trigger-context-action(string);
@@ -899,9 +961,22 @@ export component AppWindow inherits Window {
                     return accept;
                 }
             }
+            if (event.modifiers.control && (event.text == "k" || event.text == "K")) {
+                if (root.active-modal == "" && !ComboPopup.open) {
+                    root.open-connect();
+                    return accept;
+                }
+            }
             if (event.text == Key.Escape) {
                 Tooltip.hide();
                 RichHover.hide();
+                if (root.tree-drag-active) {
+                    root.tree-drag-active = false;
+                    root.tree-drag-target-channel-id = -1;
+                    root.tree-drag-valid = false;
+                    root.tree-drag-action-text = "";
+                    return accept;
+                }
                 if (ComboPopup.open) {
                     ComboPopup.close();
                     return accept;
@@ -1391,14 +1466,17 @@ export component AppWindow inherits Window {
                                 for row in root.tree-rows : tr := Rectangle {
                                     property <bool> is-root: row.is-channel && row.is-root;
                                     property <bool> is-active-ch: row.is-channel && (row.is-current-channel || row.is-active-channel);
+                                    property <bool> is-drag-source: root.tree-drag-active && root.tree-drag-src-is-channel == row.is-channel && root.tree-drag-src-id == row.id;
+                                    property <bool> is-drag-target: root.tree-drag-active && row.is-channel && root.tree-drag-target-channel-id == row.id;
                                     property <int> lvl: min(row.depth, 7);
                                     property <color> row-bg: tr.is-active-ch
                                         ? Theme.active-channel-bg
                                         : (row.selected
                                             ? Theme.surface-selected
-                                            : (row-ta.has-hover && !(tr.is-root || row.is-group) ? Theme.surface-hover : transparent));
+                                            : (row-ta.has-hover && !root.tree-drag-active && !(tr.is-root || row.is-group) ? Theme.surface-hover : transparent));
 
                                     height: tr.is-active-ch ? 40px : 38px;
+                                    opacity: tr.is-drag-source ? 0.42 : 1.0;
                                     clip: true;
 
                                     // 22px per depth vertical guide lines with continuous alignment and 6px pill clearance
@@ -1416,8 +1494,14 @@ export component AppWindow inherits Window {
                                         y: 1px;
                                         width: max(40px, parent.width - tr.lvl * 22px);
                                         height: parent.height - 2px;
-                                        border-radius: tr.is-active-ch ? Theme.radius-default : Theme.radius-sm;
-                                        background: tr.row-bg;
+                                        border-radius: tr.is-active-ch || tr.is-drag-target ? Theme.radius-default : Theme.radius-sm;
+                                        background: tr.is-drag-target
+                                            ? (root.tree-drag-valid ? Theme.accent-soft : Theme.danger-soft)
+                                            : tr.row-bg;
+                                        border-width: tr.is-drag-target ? 2px : 0px;
+                                        border-color: tr.is-drag-target
+                                            ? (root.tree-drag-valid ? Theme.accent : Theme.danger)
+                                            : transparent;
                                         clip: true;
 
                                         // Pre-rendered 160x36 faded avatar wash for user rows (0 gradient compute per frame)
@@ -1431,15 +1515,19 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    // Base click/double-click/right-click surface for row
+                                    // Base click/double-click/right-click/drag surface for row
                                     row-ta := TouchArea {
+                                        property <bool> dragging: false;
+                                        property <bool> suppress-next-click: false;
+                                        property <length> press-abs-x: 0px;
+                                        property <length> press-abs-y: 0px;
                                         x: 0px;
                                         y: 0px;
                                         width: 100%;
                                         height: 100%;
                                         mouse-cursor: pointer;
                                         changed has-hover => {
-                                            if (self.has-hover && row.hover-tip != "") {
+                                            if (self.has-hover && !root.tree-drag-active && row.hover-tip != "") {
                                                 Tooltip.show(
                                                     row.hover-tip,
                                                     row.hover-subtip,
@@ -1453,17 +1541,33 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                         clicked => {
+                                            if (self.suppress-next-click) {
+                                                self.suppress-next-click = false;
+                                                return;
+                                            }
                                             Tooltip.hide();
                                             RichHover.hide();
                                             root.tree-row-clicked(row.is-channel, row.id);
                                         }
                                         double-clicked => {
+                                            if (self.suppress-next-click) {
+                                                self.suppress-next-click = false;
+                                                return;
+                                            }
                                             Tooltip.hide();
                                             RichHover.hide();
                                             root.tree-row-double-clicked(row.is-channel, row.id);
                                         }
                                         pointer-event(ev) => {
                                             if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                                if (self.dragging || root.tree-drag-active) {
+                                                    self.dragging = false;
+                                                    self.suppress-next-click = true;
+                                                    root.tree-drag-active = false;
+                                                    root.tree-drag-target-channel-id = -1;
+                                                    root.tree-drag-valid = false;
+                                                    root.tree-drag-action-text = "";
+                                                }
                                                 Tooltip.hide();
                                                 RichHover.hide();
                                                 root.tree-row-context-requested(
@@ -1472,6 +1576,84 @@ export component AppWindow inherits Window {
                                                     self.absolute-position.x + self.mouse-x,
                                                     self.absolute-position.y + self.mouse-y
                                                 );
+                                            } else if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                                self.dragging = false;
+                                                self.suppress-next-click = false;
+                                                self.press-abs-x = self.absolute-position.x + self.mouse-x;
+                                                self.press-abs-y = self.absolute-position.y + self.mouse-y;
+                                            } else if (ev.kind == PointerEventKind.move && self.pressed) {
+                                                let abs-x = self.absolute-position.x + self.mouse-x;
+                                                let abs-y = self.absolute-position.y + self.mouse-y;
+                                                let link-mod = ev.modifiers.shift || ev.modifiers.control;
+                                                if (!self.dragging && root.connected && (!row.is-channel || !row.is-root)) {
+                                                    if (((abs-x - self.press-abs-x) / 1px).abs() + ((abs-y - self.press-abs-y) / 1px).abs() >= 8.0) {
+                                                        self.dragging = true;
+                                                        Tooltip.hide();
+                                                        RichHover.hide();
+                                                        ComboPopup.close();
+                                                        root.bar-menu = "";
+                                                        root.ctx-menu-open = false;
+                                                        root.tree-drag-src-is-channel = row.is-channel;
+                                                        root.tree-drag-src-id = row.id;
+                                                        root.tree-drag-src-name = row.name;
+                                                        root.tree-drag-src-is-self = row.is-self;
+                                                        root.tree-drag-target-channel-id = -1;
+                                                        root.tree-drag-valid = false;
+                                                        root.tree-drag-action-text = row.name;
+                                                        root.tree-drag-active = true;
+                                                    }
+                                                }
+                                                if (self.dragging && root.tree-drag-active) {
+                                                    if (tree-scroll.content-height > tree-scroll.visible-height) {
+                                                        if (abs-y < tree-scroll.absolute-position.y + 28px) {
+                                                            tree-scroll.content-y = min(0px, tree-scroll.content-y + 14px);
+                                                        } else if (abs-y > tree-scroll.absolute-position.y + tree-scroll.height - 28px) {
+                                                            tree-scroll.content-y = max(min(0px, tree-scroll.visible-height - tree-scroll.content-height), tree-scroll.content-y - 14px);
+                                                        }
+                                                    }
+                                                    root.tree-drag-x = abs-x;
+                                                    root.tree-drag-y = abs-y;
+                                                    root.tree-drag-hover(
+                                                        root.tree-drag-src-is-channel,
+                                                        root.tree-drag-src-id,
+                                                        abs-x,
+                                                        abs-y,
+                                                        tree-scroll.absolute-position.x,
+                                                        tree-scroll.absolute-position.y,
+                                                        tree-scroll.width,
+                                                        tree-scroll.height,
+                                                        tree-scroll.content-y,
+                                                        link-mod
+                                                    );
+                                                }
+                                            } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) {
+                                                if (self.dragging) {
+                                                    self.dragging = false;
+                                                    self.suppress-next-click = true;
+                                                    if (root.tree-drag-active) {
+                                                        let src-is-ch = root.tree-drag-src-is-channel;
+                                                        let src-id = root.tree-drag-src-id;
+                                                        let tgt-ch = root.tree-drag-target-channel-id;
+                                                        let valid = root.tree-drag-valid;
+                                                        let link-mod = ev.modifiers.shift || ev.modifiers.control;
+                                                        root.tree-drag-active = false;
+                                                        root.tree-drag-target-channel-id = -1;
+                                                        root.tree-drag-valid = false;
+                                                        root.tree-drag-action-text = "";
+                                                        if (valid && tgt-ch >= 0) {
+                                                            root.tree-drag-drop(src-is-ch, src-id, tgt-ch, link-mod);
+                                                        }
+                                                    }
+                                                }
+                                            } else if (ev.kind == PointerEventKind.cancel) {
+                                                if (self.dragging) {
+                                                    self.dragging = false;
+                                                    self.suppress-next-click = true;
+                                                    root.tree-drag-active = false;
+                                                    root.tree-drag-target-channel-id = -1;
+                                                    root.tree-drag-valid = false;
+                                                    root.tree-drag-action-text = "";
+                                                }
                                             }
                                         }
                                     }
@@ -2332,7 +2514,7 @@ export component AppWindow inherits Window {
                                 padding: 8px;
                                 spacing: 8px;
 
-                                // Send-target chip (频道 / 子树 / 私聊)
+                                // Send-target chip (频道 / 指定频道 / 子树 / 私聊)
                                 Rectangle {
                                     horizontal-stretch: 0;
                                     min-width: 0px;
@@ -2341,10 +2523,10 @@ export component AppWindow inherits Window {
                                     border-radius: Theme.radius-default;
                                     border-width: 1px;
                                     clip: true;
-                                    background: root.chat-target-mode == 2
+                                    background: root.chat-target-mode == 2 || root.chat-target-mode == 3
                                         ? Theme.accent-soft
                                         : (target-ta.has-hover ? Theme.surface-hover : Theme.surface-alt);
-                                    border-color: root.chat-target-mode == 2 ? Theme.accent-border : Theme.border;
+                                    border-color: root.chat-target-mode == 2 || root.chat-target-mode == 3 ? Theme.accent-border : Theme.border;
 
                                     HorizontalLayout {
                                         padding-left: 10px;
@@ -2354,14 +2536,16 @@ export component AppWindow inherits Window {
                                             min-width: 0px;
                                             text: root.chat-target-mode == 2
                                                 ? (I18n.zh ? "私聊 · " : "DM · ") + root.chat-target-label
-                                                : (root.chat-target-mode == 1
-                                                    ? (I18n.zh ? "子树 · " : "Tree · ") + root.chat-target-label
-                                                    : (I18n.zh ? "频道" : "Channel"));
+                                                : (root.chat-target-mode == 3
+                                                    ? (I18n.zh ? "频道 · " : "Channel · ") + root.chat-target-label
+                                                    : (root.chat-target-mode == 1
+                                                        ? (I18n.zh ? "子树 · " : "Tree · ") + root.chat-target-label
+                                                        : (I18n.zh ? "频道" : "Channel")));
                                             font-size: Theme.fs-label-md;
                                             font-weight: 500;
                                             vertical-alignment: center;
                                             overflow: elide;
-                                            color: root.chat-target-mode == 2 ? Theme.accent-soft-text : Theme.text-muted;
+                                            color: root.chat-target-mode == 2 || root.chat-target-mode == 3 ? Theme.accent-soft-text : Theme.text-muted;
                                         }
                                         VerticalLayout {
                                             alignment: center;
@@ -2369,7 +2553,7 @@ export component AppWindow inherits Window {
                                             VectorIcon {
                                                 name: "chevron-down";
                                                 icon-size: 12px;
-                                                icon-color: root.chat-target-mode == 2 ? Theme.accent-soft-text : Theme.text-muted;
+                                                icon-color: root.chat-target-mode == 2 || root.chat-target-mode == 3 ? Theme.accent-soft-text : Theme.text-muted;
                                             }
                                         }
                                     }
@@ -2405,9 +2589,11 @@ export component AppWindow inherits Window {
                                     text <=> root.chat-draft;
                                     placeholder-text: root.chat-target-mode == 2
                                         ? (I18n.zh ? "发送私信（Enter 发送，支持粘贴/拖放图片）…" : "Message " + root.chat-target-label + " (Enter, paste/drop image)…")
-                                        : (root.chat-target-mode == 1
-                                            ? (I18n.zh ? "发送到频道子树（Enter 发送）…" : "Message subtree (Enter)…")
-                                            : (I18n.zh ? "发送消息（Enter 发送，支持粘贴/拖放图片）…" : "Message channel (Enter, paste/drop image)…"));
+                                        : (root.chat-target-mode == 3
+                                            ? (I18n.zh ? "发送到 " + root.chat-target-label + "（Enter 发送，支持粘贴/拖放图片）…" : "Message " + root.chat-target-label + " (Enter, paste/drop image)…")
+                                            : (root.chat-target-mode == 1
+                                                ? (I18n.zh ? "发送到频道子树（Enter 发送）…" : "Message subtree (Enter)…")
+                                                : (I18n.zh ? "发送消息（Enter 发送，支持粘贴/拖放图片）…" : "Message channel (Enter, paste/drop image)…")));
                                     accepted(txt) => {
                                         if (txt != "" || root.pending-chat-images.length > 0) {
                                             root.send-chat(txt);
@@ -3023,6 +3209,8 @@ export component AppWindow inherits Window {
         apply-admin-user-state(sid, m, d, s, p) => { root.apply-admin-user-state(sid, m, d, s, p); }
         move-user-to-channel(sid, ci) => { root.move-user-to-channel(sid, ci); }
         register-other-user(sid) => { root.register-other-user(sid); }
+        reset-user-comment(sid) => { root.reset-user-comment(sid); }
+        remove-user-avatar(sid) => { root.remove-user-avatar(sid); }
         open-url(u) => { root.chat-link-clicked(u); }
         open-comment-image(idx) => { root.open-user-comment-image(idx); }
     }
@@ -3055,6 +3243,9 @@ export component AppWindow inherits Window {
         cm-edit-pos <=> root.cm-edit-pos;
         cm-edit-max-users <=> root.cm-edit-max-users;
         cm-edit-temp <=> root.cm-edit-temp;
+        cm-parent-names: root.cm-parent-names;
+        cm-parent-idx <=> root.cm-parent-idx;
+        cm-parent-val <=> root.cm-parent-val;
         cm-acl-loaded: root.cm-acl-loaded;
         cm-acl-error: root.cm-acl-error;
         cm-acl-inherit <=> root.cm-acl-inherit;
@@ -3083,6 +3274,8 @@ export component AppWindow inherits Window {
         set-chat-tree(cid) => { root.set-chat-tree(cid); }
         set-whisper-channel(cid) => { root.set-whisper-channel(cid); }
         link-channel(cid, ti, link) => { root.link-channel(cid, ti, link); }
+        unlink-all-channels(cid) => { root.unlink-all-channels(cid); }
+        copy-channel-url(cid) => { root.copy-channel-url(cid); }
         remove-channel-clicked(cid) => { root.remove-channel-clicked(cid); }
         submit-channel-edit => { root.submit-channel-edit(); }
         cm-desc-format(op) => { root.cm-desc-format(op); }
@@ -3103,9 +3296,13 @@ export component AppWindow inherits Window {
         sh-tab <=> root.sh-tab;
         server-info-text: root.server-info-text;
         sh-welcome-text: root.sh-welcome-text;
+        sh-welcome-blocks: root.sh-welcome-blocks;
         sh-welcome-links: root.sh-welcome-links;
         sh-welcome-images: root.sh-welcome-images;
         sh-own-comment <=> root.sh-own-comment;
+        sh-own-comment-loading: root.sh-own-comment-loading;
+        sh-self-registered: root.sh-self-registered;
+        sh-has-cert-fp: root.sh-has-cert-fp;
         sh-new-token <=> root.sh-new-token;
         access-tokens: root.access-tokens;
         ban-entries: root.ban-entries;
@@ -3115,12 +3312,25 @@ export component AppWindow inherits Window {
         sh-ban-reason <=> root.sh-ban-reason;
         sh-ban-mins <=> root.sh-ban-mins;
         sh-ban-error: root.sh-ban-error;
+        sh-ban-loading: root.sh-ban-loading;
+        sh-ban-loaded: root.sh-ban-loaded;
+        sh-ban-dirty: root.sh-ban-dirty;
         registered-users: root.registered-users;
+        online-registered-users: root.online-registered-users;
+        sh-reg-loading: root.sh-reg-loading;
+        sh-reg-loaded: root.sh-reg-loaded;
+        sh-reg-error: root.sh-reg-error;
+        sh-reg-filter <=> root.sh-reg-filter;
+        sh-reg-total-count: root.sh-reg-total-count;
         sh-reg-rename-idx <=> root.sh-reg-rename-idx;
         sh-reg-rename-name <=> root.sh-reg-rename-name;
+        sh-reg-delete-confirm-id <=> root.sh-reg-delete-confirm-id;
         context-actions: root.context-actions;
         close-clicked => { root.close-modal(); }
         save-own-comment(c) => { root.save-own-comment(c); }
+        own-comment-edited(c) => { root.own-comment-edited(c); }
+        copy-server-url => { root.copy-server-url(); }
+        copy-server-cert => { root.copy-server-cert(); }
         register-self => { root.register-self(); }
         add-access-token(t) => { root.add-access-token(t); }
         remove-access-token(i) => { root.remove-access-token(i); }
@@ -3130,6 +3340,7 @@ export component AppWindow inherits Window {
         add-ban-clicked(n, a, m, r, d) => { root.add-ban-clicked(n, a, m, r, d); }
         save-ban-list => { root.save-ban-list(); }
         refresh-registered-users => { root.refresh-registered-users(); }
+        reg-filter-changed(f) => { root.reg-filter-changed(f); }
         rename-registered-user(uid, nm) => { root.rename-registered-user(uid, nm); }
         delete-registered-user(uid) => { root.delete-registered-user(uid); }
         trigger-context-action(a) => { root.trigger-context-action(a); }
@@ -3615,14 +3826,57 @@ export component AppWindow inherits Window {
     }
 
     // ============================================================
-    // 8. RICH HOVER CARD & FLOATING TOOLTIP (0 Hz idle-cost)
+    // 8. TREE DRAG GHOST, RICH HOVER CARD & FLOATING TOOLTIP (0 Hz idle-cost)
     // ============================================================
-    if !root.ctx-menu-open && root.bar-menu == "" && !ComboPopup.open && root.active-modal == "" && RichHover.visible : RichHoverCard {
+    if root.tree-drag-active : Rectangle {
+        x: clamp(root.tree-drag-x + 14px, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.tree-drag-y - 16px, 8px, max(8px, root.height - self.height - 8px));
+        width: min(280px, drag-ghost-layout.preferred-width);
+        height: 30px;
+        border-radius: Theme.radius-default;
+        background: Theme.surface-raised;
+        border-width: 1.5px;
+        border-color: root.tree-drag-target-channel-id >= 0
+            ? (root.tree-drag-valid ? Theme.accent : Theme.danger)
+            : Theme.border-strong;
+        clip: true;
+
+        drag-ghost-layout := HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 6px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                VectorIcon {
+                    name: root.tree-drag-src-is-channel ? "channel" : "user";
+                    icon-size: 13px;
+                    icon-color: root.tree-drag-target-channel-id >= 0
+                        ? (root.tree-drag-valid ? Theme.accent : Theme.danger)
+                        : Theme.text-muted;
+                }
+            }
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: root.tree-drag-action-text != "" ? root.tree-drag-action-text : root.tree-drag-src-name;
+                font-size: Theme.fs-label-sm;
+                font-weight: 500;
+                color: root.tree-drag-target-channel-id >= 0 && !root.tree-drag-valid
+                    ? Theme.danger-text
+                    : Theme.text;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+
+    if !root.tree-drag-active && !root.ctx-menu-open && root.bar-menu == "" && !ComboPopup.open && root.active-modal == "" && RichHover.visible : RichHoverCard {
         host-width: root.width;
         host-height: root.height;
     }
 
-    if !root.ctx-menu-open && root.bar-menu == "" && !ComboPopup.open && Tooltip.text != "" : FloatingTooltip {
+    if !root.tree-drag-active && !root.ctx-menu-open && root.bar-menu == "" && !ComboPopup.open && Tooltip.text != "" : FloatingTooltip {
         host-width: root.width;
         host-height: root.height;
     }

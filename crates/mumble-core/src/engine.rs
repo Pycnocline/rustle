@@ -2376,7 +2376,15 @@ fn reset_session_state(
         s.acl_error = None;
         s.acl_user_names.clear();
         s.ban_list.clear();
+        s.ban_list_seq = 0;
+        s.ban_list_loaded = false;
+        s.ban_list_loading = false;
+        s.ban_list_error = None;
         s.registered_users.clear();
+        s.registered_users_seq = 0;
+        s.registered_users_loaded = false;
+        s.registered_users_loading = false;
+        s.registered_users_error = None;
         s.access_tokens.clear();
         s.context_actions.clear();
         s.pending_tofu = None;
@@ -2391,6 +2399,16 @@ fn reset_session_state(
         enforce_chat_rgba_bytes_budget(&mut s.chat_log, 3 * 1024 * 1024);
     }
     crate::trim_process_memory();
+}
+
+#[derive(Debug, Default)]
+struct ServerListQueryState {
+    pending_user_list: bool,
+    reg_mutation_in_flight: bool,
+    preserve_reg_err_once: bool,
+    pending_ban_list: bool,
+    ban_mutation_in_flight: bool,
+    preserve_ban_err_once: bool,
 }
 
 #[inline]
@@ -2468,6 +2486,7 @@ async fn network_control_loop(
     let mut rich_cache = RichParsedCache::new();
     let mut last_rtt_notify = Instant::now();
     let mut pending_acl_channel: Option<u32> = None;
+    let mut list_state = ServerListQueryState::default();
     let (mut applied_audio, mut applied_tts, mut applied_force_tcp) = {
         let cfg = config.lock().unwrap_or_else(|e| e.into_inner());
         (cfg.audio.clone(), cfg.tts.clone(), cfg.network.force_tcp)
@@ -2768,6 +2787,8 @@ async fn network_control_loop(
                             true,
                         );
                         wake_gate.session_connected.store(false, Ordering::Release);
+                        pending_acl_channel = None;
+                        list_state = ServerListQueryState::default();
 
                         let req = PendingConnect {
                             host,
@@ -2822,6 +2843,8 @@ async fn network_control_loop(
                             true,
                         );
                         wake_gate.session_connected.store(false, Ordering::Release);
+                        pending_acl_channel = None;
+                        list_state = ServerListQueryState::default();
                         if let Ok(mut s) = snapshot.write() {
                             s.status = ConnectionStatus::Disconnected;
                         }
@@ -3179,6 +3202,28 @@ async fn network_control_loop(
                             );
                         }
                     }
+                    CoreCommand::ResetUserComment(session) => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.send_admin_user_state(
+                                mumble_client_protocol::proto::UserState {
+                                    session: Some(session),
+                                    comment: Some(String::new()),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                    CoreCommand::RemoveUserAvatar(session) => {
+                        if let Some(sess) = &active {
+                            let _ = sess.handle.send_admin_user_state(
+                                mumble_client_protocol::proto::UserState {
+                                    session: Some(session),
+                                    texture: Some(Vec::new()),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
                     CoreCommand::AdminSetUserState {
                         session,
                         mute,
@@ -3288,6 +3333,7 @@ async fn network_control_loop(
                     }
                     CoreCommand::EditChannel {
                         channel_id,
+                        parent,
                         name,
                         description,
                         position,
@@ -3296,9 +3342,18 @@ async fn network_control_loop(
                         remove_links,
                     } => {
                         if let Some(sess) = &active {
+                            let safe_parent = parent.filter(|&pid| {
+                                if channel_id == 0 || pid == channel_id {
+                                    return false;
+                                }
+                                !sess.handle.with_state(|st| {
+                                    st.ancestry(pid).any(|c| c.id == channel_id)
+                                })
+                            });
                             let _ = sess.handle.send_channel_state(
                                 mumble_client_protocol::proto::ChannelState {
                                     channel_id: Some(channel_id),
+                                    parent: safe_parent,
                                     name,
                                     description,
                                     position,
@@ -3364,11 +3419,35 @@ async fn network_control_loop(
                         }
                     }
                     CoreCommand::QueryBanList => {
-                        if let Some(sess) = &active {
-                            let _ = sess.handle.query_ban_list();
+                        if let Ok(mut s) = snapshot.write() {
+                            s.ban_list_loading = true;
+                            if !list_state.ban_mutation_in_flight {
+                                s.ban_list_error = None;
+                            }
                         }
+                        if let Some(sess) = &active {
+                            list_state.pending_ban_list = true;
+                            if let Err(err) = sess.handle.query_ban_list() {
+                                list_state.pending_ban_list = false;
+                                if let Ok(mut s) = snapshot.write() {
+                                    s.ban_list_loading = false;
+                                    s.ban_list_error = Some(err.to_string());
+                                }
+                            }
+                        } else {
+                            list_state.pending_ban_list = false;
+                            if let Ok(mut s) = snapshot.write() {
+                                s.ban_list_loading = false;
+                                s.ban_list_error = Some("Not connected".to_owned());
+                            }
+                        }
+                        notify_structural(&snapshot_version, &ui_notify);
                     }
                     CoreCommand::SendBanList(bans) => {
+                        list_state.preserve_ban_err_once = false;
+                        if let Ok(mut s) = snapshot.write() {
+                            s.ban_list_error = None;
+                        }
                         if let Some(sess) = &active {
                             let mut out = Vec::with_capacity(bans.len());
                             for b in bans {
@@ -3393,17 +3472,67 @@ async fn network_control_loop(
                                     push_system_log(&snapshot, &format!("Skipped invalid ban IP: {}", b.address));
                                 }
                             }
-                            let _ = sess.handle.send_ban_list(&out);
+                            list_state.ban_mutation_in_flight = true;
+                            if let Err(err) = sess.handle.send_ban_list(&out) {
+                                list_state.ban_mutation_in_flight = false;
+                                if let Ok(mut s) = snapshot.write() {
+                                    s.ban_list_error = Some(err.to_string());
+                                }
+                                notify_structural(&snapshot_version, &ui_notify);
+                            }
+                        } else {
+                            list_state.ban_mutation_in_flight = false;
+                            if let Ok(mut s) = snapshot.write() {
+                                s.ban_list_error = Some("Not connected".to_owned());
+                            }
+                            notify_structural(&snapshot_version, &ui_notify);
                         }
                     }
                     CoreCommand::QueryUserList => {
-                        if let Some(sess) = &active {
-                            let _ = sess.handle.query_user_list();
+                        if let Ok(mut s) = snapshot.write() {
+                            s.registered_users_loading = true;
+                            if !list_state.reg_mutation_in_flight {
+                                s.registered_users_error = None;
+                            }
                         }
+                        if let Some(sess) = &active {
+                            list_state.pending_user_list = true;
+                            if let Err(err) = sess.handle.query_user_list() {
+                                list_state.pending_user_list = false;
+                                if let Ok(mut s) = snapshot.write() {
+                                    s.registered_users_loading = false;
+                                    s.registered_users_error = Some(err.to_string());
+                                }
+                            }
+                        } else {
+                            list_state.pending_user_list = false;
+                            if let Ok(mut s) = snapshot.write() {
+                                s.registered_users_loading = false;
+                                s.registered_users_error = Some("Not connected".to_owned());
+                            }
+                        }
+                        notify_structural(&snapshot_version, &ui_notify);
                     }
                     CoreCommand::ChangeRegisteredUser { user_id, name } => {
+                        list_state.preserve_reg_err_once = false;
+                        if let Ok(mut s) = snapshot.write() {
+                            s.registered_users_error = None;
+                        }
                         if let Some(sess) = &active {
-                            let _ = sess.handle.change_registered_user(user_id, name.as_deref());
+                            list_state.reg_mutation_in_flight = true;
+                            if let Err(err) = sess.handle.change_registered_user(user_id, name.as_deref()) {
+                                list_state.reg_mutation_in_flight = false;
+                                if let Ok(mut s) = snapshot.write() {
+                                    s.registered_users_error = Some(err.to_string());
+                                }
+                                notify_structural(&snapshot_version, &ui_notify);
+                            }
+                        } else {
+                            list_state.reg_mutation_in_flight = false;
+                            if let Ok(mut s) = snapshot.write() {
+                                s.registered_users_error = Some("Not connected".to_owned());
+                            }
+                            notify_structural(&snapshot_version, &ui_notify);
                         }
                     }
                     CoreCommand::SetAccessTokens(tokens) => {
@@ -4429,10 +4558,19 @@ async fn network_control_loop(
                             s.acl_error = None;
                             s.acl_user_names.clear();
                             s.ban_list.clear();
+                            s.ban_list_seq = 0;
+                            s.ban_list_loaded = false;
+                            s.ban_list_loading = false;
+                            s.ban_list_error = None;
                             s.registered_users.clear();
+                            s.registered_users_seq = 0;
+                            s.registered_users_loaded = false;
+                            s.registered_users_loading = false;
+                            s.registered_users_error = None;
                             s.context_actions.clear();
                         }
                         pending_acl_channel = None;
+                        list_state = ServerListQueryState::default();
 
                         proto_events = Some(next_proto);
                         voice_events = next_voice;
@@ -4636,6 +4774,7 @@ async fn network_control_loop(
                             &applied_tts,
                             &mut tts_engine,
                             &mut pending_acl_channel,
+                            &mut list_state,
                         );
                         if was_active && active.is_none() {
                             wake_gate.session_connected.store(false, Ordering::Release);
@@ -4743,6 +4882,8 @@ async fn network_control_loop(
                                 &tx_wake,
                                 false,
                             );
+                            pending_acl_channel = None;
+                            list_state = ServerListQueryState::default();
                             let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
                                 Box::new(effective_tx_config(eff_audio, None, applied_force_tcp)),
                                 cur_self_muted,
@@ -5095,6 +5236,7 @@ fn handle_protocol_event(
     tts_cfg: &TtsSettings,
     tts_engine: &mut crate::tts::TtsEngine,
     pending_acl_channel: &mut Option<u32>,
+    list_state: &mut ServerListQueryState,
 ) -> Option<DisconnectReason> {
     let (self_muted, self_deaf) = {
         let st = self_voice.lock().unwrap_or_else(|e| e.into_inner());
@@ -5531,6 +5673,8 @@ fn handle_protocol_event(
             }
         }
         Event::BanList(bans) => {
+            list_state.pending_ban_list = false;
+            list_state.ban_mutation_in_flight = false;
             let views: Vec<crate::model::BanView> = bans
                 .iter()
                 .map(|b| crate::model::BanView {
@@ -5550,10 +5694,20 @@ fn handle_protocol_event(
                 .collect();
             if let Ok(mut s) = snapshot.write() {
                 s.ban_list = views;
+                s.ban_list_loading = false;
+                s.ban_list_loaded = true;
+                s.ban_list_seq = s.ban_list_seq.saturating_add(1);
+                if list_state.preserve_ban_err_once {
+                    list_state.preserve_ban_err_once = false;
+                } else {
+                    s.ban_list_error = None;
+                }
             }
             notify_structural(snapshot_version, ui_notify);
         }
         Event::UserList(users) => {
+            list_state.pending_user_list = false;
+            list_state.reg_mutation_in_flight = false;
             let views: Vec<crate::model::RegisteredUserView> = users
                 .iter()
                 .map(|u| crate::model::RegisteredUserView {
@@ -5568,6 +5722,14 @@ fn handle_protocol_event(
                 .collect();
             if let Ok(mut s) = snapshot.write() {
                 s.registered_users = views;
+                s.registered_users_loading = false;
+                s.registered_users_loaded = true;
+                s.registered_users_seq = s.registered_users_seq.saturating_add(1);
+                if list_state.preserve_reg_err_once {
+                    list_state.preserve_reg_err_once = false;
+                } else {
+                    s.registered_users_error = None;
+                }
             }
             notify_structural(snapshot_version, ui_notify);
         }
@@ -5646,6 +5808,56 @@ fn handle_protocol_event(
                     }
                 }
             }
+            let is_root_or_none = matches!(pd.channel_id, None | Some(0));
+            let reg_match = pd.permission.is_some_and(|p| (p & 0x40000) != 0)
+                || (is_root_or_none
+                    && matches!(
+                        pd.kind,
+                        mumble_client_protocol::DenyKind::Permission
+                            | mumble_client_protocol::DenyKind::SuperUser
+                            | mumble_client_protocol::DenyKind::UserName
+                            | mumble_client_protocol::DenyKind::Text
+                    ));
+            if reg_match {
+                if list_state.reg_mutation_in_flight {
+                    list_state.reg_mutation_in_flight = false;
+                    list_state.preserve_reg_err_once = true;
+                    if let Ok(mut s) = snapshot.write() {
+                        s.registered_users_error = Some(msg.clone());
+                    }
+                } else if list_state.pending_user_list {
+                    list_state.pending_user_list = false;
+                    if let Ok(mut s) = snapshot.write() {
+                        s.registered_users_loading = false;
+                        s.registered_users_loaded = false;
+                        s.registered_users_error = Some(msg.clone());
+                    }
+                }
+            }
+            let ban_match = pd.permission.is_some_and(|p| (p & 0x20000) != 0)
+                || (is_root_or_none
+                    && matches!(
+                        pd.kind,
+                        mumble_client_protocol::DenyKind::Permission
+                            | mumble_client_protocol::DenyKind::SuperUser
+                            | mumble_client_protocol::DenyKind::Text
+                    ));
+            if ban_match {
+                if list_state.ban_mutation_in_flight {
+                    list_state.ban_mutation_in_flight = false;
+                    list_state.preserve_ban_err_once = true;
+                    if let Ok(mut s) = snapshot.write() {
+                        s.ban_list_error = Some(msg.clone());
+                    }
+                } else if list_state.pending_ban_list {
+                    list_state.pending_ban_list = false;
+                    if let Ok(mut s) = snapshot.write() {
+                        s.ban_list_loading = false;
+                        s.ban_list_loaded = false;
+                        s.ban_list_error = Some(msg.clone());
+                    }
+                }
+            }
             notify_structural(snapshot_version, ui_notify);
         }
         Event::CryptSetup(setup) => {
@@ -5703,6 +5915,8 @@ fn handle_protocol_event(
                 tx_wake,
                 false,
             );
+            *pending_acl_channel = None;
+            *list_state = ServerListQueryState::default();
             if let Ok(mut s) = snapshot.write() {
                 s.status = ConnectionStatus::Disconnected;
             }
@@ -6671,12 +6885,22 @@ fn format_system_time_local(t: SystemTime) -> String {
 fn format_rfc3339_to_local(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
-        dt.with_timezone(&chrono::Local)
+        return dt
+            .with_timezone(&chrono::Local)
             .format("%Y-%m-%d %H:%M")
-            .to_string()
-    } else {
-        raw.to_owned()
+            .to_string();
     }
+    if let Some(sys_time) = mumble_client_protocol::ban::parse_iso(trimmed) {
+        return format_system_time_local(sys_time);
+    }
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        let utc_dt = naive.and_utc();
+        return utc_dt
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
+    }
+    raw.to_owned()
 }
 
 #[cfg(test)]
@@ -7844,5 +8068,22 @@ mod tests {
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formats_murmur_and_rfc3339_timestamps() {
+        let expected = chrono::DateTime::parse_from_rfc3339("2026-12-25T13:30:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
+        assert_eq!(format_rfc3339_to_local("2026-12-25T13:30:00Z"), expected);
+        assert_eq!(
+            format_rfc3339_to_local("2026-12-25T13:30:00.000000"),
+            expected
+        );
+        assert_eq!(format_rfc3339_to_local("20261225T133000"), expected);
+        assert_eq!(format_rfc3339_to_local("2026-12-25 13:30:00"), expected);
+        assert_eq!(format_rfc3339_to_local("not-a-timestamp"), "not-a-timestamp");
     }
 }

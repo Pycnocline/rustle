@@ -3028,6 +3028,72 @@ pub fn sync_channel_modal_other_list(
     *link_other_ids = other_ids;
 }
 
+pub fn is_channel_descendant(snap: &UiSnapshot, candidate: u32, ancestor: u32) -> bool {
+    let mut cur = candidate;
+    let mut seen = HashSet::new();
+    while let Some(ch) = snap.channels.get(&cur) {
+        if !seen.insert(cur) {
+            return false;
+        }
+        let Some(pid) = ch.parent else {
+            return false;
+        };
+        if pid == ancestor {
+            return true;
+        }
+        if pid == cur {
+            return false;
+        }
+        cur = pid;
+    }
+    false
+}
+
+pub fn sync_channel_modal_parent_list(
+    app: &AppWindow,
+    snap: &UiSnapshot,
+    ch_id: u32,
+    parent_ids: &mut Vec<u32>,
+    preserve_selection: bool,
+) {
+    if ch_id == 0 {
+        sync_model_rc(&app.get_cm_parent_names(), Vec::new(), |m| {
+            app.set_cm_parent_names(m)
+        });
+        app.set_cm_parent_idx(0);
+        app.set_cm_parent_val("".into());
+        parent_ids.clear();
+        return;
+    }
+    let cur_idx = app.get_cm_parent_idx().max(0) as usize;
+    let prev_parent = if preserve_selection {
+        parent_ids.get(cur_idx).copied()
+    } else {
+        snap.channels.get(&ch_id).and_then(|c| c.parent)
+    };
+    let current_parent = snap.channels.get(&ch_id).and_then(|c| c.parent);
+    let valid: Vec<&ChannelView> = ordered_channels(snap)
+        .into_iter()
+        .filter(|c| c.id != ch_id && !is_channel_descendant(snap, c.id, ch_id))
+        .collect();
+    let valid_ids: Vec<u32> = valid.iter().map(|c| c.id).collect();
+    let valid_names: Vec<SharedString> = valid
+        .iter()
+        .map(|c| SharedString::from(format!("{} (#{})", c.name, c.id)))
+        .collect();
+    let next_idx = prev_parent
+        .and_then(|pid| valid.iter().position(|c| c.id == pid))
+        .or_else(|| current_parent.and_then(|pid| valid.iter().position(|c| c.id == pid)))
+        .unwrap_or(0);
+    let next_val = valid_names.get(next_idx).cloned().unwrap_or_default();
+    sync_model_rc(&app.get_cm_parent_names(), valid_names, |m| {
+        app.set_cm_parent_names(m)
+    });
+    app.set_cm_parent_idx(next_idx as i32);
+    app.set_cm_parent_val(next_val);
+    *parent_ids = valid_ids;
+}
+
 pub fn open_channel_modal(
     app: &AppWindow,
     snap: &UiSnapshot,
@@ -3060,6 +3126,9 @@ pub fn open_channel_modal(
     });
     app.set_cm_link_target_idx(0);
     app.set_cm_link_target_val(first_name);
+
+    let mut parent_ids = Vec::new();
+    sync_channel_modal_parent_list(app, snap, ch.id, &mut parent_ids, false);
 
     app.set_cm_edit_name(ch.name.clone().into());
     let raw_src = ch
@@ -3345,25 +3414,105 @@ pub fn sync_ban_list_model(app: &AppWindow, bans: &[BanView]) {
     let models: Vec<BanEntryModel> = bans
         .iter()
         .enumerate()
-        .map(|(idx, b)| BanEntryModel {
-            index: idx as i32,
-            name: SharedString::from(b.name.as_str()),
-            address: SharedString::from(format!("{}/{}", b.address, b.mask)),
-            reason: SharedString::from(b.reason.as_str()),
-            duration_text: SharedString::from(format_ban_duration_i18n(b.duration, zh)),
+        .map(|(idx, b)| {
+            let hash_preview = if b.hash.chars().count() > 12 {
+                let prefix: String = b.hash.chars().take(12).collect();
+                format!("{prefix}…")
+            } else {
+                b.hash.clone()
+            };
+            let start_text = if !b.start.is_empty() {
+                b.start.as_str()
+            } else {
+                b.raw_start.as_str()
+            };
+            BanEntryModel {
+                index: idx as i32,
+                name: SharedString::from(b.name.as_str()),
+                address: SharedString::from(format!("{}/{}", b.address, b.mask)),
+                reason: SharedString::from(b.reason.as_str()),
+                duration_text: SharedString::from(format_ban_duration_i18n(b.duration, zh)),
+                hash: SharedString::from(hash_preview),
+                start_text: SharedString::from(start_text),
+            }
         })
         .collect();
     sync_model_rc(&app.get_ban_entries(), models, |m| app.set_ban_entries(m));
 }
 
+pub fn localize_server_list_error(err: &str, is_ban_list: bool, zh: bool) -> String {
+    if err.contains("Not connected") {
+        return if is_ban_list {
+            tr(
+                zh,
+                "未连接到服务器，无法读取封禁列表。",
+                "Not connected to server; cannot load ban list.",
+            )
+            .to_owned()
+        } else {
+            tr(
+                zh,
+                "未连接到服务器，无法读取已注册用户列表。",
+                "Not connected to server; cannot load registered users.",
+            )
+            .to_owned()
+        };
+    }
+    if err.contains("Permission denied")
+        || err.contains("Register")
+        || err.contains("Ban")
+        || err.contains("SuperUser")
+        || err.contains("Write")
+    {
+        return if is_ban_list {
+            if zh {
+                format!("没有查看或修改封禁列表的权限（需要根频道 Ban 权限）：{err}")
+            } else {
+                format!("Insufficient permission to inspect/edit ban list (Ban required): {err}")
+            }
+        } else if zh {
+            format!("没有查看或管理已注册用户的权限（需要根频道 Register 权限）：{err}")
+        } else {
+            format!(
+                "Insufficient permission to inspect/manage registered users (Register required): {err}"
+            )
+        };
+    }
+    if err.contains("UserName") || err.contains("Invalid") {
+        return if zh {
+            format!("用户名不合法或已被占用：{err}")
+        } else {
+            format!("Invalid or duplicate username: {err}")
+        };
+    }
+    if zh {
+        format!("操作失败：{err}")
+    } else {
+        format!("Request failed: {err}")
+    }
+}
+
 pub fn sync_server_hub_models(
     app: &AppWindow,
     snap: &UiSnapshot,
+    own_comment_dirty: bool,
     avatar_cache: &mut HashMap<String, slint::Image>,
 ) {
     let zh = app.global::<crate::I18n>().get_zh();
+    let own_user = snap.own_session.and_then(|sid| snap.users.get(&sid));
+    let online_reg_count = snap.users.values().filter(|u| u.user_id.is_some()).count();
+
     let info_text = if let Some(si) = &snap.server_info {
         let mut lines = Vec::new();
+        let endpoint = format!("{}:{}", si.host, si.port);
+        let server_name = match &snap.status {
+            ConnectionStatus::Connected { server_name, .. }
+                if !server_name.is_empty() && server_name != &endpoint =>
+            {
+                Some(server_name.as_str())
+            }
+            _ => None,
+        };
         let max_bw = si
             .max_bandwidth_bps
             .filter(|&b| b > 0)
@@ -3386,8 +3535,49 @@ pub fn sync_server_hub_models(
                 || tr(zh, "不限", "Unlimited").to_owned(),
                 |m| format!("{} KB", m.div_ceil(1024)),
             );
+        let tr_str = match snap.transport {
+            TransportKind::Udp => "UDP",
+            TransportKind::TcpTunnel => "TCP",
+            TransportKind::None => "--",
+        };
+        let rtt_str = snap
+            .udp_rtt_ms
+            .map_or_else(|| "--".to_owned(), |ms| format!("{ms} ms"));
+        let reg_line = if snap.registered_users_loaded {
+            if zh {
+                format!("{} 人", snap.registered_users.len())
+            } else {
+                format!("{} total", snap.registered_users.len())
+            }
+        } else if zh {
+            format!("在线已注册 {online_reg_count}（切换“注册用户”查询完整列表）")
+        } else {
+            format!("{online_reg_count} online registered (open Users tab for full list)")
+        };
+        let account_str = if let Some(me) = own_user {
+            if let Some(uid) = me.user_id {
+                if zh {
+                    format!("{}（已注册 #{uid}）", me.name)
+                } else {
+                    format!("{} (Registered #{uid})", me.name)
+                }
+            } else if zh {
+                format!("{}（访客）", me.name)
+            } else {
+                format!("{} (Guest)", me.name)
+            }
+        } else {
+            tr(zh, "未知", "Unknown").to_owned()
+        };
+        let root_perm_str = snap
+            .root_permissions
+            .map(|p| perm_mask_labels_i18n(p, zh));
+
         if zh {
-            lines.push(format!("地址：{}:{}", si.host, si.port));
+            if let Some(sn) = server_name {
+                lines.push(format!("名称：{sn}"));
+            }
+            lines.push(format!("地址：{endpoint}"));
             lines.push(format!(
                 "版本：{} ({})",
                 si.version.as_deref().unwrap_or("未知"),
@@ -3397,7 +3587,21 @@ pub fn sync_server_hub_models(
                 lines.push(format!("系统：{os}"));
             }
             lines.push(format!(
-                "上限带宽：{max_bw} · 人数上限：{max_u} · HTML：{} · 允许录音：{}",
+                "在线人数：{} / {max_u} · 频道数：{}",
+                snap.users.len(),
+                snap.channels.len()
+            ));
+            lines.push(format!("注册用户：{reg_line}"));
+            lines.push(format!("当前账户：{account_str}"));
+            if let Some(rp) = root_perm_str {
+                lines.push(format!("根频道权限：{rp}"));
+            }
+            lines.push(format!(
+                "传输：{tr_str} · 延迟：{rtt_str} · 丢包：{:.1}%",
+                snap.packet_loss_pct
+            ));
+            lines.push(format!(
+                "上限带宽：{max_bw} · HTML：{} · 允许录音：{}",
                 if si.allow_html { "允许" } else { "禁止" },
                 if si.recording_allowed { "允许" } else { "禁止" }
             ));
@@ -3411,14 +3615,11 @@ pub fn sync_server_hub_models(
             if let Some(sha256) = &si.cert_sha256 {
                 lines.push(format!("证书 SHA-256：{sha256}"));
             }
-            if let Some(welcome) = &si.welcome_text {
-                let plain = strip_html_basic(welcome);
-                if !plain.is_empty() {
-                    lines.push(format!("欢迎消息：{plain}"));
-                }
-            }
         } else {
-            lines.push(format!("Endpoint: {}:{}", si.host, si.port));
+            if let Some(sn) = server_name {
+                lines.push(format!("Name: {sn}"));
+            }
+            lines.push(format!("Endpoint: {endpoint}"));
             lines.push(format!(
                 "Version: {} ({})",
                 si.version.as_deref().unwrap_or("Unknown"),
@@ -3428,7 +3629,21 @@ pub fn sync_server_hub_models(
                 lines.push(format!("Server OS: {os}"));
             }
             lines.push(format!(
-                "Max Bandwidth: {max_bw} | Max Users: {max_u} | HTML: {} | Recording Allowed: {}",
+                "Users Online: {} / {max_u} | Channels: {}",
+                snap.users.len(),
+                snap.channels.len()
+            ));
+            lines.push(format!("Registered Users: {reg_line}"));
+            lines.push(format!("Account: {account_str}"));
+            if let Some(rp) = root_perm_str {
+                lines.push(format!("Root Permissions: {rp}"));
+            }
+            lines.push(format!(
+                "Transport: {tr_str} | RTT: {rtt_str} | Loss: {:.1}%",
+                snap.packet_loss_pct
+            ));
+            lines.push(format!(
+                "Max Bandwidth: {max_bw} | HTML: {} | Recording Allowed: {}",
                 if si.allow_html { "Yes" } else { "No" },
                 if si.recording_allowed { "Yes" } else { "No" }
             ));
@@ -3442,12 +3657,6 @@ pub fn sync_server_hub_models(
             if let Some(sha256) = &si.cert_sha256 {
                 lines.push(format!("Cert SHA-256: {sha256}"));
             }
-            if let Some(welcome) = &si.welcome_text {
-                let plain = strip_html_basic(welcome);
-                if !plain.is_empty() {
-                    lines.push(format!("Welcome: {plain}"));
-                }
-            }
         }
         lines.join("\n")
     } else {
@@ -3456,12 +3665,15 @@ pub fn sync_server_hub_models(
     app.set_server_info_text(info_text.into());
 
     if let Some(si) = &snap.server_info {
-        let welcome_plain = si
-            .welcome_text
-            .as_deref()
-            .map(strip_html_basic)
-            .unwrap_or_default();
+        app.set_sh_has_cert_fp(si.cert_sha256.is_some() || si.cert_sha1.is_some());
+        let raw_welcome = si.welcome_text.as_deref().unwrap_or_default();
+        let welcome_plain = strip_html_basic(raw_welcome);
         app.set_sh_welcome_text(welcome_plain.into());
+        let welcome_blocks =
+            build_rich_block_models(raw_welcome, None, &si.welcome_images, avatar_cache);
+        sync_model_rc(&app.get_sh_welcome_blocks(), welcome_blocks, |m| {
+            app.set_sh_welcome_blocks(m)
+        });
         sync_model_rc(
             &app.get_sh_welcome_links(),
             rich_links_vec(&si.welcome_links),
@@ -3473,13 +3685,30 @@ pub fn sync_server_hub_models(
             |m| app.set_sh_welcome_images(m),
         );
     } else {
+        app.set_sh_has_cert_fp(false);
         app.set_sh_welcome_text("".into());
+        sync_model_rc(&app.get_sh_welcome_blocks(), Vec::new(), |m| {
+            app.set_sh_welcome_blocks(m)
+        });
         sync_model_rc(&app.get_sh_welcome_links(), Vec::new(), |m| {
             app.set_sh_welcome_links(m)
         });
         sync_model_rc(&app.get_sh_welcome_images(), Vec::new(), |m| {
             app.set_sh_welcome_images(m)
         });
+    }
+
+    app.set_sh_self_registered(own_user.is_some_and(|u| u.user_id.is_some()));
+    app.set_sh_own_comment_loading(
+        own_user.is_some_and(|u| u.comment_hash.is_some() && u.comment_html.is_none()),
+    );
+    if !own_comment_dirty {
+        let next_comment = own_user
+            .and_then(|u| u.comment_html.as_deref().or(u.comment.as_deref()))
+            .unwrap_or_default();
+        if app.get_sh_own_comment().as_str() != next_comment {
+            app.set_sh_own_comment(next_comment.into());
+        }
     }
 
     let tokens: Vec<SharedString> = snap
@@ -3491,17 +3720,93 @@ pub fn sync_server_hub_models(
         app.set_access_tokens(m)
     });
 
-    let reg_models: Vec<RegisteredUserModel> = snap
-        .registered_users
-        .iter()
-        .map(|u| RegisteredUserModel {
-            user_id: u.user_id as i32,
-            name: SharedString::from(u.name.as_str()),
-            last_seen: SharedString::from(u.last_seen.as_str()),
+    app.set_sh_ban_loading(snap.ban_list_loading);
+    app.set_sh_ban_loaded(snap.ban_list_loaded);
+    if let Some(err) = &snap.ban_list_error {
+        app.set_sh_ban_error(localize_server_list_error(err, true, zh).into());
+    }
+
+    app.set_sh_reg_loading(snap.registered_users_loading);
+    app.set_sh_reg_loaded(snap.registered_users_loaded);
+    app.set_sh_reg_total_count(snap.registered_users.len() as i32);
+    let reg_err = snap
+        .registered_users_error
+        .as_deref()
+        .map(|e| localize_server_list_error(e, false, zh))
+        .unwrap_or_default();
+    app.set_sh_reg_error(reg_err.into());
+
+    let online_by_uid: HashMap<u32, u32> = snap
+        .users
+        .values()
+        .filter_map(|u| u.user_id.map(|uid| (uid, u.channel_id)))
+        .collect();
+    let filter_raw = app.get_sh_reg_filter();
+    let filter = filter_raw.trim().to_lowercase();
+    let mut reg_sorted: Vec<_> = snap.registered_users.iter().collect();
+    reg_sorted.sort_by_key(|u| (!online_by_uid.contains_key(&u.user_id), u.user_id));
+
+    let reg_models: Vec<RegisteredUserModel> = reg_sorted
+        .into_iter()
+        .filter(|u| {
+            if filter.is_empty() {
+                return true;
+            }
+            let id_str = u.user_id.to_string();
+            let hash_id = format!("#{id_str}");
+            u.name.to_lowercase().contains(&filter)
+                || id_str.contains(&filter)
+                || hash_id.contains(&filter)
+        })
+        .map(|u| {
+            let online_cid = online_by_uid.get(&u.user_id).copied();
+            let resolved_cid = online_cid.or(u.last_channel);
+            let last_channel = resolved_cid
+                .map(|cid| {
+                    snap.channels
+                        .get(&cid)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| format!("#{cid}"))
+                })
+                .unwrap_or_default();
+            RegisteredUserModel {
+                user_id: u.user_id as i32,
+                name: SharedString::from(u.name.as_str()),
+                last_seen: SharedString::from(u.last_seen.as_str()),
+                last_channel: SharedString::from(last_channel),
+                online: online_cid.is_some(),
+            }
         })
         .collect();
     sync_model_rc(&app.get_registered_users(), reg_models, |m| {
         app.set_registered_users(m)
+    });
+
+    let mut online_reg: Vec<_> = snap
+        .users
+        .values()
+        .filter_map(|u| u.user_id.map(|uid| (uid, u)))
+        .collect();
+    online_reg.sort_by_key(|(uid, _)| *uid);
+    let online_reg_models: Vec<RegisteredUserModel> = online_reg
+        .into_iter()
+        .map(|(uid, u)| {
+            let ch_name = snap
+                .channels
+                .get(&u.channel_id)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| format!("#{}", u.channel_id));
+            RegisteredUserModel {
+                user_id: uid as i32,
+                name: SharedString::from(u.name.as_str()),
+                last_seen: SharedString::default(),
+                last_channel: SharedString::from(ch_name),
+                online: true,
+            }
+        })
+        .collect();
+    sync_model_rc(&app.get_online_registered_users(), online_reg_models, |m| {
+        app.set_online_registered_users(m)
     });
 
     let ctx_models: Vec<ContextActionRowModel> = snap
@@ -3535,29 +3840,36 @@ pub fn sync_server_hub_models(
     });
 }
 
-pub fn open_server_hub_modal(
+pub fn open_server_hub_modal_tab(
     app: &AppWindow,
     snap: &UiSnapshot,
+    tab: i32,
     avatar_cache: &mut HashMap<String, slint::Image>,
 ) {
-    app.set_sh_tab(0);
-    app.set_sh_own_comment(
-        snap.own_session
-            .and_then(|sid| snap.users.get(&sid))
-            .and_then(|u| u.comment_html.as_deref().or(u.comment.as_deref()))
-            .unwrap_or_default()
-            .into(),
-    );
+    app.set_sh_tab(tab.clamp(0, 4));
+    app.set_sh_reg_filter("".into());
     app.set_sh_reg_rename_idx(-1);
+    app.set_sh_reg_rename_name("".into());
+    app.set_sh_reg_delete_confirm_id(-1);
     app.set_sh_ban_name("".into());
     app.set_sh_ban_addr("".into());
     app.set_sh_ban_mask("32".into());
     app.set_sh_ban_reason("".into());
     app.set_sh_ban_mins("0".into());
-    sync_server_hub_models(app, snap, avatar_cache);
+    app.set_sh_ban_error("".into());
+    app.set_sh_ban_dirty(false);
+    sync_server_hub_models(app, snap, false, avatar_cache);
     sync_ban_list_model(app, &snap.ban_list);
     app.invoke_dismiss_overlays();
     app.set_active_modal("server".into());
+}
+
+pub fn open_server_hub_modal(
+    app: &AppWindow,
+    snap: &UiSnapshot,
+    avatar_cache: &mut HashMap<String, slint::Image>,
+) {
+    open_server_hub_modal_tab(app, snap, 0, avatar_cache);
 }
 
 pub fn sync_detail_modal(

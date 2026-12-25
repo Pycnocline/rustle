@@ -8,6 +8,7 @@ import {
     ModalBackdrop,
     ModalCloseBtn,
     RegisteredUserModel,
+    RichBlockModel,
     RichImageModel,
     RichLinkModel,
     SectionLabel,
@@ -24,9 +25,13 @@ export component ServerModal inherits Rectangle {
     in-out property <int> sh-tab: 0; // 0=Info, 1=Tokens, 2=Bans, 3=Users, 4=Actions
     in property <string> server-info-text: "";
     in property <string> sh-welcome-text: "";
+    in property <[RichBlockModel]> sh-welcome-blocks: [];
     in property <[RichLinkModel]> sh-welcome-links: [];
     in property <[RichImageModel]> sh-welcome-images: [];
     in-out property <string> sh-own-comment: "";
+    in property <bool> sh-own-comment-loading: false;
+    in property <bool> sh-self-registered: false;
+    in property <bool> sh-has-cert-fp: false;
     in-out property <string> sh-new-token: "";
     in property <[string]> access-tokens: [];
     in property <[BanEntryModel]> ban-entries: [];
@@ -36,13 +41,26 @@ export component ServerModal inherits Rectangle {
     in-out property <string> sh-ban-reason: "";
     in-out property <string> sh-ban-mins: "0";
     in property <string> sh-ban-error: "";
+    in property <bool> sh-ban-loading: false;
+    in property <bool> sh-ban-loaded: false;
+    in property <bool> sh-ban-dirty: false;
     in property <[RegisteredUserModel]> registered-users: [];
+    in property <[RegisteredUserModel]> online-registered-users: [];
+    in property <bool> sh-reg-loading: false;
+    in property <bool> sh-reg-loaded: false;
+    in property <string> sh-reg-error: "";
+    in-out property <string> sh-reg-filter: "";
+    in property <int> sh-reg-total-count: 0;
     in-out property <int> sh-reg-rename-idx: -1;
     in-out property <string> sh-reg-rename-name: "";
+    in-out property <int> sh-reg-delete-confirm-id: -1;
     in property <[ContextActionRowModel]> context-actions: [];
 
     callback close-clicked();
     callback save-own-comment(string);
+    callback own-comment-edited(string);
+    callback copy-server-url();
+    callback copy-server-cert();
     callback register-self();
     callback add-access-token(string);
     callback remove-access-token(int);
@@ -52,11 +70,16 @@ export component ServerModal inherits Rectangle {
     callback add-ban-clicked(string, string, string, string, string);
     callback save-ban-list();
     callback refresh-registered-users();
+    callback reg-filter-changed(string);
     callback rename-registered-user(int, string);
     callback delete-registered-user(int);
     callback trigger-context-action(string);
     callback open-url(string);
     callback open-welcome-image(int);
+
+    changed sh-tab => {
+        sh-scroll.content-y = 0px;
+    }
 
     width: 100%;
     height: 100%;
@@ -129,12 +152,26 @@ export component ServerModal inherits Rectangle {
                     VerticalLayout {
                         alignment: center;
                         horizontal-stretch: 0;
-                        TabChip { text: I18n.zh ? "信息" : "Info"; selected: root.sh-tab == 0; clicked => { root.sh-tab = 0; } }
+                        TabChip {
+                            text: I18n.zh ? "信息" : "Info";
+                            selected: root.sh-tab == 0;
+                            clicked => {
+                                root.sh-tab = 0;
+                                sh-scroll.content-y = 0px;
+                            }
+                        }
                     }
                     VerticalLayout {
                         alignment: center;
                         horizontal-stretch: 0;
-                        TabChip { text: I18n.zh ? "访问令牌" : "Tokens"; selected: root.sh-tab == 1; clicked => { root.sh-tab = 1; } }
+                        TabChip {
+                            text: I18n.zh ? "访问令牌" : "Tokens";
+                            selected: root.sh-tab == 1;
+                            clicked => {
+                                root.sh-tab = 1;
+                                sh-scroll.content-y = 0px;
+                            }
+                        }
                     }
                     VerticalLayout {
                         alignment: center;
@@ -144,6 +181,7 @@ export component ServerModal inherits Rectangle {
                             selected: root.sh-tab == 2;
                             clicked => {
                                 root.sh-tab = 2;
+                                sh-scroll.content-y = 0px;
                                 root.refresh-ban-list();
                             }
                         }
@@ -156,6 +194,7 @@ export component ServerModal inherits Rectangle {
                             selected: root.sh-tab == 3;
                             clicked => {
                                 root.sh-tab = 3;
+                                sh-scroll.content-y = 0px;
                                 root.refresh-registered-users();
                             }
                         }
@@ -166,7 +205,10 @@ export component ServerModal inherits Rectangle {
                         TabChip {
                             text: I18n.zh ? "扩展菜单" : "Actions";
                             selected: root.sh-tab == 4;
-                            clicked => { root.sh-tab = 4; }
+                            clicked => {
+                                root.sh-tab = 4;
+                                sh-scroll.content-y = 0px;
+                            }
                         }
                     }
                 }
@@ -189,7 +231,29 @@ export component ServerModal inherits Rectangle {
                     if root.sh-tab == 0 : VerticalLayout {
                         spacing: 12px;
 
-                        SectionLabel { text: I18n.zh ? "服务器详情" : "Server Details"; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            SectionLabel {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                vertical-alignment: center;
+                                text: I18n.zh ? "服务器详情" : "Server Details";
+                            }
+                            AppButton {
+                                btn-height: 26px;
+                                ghost: true;
+                                icon-name: "link";
+                                text: I18n.zh ? "复制链接" : "Copy URL";
+                                clicked => { root.copy-server-url(); }
+                            }
+                            if root.sh-has-cert-fp : AppButton {
+                                btn-height: 26px;
+                                ghost: true;
+                                icon-name: "clipboard";
+                                text: I18n.zh ? "复制指纹" : "Copy Cert";
+                                clicked => { root.copy-server-cert(); }
+                            }
+                        }
                         Rectangle {
                             border-radius: Theme.radius-sm;
                             border-width: 1px;
@@ -208,12 +272,150 @@ export component ServerModal inherits Rectangle {
                             }
                         }
 
-                        if root.sh-welcome-text != "" || root.sh-welcome-links.length > 0 || root.sh-welcome-images.length > 0 : VerticalLayout {
+                        if root.sh-welcome-blocks.length > 0 || root.sh-welcome-text != "" || root.sh-welcome-links.length > 0 || root.sh-welcome-images.length > 0 : VerticalLayout {
                             spacing: 8px;
                             Rectangle { height: 1px; background: Theme.border; }
                             SectionLabel { text: I18n.zh ? "欢迎公告" : "Welcome Message"; }
 
-                            if root.sh-welcome-text != "" : Text {
+                            if root.sh-welcome-blocks.length > 0 : VerticalLayout {
+                                spacing: 6px;
+                                for blk in root.sh-welcome-blocks : VerticalLayout {
+                                    spacing: 2px;
+                                    if blk.kind == 0 : Text {
+                                        width: 100%;
+                                        text: blk.text;
+                                        font-size: blk.heading-level <= 2 ? Theme.fs-title-sm : Theme.fs-body-sm;
+                                        font-weight: 600;
+                                        color: Theme.text;
+                                        wrap: word-wrap;
+                                    }
+                                    if blk.kind == 1 : Rectangle {
+                                        border-radius: Theme.radius-sm;
+                                        background: Theme.surface-rail;
+                                        HorizontalLayout {
+                                            spacing: 0px;
+                                            Rectangle { width: 3px; background: Theme.accent; }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                padding: 8px;
+                                                Text {
+                                                    width: 100%;
+                                                    text: blk.text;
+                                                    font-size: Theme.fs-body-sm;
+                                                    color: Theme.text-muted;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if blk.kind == 2 : Rectangle {
+                                        border-radius: Theme.radius-sm;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        background: Theme.surface-rail;
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            Text {
+                                                width: 100%;
+                                                text: blk.text;
+                                                font-family: Theme.font-mono;
+                                                font-size: Theme.fs-mono-sm;
+                                                color: Theme.text;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                    if blk.kind == 3 : HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            horizontal-stretch: 0;
+                                            text: "•";
+                                            font-size: Theme.fs-body-sm;
+                                            font-weight: 600;
+                                            color: Theme.text-muted;
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: blk.text;
+                                            font-size: Theme.fs-body-sm;
+                                            color: Theme.text;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    if blk.kind == 4 : Text {
+                                        width: 100%;
+                                        text: blk.text;
+                                        font-size: Theme.fs-body-sm;
+                                        color: Theme.text;
+                                        wrap: word-wrap;
+                                    }
+                                    if blk.kind == 5 : Rectangle {
+                                        height: 1px;
+                                        background: Theme.border;
+                                    }
+                                    if blk.kind == 6 || blk.kind == 8 : Rectangle {
+                                        height: 30px;
+                                        border-radius: Theme.radius-sm;
+                                        border-width: 1px;
+                                        border-color: wb-lnk-ta.has-hover ? Theme.accent-border : Theme.border;
+                                        background: wb-lnk-ta.has-hover ? Theme.surface-hover : Theme.surface-modal;
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            spacing: 6px;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 0;
+                                                VectorIcon {
+                                                    name: blk.kind == 8 ? "image" : "link";
+                                                    icon-size: 12px;
+                                                    icon-color: Theme.accent;
+                                                }
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                text: blk.text == blk.url ? blk.url : (blk.text + " · " + blk.url);
+                                                font-size: Theme.fs-label-sm;
+                                                color: Theme.accent;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        wb-lnk-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.open-url(blk.url); }
+                                        }
+                                    }
+                                    if blk.kind == 7 && blk.has-image : Rectangle {
+                                        property <float> r: min(1.0, min(200.0 / max(1.0, blk.img-w), 120.0 / max(1.0, blk.img-h)));
+                                        width: max(48.0, blk.img-w * self.r) * 1px;
+                                        height: max(36.0, blk.img-h * self.r) * 1px;
+                                        border-radius: Theme.radius-sm;
+                                        border-width: 1px;
+                                        border-color: wb-img-ta.has-hover ? Theme.accent : Theme.border;
+                                        background: Theme.surface-rail;
+                                        clip: true;
+                                        Image {
+                                            width: 100%;
+                                            height: 100%;
+                                            source: blk.img;
+                                            image-fit: contain;
+                                        }
+                                        wb-img-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                if (blk.image-index >= 0) {
+                                                    root.open-welcome-image(blk.image-index);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.sh-welcome-blocks.length == 0 && root.sh-welcome-text != "" : Text {
                                 width: 100%;
                                 text: root.sh-welcome-text;
                                 font-size: Theme.fs-body-sm;
@@ -221,7 +423,7 @@ export component ServerModal inherits Rectangle {
                                 wrap: word-wrap;
                             }
 
-                            if root.sh-welcome-links.length > 0 : VerticalLayout {
+                            if root.sh-welcome-blocks.length == 0 && root.sh-welcome-links.length > 0 : VerticalLayout {
                                 spacing: 4px;
                                 for lnk in root.sh-welcome-links : Rectangle {
                                     height: 30px;
@@ -255,7 +457,7 @@ export component ServerModal inherits Rectangle {
                                 }
                             }
 
-                            if root.sh-welcome-images.length > 0 : HorizontalLayout {
+                            if root.sh-welcome-blocks.length == 0 && root.sh-welcome-images.length > 0 : HorizontalLayout {
                                 spacing: 6px;
                                 alignment: start;
                                 for im[idx] in root.sh-welcome-images : Rectangle {
@@ -283,6 +485,11 @@ export component ServerModal inherits Rectangle {
 
                         Rectangle { height: 1px; background: Theme.border; }
                         SectionLabel { text: I18n.zh ? "我的账户" : "My Account"; }
+                        if root.sh-own-comment-loading : Text {
+                            text: I18n.zh ? "正在加载个人备注…" : "Loading comment…";
+                            font-size: Theme.fs-label-sm;
+                            color: Theme.accent;
+                        }
                         HorizontalLayout {
                             spacing: 8px;
                             AppLineEdit {
@@ -291,14 +498,19 @@ export component ServerModal inherits Rectangle {
                                 text <=> root.sh-own-comment;
                                 clearable: true;
                                 placeholder-text: I18n.zh ? "个人备注" : "Personal comment";
+                                edited(txt) => { root.own-comment-edited(txt); }
+                                accepted(txt) => { root.save-own-comment(txt); }
                             }
                             AppButton {
                                 text: I18n.zh ? "保存备注" : "Save";
                                 clicked => { root.save-own-comment(root.sh-own-comment); }
                             }
                             AppButton {
-                                text: I18n.zh ? "注册账号" : "Register";
-                                primary: true;
+                                text: root.sh-self-registered
+                                    ? (I18n.zh ? "已注册" : "Registered")
+                                    : (I18n.zh ? "注册账号" : "Register");
+                                primary: !root.sh-self-registered;
+                                disabled: root.sh-self-registered;
                                 clicked => { root.register-self(); }
                             }
                         }
@@ -317,6 +529,12 @@ export component ServerModal inherits Rectangle {
                                 text <=> root.sh-new-token;
                                 clearable: true;
                                 placeholder-text: I18n.zh ? "输入令牌…" : "Enter token…";
+                                accepted(txt) => {
+                                    if (txt != "") {
+                                        root.add-access-token(txt);
+                                        root.sh-new-token = "";
+                                    }
+                                }
                             }
                             AppButton {
                                 text: I18n.zh ? "添加" : "Add";
@@ -391,7 +609,30 @@ export component ServerModal inherits Rectangle {
                                 min-width: 0px;
                                 vertical-alignment: center;
                                 overflow: elide;
-                                text: I18n.zh ? "封禁列表" : "Ban List";
+                                text: root.sh-ban-loaded
+                                    ? (I18n.zh ? "封禁列表 (" + root.ban-entries.length + ")" : "Ban List (" + root.ban-entries.length + ")")
+                                    : (I18n.zh ? "封禁列表" : "Ban List");
+                            }
+                            if root.sh-ban-dirty : VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                Rectangle {
+                                    height: 22px;
+                                    border-radius: Theme.radius-sm;
+                                    background: Theme.warn-soft;
+                                    border-width: 1px;
+                                    border-color: Theme.warn-border;
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        Text {
+                                            text: I18n.zh ? "未保存更改" : "Unsaved changes";
+                                            font-size: Theme.fs-label-sm;
+                                            color: Theme.warn-text;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
                             }
                             AppButton { ghost: true; text: I18n.zh ? "刷新" : "Refresh"; clicked => { root.refresh-ban-list(); } }
                             AppButton { text: I18n.zh ? "保存" : "Save"; primary: true; clicked => { root.save-ban-list(); } }
@@ -428,15 +669,15 @@ export component ServerModal inherits Rectangle {
                         if root.sh-ban-error != "" : Rectangle {
                             border-radius: Theme.radius-sm;
                             border-width: 1px;
-                            border-color: Theme.danger-border;
-                            background: Theme.danger-soft;
+                            border-color: Theme.warn-border;
+                            background: Theme.warn-soft;
                             HorizontalLayout {
                                 padding: 10px;
                                 Text {
                                     width: 100%;
                                     text: root.sh-ban-error;
                                     font-size: Theme.fs-label-md;
-                                    color: Theme.danger-text;
+                                    color: Theme.warn-text;
                                     wrap: word-wrap;
                                 }
                             }
@@ -444,8 +685,14 @@ export component ServerModal inherits Rectangle {
 
                         Rectangle { height: 1px; background: Theme.border; }
 
-                        if root.ban-entries.length == 0 : Text {
-                            text: I18n.zh ? "暂无封禁记录。" : "No ban entries (or permission required).";
+                        if root.sh-ban-loading : Text {
+                            text: I18n.zh ? "正在加载封禁列表…" : "Loading ban list…";
+                            font-size: Theme.fs-body-sm;
+                            color: Theme.accent;
+                        }
+
+                        if !root.sh-ban-loading && root.sh-ban-loaded && root.sh-ban-error == "" && root.ban-entries.length == 0 : Text {
+                            text: I18n.zh ? "暂无封禁记录。" : "No ban entries.";
                             font-size: Theme.fs-body-sm;
                             color: Theme.text-muted;
                         }
@@ -480,6 +727,16 @@ export component ServerModal inherits Rectangle {
                                                 color: Theme.text-muted;
                                                 wrap: word-wrap;
                                             }
+                                            if b.start-text != "" || b.hash != "" : Text {
+                                                width: 100%;
+                                                text: (b.start-text != "" ? (I18n.zh ? "起始：" : "Start: ") + b.start-text : "")
+                                                    + (b.start-text != "" && b.hash != "" ? " · " : "")
+                                                    + (b.hash != "" ? (I18n.zh ? "证书：" : "Cert: ") + b.hash : "");
+                                                font-family: Theme.font-mono;
+                                                font-size: Theme.fs-mono-sm;
+                                                color: Theme.text-muted;
+                                                overflow: elide;
+                                            }
                                         }
                                         VerticalLayout {
                                             alignment: center;
@@ -503,9 +760,41 @@ export component ServerModal inherits Rectangle {
                                 min-width: 0px;
                                 vertical-alignment: center;
                                 overflow: elide;
-                                text: I18n.zh ? "注册用户" : "Registered Users";
+                                text: root.sh-reg-loaded
+                                    ? (root.sh-reg-filter != ""
+                                        ? (I18n.zh
+                                            ? "注册用户 (" + root.registered-users.length + "/" + root.sh-reg-total-count + ")"
+                                            : "Registered Users (" + root.registered-users.length + "/" + root.sh-reg-total-count + ")")
+                                        : (I18n.zh
+                                            ? "注册用户 (" + root.sh-reg-total-count + ")"
+                                            : "Registered Users (" + root.sh-reg-total-count + ")"))
+                                    : (I18n.zh ? "注册用户" : "Registered Users");
                             }
                             AppButton { ghost: true; text: I18n.zh ? "刷新" : "Refresh"; clicked => { root.refresh-registered-users(); } }
+                        }
+
+                        if root.sh-reg-loaded && root.sh-reg-total-count > 0 : AppLineEdit {
+                            text <=> root.sh-reg-filter;
+                            clearable: true;
+                            placeholder-text: I18n.zh ? "搜索用户名或 #ID…" : "Search name or #ID…";
+                            edited(txt) => { root.reg-filter-changed(txt); }
+                        }
+
+                        if root.sh-reg-error != "" : Rectangle {
+                            border-radius: Theme.radius-sm;
+                            border-width: 1px;
+                            border-color: Theme.warn-border;
+                            background: Theme.warn-soft;
+                            HorizontalLayout {
+                                padding: 10px;
+                                Text {
+                                    width: 100%;
+                                    text: root.sh-reg-error;
+                                    font-size: Theme.fs-label-md;
+                                    color: Theme.warn-text;
+                                    wrap: word-wrap;
+                                }
+                            }
                         }
 
                         if root.sh-reg-rename-idx >= 0 : HorizontalLayout {
@@ -516,7 +805,15 @@ export component ServerModal inherits Rectangle {
                                 color: Theme.text;
                                 vertical-alignment: center;
                             }
-                            AppLineEdit { horizontal-stretch: 1; min-width: 0px; text <=> root.sh-reg-rename-name; }
+                            AppLineEdit {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                text <=> root.sh-reg-rename-name;
+                                accepted(txt) => {
+                                    root.rename-registered-user(root.sh-reg-rename-idx, txt);
+                                    root.sh-reg-rename-idx = -1;
+                                }
+                            }
                             AppButton {
                                 text: I18n.zh ? "应用" : "Apply";
                                 primary: true;
@@ -532,8 +829,20 @@ export component ServerModal inherits Rectangle {
                             }
                         }
 
-                        if root.registered-users.length == 0 : Text {
-                            text: I18n.zh ? "暂无注册用户数据。" : "No registered users loaded.";
+                        if root.sh-reg-loading : Text {
+                            text: I18n.zh ? "正在加载已注册用户…" : "Loading registered users…";
+                            font-size: Theme.fs-body-sm;
+                            color: Theme.accent;
+                        }
+
+                        if !root.sh-reg-loading && root.sh-reg-loaded && root.sh-reg-error == "" && root.sh-reg-total-count == 0 : Text {
+                            text: I18n.zh ? "暂无注册用户。" : "No registered users.";
+                            font-size: Theme.fs-body-sm;
+                            color: Theme.text-muted;
+                        }
+
+                        if !root.sh-reg-loading && root.sh-reg-loaded && root.sh-reg-total-count > 0 && root.registered-users.length == 0 : Text {
+                            text: I18n.zh ? "没有匹配的已注册用户。" : "No registered users match your filter.";
                             font-size: Theme.fs-body-sm;
                             color: Theme.text-muted;
                         }
@@ -554,40 +863,158 @@ export component ServerModal inherits Rectangle {
                                             horizontal-stretch: 1;
                                             min-width: 0px;
                                             spacing: 2px;
-                                            Text {
-                                                text: "#" + ru.user-id + " · " + ru.name;
-                                                font-size: Theme.fs-body-sm;
-                                                font-weight: 600;
-                                                color: Theme.text;
-                                                overflow: elide;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                alignment: start;
+                                                Text {
+                                                    horizontal-stretch: 0;
+                                                    text: "#" + ru.user-id + " · " + ru.name;
+                                                    font-size: Theme.fs-body-sm;
+                                                    font-weight: 600;
+                                                    color: Theme.text;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                                if ru.online : VerticalLayout {
+                                                    alignment: center;
+                                                    horizontal-stretch: 0;
+                                                    Rectangle {
+                                                        height: 18px;
+                                                        border-radius: Theme.radius-sm;
+                                                        background: Theme.ok-soft;
+                                                        border-width: 1px;
+                                                        border-color: Theme.ok-border;
+                                                        HorizontalLayout {
+                                                            padding-left: 6px;
+                                                            padding-right: 6px;
+                                                            Text {
+                                                                text: I18n.zh ? "在线" : "Online";
+                                                                font-size: 10px;
+                                                                font-weight: 600;
+                                                                color: Theme.ok-text;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
-                                            if ru.last-seen != "" : Text {
-                                                text: (I18n.zh ? "最后在线：" : "Last seen: ") + ru.last-seen;
+                                            if ru.last-seen != "" || ru.last-channel != "" : Text {
+                                                text: (ru.last-seen != "" ? (I18n.zh ? "最后在线：" : "Last seen: ") + ru.last-seen : "")
+                                                    + (ru.last-seen != "" && ru.last-channel != "" ? " · " : "")
+                                                    + (ru.last-channel != "" ? (I18n.zh ? "频道：" : "Channel: ") + ru.last-channel : "");
                                                 font-size: Theme.fs-label-sm;
                                                 color: Theme.text-muted;
                                                 overflow: elide;
                                             }
                                         }
-                                        VerticalLayout {
+                                        if ru.user-id > 0 : VerticalLayout {
                                             alignment: center;
                                             horizontal-stretch: 0;
                                             HorizontalLayout {
                                                 spacing: 4px;
-                                                AppButton {
+                                                if root.sh-reg-delete-confirm-id != ru.user-id : AppButton {
                                                     btn-height: 28px;
                                                     ghost: true;
                                                     text: I18n.zh ? "改名" : "Rename";
                                                     clicked => {
+                                                        root.sh-reg-delete-confirm-id = -1;
                                                         root.sh-reg-rename-idx = ru.user-id;
                                                         root.sh-reg-rename-name = ru.name;
                                                     }
                                                 }
-                                                AppButton {
+                                                if root.sh-reg-delete-confirm-id != ru.user-id : AppButton {
                                                     btn-height: 28px;
                                                     danger: true;
                                                     ghost: true;
                                                     text: I18n.zh ? "删除" : "Delete";
-                                                    clicked => { root.delete-registered-user(ru.user-id); }
+                                                    clicked => { root.sh-reg-delete-confirm-id = ru.user-id; }
+                                                }
+                                                if root.sh-reg-delete-confirm-id == ru.user-id : AppButton {
+                                                    btn-height: 28px;
+                                                    danger: true;
+                                                    text: I18n.zh ? "确认删除" : "Confirm";
+                                                    clicked => {
+                                                        root.delete-registered-user(ru.user-id);
+                                                        root.sh-reg-delete-confirm-id = -1;
+                                                    }
+                                                }
+                                                if root.sh-reg-delete-confirm-id == ru.user-id : AppButton {
+                                                    btn-height: 28px;
+                                                    ghost: true;
+                                                    text: I18n.zh ? "取消" : "Cancel";
+                                                    clicked => { root.sh-reg-delete-confirm-id = -1; }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.sh-reg-error != "" && root.online-registered-users.length > 0 : VerticalLayout {
+                            spacing: 8px;
+                            Rectangle { height: 1px; background: Theme.border; }
+                            SectionLabel {
+                                text: I18n.zh
+                                    ? "当前在线的已注册成员 (" + root.online-registered-users.length + ")"
+                                    : "Online Registered Users (" + root.online-registered-users.length + ")";
+                            }
+                            VerticalLayout {
+                                spacing: 0px;
+                                for oru[oidx] in root.online-registered-users : VerticalLayout {
+                                    spacing: 0px;
+                                    if oidx > 0 : Rectangle { height: 1px; background: Theme.border-subtle; }
+                                    Rectangle {
+                                        clip: true;
+                                        background: transparent;
+                                        HorizontalLayout {
+                                            padding-top: 6px;
+                                            padding-bottom: 6px;
+                                            spacing: 8px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                spacing: 2px;
+                                                HorizontalLayout {
+                                                    spacing: 6px;
+                                                    alignment: start;
+                                                    Text {
+                                                        horizontal-stretch: 0;
+                                                        text: "#" + oru.user-id + " · " + oru.name;
+                                                        font-size: Theme.fs-body-sm;
+                                                        font-weight: 600;
+                                                        color: Theme.text;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                    VerticalLayout {
+                                                        alignment: center;
+                                                        horizontal-stretch: 0;
+                                                        Rectangle {
+                                                            height: 18px;
+                                                            border-radius: Theme.radius-sm;
+                                                            background: Theme.ok-soft;
+                                                            border-width: 1px;
+                                                            border-color: Theme.ok-border;
+                                                            HorizontalLayout {
+                                                                padding-left: 6px;
+                                                                padding-right: 6px;
+                                                                Text {
+                                                                    text: I18n.zh ? "在线" : "Online";
+                                                                    font-size: 10px;
+                                                                    font-weight: 600;
+                                                                    color: Theme.ok-text;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if oru.last-channel != "" : Text {
+                                                    text: (I18n.zh ? "所在频道：" : "Channel: ") + oru.last-channel;
+                                                    font-size: Theme.fs-label-sm;
+                                                    color: Theme.text-muted;
+                                                    overflow: elide;
                                                 }
                                             }
                                         }
