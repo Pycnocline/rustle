@@ -252,8 +252,9 @@ export component SettingsModal inherits Rectangle {
     in-out property <float> set-aec-delay-ms: 40.0;
     in-out property <bool> set-vp-enabled: false;
     in property <bool> set-vp-has-profile: false;
+    in property <bool> set-vp-legacy: false;
     in property <int> set-vp-frames: 0;
-    in-out property <float> set-vp-thresh-pct: 58.0;
+    in-out property <float> set-vp-thresh-pct: 52.0;
     in property <bool> set-vp-enrolling: false;
     in property <float> set-vp-enroll-pct: 0.0;
     in property <float> set-live-rms-norm: 0.0;
@@ -1082,7 +1083,7 @@ export component SettingsModal inherits Rectangle {
                                                     : (I18n.zh ? "录制声纹" : "Enroll Voice");
                                                 clicked => { root.start-voiceprint-enroll(); }
                                             }
-                                            if root.set-vp-has-profile && !root.set-vp-enrolling : AppButton {
+                                            if (root.set-vp-has-profile || root.set-vp-legacy) && !root.set-vp-enrolling : AppButton {
                                                 btn-height: 28px;
                                                 ghost: true;
                                                 danger: true;
@@ -1094,13 +1095,19 @@ export component SettingsModal inherits Rectangle {
                                             width: 100%;
                                             text: root.set-vp-has-profile
                                                 ? (I18n.zh
-                                                    ? ("已学习本人声纹（" + root.set-vp-frames + " 帧），用于减少周围他人误触发。")
-                                                    : ("Voiceprint saved (" + root.set-vp-frames + " frames) to reject nearby bystanders."))
-                                                : (I18n.zh
-                                                    ? "未录入声纹，点击“录制声纹”正常朗读约 5 秒即可启用。"
-                                                    : "No voiceprint saved. Click Enroll Voice and speak naturally for ~5 s.");
+                                                    ? ("已录入 CAM++ 神经声纹（" + root.set-vp-frames + " 帧），用于区分本人与周围他人。")
+                                                    : ("CAM++ neural voiceprint saved (" + root.set-vp-frames + " frames) to distinguish your voice."))
+                                                : (root.set-vp-legacy
+                                                    ? (I18n.zh
+                                                        ? "检测到旧版声纹模型（精度较低），已自动停用；请点击“录制声纹”重新朗读约 5 秒以升级为 CAM++ 神经声纹。"
+                                                        : "Legacy voiceprint detected and disabled. Click Enroll Voice and speak naturally for ~5 s to upgrade to CAM++ neural voiceprint.")
+                                                    : (I18n.zh
+                                                        ? "未录入声纹，点击“录制声纹”正常朗读约 5 秒即可启用 CAM++ 神经声纹。"
+                                                        : "No voiceprint saved. Click Enroll Voice and speak naturally for ~5 s to enable CAM++ neural voiceprint."));
                                             font-size: Theme.fs-label-sm;
-                                            color: root.set-vp-has-profile ? Theme.ok-text : Theme.text-muted;
+                                            color: root.set-vp-has-profile
+                                                ? Theme.ok-text
+                                                : (root.set-vp-legacy ? Theme.warn-text : Theme.text-muted);
                                             wrap: word-wrap;
                                         }
                                     }
@@ -1119,9 +1126,13 @@ export component SettingsModal inherits Rectangle {
                                             Text {
                                                 horizontal-stretch: 1;
                                                 min-width: 0px;
-                                                text: I18n.zh
-                                                    ? "请用平时说话的音量连续朗读任意句子…"
-                                                    : "Please speak naturally for a few seconds…";
+                                                text: root.set-vp-enroll-pct >= 99
+                                                    ? (I18n.zh
+                                                        ? "正在提取神经声纹特征…"
+                                                        : "Finalizing neural voiceprint…")
+                                                    : (I18n.zh
+                                                        ? "请用平时说话的音量连续朗读任意句子…"
+                                                        : "Please speak naturally for a few seconds…");
                                                 font-size: Theme.fs-label-sm;
                                                 font-weight: 500;
                                                 color: Theme.accent-soft-text;

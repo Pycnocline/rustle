@@ -563,8 +563,9 @@ export component AppWindow inherits Window {
     in-out property <float> set-aec-delay-ms: 40.0;
     in-out property <bool> set-vp-enabled: false;
     in property <bool> set-vp-has-profile: false;
+    in property <bool> set-vp-legacy: false;
     in property <int> set-vp-frames: 0;
-    in-out property <float> set-vp-thresh-pct: 58.0;
+    in-out property <float> set-vp-thresh-pct: 52.0;
     in property <bool> set-vp-enrolling: false;
     in property <float> set-vp-enroll-pct: 0.0;
     in property <float> set-live-rms-norm: 0.0;
@@ -3167,6 +3168,7 @@ export component AppWindow inherits Window {
         set-aec-delay-ms <=> root.set-aec-delay-ms;
         set-vp-enabled <=> root.set-vp-enabled;
         set-vp-has-profile: root.set-vp-has-profile;
+        set-vp-legacy: root.set-vp-legacy;
         set-vp-frames: root.set-vp-frames;
         set-vp-thresh-pct <=> root.set-vp-thresh-pct;
         set-vp-enrolling: root.set-vp-enrolling;

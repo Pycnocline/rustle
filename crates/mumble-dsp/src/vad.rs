@@ -2,8 +2,8 @@ use crate::resampler::Decimator3to1;
 use crate::silero_v6::SileroVadV6;
 use crate::{FRAME_SAMPLES_10MS, VAD_FRAME_SAMPLES};
 
-/// Maximum pre-roll capacity in 10 ms frames (supports up to 150 ms + margin cleanly).
-pub const MAX_PREROLL_FRAMES: usize = 16;
+/// Maximum pre-roll capacity in 10 ms frames (`440 ms`, strictly below `AdaptiveJitterBuffer`'s 24-packet cap).
+pub const MAX_PREROLL_FRAMES: usize = 44;
 pub const DEFAULT_PREROLL_MS: u32 = 120;
 
 /// Why the VAD gate is currently open or blocking speech onset.
@@ -31,7 +31,8 @@ pub struct VadDecision {
 
 /// Neural Voice Activity Detector powered by pure-Rust `Silero VAD v6.2`.
 /// Downsamples 48 kHz 10 ms mono frames to 16 kHz / 32 ms (`512`-sample + `64`-sample context) chunks
-/// and maintains a configurable `0–150 ms` pre-roll ring buffer to prevent initial syllable clipping.
+/// and maintains a configurable `0–150 ms` pre-roll ring buffer (expanded up to `440 ms` while
+/// neural voiceprint gating is active) to prevent initial syllable clipping.
 pub struct SileroVadGate {
     vad: SileroVadV6,
     decimator: Decimator3to1,
@@ -44,8 +45,10 @@ pub struct SileroVadGate {
     hangover_remaining: u32,
     prev_open: bool,
     quiet_closed_frames: u32,
+    user_preroll_frames: usize,
+    voiceprint_preroll_floor: usize,
     preroll_target_frames: usize,
-    preroll: [[f32; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES],
+    preroll: Box<[[f32; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES]>,
     preroll_write: usize,
     preroll_count: usize,
     #[cfg(test)]
@@ -55,6 +58,7 @@ pub struct SileroVadGate {
 impl SileroVadGate {
     pub fn new(threshold: f32, hangover_ms: u32, preroll_ms: u32) -> Self {
         let vad = SileroVadV6::new();
+        let user_preroll_frames = preroll_ms_to_frames(preroll_ms);
         Self {
             vad,
             decimator: Decimator3to1::new(),
@@ -67,8 +71,10 @@ impl SileroVadGate {
             hangover_remaining: 0,
             prev_open: false,
             quiet_closed_frames: 0,
-            preroll_target_frames: preroll_ms_to_frames(preroll_ms),
-            preroll: [[0.0; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES],
+            user_preroll_frames,
+            voiceprint_preroll_floor: 0,
+            preroll_target_frames: user_preroll_frames,
+            preroll: Box::new([[0.0; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES]),
             preroll_write: 0,
             preroll_count: 0,
             #[cfg(test)]
@@ -84,7 +90,23 @@ impl SileroVadGate {
     pub fn set_params(&mut self, threshold: f32, hangover_ms: u32, preroll_ms: u32) {
         self.threshold = threshold.clamp(0.05, 0.95);
         self.hangover_frames = (hangover_ms / 10).clamp(5, 150);
-        self.preroll_target_frames = preroll_ms_to_frames(preroll_ms);
+        self.user_preroll_frames = preroll_ms_to_frames(preroll_ms);
+        self.recompute_preroll_target();
+    }
+
+    /// Sets a temporary minimum pre-roll window (in 10 ms frames) used while voiceprint
+    /// gating waits for neural onset verification. Clamped to `MAX_PREROLL_FRAMES`.
+    pub fn set_voiceprint_preroll_floor(&mut self, min_frames: usize) {
+        self.voiceprint_preroll_floor = min_frames.min(MAX_PREROLL_FRAMES);
+        self.recompute_preroll_target();
+    }
+
+    #[inline]
+    fn recompute_preroll_target(&mut self) {
+        self.preroll_target_frames = self
+            .user_preroll_frames
+            .max(self.voiceprint_preroll_floor)
+            .min(MAX_PREROLL_FRAMES);
         if self.preroll_count > self.preroll_target_frames {
             self.preroll_count = self.preroll_target_frames;
         }
@@ -453,5 +475,29 @@ mod tests {
         let d_end = vad.evaluate_gate(&f, 0.01, false, false, false, false);
         assert!(!d_end.gate_open && d_end.is_terminator);
         assert_eq!(d_end.gate_reason, VadGateReason::Idle);
+    }
+
+    #[test]
+    fn voiceprint_preroll_floor_expands_and_restores_cleanly() {
+        let mut vad = SileroVadGate::new(0.45, 300, 120);
+        assert_eq!(vad.preroll_frames(), 12);
+        vad.set_voiceprint_preroll_floor(40);
+        assert_eq!(vad.preroll_frames(), 40);
+
+        for tag in 1..=50u32 {
+            let mut f = [0.0f32; FRAME_SAMPLES_10MS];
+            f[0] = (tag as f32) * 1e-4;
+            let _ = vad.evaluate_gate(&f, 0.01, true, true, false, false);
+        }
+        let mut out = Box::new([[0.0f32; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES]);
+        let count = vad.take_preroll_into(&mut out);
+        assert_eq!(count, 40);
+        for (i, slot) in out.iter().enumerate().take(count) {
+            let expected = (11 + i) as f32 * 1e-4;
+            assert!((slot[0] - expected).abs() < 1e-7);
+        }
+
+        vad.set_voiceprint_preroll_floor(0);
+        assert_eq!(vad.preroll_frames(), 12);
     }
 }

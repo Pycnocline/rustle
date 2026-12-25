@@ -16,7 +16,10 @@ use crate::codec::{TxRedundancyMode, VoiceEncoder};
 use crate::denoise::{DeepFilterEngine, DeepFilterStrength};
 use crate::diagnostics::{AtomicAudioDiagnostics, linear_to_dbfs};
 use crate::vad::{DEFAULT_PREROLL_MS, MAX_PREROLL_FRAMES, SileroVadGate, VadGateReason};
-use crate::voiceprint::{SpeakerVoiceprint, VoiceprintEngine};
+use crate::voiceprint::{
+    DEFAULT_VOICEPRINT_THRESHOLD, SpeakerVoiceprint, VOICEPRINT_PREROLL_FLOOR_FRAMES,
+    VoiceprintEngine,
+};
 use crate::{FRAME_SAMPLES_10MS, FRAME_SAMPLES_20MS, INTERNAL_SAMPLE_RATE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +71,7 @@ impl Default for TxConfig {
             mic_gain_db: 0.0,
             redundancy_mode: TxRedundancyMode::AutoAdaptive,
             voiceprint_enabled: false,
-            voiceprint_threshold: 0.58,
+            voiceprint_threshold: DEFAULT_VOICEPRINT_THRESHOLD,
             speaker_profile: None,
         }
     }
@@ -253,7 +256,7 @@ pub struct TxPipeline {
     gained_10ms: [f32; FRAME_SAMPLES_10MS],
     processed_10ms: [f32; FRAME_SAMPLES_10MS],
     frame_20ms_buf: [f32; FRAME_SAMPLES_20MS],
-    preroll_scratch: [[f32; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES],
+    preroll_scratch: Box<[[f32; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES]>,
     accum_samples: usize,
     encode_buf: [u8; 958],
     pending_packets: VecDeque<TxEncodedPacket>,
@@ -264,6 +267,8 @@ pub struct TxPipeline {
     gate_env_rms: f32,
     last_loss_hint: i32,
     frame_counter: u64,
+    #[cfg(test)]
+    test_vp_sync: bool,
 }
 
 impl TxPipeline {
@@ -275,6 +280,15 @@ impl TxPipeline {
             10.0f32.powf(mic_gain_db.clamp(-12.0, 24.0) / 20.0)
         } else {
             1.0
+        }
+    }
+
+    #[inline]
+    fn voiceprint_preroll_floor(config: &TxConfig) -> usize {
+        if config.voiceprint_enabled && config.speaker_profile.is_some() {
+            VOICEPRINT_PREROLL_FLOOR_FRAMES
+        } else {
+            0
         }
     }
 
@@ -292,11 +306,13 @@ impl TxPipeline {
         let direct_agc = config.enable_agc2.then(|| Box::new(DirectAgc2::new()));
 
         let vad = (config.transmit_mode == TransmitMode::Vad).then(|| {
-            SileroVadGate::new(
+            let mut g = SileroVadGate::new(
                 config.vad_threshold,
                 config.vad_hangover_ms,
                 config.vad_preroll_ms,
-            )
+            );
+            g.set_voiceprint_preroll_floor(Self::voiceprint_preroll_floor(&config));
+            g
         });
         let voiceprint = if config.voiceprint_enabled && config.speaker_profile.is_some() {
             let mut vp = Box::new(VoiceprintEngine::new());
@@ -323,7 +339,7 @@ impl TxPipeline {
             gained_10ms: [0.0; FRAME_SAMPLES_10MS],
             processed_10ms: [0.0; FRAME_SAMPLES_10MS],
             frame_20ms_buf: [0.0; FRAME_SAMPLES_20MS],
-            preroll_scratch: [[0.0; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES],
+            preroll_scratch: Box::new([[0.0; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES]),
             accum_samples: 0,
             encode_buf: [0u8; 958],
             pending_packets: VecDeque::with_capacity(MAX_PREROLL_FRAMES + 2),
@@ -334,6 +350,8 @@ impl TxPipeline {
             gate_env_rms: 0.0,
             last_loss_hint: 0,
             frame_counter: 0,
+            #[cfg(test)]
+            test_vp_sync: false,
         };
         pipe.apply_redundancy();
         Ok(pipe)
@@ -361,15 +379,37 @@ impl TxPipeline {
         self.vad.as_ref().map_or(0.0, SileroVadGate::last_prob)
     }
 
+    fn make_voiceprint_engine(&self) -> Box<VoiceprintEngine> {
+        #[cfg(test)]
+        let mut vp = Box::new(VoiceprintEngine::new());
+        #[cfg(not(test))]
+        let vp = Box::new(VoiceprintEngine::new());
+        #[cfg(test)]
+        if self.test_vp_sync {
+            vp.set_sync_mode(true);
+        }
+        vp
+    }
+
+    #[cfg(test)]
+    pub fn set_voiceprint_sync_mode(&mut self, sync: bool) {
+        self.test_vp_sync = sync;
+        if let Some(vp) = self.voiceprint.as_mut() {
+            vp.set_sync_mode(sync);
+        }
+    }
+
     pub fn start_voiceprint_enroll(&mut self) {
         self.completed_voiceprint = None;
-        let vp = self
-            .voiceprint
-            .get_or_insert_with(|| Box::new(VoiceprintEngine::new()));
+        if self.voiceprint.is_none() {
+            self.voiceprint = Some(self.make_voiceprint_engine());
+        }
+        let vp = self.voiceprint.as_mut().unwrap();
         vp.set_profile(self.config.speaker_profile);
         vp.start_enroll();
         if let Some(vad) = self.vad.as_mut() {
             vad.reset();
+            vad.set_voiceprint_preroll_floor(0);
         } else {
             self.vad = Some(SileroVadGate::new(
                 self.config.vad_threshold,
@@ -388,6 +428,7 @@ impl TxPipeline {
         }
         if let Some(vad) = self.vad.as_mut() {
             vad.reset();
+            vad.set_voiceprint_preroll_floor(Self::voiceprint_preroll_floor(&self.config));
         }
         if self.config.transmit_mode != TransmitMode::Vad {
             self.vad = None;
@@ -409,11 +450,13 @@ impl TxPipeline {
     #[cfg(test)]
     pub fn set_vad_prob_override(&mut self, prob: Option<f32>) {
         if self.vad.is_none() {
-            self.vad = Some(SileroVadGate::new(
+            let mut g = SileroVadGate::new(
                 self.config.vad_threshold,
                 self.config.vad_hangover_ms,
                 self.config.vad_preroll_ms,
-            ));
+            );
+            g.set_voiceprint_preroll_floor(Self::voiceprint_preroll_floor(&self.config));
+            self.vad = Some(g);
         }
         if let Some(vad) = self.vad.as_mut() {
             vad.set_test_prob_override(prob);
@@ -428,7 +471,7 @@ impl TxPipeline {
         self.was_transmitting
     }
 
-    /// Drains secondary 20 ms packets queued during a 0–150 ms Silero VAD pre-roll onset burst.
+    /// Drains secondary 20 ms packets queued during a pre-roll onset burst.
     pub fn take_pending_packet(&mut self) -> Option<TxEncodedPacket> {
         self.pending_packets.pop_front()
     }
@@ -445,9 +488,10 @@ impl TxPipeline {
 
         let enrolling = self.is_voiceprint_enrolling();
         if config.voiceprint_enabled && config.speaker_profile.is_some() {
-            let vp = self
-                .voiceprint
-                .get_or_insert_with(|| Box::new(VoiceprintEngine::new()));
+            if self.voiceprint.is_none() {
+                self.voiceprint = Some(self.make_voiceprint_engine());
+            }
+            let vp = self.voiceprint.as_mut().unwrap();
             if profile_changed || vp.profile() != config.speaker_profile {
                 vp.set_profile(config.speaker_profile);
             }
@@ -457,6 +501,11 @@ impl TxPipeline {
             vp.set_profile(config.speaker_profile);
         }
 
+        let vp_floor = if enrolling {
+            0
+        } else {
+            Self::voiceprint_preroll_floor(&self.config)
+        };
         if config.transmit_mode == TransmitMode::Vad || enrolling {
             if let Some(vad) = self.vad.as_mut() {
                 if mode_changed {
@@ -466,12 +515,15 @@ impl TxPipeline {
                     }
                 }
                 vad.set_params(config.vad_threshold, config.vad_hangover_ms, config.vad_preroll_ms);
+                vad.set_voiceprint_preroll_floor(vp_floor);
             } else {
-                self.vad = Some(SileroVadGate::new(
+                let mut g = SileroVadGate::new(
                     config.vad_threshold,
                     config.vad_hangover_ms,
                     config.vad_preroll_ms,
-                ));
+                );
+                g.set_voiceprint_preroll_floor(vp_floor);
+                self.vad = Some(g);
                 if let Some(vp) = self.voiceprint.as_mut() {
                     vp.reset_utterance();
                 }
@@ -806,12 +858,15 @@ impl TxPipeline {
         let (should_tx, vad_prob, vad_open, vad_just_opened, gate_reason, vp_score) =
             match self.config.transmit_mode {
                 TransmitMode::Vad => {
+                    let vp_floor = Self::voiceprint_preroll_floor(&self.config);
                     let vad = self.vad.get_or_insert_with(|| {
-                        SileroVadGate::new(
+                        let mut g = SileroVadGate::new(
                             self.config.vad_threshold,
                             self.config.vad_hangover_ms,
                             self.config.vad_preroll_ms,
-                        )
+                        );
+                        g.set_voiceprint_preroll_floor(vp_floor);
+                        g
                     });
                     if target > 0 {
                         vad.reset();
@@ -1639,16 +1694,18 @@ mod tests {
             enable_agc2: false,
             vad_threshold: 0.45,
             vad_min_db: -45.0,
+            vad_preroll_ms: 120,
             voiceprint_enabled: true,
-            voiceprint_threshold: 0.58,
+            voiceprint_threshold: DEFAULT_VOICEPRINT_THRESHOLD,
             ..TxConfig::default()
         };
         let mut tx = TxPipeline::new(cfg).unwrap();
+        tx.set_voiceprint_sync_mode(true);
         let diag = AtomicAudioDiagnostics::new();
         tx.set_vad_prob_override(Some(0.92));
 
-        let spk_a = synth_speaker_48k(120.0, (520.0, 1180.0, 2400.0), 900.0, 0.14, 2.6);
-        let spk_b = synth_speaker_48k(240.0, (820.0, 2250.0, 3250.0), 2200.0, 0.14, 0.8);
+        let spk_a = synth_speaker_48k(120.0, (520.0, 1180.0, 2400.0), 900.0, 0.14, 4.6);
+        let spk_b = synth_speaker_48k(240.0, (820.0, 2250.0, 3250.0), 2200.0, 0.14, 1.2);
 
         tx.start_voiceprint_enroll();
         assert!(tx.is_voiceprint_enrolling());
@@ -1665,34 +1722,53 @@ mod tests {
         assert!(profile.is_valid());
         assert!(!tx.is_voiceprint_enrolling());
 
+        // Pre-roll expands to cover async onset verification.
+        let mut mismatched_profile = profile;
+        for v in &mut mismatched_profile.embedding {
+            *v = -*v;
+        }
         tx.update_config(TxConfig {
-            speaker_profile: Some(profile),
+            speaker_profile: Some(mismatched_profile),
             ..cfg
         });
+        assert_eq!(
+            tx.vad.as_ref().unwrap().preroll_frames(),
+            VOICEPRINT_PREROLL_FLOOR_FRAMES
+        );
 
-        // Bystander Speaker B must be blocked by voiceprint
+        // Non-matching speaker profile (orthogonal/negated neural embedding) must stay blocked.
+        // Real human multi-speaker separation is validated by
+        // `voiceprint::tests::real_chinese_tx_pipeline_voiceprint_discriminates_speakers`.
         let mut bystander_emitted = 0usize;
         for arr in spk_b.as_chunks::<FRAME_SAMPLES_10MS>().0 {
             if tx.process_capture_10ms(arr, false, false, Some(&diag)).is_some() {
                 bystander_emitted += 1;
             }
         }
-        assert_eq!(bystander_emitted, 0, "bystander voice should be blocked");
+        assert_eq!(
+            bystander_emitted, 0,
+            "mismatched voiceprint should be blocked (last score={})",
+            diag.snapshot().voiceprint_score
+        );
         assert_eq!(
             diag.snapshot().vad_gate_reason,
             VadGateReason::BlockedByVoiceprint as u8
         );
 
-        // Flush silence so utterance resets, then verify owner Speaker A passes
+        // Switch to enrolled owner profile, flush silence (>300 ms), and verify owner transmits.
+        tx.update_config(TxConfig {
+            speaker_profile: Some(profile),
+            ..cfg
+        });
         let silence = [0.0f32; FRAME_SAMPLES_10MS];
         tx.set_vad_prob_override(Some(0.02));
-        for _ in 0..20 {
+        for _ in 0..35 {
             let _ = tx.process_capture_10ms(&silence, false, false, Some(&diag));
         }
 
         tx.set_vad_prob_override(Some(0.92));
         let mut owner_emitted = 0usize;
-        for arr in spk_a[..48_000 / 2].as_chunks::<FRAME_SAMPLES_10MS>().0 {
+        for arr in spk_a[..48_000].as_chunks::<FRAME_SAMPLES_10MS>().0 {
             if tx.process_capture_10ms(arr, false, false, Some(&diag)).is_some() {
                 owner_emitted += 1;
                 while tx.take_pending_packet().is_some() {
@@ -1700,8 +1776,20 @@ mod tests {
                 }
             }
         }
-        assert!(owner_emitted > 0, "enrolled owner voice should transmit");
+        assert!(
+            owner_emitted > 0,
+            "enrolled owner voice should transmit (last score={})",
+            diag.snapshot().voiceprint_score
+        );
         assert_eq!(diag.snapshot().vad_gate_reason, VadGateReason::Open as u8);
+
+        // Disabling voiceprint restores the user's configured pre-roll target.
+        tx.update_config(TxConfig {
+            voiceprint_enabled: false,
+            speaker_profile: Some(profile),
+            ..cfg
+        });
+        assert_eq!(tx.vad.as_ref().unwrap().preroll_frames(), 12);
     }
 
     #[test]

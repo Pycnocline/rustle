@@ -1670,7 +1670,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert!((app.get_set_vad_hangover_ms() - 420.0).abs() < 0.01);
     assert!((app.get_set_vad_preroll_ms() - 120.0).abs() < 0.01);
     assert!((app.get_set_aec_delay_ms() - 40.0).abs() < 0.01);
-    assert!((app.get_set_vp_thresh_pct() - 58.0).abs() < 0.01);
+    assert!((app.get_set_vp_thresh_pct() - 52.0).abs() < 0.01);
     assert_eq!(app.get_set_tx_redundancy_idx(), 1);
     assert!(app.get_set_neteq_timescale());
     assert_eq!(app.get_set_deesser_idx(), 1);
@@ -1937,6 +1937,26 @@ fn slint_ui_interactive_and_visual_screenshots() {
         .clone()
         .expect("LeftAlt settings submit recorded");
     assert_eq!(saved_alt.1.toggle_mute, Some(PttKeyBind::LeftAlt));
+
+    // Legacy v2 voiceprint profile shows migration notice, disables checkbox, and stays off on save
+    let mut legacy_cfg = cfg.clone();
+    legacy_cfg.audio.voiceprint_enabled = true;
+    legacy_cfg.audio.speaker_profile = Some(mumble_core::ConfigSpeakerVoiceprint {
+        version: 2,
+        embedding: Vec::new(),
+        enroll_self_sim: 0.0,
+        sample_frames: 220,
+    });
+    let legacy_choices =
+        open_settings_modal(&app, &legacy_cfg, &snap.devices, &snap, &cert_tmp_dir);
+    assert!(app.get_set_vp_legacy());
+    assert!(!app.get_set_vp_has_profile());
+    assert!(!app.get_set_vp_enabled());
+    assert_eq!(app.get_set_vp_frames(), 0);
+    app.set_set_vp_enabled(true);
+    let (legacy_audio, ..) =
+        read_settings_from_ui(&app, &legacy_cfg, &snap.devices, &snap, &legacy_choices);
+    assert!(!legacy_audio.voiceprint_enabled);
 
     // 5. User modal: screenshot 9 (Light ZH, avatar, 0..200% slider, Comfort Window, Ignore)
     app.invoke_apply_theme(false);

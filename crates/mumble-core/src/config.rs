@@ -3,10 +3,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use mumble_dsp::{
-    AutoLevelConfig, ComfortAmbienceMode, DEFAULT_PREROLL_MS, DeEsserMode, DeepFilterStrength,
-    MixerConfig, OpusDecoderConfig, OpusDecoderEnhanceMode, RxEqPreset, SpatialConfig,
-    SpatialSeatMode, SpatialStrength, SpeakerVoiceprint, TransmitMode, TxConfig,
-    TxRedundancyMode, UserRxNsOverride, UserSpatialSeatOverride,
+    AutoLevelConfig, ComfortAmbienceMode, DEFAULT_PREROLL_MS, DEFAULT_VOICEPRINT_THRESHOLD,
+    DeEsserMode, DeepFilterStrength, MixerConfig, OpusDecoderConfig, OpusDecoderEnhanceMode,
+    RxEqPreset, SpatialConfig, SpatialSeatMode, SpatialStrength, SpeakerVoiceprint, TransmitMode,
+    TxConfig, TxRedundancyMode, UserRxNsOverride, UserSpatialSeatOverride, VOICEPRINT_EMBED_DIM,
+    VOICEPRINT_PROFILE_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
@@ -449,49 +450,53 @@ impl From<UserSpatialSeatOverride> for ConfigUserSpatialSeat {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ConfigSpeakerVoiceprint {
+    #[serde(default)]
     pub version: u8,
-    pub mfcc_mean: [f32; 16],
-    pub mfcc_std: [f32; 16],
-    pub log_f0_mean: f32,
-    pub log_f0_std: f32,
-    pub prox_mean: f32,
-    pub prox_std: f32,
-    pub centroid_mean: f32,
-    pub centroid_std: f32,
+    #[serde(default)]
+    pub embedding: Vec<f32>,
+    #[serde(default)]
+    pub enroll_self_sim: f32,
+    #[serde(default)]
     pub sample_frames: u32,
+}
+
+impl ConfigSpeakerVoiceprint {
+    pub fn to_dsp_profile(&self) -> Option<SpeakerVoiceprint> {
+        if self.version != VOICEPRINT_PROFILE_VERSION
+            || self.embedding.len() != VOICEPRINT_EMBED_DIM
+        {
+            return None;
+        }
+        let mut embedding = [0.0f32; VOICEPRINT_EMBED_DIM];
+        embedding.copy_from_slice(&self.embedding);
+        let profile = SpeakerVoiceprint {
+            version: self.version,
+            embedding,
+            enroll_self_sim: self.enroll_self_sim,
+            sample_frames: self.sample_frames,
+        };
+        profile.is_valid().then_some(profile)
+    }
+
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.to_dsp_profile().is_some()
+    }
+
+    #[inline]
+    pub fn is_legacy(&self) -> bool {
+        self.version > 0 && self.version < VOICEPRINT_PROFILE_VERSION
+    }
 }
 
 impl From<SpeakerVoiceprint> for ConfigSpeakerVoiceprint {
     fn from(v: SpeakerVoiceprint) -> Self {
         Self {
             version: v.version,
-            mfcc_mean: v.mfcc_mean,
-            mfcc_std: v.mfcc_std,
-            log_f0_mean: v.log_f0_mean,
-            log_f0_std: v.log_f0_std,
-            prox_mean: v.prox_mean,
-            prox_std: v.prox_std,
-            centroid_mean: v.centroid_mean,
-            centroid_std: v.centroid_std,
-            sample_frames: v.sample_frames,
-        }
-    }
-}
-
-impl From<ConfigSpeakerVoiceprint> for SpeakerVoiceprint {
-    fn from(v: ConfigSpeakerVoiceprint) -> Self {
-        Self {
-            version: v.version,
-            mfcc_mean: v.mfcc_mean,
-            mfcc_std: v.mfcc_std,
-            log_f0_mean: v.log_f0_mean,
-            log_f0_std: v.log_f0_std,
-            prox_mean: v.prox_mean,
-            prox_std: v.prox_std,
-            centroid_mean: v.centroid_mean,
-            centroid_std: v.centroid_std,
+            embedding: v.embedding.to_vec(),
+            enroll_self_sim: v.enroll_self_sim,
             sample_frames: v.sample_frames,
         }
     }
@@ -706,6 +711,10 @@ impl AudioSettings {
         } else {
             self.tx_ns_level.into()
         };
+        let dsp_profile = self
+            .speaker_profile
+            .as_ref()
+            .and_then(ConfigSpeakerVoiceprint::to_dsp_profile);
         TxConfig {
             enable_hpf: self.enable_hpf,
             enable_aec3: self.enable_aec3 && self.loopback_aec_enabled,
@@ -720,9 +729,9 @@ impl AudioSettings {
             bitrate_bps: self.opus_bitrate_bps,
             mic_gain_db: self.mic_gain_db.clamp(-12.0, 24.0),
             redundancy_mode: self.tx_redundancy_mode.into(),
-            voiceprint_enabled: self.voiceprint_enabled,
+            voiceprint_enabled: self.voiceprint_enabled && dsp_profile.is_some(),
             voiceprint_threshold: self.voiceprint_threshold.clamp(0.35, 0.85),
-            speaker_profile: self.speaker_profile.map(Into::into),
+            speaker_profile: dsp_profile,
         }
     }
 
@@ -1152,7 +1161,7 @@ fn default_vad_min_db() -> f32 {
     -60.0
 }
 fn default_voiceprint_threshold() -> f32 {
-    0.58
+    DEFAULT_VOICEPRINT_THRESHOLD
 }
 fn default_hangover_ms() -> u32 {
     420
@@ -1515,22 +1524,18 @@ tx_ns_level = "Aggressive21dB"
     #[test]
     fn vad_and_voiceprint_config_roundtrip() {
         let mut cfg = AppConfig::default();
+        assert!((cfg.audio.voiceprint_threshold - DEFAULT_VOICEPRINT_THRESHOLD).abs() < 1e-4);
         cfg.audio.vad_min_db = -37.0;
         cfg.audio.vad_hangover_ms = 920;
         cfg.audio.vad_preroll_ms = 60;
         cfg.audio.voiceprint_enabled = true;
         cfg.audio.voiceprint_threshold = 0.64;
+        let inv_sqrt_dim = 1.0 / (VOICEPRINT_EMBED_DIM as f32).sqrt();
         cfg.audio.speaker_profile = Some(ConfigSpeakerVoiceprint {
-            version: 1,
-            mfcc_mean: [0.5; 16],
-            mfcc_std: [2.0; 16],
-            log_f0_mean: 6.9,
-            log_f0_std: 0.25,
-            prox_mean: -0.4,
-            prox_std: 0.7,
-            centroid_mean: 9.8,
-            centroid_std: 0.5,
-            sample_frames: 220,
+            version: VOICEPRINT_PROFILE_VERSION,
+            embedding: vec![inv_sqrt_dim; VOICEPRINT_EMBED_DIM],
+            enroll_self_sim: 0.92,
+            sample_frames: 400,
         });
         let s = toml::to_string_pretty(&cfg).unwrap();
         let decoded: AppConfig = toml::from_str(&s).unwrap();
@@ -1540,11 +1545,42 @@ tx_ns_level = "Aggressive21dB"
         assert!(decoded.audio.voiceprint_enabled);
         assert!((decoded.audio.voiceprint_threshold - 0.64).abs() < 1e-4);
         assert_eq!(decoded.audio.speaker_profile, cfg.audio.speaker_profile);
+        let prof = decoded.audio.speaker_profile.as_ref().unwrap();
+        assert!(prof.is_valid());
+        assert!(!prof.is_legacy());
         let tx = decoded.audio.to_tx_config();
         assert_eq!(tx.vad_min_db, -37.0);
         assert_eq!(tx.vad_hangover_ms, 920);
         assert_eq!(tx.vad_preroll_ms, 60);
         assert!(tx.voiceprint_enabled);
         assert!(tx.speaker_profile.is_some());
+    }
+
+    #[test]
+    fn legacy_v2_voiceprint_toml_deserializes_and_is_disabled() {
+        let legacy_toml = r#"
+[audio]
+voiceprint_enabled = true
+voiceprint_threshold = 0.58
+
+[audio.speaker_profile]
+version = 2
+mfcc_mean = [0.0, 0.0]
+mfcc_std = [2.0, 2.0]
+log_f0_mean = 7.0
+log_f0_std = 0.25
+prox_mean = -0.3
+prox_std = 0.6
+centroid_mean = 9.7
+centroid_std = 0.5
+sample_frames = 220
+"#;
+        let decoded: AppConfig = toml::from_str(legacy_toml).unwrap();
+        let prof = decoded.audio.speaker_profile.as_ref().unwrap();
+        assert!(prof.is_legacy());
+        assert!(!prof.is_valid());
+        let tx = decoded.audio.to_tx_config();
+        assert!(tx.speaker_profile.is_none());
+        assert!(!tx.voiceprint_enabled);
     }
 }

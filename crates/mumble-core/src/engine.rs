@@ -363,7 +363,7 @@ impl SelfVoiceState {
 }
 
 enum TxThreadMsg {
-    UpdateConfig(TxConfig, bool),
+    UpdateConfig(Box<TxConfig>, bool),
     StartEnroll,
     CancelEnroll,
 }
@@ -376,7 +376,7 @@ enum EngineCmd {
         is_deaf_action: bool,
         generation: u64,
     },
-    VoiceprintEnrolled(mumble_dsp::SpeakerVoiceprint),
+    VoiceprintEnrolled(Box<mumble_dsp::SpeakerVoiceprint>),
 }
 
 /// UI-independent headless Mumble client core:
@@ -980,9 +980,9 @@ fn tx_dsp_thread_main(
         while let Ok(msg) = cfg_rx.try_recv() {
             match msg {
                 TxThreadMsg::UpdateConfig(new_cfg, _muted) => {
-                    tx_cfg = new_cfg;
+                    tx_cfg = *new_cfg;
                     wake_gate.ptt_mode.store(
-                        new_cfg.transmit_mode == TransmitMode::PushToTalk,
+                        tx_cfg.transmit_mode == TransmitMode::PushToTalk,
                         Ordering::Release,
                     );
                     if let Some(p) = pipeline.as_mut() {
@@ -1272,7 +1272,7 @@ fn tx_dsp_thread_main(
                 if let Some(vp) = pipe.take_completed_voiceprint() {
                     post_enroll_hold_frames = 35; // Keep TX muted for 350 ms after enroll finishes
                     wake_gate.enroll_active.store(false, Ordering::Release);
-                    let _ = engine_tx.send(EngineCmd::VoiceprintEnrolled(vp));
+                    let _ = engine_tx.send(EngineCmd::VoiceprintEnrolled(Box::new(vp)));
                 }
                 if recording_flag.load(Ordering::Relaxed)
                     && sess_live
@@ -2611,11 +2611,11 @@ async fn network_control_loop(
                         let eff_audio = active_preview_audio.as_ref().unwrap_or(&applied_audio);
                         let bw = server_max_bw.load(Ordering::Acquire);
                         let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
-                            effective_tx_config(
+                            Box::new(effective_tx_config(
                                 eff_audio,
                                 (bw > 0).then_some(bw),
                                 applied_force_tcp,
-                            ),
+                            )),
                             self_muted,
                         ));
                         if let Some(t) = &tx_wake {
@@ -2634,16 +2634,16 @@ async fn network_control_loop(
                         }
                         enroll_active = false;
                         wake_gate.enroll_active.store(false, Ordering::Release);
-                        let profile = Some(vp.into());
-                        applied_audio.speaker_profile = profile;
+                        let profile = Some(crate::config::ConfigSpeakerVoiceprint::from(*vp));
+                        applied_audio.speaker_profile = profile.clone();
                         applied_audio.voiceprint_enabled = true;
                         if let Some(prev) = active_preview_audio.as_mut() {
-                            prev.speaker_profile = profile;
+                            prev.speaker_profile = profile.clone();
                             prev.voiceprint_enabled = true;
                         }
                         {
                             let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
-                            cfg.audio.speaker_profile = profile;
+                            cfg.audio.speaker_profile = profile.clone();
                             cfg.audio.voiceprint_enabled = true;
                             let _ = cfg.save_to_dir(&config_dir);
                         }
@@ -2654,11 +2654,11 @@ async fn network_control_loop(
                         let (cur_self_muted, _) = read_self_voice();
                         let bw = server_max_bw.load(Ordering::Relaxed);
                         let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
-                            effective_tx_config(
+                            Box::new(effective_tx_config(
                                 eff_audio,
                                 (bw > 0).then_some(bw),
                                 applied_force_tcp,
-                            ),
+                            )),
                             cur_self_muted,
                         ));
                         if let Some(t) = &tx_wake {
@@ -2826,7 +2826,7 @@ async fn network_control_loop(
                             s.status = ConnectionStatus::Disconnected;
                         }
                         let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
-                            audio_cfg.to_tx_config(),
+                            Box::new(audio_cfg.to_tx_config()),
                             cur_self_muted,
                         ));
                         if stream_ctrl.is_some()
@@ -3469,11 +3469,11 @@ async fn network_control_loop(
                             let bw = server_max_bw.load(Ordering::Acquire);
                             let cur_muted = read_self_voice().0;
                             let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
-                                effective_tx_config(
+                                Box::new(effective_tx_config(
                                     &applied_audio,
                                     (bw > 0).then_some(bw),
                                     applied_force_tcp,
-                                ),
+                                )),
                                 cur_muted,
                             ));
                             if let Some(t) = &tx_wake {
@@ -3978,7 +3978,7 @@ async fn network_control_loop(
                             eff_tx.transmit_mode == TransmitMode::PushToTalk,
                             Ordering::Release,
                         );
-                        let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(eff_tx, cur_self_muted));
+                        let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(Box::new(eff_tx), cur_self_muted));
                         if let Some(t) = &tx_wake {
                             t.unpark();
                         }
@@ -4030,7 +4030,7 @@ async fn network_control_loop(
                             eff_tx.transmit_mode == TransmitMode::PushToTalk,
                             Ordering::Release,
                         );
-                        let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(eff_tx, cur_self_muted));
+                        let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(Box::new(eff_tx), cur_self_muted));
                         if let Some(t) = &tx_wake {
                             t.unpark();
                         }
@@ -4112,11 +4112,11 @@ async fn network_control_loop(
                         let (cur_self_muted, _) = read_self_voice();
                         let bw = server_max_bw.load(Ordering::Relaxed);
                         let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
-                            effective_tx_config(
+                            Box::new(effective_tx_config(
                                 eff_audio,
                                 (bw > 0).then_some(bw),
                                 applied_force_tcp,
-                            ),
+                            )),
                             cur_self_muted,
                         ));
                         if let Some(t) = &tx_wake {
@@ -4378,7 +4378,11 @@ async fn network_control_loop(
                         let max_bw = state.server.max_bandwidth;
                         server_max_bw.store(max_bw.unwrap_or(0), Ordering::Release);
                         let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
-                            effective_tx_config(&cfg_now.audio, max_bw, cfg_now.network.force_tcp),
+                            Box::new(effective_tx_config(
+                                &cfg_now.audio,
+                                max_bw,
+                                cfg_now.network.force_tcp,
+                            )),
                             cur_self_muted,
                         ));
                         if let Some(t) = &tx_wake {
@@ -4637,7 +4641,7 @@ async fn network_control_loop(
                             wake_gate.session_connected.store(false, Ordering::Release);
                             let eff_audio = active_preview_audio.as_ref().unwrap_or(&applied_audio);
                             let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
-                                effective_tx_config(eff_audio, None, applied_force_tcp),
+                                Box::new(effective_tx_config(eff_audio, None, applied_force_tcp)),
                                 read_self_voice().0,
                             ));
                             if let Some(t) = &tx_wake {
@@ -4740,7 +4744,7 @@ async fn network_control_loop(
                                 false,
                             );
                             let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
-                                effective_tx_config(eff_audio, None, applied_force_tcp),
+                                Box::new(effective_tx_config(eff_audio, None, applied_force_tcp)),
                                 cur_self_muted,
                             ));
                             if let Some(t) = &tx_wake {
@@ -5587,7 +5591,11 @@ fn handle_protocol_event(
             if let Some(bw) = info.max_bandwidth {
                 server_max_bw.store(bw, Ordering::Release);
                 let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
-                    effective_tx_config(&audio_cfg, (bw > 0).then_some(bw), force_tcp),
+                    Box::new(effective_tx_config(
+                        &audio_cfg,
+                        (bw > 0).then_some(bw),
+                        force_tcp,
+                    )),
                     self_muted,
                 ));
                 if let Some(t) = tx_wake {
@@ -7795,17 +7803,12 @@ mod tests {
         let mut seeded = engine.config_copy().audio;
         seeded.vad_min_db = -40.0;
         seeded.voiceprint_enabled = true;
+        let inv_sqrt_dim = 1.0 / (mumble_dsp::VOICEPRINT_EMBED_DIM as f32).sqrt();
         seeded.speaker_profile = Some(crate::config::ConfigSpeakerVoiceprint {
-            version: 1,
-            mfcc_mean: [0.2; 16],
-            mfcc_std: [2.0; 16],
-            log_f0_mean: 7.0,
-            log_f0_std: 0.25,
-            prox_mean: -0.3,
-            prox_std: 0.6,
-            centroid_mean: 9.7,
-            centroid_std: 0.5,
-            sample_frames: 220,
+            version: mumble_dsp::VOICEPRINT_PROFILE_VERSION,
+            embedding: vec![inv_sqrt_dim; mumble_dsp::VOICEPRINT_EMBED_DIM],
+            enroll_self_sim: 0.90,
+            sample_frames: 400,
         });
         engine.update_audio_config(seeded.clone());
         thread::sleep(Duration::from_millis(80));

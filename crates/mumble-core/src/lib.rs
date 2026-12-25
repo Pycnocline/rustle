@@ -41,10 +41,11 @@ pub use model::{
 pub use zip_extract::extract_zip_entry;
 pub use mumble_dsp::{
     AtomicAudioDiagnostics, AudioDiagnosticsSnapshot, AutoLevelConfig, ComfortAmbienceMode,
-    CueKind, DEFAULT_PREROLL_MS, DeEsserMode, DeepFilterStrength, MAX_SPATIAL_ANGLE_DEG,
-    MUMBLE_20MS_MAX_BITRATE_BPS, MixerConfig, OPUS_MAX_BITRATE_BPS, OPUS_MIN_BITRATE_BPS,
-    OpusDecoderConfig, OpusDecoderEnhanceMode, RxEqPreset, RxNoiseSuppressionMode, SpatialConfig,
-    SpatialSeatMode, SpatialStrength, SpeakerVoiceprint, TransmitMode, TxNsLevel, TxRedundancyMode,
-    UserRxNsOverride, UserRxPrefs, UserSpatialSeatOverride, VOICEPRINT_ENROLL_TARGET_FRAMES,
-    VadGateReason, opus_backend_label, opus_supports_neural_decoder,
+    CueKind, DEFAULT_PREROLL_MS, DEFAULT_VOICEPRINT_THRESHOLD, DeEsserMode, DeepFilterStrength,
+    MAX_SPATIAL_ANGLE_DEG, MUMBLE_20MS_MAX_BITRATE_BPS, MixerConfig, OPUS_MAX_BITRATE_BPS,
+    OPUS_MIN_BITRATE_BPS, OpusDecoderConfig, OpusDecoderEnhanceMode, RxEqPreset,
+    RxNoiseSuppressionMode, SpatialConfig, SpatialSeatMode, SpatialStrength, SpeakerVoiceprint,
+    TransmitMode, TxNsLevel, TxRedundancyMode, UserRxNsOverride, UserRxPrefs,
+    UserSpatialSeatOverride, VOICEPRINT_EMBED_DIM, VOICEPRINT_ENROLL_TARGET_FRAMES,
+    VOICEPRINT_PROFILE_VERSION, VadGateReason, opus_backend_label, opus_supports_neural_decoder,
 };

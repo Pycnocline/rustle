@@ -1,4 +1,5 @@
 pub mod automixer;
+mod campplus;
 pub mod codec;
 pub mod comfort_noise;
 pub mod cues;
@@ -62,6 +63,7 @@ pub use time_scale::{TimeScaleAction, WsolaTimeScaler};
 pub use tx_pipeline::{TransmitMode, TxConfig, TxEncodedPacket, TxNsLevel, TxPipeline};
 pub use vad::{DEFAULT_PREROLL_MS, MAX_PREROLL_FRAMES, SileroVadGate, VadDecision, VadGateReason};
 pub use voiceprint::{
-    SpeakerVoiceprint, VOICEPRINT_ENROLL_TARGET_FRAMES, VOICEPRINT_MFCC_DIMS, VoiceprintEngine,
-    VoiceprintVerifyResult,
+    DEFAULT_VOICEPRINT_THRESHOLD, SpeakerVoiceprint, VOICEPRINT_EMBED_DIM,
+    VOICEPRINT_ENROLL_TARGET_FRAMES, VOICEPRINT_ONSET_MIN_FRAMES, VOICEPRINT_PREROLL_FLOOR_FRAMES,
+    VOICEPRINT_PROFILE_VERSION, VoiceprintEngine, VoiceprintVerifyResult,
 };

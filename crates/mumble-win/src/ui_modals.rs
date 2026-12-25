@@ -1602,9 +1602,26 @@ pub fn open_settings_modal(
     app.set_set_vad_preroll_ms(cfg.audio.vad_preroll_ms.min(150) as f32);
     app.set_set_aec_delay_ms(cfg.audio.aec_initial_delay_ms.clamp(0, 200) as f32);
 
-    let has_vp = cfg.audio.speaker_profile.is_some();
+    let has_vp = cfg
+        .audio
+        .speaker_profile
+        .as_ref()
+        .is_some_and(mumble_core::ConfigSpeakerVoiceprint::is_valid);
+    let legacy_vp = cfg
+        .audio
+        .speaker_profile
+        .as_ref()
+        .is_some_and(mumble_core::ConfigSpeakerVoiceprint::is_legacy);
     app.set_set_vp_has_profile(has_vp);
-    app.set_set_vp_frames(cfg.audio.speaker_profile.map_or(0, |p| p.sample_frames as i32));
+    app.set_set_vp_legacy(legacy_vp);
+    app.set_set_vp_frames(if has_vp {
+        cfg.audio
+            .speaker_profile
+            .as_ref()
+            .map_or(0, |p| p.sample_frames as i32)
+    } else {
+        0
+    });
     app.set_set_vp_enabled(has_vp && cfg.audio.voiceprint_enabled);
     app.set_set_vp_thresh_pct((cfg.audio.voiceprint_threshold.clamp(0.35, 0.85) * 100.0).round());
 
@@ -1865,7 +1882,11 @@ pub fn read_settings_from_ui(
     audio.vad_hangover_ms = app.get_set_vad_hangover_ms().round().clamp(100.0, 1500.0) as u32;
     audio.vad_preroll_ms = app.get_set_vad_preroll_ms().round().clamp(0.0, 150.0) as u32;
     audio.aec_initial_delay_ms = app.get_set_aec_delay_ms().round().clamp(0.0, 200.0) as i32;
-    audio.voiceprint_enabled = audio.speaker_profile.is_some() && app.get_set_vp_enabled();
+    audio.voiceprint_enabled = audio
+        .speaker_profile
+        .as_ref()
+        .is_some_and(mumble_core::ConfigSpeakerVoiceprint::is_valid)
+        && app.get_set_vp_enabled();
     audio.voiceprint_threshold = (app.get_set_vp_thresh_pct() / 100.0).clamp(0.35, 0.85);
 
     if app.get_set_bitrate_edited() {
@@ -2063,7 +2084,11 @@ pub fn read_audio_preview_from_ui(app: &AppWindow, base_audio: &AudioSettings) -
     audio.vad_hangover_ms = app.get_set_vad_hangover_ms().round().clamp(100.0, 1500.0) as u32;
     audio.vad_preroll_ms = app.get_set_vad_preroll_ms().round().clamp(0.0, 150.0) as u32;
     audio.aec_initial_delay_ms = app.get_set_aec_delay_ms().round().clamp(0.0, 200.0) as i32;
-    audio.voiceprint_enabled = audio.speaker_profile.is_some() && app.get_set_vp_enabled();
+    audio.voiceprint_enabled = audio
+        .speaker_profile
+        .as_ref()
+        .is_some_and(mumble_core::ConfigSpeakerVoiceprint::is_valid)
+        && app.get_set_vp_enabled();
     audio.voiceprint_threshold = (app.get_set_vp_thresh_pct() / 100.0).clamp(0.35, 0.85);
     if app.get_set_bitrate_edited() {
         let raw_bps = (app.get_set_bitrate_kbps().round() as i32) * 1000;
@@ -2357,7 +2382,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             app.set_set_vad_preroll_ms(120.0);
             app.set_set_mic_gain_db(0.0);
             app.set_set_aec_delay_ms(40.0);
-            app.set_set_vp_thresh_pct(58.0);
+            app.set_set_vp_thresh_pct(52.0);
             set_bitrate_kbps(40.0);
             set_redundancy(1);
             set_tx_ns(2);

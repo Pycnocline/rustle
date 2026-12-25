@@ -1,0 +1,22 @@
+CAM++ (ZH/EN) Pretrained Speaker Verification Weights
+======================================================
+
+Source model:
+  iic/speech_campplus_sv_zh_en_16k-common_advanced
+  Upstream project: Alibaba DAMO Academy / ModelScope 3D-Speaker
+  https://github.com/modelscope/3D-Speaker
+  https://www.modelscope.cn/models/iic/speech_campplus_sv_zh_en_16k-common_advanced/summary
+
+ONNX distribution used for conversion:
+  k2-fsa/sherpa-onnx release `speaker-recongition-models`
+  Asset: `3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx`
+  https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models
+
+Modifications:
+  BatchNormalization layers are folded and Conv weights are quantized to
+  symmetric per-output-channel int8 (`campplus_zh_en_int8.bin`, CMP+ v1 format)
+  for embedded pure-Rust inference via `matrixmultiply::sgemm`.
+
+License:
+  Apache License, Version 2.0
+  http://www.apache.org/licenses/LICENSE-2.0

@@ -2594,12 +2594,26 @@ impl UiRuntime {
             sync_settings_device_models(app, &snap.devices, cfg, true);
             sync_settings_server_limits(app, cfg, snap, zh, true);
             let prev_has = app.get_set_vp_has_profile();
-            let has_vp = cfg.audio.speaker_profile.is_some();
-            let frames = cfg
+            let has_vp = cfg
                 .audio
                 .speaker_profile
-                .map_or(0, |p| p.sample_frames as i32);
+                .as_ref()
+                .is_some_and(mumble_core::ConfigSpeakerVoiceprint::is_valid);
+            let legacy_vp = cfg
+                .audio
+                .speaker_profile
+                .as_ref()
+                .is_some_and(mumble_core::ConfigSpeakerVoiceprint::is_legacy);
+            let frames = if has_vp {
+                cfg.audio
+                    .speaker_profile
+                    .as_ref()
+                    .map_or(0, |p| p.sample_frames as i32)
+            } else {
+                0
+            };
             app.set_set_vp_has_profile(has_vp);
+            app.set_set_vp_legacy(legacy_vp);
             app.set_set_vp_frames(frames);
             let vp_just_finished = {
                 let mut st = self.state.borrow_mut();
@@ -2836,7 +2850,13 @@ impl UiRuntime {
                             });
                         }
                         let vp_profile = if in_settings {
-                            Some(c.with_config(|cfg| cfg.audio.speaker_profile.map(|p| p.sample_frames as i32)))
+                            Some(c.with_config(|cfg| {
+                                cfg.audio
+                                    .speaker_profile
+                                    .as_ref()
+                                    .filter(|p| p.is_valid())
+                                    .map(|p| p.sample_frames as i32)
+                            }))
                         } else {
                             None
                         };
@@ -2852,6 +2872,7 @@ impl UiRuntime {
                         if finished && let Some(frames) = frames_opt {
                             state_tick.borrow_mut().last_preview_audio = None;
                             app.set_set_vp_has_profile(true);
+                            app.set_set_vp_legacy(false);
                             app.set_set_vp_frames(frames);
                             app.set_set_vp_enabled(true);
                         }
@@ -2955,8 +2976,13 @@ impl UiRuntime {
                 });
             }
             let mut revert_audio = prev.audio;
-            revert_audio.speaker_profile = cur_cfg.audio.speaker_profile;
-            revert_audio.voiceprint_enabled = if cur_cfg.audio.speaker_profile.is_some() {
+            revert_audio.speaker_profile = cur_cfg.audio.speaker_profile.clone();
+            revert_audio.voiceprint_enabled = if cur_cfg
+                .audio
+                .speaker_profile
+                .as_ref()
+                .is_some_and(mumble_core::ConfigSpeakerVoiceprint::is_valid)
+            {
                 cur_cfg.audio.voiceprint_enabled
             } else {
                 false
@@ -5243,6 +5269,7 @@ pub fn bind_app_window(
             rt.state.borrow_mut().last_preview_audio = None;
             core.borrow().send(CoreCommand::ClearVoiceprint);
             app.set_set_vp_has_profile(false);
+            app.set_set_vp_legacy(false);
             app.set_set_vp_frames(0);
             app.set_set_vp_enabled(false);
         });
