@@ -2835,7 +2835,7 @@ dependencies = [
 
 [[package]]
 name = "mumble-core"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "bytes",
  "chrono",
@@ -2857,7 +2857,7 @@ dependencies = [
 
 [[package]]
 name = "mumble-dsp"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "aec3",
  "bytes",
@@ -2870,7 +2870,7 @@ dependencies = [
 
 [[package]]
 name = "mumble-win"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "chrono",
  "i-slint-backend-testing",

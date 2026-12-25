@@ -15,6 +15,11 @@ on:
         required: false
         default: false
         type: boolean
+      allow_overwrite:
+        description: 'Allow overwriting assets on an existing release'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -33,7 +38,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install system dependencies
         run: |
@@ -59,16 +64,18 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Resolve and validate tag
         id: meta
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ github.event.inputs.tag }}
           INPUT_PRERELEASE: ${{ github.event.inputs.prerelease }}
+          INPUT_ALLOW_OVERWRITE: ${{ github.event.inputs.allow_overwrite }}
         run: |
           set -euo pipefail
           CARGO_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
@@ -94,6 +101,20 @@ jobs:
           if [[ "$IS_PRERELEASE" == "false" && "$TAG_VER" != "$CARGO_VER" ]]; then
             echo "Error: tag version '$TAG_VER' does not match Cargo.toml version '$CARGO_VER'." >&2
             exit 1
+          fi
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "${INPUT_ALLOW_OVERWRITE:-false}" != "true" ]]; then
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              EXISTING_SHA="$(git rev-list -n 1 "refs/tags/${TAG}")"
+              if [[ "$EXISTING_SHA" != "$GITHUB_SHA" ]]; then
+                echo "Error: tag '$TAG' already exists at commit $EXISTING_SHA (current HEAD is $GITHUB_SHA). Bump Cargo.toml version first, or re-run with allow_overwrite=true." >&2
+                exit 1
+              fi
+            fi
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "Error: GitHub Release '$TAG' already exists. Bump Cargo.toml version first, or re-run with allow_overwrite=true." >&2
+              exit 1
+            fi
           fi
 
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
