@@ -27,7 +27,7 @@ pub use config::{
     ConfigTxRedundancyMode, ConfigUserNsOverride, ConfigUserSpatialSeat,
     MUMBLE_TCP_OVERHEAD_20MS_BPS, MUMBLE_UDP_OVERHEAD_20MS_BPS, NetworkSettings, PinnedCert,
     PttKeyBind, SavedServer, SavedUserPrefs, ShortcutsConfig, TtsSettings, UiLanguage, UiSettings,
-    UiTheme, WhisperConfig, WhisperTargetMode, mumble_bitrate_bounds,
+    UiTheme, VOICEPRINT_CALIB_VERSION, WhisperConfig, WhisperTargetMode, mumble_bitrate_bounds,
 };
 pub use engine::{CoreEngine, UiNotifyCallback};
 pub use mem_trim::{trim_process_memory, trim_process_memory_now};
@@ -47,5 +47,6 @@ pub use mumble_dsp::{
     RxNoiseSuppressionMode, SpatialConfig, SpatialSeatMode, SpatialStrength, SpeakerVoiceprint,
     TransmitMode, TxNsLevel, TxRedundancyMode, UserRxNsOverride, UserRxPrefs,
     UserSpatialSeatOverride, VOICEPRINT_EMBED_DIM, VOICEPRINT_ENROLL_TARGET_FRAMES,
-    VOICEPRINT_PROFILE_VERSION, VadGateReason, opus_backend_label, opus_supports_neural_decoder,
+    VOICEPRINT_MAX_THRESHOLD, VOICEPRINT_MIN_THRESHOLD, VOICEPRINT_PROFILE_VERSION, VadGateReason,
+    effective_onset_threshold, opus_backend_label, opus_supports_neural_decoder,
 };

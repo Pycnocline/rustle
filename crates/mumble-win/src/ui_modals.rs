@@ -1623,7 +1623,13 @@ pub fn open_settings_modal(
         0
     });
     app.set_set_vp_enabled(has_vp && cfg.audio.voiceprint_enabled);
-    app.set_set_vp_thresh_pct((cfg.audio.voiceprint_threshold.clamp(0.35, 0.85) * 100.0).round());
+    app.set_set_vp_thresh_pct(
+        (cfg.audio.voiceprint_threshold.clamp(
+            mumble_core::VOICEPRINT_MIN_THRESHOLD,
+            mumble_core::VOICEPRINT_MAX_THRESHOLD,
+        ) * 100.0)
+            .round(),
+    );
 
     app.set_set_bitrate_edited(false);
     sync_settings_server_limits(app, cfg, snap, zh, false);
@@ -1887,7 +1893,10 @@ pub fn read_settings_from_ui(
         .as_ref()
         .is_some_and(mumble_core::ConfigSpeakerVoiceprint::is_valid)
         && app.get_set_vp_enabled();
-    audio.voiceprint_threshold = (app.get_set_vp_thresh_pct() / 100.0).clamp(0.35, 0.85);
+    audio.voiceprint_threshold = (app.get_set_vp_thresh_pct() / 100.0).clamp(
+        mumble_core::VOICEPRINT_MIN_THRESHOLD,
+        mumble_core::VOICEPRINT_MAX_THRESHOLD,
+    );
 
     if app.get_set_bitrate_edited() {
         let raw_bps = (app.get_set_bitrate_kbps().round() as i32) * 1000;
@@ -2089,7 +2098,10 @@ pub fn read_audio_preview_from_ui(app: &AppWindow, base_audio: &AudioSettings) -
         .as_ref()
         .is_some_and(mumble_core::ConfigSpeakerVoiceprint::is_valid)
         && app.get_set_vp_enabled();
-    audio.voiceprint_threshold = (app.get_set_vp_thresh_pct() / 100.0).clamp(0.35, 0.85);
+    audio.voiceprint_threshold = (app.get_set_vp_thresh_pct() / 100.0).clamp(
+        mumble_core::VOICEPRINT_MIN_THRESHOLD,
+        mumble_core::VOICEPRINT_MAX_THRESHOLD,
+    );
     if app.get_set_bitrate_edited() {
         let raw_bps = (app.get_set_bitrate_kbps().round() as i32) * 1000;
         audio.opus_bitrate_bps = raw_bps.clamp(
@@ -2382,7 +2394,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             app.set_set_vad_preroll_ms(120.0);
             app.set_set_mic_gain_db(0.0);
             app.set_set_aec_delay_ms(40.0);
-            app.set_set_vp_thresh_pct(52.0);
+            app.set_set_vp_thresh_pct((mumble_core::DEFAULT_VOICEPRINT_THRESHOLD * 100.0).round());
             set_bitrate_kbps(40.0);
             set_redundancy(1);
             set_tx_ns(2);

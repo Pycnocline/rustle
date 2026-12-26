@@ -1716,7 +1716,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert!((app.get_set_vad_hangover_ms() - 420.0).abs() < 0.01);
     assert!((app.get_set_vad_preroll_ms() - 120.0).abs() < 0.01);
     assert!((app.get_set_aec_delay_ms() - 40.0).abs() < 0.01);
-    assert!((app.get_set_vp_thresh_pct() - 52.0).abs() < 0.01);
+    assert!((app.get_set_vp_thresh_pct() - 46.0).abs() < 0.01);
     assert_eq!(app.get_set_tx_redundancy_idx(), 1);
     assert!(app.get_set_neteq_timescale());
     assert_eq!(app.get_set_deesser_idx(), 1);
@@ -1737,7 +1737,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert!(app.get_set_bitrate_hint().contains("128"));
     assert!(app.get_set_avatar_limit_hint().contains("128"));
 
-    // sync_mic_monitor reflects Idle (0), Open (1), BlockedByLevel (2), BlockedByVoiceprint (3), and enrollment progress
+    // sync_mic_monitor reflects Idle (0), Open (1), BlockedByLevel (2), BlockedByVoiceprint checking/mismatch (3), and enrollment progress
     {
         let mut diag = mumble_core::AudioDiagnosticsSnapshot::default();
         sync_mic_monitor(&app, &diag, false);
@@ -1765,12 +1765,61 @@ fn slint_ui_interactive_and_visual_screenshots() {
         sync_mic_monitor(&app, &diag, true);
         assert_eq!(app.get_set_live_gate_reason(), 2);
 
-        diag.vad_gate_reason = 3; // BlockedByVoiceprint
+        // Checking state: BlockedByVoiceprint before CAM++ produces its first score (< 0.0)
+        diag.vad_gate_reason = 3;
+        diag.voiceprint_score = -1.0;
         diag.voiceprint_enrolling = false;
         diag.voiceprint_enroll_progress = 0;
         sync_mic_monitor(&app, &diag, true);
         assert_eq!(app.get_set_live_gate_reason(), 3);
+        assert!(app.get_set_live_vp_score() < 0.0);
         assert!(!app.get_set_vp_enrolling());
+
+        // Mismatch state: BlockedByVoiceprint after CAM++ returned a below-threshold score
+        diag.voiceprint_score = 0.31;
+        sync_mic_monitor(&app, &diag, true);
+        assert_eq!(app.get_set_live_gate_reason(), 3);
+        assert!((app.get_set_live_vp_score() - 0.31).abs() < 0.01);
+    }
+
+    // Voiceprint-active Tab 1 screenshots (Light ZH & Dark EN) verifying dedicated meter + visible strictness slider
+    {
+        let inv_sqrt_dim = 1.0 / (mumble_core::VOICEPRINT_EMBED_DIM as f32).sqrt();
+        let mut vp_cfg = cfg.clone();
+        vp_cfg.audio.voiceprint_enabled = true;
+        vp_cfg.audio.speaker_profile = Some(mumble_core::ConfigSpeakerVoiceprint {
+            version: mumble_core::VOICEPRINT_PROFILE_VERSION,
+            embedding: vec![inv_sqrt_dim; mumble_core::VOICEPRINT_EMBED_DIM],
+            enroll_self_sim: 0.91,
+            sample_frames: 400,
+        });
+        open_settings_modal(&app, &vp_cfg, &snap.devices, &snap, &cert_tmp_dir);
+        app.set_set_tab(1);
+        let mut vp_diag = mumble_core::AudioDiagnosticsSnapshot {
+            tx_gate_rms_db: -24.0,
+            vad_probability: 0.94,
+            vad_gate_reason: 1,
+            voiceprint_score: 0.74,
+            ..Default::default()
+        };
+        sync_mic_monitor(&app, &vp_diag, true);
+        app.invoke_apply_theme(false);
+        app.invoke_apply_language(true);
+        capture_and_save_png(&app, 1000, 680, "07d_settings_voiceprint_light_zh.png");
+
+        vp_diag.vad_gate_reason = 3;
+        vp_diag.voiceprint_score = 0.31;
+        sync_mic_monitor(&app, &vp_diag, true);
+        app.invoke_apply_theme(true);
+        app.invoke_apply_language(false);
+        capture_and_save_png(&app, 1000, 680, "07e_settings_voiceprint_dark_en.png");
+
+        // Restore clean default state for remaining assertions
+        app.invoke_apply_theme(false);
+        app.invoke_apply_language(true);
+        *settings_choices.borrow_mut() =
+            open_settings_modal(&app, &cfg, &snap.devices, &snap, &cert_tmp_dir);
+        app.set_set_tab(1);
     }
 
     // Preset #2 ("Strong Denoise") updates coordinated TX/RX DeepFilter3, Pre-Roll, DRED, De-Esser & Ambience

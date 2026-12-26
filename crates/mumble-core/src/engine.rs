@@ -2653,17 +2653,41 @@ async fn network_control_loop(
                         }
                         enroll_active = false;
                         wake_gate.enroll_active.store(false, Ordering::Release);
+                        let reset_thresh = applied_audio
+                            .speaker_profile
+                            .as_ref()
+                            .is_some_and(crate::config::ConfigSpeakerVoiceprint::is_legacy)
+                            || applied_audio.voiceprint_calib_version
+                                < crate::config::VOICEPRINT_CALIB_VERSION;
                         let profile = Some(crate::config::ConfigSpeakerVoiceprint::from(*vp));
                         applied_audio.speaker_profile = profile.clone();
                         applied_audio.voiceprint_enabled = true;
+                        if reset_thresh {
+                            applied_audio.voiceprint_threshold =
+                                mumble_dsp::DEFAULT_VOICEPRINT_THRESHOLD;
+                            applied_audio.voiceprint_calib_version =
+                                crate::config::VOICEPRINT_CALIB_VERSION;
+                        }
                         if let Some(prev) = active_preview_audio.as_mut() {
                             prev.speaker_profile = profile.clone();
                             prev.voiceprint_enabled = true;
+                            if reset_thresh {
+                                prev.voiceprint_threshold =
+                                    mumble_dsp::DEFAULT_VOICEPRINT_THRESHOLD;
+                                prev.voiceprint_calib_version =
+                                    crate::config::VOICEPRINT_CALIB_VERSION;
+                            }
                         }
                         {
                             let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
                             cfg.audio.speaker_profile = profile.clone();
                             cfg.audio.voiceprint_enabled = true;
+                            if reset_thresh {
+                                cfg.audio.voiceprint_threshold =
+                                    mumble_dsp::DEFAULT_VOICEPRINT_THRESHOLD;
+                                cfg.audio.voiceprint_calib_version =
+                                    crate::config::VOICEPRINT_CALIB_VERSION;
+                            }
                             let _ = cfg.save_to_dir(&config_dir);
                         }
                         if !audio_preview && !loopback_test {
@@ -2686,6 +2710,12 @@ async fn network_control_loop(
                         if let Ok(mut s) = snapshot.write() {
                             s.audio_settings.speaker_profile = profile;
                             s.audio_settings.voiceprint_enabled = true;
+                            if reset_thresh {
+                                s.audio_settings.voiceprint_threshold =
+                                    mumble_dsp::DEFAULT_VOICEPRINT_THRESHOLD;
+                                s.audio_settings.voiceprint_calib_version =
+                                    crate::config::VOICEPRINT_CALIB_VERSION;
+                            }
                         }
                         // Clear enrolling AFTER config & snapshot commit so UI never sees
                         // enrolling=false before speaker_profile is readable.

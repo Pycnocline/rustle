@@ -3070,6 +3070,15 @@ impl UiRuntime {
             } else if !has_vp && app.get_set_vp_enabled() {
                 app.set_set_vp_enabled(false);
             }
+            if vp_just_finished && has_vp {
+                app.set_set_vp_thresh_pct(
+                    (cfg.audio.voiceprint_threshold.clamp(
+                        mumble_core::VOICEPRINT_MIN_THRESHOLD,
+                        mumble_core::VOICEPRINT_MAX_THRESHOLD,
+                    ) * 100.0)
+                        .round(),
+                );
+            }
             let set_tab = app.get_set_tab();
             let mut st = self.state.borrow_mut();
             if set_tab == 1 || app.get_set_vp_enrolling() {
@@ -3316,7 +3325,7 @@ impl UiRuntime {
                                     .speaker_profile
                                     .as_ref()
                                     .filter(|p| p.is_valid())
-                                    .map(|p| p.sample_frames as i32)
+                                    .map(|p| (p.sample_frames as i32, cfg.audio.voiceprint_threshold))
                             }))
                         } else {
                             None
@@ -3330,12 +3339,27 @@ impl UiRuntime {
                             st.vp_enroll_seen_active = diag.voiceprint_enrolling;
                             prev && !diag.voiceprint_enrolling
                         };
-                        if finished && let Some(frames) = frames_opt {
-                            state_tick.borrow_mut().last_preview_audio = None;
+                        if finished && let Some((frames, thresh)) = frames_opt {
                             app.set_set_vp_has_profile(true);
                             app.set_set_vp_legacy(false);
                             app.set_set_vp_frames(frames);
                             app.set_set_vp_enabled(true);
+                            app.set_set_vp_thresh_pct(
+                                (thresh.clamp(
+                                    mumble_core::VOICEPRINT_MIN_THRESHOLD,
+                                    mumble_core::VOICEPRINT_MAX_THRESHOLD,
+                                ) * 100.0)
+                                    .round(),
+                            );
+                            if active {
+                                let c = core_tick.borrow();
+                                let base_audio = c.with_config(|cfg| cfg.audio.clone());
+                                let audio = read_audio_preview_from_ui(&app, &base_audio);
+                                state_tick.borrow_mut().last_preview_audio = Some(audio.clone());
+                                c.send(CoreCommand::PreviewAudioSettings(audio));
+                            } else {
+                                state_tick.borrow_mut().last_preview_audio = None;
+                            }
                         }
                     }
                     if in_mic_tab || enrolling {
@@ -3436,8 +3460,13 @@ impl UiRuntime {
                     cfg_mut.ui.language = prev.language;
                 });
             }
+            let profile_changed = cur_cfg.audio.speaker_profile != prev.audio.speaker_profile;
             let mut revert_audio = prev.audio;
             revert_audio.speaker_profile = cur_cfg.audio.speaker_profile.clone();
+            revert_audio.voiceprint_calib_version = cur_cfg.audio.voiceprint_calib_version;
+            if profile_changed {
+                revert_audio.voiceprint_threshold = cur_cfg.audio.voiceprint_threshold;
+            }
             revert_audio.voiceprint_enabled = if cur_cfg
                 .audio
                 .speaker_profile
@@ -5941,25 +5970,27 @@ pub fn bind_app_window(
             let Some(app) = app_w.upgrade() else { return };
             let zh = app.get_set_lang_zh();
             apply_audio_preset_to_ui(&app, preset_id, zh);
-            if app.get_set_mic_preview()
+            let c = core.borrow();
+            if !(app.get_set_mic_preview()
                 || app.get_set_loopback_test()
                 || app.get_set_vp_enrolling()
+                || c.is_audio_active())
             {
-                let c = core.borrow();
-                let base_audio = c.with_config(|cfg| cfg.audio.clone());
-                let audio = read_audio_preview_from_ui(&app, &base_audio);
-                let changed = {
-                    let mut st = rt.state.borrow_mut();
-                    if st.last_preview_audio.as_ref() != Some(&audio) {
-                        st.last_preview_audio = Some(audio.clone());
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if changed {
-                    c.send(CoreCommand::PreviewAudioSettings(audio));
+                return;
+            }
+            let base_audio = c.with_config(|cfg| cfg.audio.clone());
+            let audio = read_audio_preview_from_ui(&app, &base_audio);
+            let changed = {
+                let mut st = rt.state.borrow_mut();
+                if st.last_preview_audio.as_ref() != Some(&audio) {
+                    st.last_preview_audio = Some(audio.clone());
+                    true
+                } else {
+                    false
                 }
+            };
+            if changed {
+                c.send(CoreCommand::PreviewAudioSettings(audio));
             }
         });
     }
@@ -5970,13 +6001,14 @@ pub fn bind_app_window(
         let app_w = app.as_weak();
         app.on_preview_audio_changed(move || {
             let Some(app) = app_w.upgrade() else { return };
+            let c = core.borrow();
             if !(app.get_set_mic_preview()
                 || app.get_set_loopback_test()
-                || app.get_set_vp_enrolling())
+                || app.get_set_vp_enrolling()
+                || c.is_audio_active())
             {
                 return;
             }
-            let c = core.borrow();
             let base_audio = c.with_config(|cfg| cfg.audio.clone());
             let audio = read_audio_preview_from_ui(&app, &base_audio);
             let changed = {

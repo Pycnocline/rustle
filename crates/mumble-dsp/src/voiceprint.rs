@@ -10,29 +10,46 @@ pub const VOICEPRINT_PROFILE_VERSION: u8 = 3;
 /// Number of clean voiced 10 ms frames needed to complete enrollment (`4.0 s` active voiced speech).
 pub const VOICEPRINT_ENROLL_TARGET_FRAMES: u32 = 400;
 /// Default cosine similarity threshold calibrated on real multi-speaker Chinese/English speech.
-pub const DEFAULT_VOICEPRINT_THRESHOLD: f32 = 0.52;
-/// Minimum accumulated active 10 ms speech frames before first onset verification (`360 ms`).
-pub const VOICEPRINT_ONSET_MIN_FRAMES: usize = 36;
+pub const DEFAULT_VOICEPRINT_THRESHOLD: f32 = 0.46;
+/// Minimum user-configurable voiceprint similarity threshold.
+pub const VOICEPRINT_MIN_THRESHOLD: f32 = 0.25;
+/// Maximum user-configurable voiceprint similarity threshold.
+pub const VOICEPRINT_MAX_THRESHOLD: f32 = 0.80;
+/// Minimum accumulated active 10 ms speech frames before first onset verification (`400 ms`).
+pub const VOICEPRINT_ONSET_MIN_FRAMES: usize = 40;
 /// Pre-roll floor (10 ms frames) kept while voiceprint gating is active (`400 ms` < 480 ms jitter cap).
 pub const VOICEPRINT_PREROLL_FLOOR_FRAMES: usize = 40;
 
 const MIN_VALID_ENROLL_FRAMES: u32 = 100;
 const QUIET_RESET_FRAMES: u32 = 30; // 300 ms
 const MAX_ENROLL_PCM_SAMPLES: usize = 96_000; // 6.0 s @ 16 kHz
-const MAX_SPEECH_RING_SAMPLES: usize = 24_000; // 1.5 s @ 16 kHz
+const MAX_SPEECH_RING_SAMPLES: usize = 40_000; // 2.5 s @ 16 kHz
 const ONSET_MIN_SAMPLES: usize = VOICEPRINT_ONSET_MIN_FRAMES * 160;
 const ONSET_RETRY_INTERVAL_FRAMES: u32 = 10;
 const TAKEOVER_MIN_RING_SAMPLES: usize = 90 * 160; // 0.90 s
 const TAKEOVER_SHORT_SAMPLES: usize = 60 * 160; // 0.60 s
-const HOLD_INTERVAL_FRAMES: u32 = 24;
+const HOLD_INTERVAL_FRAMES: u32 = 30; // 300 ms
 const HOLD_MIN_RING_SAMPLES: usize = 48 * 160; // 0.48 s
-const HOLD_WINDOW_SAMPLES: usize = 14_400; // 0.90 s
+const HOLD_WINDOW_SAMPLES: usize = 28_800; // 1.80 s
+const HOLD_SHORT_WINDOW_SAMPLES: usize = 12_800; // 0.80 s
 const MIN_ENROLL_PCM_FALLBACK: usize = 16_000; // 1.0 s
 const MULTIVIEW_MIN_PCM: usize = 48_000; // 3.0 s
 
 const AUTOCORR_WIN: usize = 320; // 20 ms @ 16 kHz
 const AUTOCORR_MIN_LAG: usize = 40; // ~400 Hz
 const AUTOCORR_MAX_LAG: usize = 228; // ~70 Hz
+
+/// Computes the duration-aware onset verification threshold.
+/// Short `0.40 s` onset slices have slightly lower cosine similarity than full `>=1.0 s` windows,
+/// so the threshold smoothly ramps down by up to `0.04` below `1.00 s` without letting short
+/// impostor syllables slip through.
+#[inline]
+pub fn effective_onset_threshold(base_threshold: f32, active_samples: usize) -> f32 {
+    let t = base_threshold.clamp(VOICEPRINT_MIN_THRESHOLD, VOICEPRINT_MAX_THRESHOLD);
+    let dur_s = active_samples as f32 / 16_000.0;
+    let short_frac = ((1.00 - dur_s) / (1.00 - 0.40)).clamp(0.0, 1.0);
+    (t - 0.04 * short_frac).max(VOICEPRINT_MIN_THRESHOLD)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpeakerVoiceprint {
@@ -95,8 +112,9 @@ enum WorkerReq {
         generation: u64,
         profile: Box<SpeakerVoiceprint>,
         pcm_16k: Vec<f32>,
+        win_samples: usize,
         short_pcm_16k: Option<Vec<f32>>,
-        takeover_thresh: f32,
+        short_thresh: f32,
         is_hold: bool,
     },
     Shutdown,
@@ -110,8 +128,9 @@ enum WorkerRes {
     VerifyDone {
         generation: u64,
         full_sim: Option<f32>,
+        win_samples: usize,
         short_sim: Option<f32>,
-        takeover_thresh: f32,
+        short_thresh: f32,
         is_hold: bool,
     },
 }
@@ -198,8 +217,9 @@ fn worker_loop(req_rx: Receiver<WorkerReq>, res_tx: Sender<WorkerRes>) {
                 generation,
                 profile,
                 pcm_16k,
+                win_samples,
                 short_pcm_16k,
-                takeover_thresh,
+                short_thresh,
                 is_hold,
             } => {
                 let r = runner.get_or_insert_with(CamPlusRunner::new);
@@ -214,8 +234,9 @@ fn worker_loop(req_rx: Receiver<WorkerReq>, res_tx: Sender<WorkerRes>) {
                     .send(WorkerRes::VerifyDone {
                         generation,
                         full_sim,
+                        win_samples,
                         short_sim,
-                        takeover_thresh,
+                        short_thresh,
                         is_hold,
                     })
                     .is_err()
@@ -304,6 +325,8 @@ pub struct VoiceprintEngine {
     frames_since_dispatch: u32,
     has_utterance_score: bool,
     verified_score: f32,
+    verified_samples: usize,
+    hold_short_failed: bool,
 }
 
 impl Default for VoiceprintEngine {
@@ -358,6 +381,8 @@ impl VoiceprintEngine {
             frames_since_dispatch: 0,
             has_utterance_score: false,
             verified_score: -1.0,
+            verified_samples: 0,
+            hold_short_failed: false,
         }
     }
 
@@ -435,6 +460,8 @@ impl VoiceprintEngine {
         self.frames_since_dispatch = 0;
         self.has_utterance_score = false;
         self.verified_score = -1.0;
+        self.verified_samples = 0;
+        self.hold_short_failed = false;
     }
 
     fn push_tonality_window(&mut self, pcm_16k: &[f32]) {
@@ -487,27 +514,43 @@ impl VoiceprintEngine {
     fn apply_verify_result(
         &mut self,
         full_sim: Option<f32>,
+        win_samples: usize,
         short_sim: Option<f32>,
-        takeover_thresh: f32,
+        short_thresh: f32,
         is_hold: bool,
     ) {
-        if !is_hold && let Some(s) = short_sim && s >= takeover_thresh {
-            if self.speech_ring.len() > TAKEOVER_SHORT_SAMPLES {
-                let drop = self.speech_ring.len() - TAKEOVER_SHORT_SAMPLES;
-                self.speech_ring.drain(0..drop);
+        if !is_hold {
+            if let Some(s) = short_sim
+                && s >= short_thresh
+            {
+                if self.speech_ring.len() > TAKEOVER_SHORT_SAMPLES {
+                    let drop = self.speech_ring.len() - TAKEOVER_SHORT_SAMPLES;
+                    self.speech_ring.drain(0..drop);
+                }
+                self.verified_score = s;
+                self.verified_samples = TAKEOVER_SHORT_SAMPLES;
+                self.has_utterance_score = true;
+                self.hold_short_failed = false;
+                return;
             }
-            self.verified_score = s;
-            self.has_utterance_score = true;
+            if let Some(sim) = full_sim {
+                self.verified_score = sim;
+                self.verified_samples = win_samples;
+                self.has_utterance_score = true;
+                self.hold_short_failed = false;
+            }
             return;
         }
         if let Some(sim) = full_sim {
-            if is_hold && self.has_utterance_score {
-                self.verified_score = self.verified_score * 0.30 + sim * 0.70;
+            self.verified_score = if self.has_utterance_score {
+                self.verified_score * 0.25 + sim * 0.75
             } else {
-                self.verified_score = sim;
-            }
+                sim
+            };
+            self.verified_samples = win_samples;
             self.has_utterance_score = true;
         }
+        self.hold_short_failed = short_sim.is_some_and(|s| s < short_thresh);
     }
 
     fn drain_results(&mut self) -> Option<SpeakerVoiceprint> {
@@ -536,15 +579,16 @@ impl VoiceprintEngine {
                 WorkerRes::VerifyDone {
                     generation,
                     full_sim,
+                    win_samples,
                     short_sim,
-                    takeover_thresh,
+                    short_thresh,
                     is_hold,
                 } => {
                     self.in_flight_verify = self.in_flight_verify.saturating_sub(1);
                     if generation != self.verify_gen {
                         continue;
                     }
-                    self.apply_verify_result(full_sim, short_sim, takeover_thresh, is_hold);
+                    self.apply_verify_result(full_sim, win_samples, short_sim, short_thresh, is_hold);
                 }
             }
         }
@@ -566,12 +610,12 @@ impl VoiceprintEngine {
 
         self.push_tonality_window(pcm_16k);
         let (frame_rms, zcr) = slice_rms_and_zcr(pcm_16k);
-        if vad_prob >= 0.50 && clean_rms_db >= -55.0 && frame_rms >= 1e-3 && zcr < 0.42 {
+        if vad_prob >= 0.35 && clean_rms_db >= -66.0 && frame_rms >= 2.5e-4 {
             append_capped(&mut self.enroll_pcm, pcm_16k, MAX_ENROLL_PCM_SAMPLES);
         }
-        if vad_prob >= 0.65
-            && clean_rms_db >= -55.0
-            && frame_rms >= 1e-3
+        if vad_prob >= 0.60
+            && clean_rms_db >= -66.0
+            && frame_rms >= 2.5e-4
             && zcr < 0.35
             && self.autocorr_peak() >= 0.25
         {
@@ -646,29 +690,32 @@ impl VoiceprintEngine {
         }
 
         let (frame_rms, _) = slice_rms_and_zcr(pcm_16k);
-        let is_voiced = vad_prob >= 0.30 && clean_rms_db >= -58.0 && frame_rms >= 1e-3;
+        let is_voiced = vad_prob >= 0.30 && clean_rms_db >= -66.0 && frame_rms >= 2.5e-4;
         if is_voiced {
             append_capped(&mut self.speech_ring, pcm_16k, MAX_SPEECH_RING_SAMPLES);
             self.frames_since_dispatch = self.frames_since_dispatch.saturating_add(1);
         }
 
-        let t = threshold.clamp(0.35, 0.85);
+        let t = threshold.clamp(VOICEPRINT_MIN_THRESHOLD, VOICEPRINT_MAX_THRESHOLD);
         if is_voiced && (self.sync_mode || self.in_flight_verify == 0) {
             if !gate_currently_open {
                 let should_dispatch = self.speech_ring.len() >= ONSET_MIN_SAMPLES
                     && (!self.has_utterance_score
                         || self.frames_since_dispatch >= ONSET_RETRY_INTERVAL_FRAMES);
                 if should_dispatch {
-                    let short_pcm_16k = if self.speech_ring.len() >= TAKEOVER_MIN_RING_SAMPLES
+                    let win_samples = self.speech_ring.len();
+                    let cur_eff =
+                        effective_onset_threshold(t, self.verified_samples.max(ONSET_MIN_SAMPLES));
+                    let short_pcm_16k = if win_samples >= TAKEOVER_MIN_RING_SAMPLES
                         && self.has_utterance_score
-                        && self.verified_score < t
+                        && self.verified_score < cur_eff
                     {
-                        let len = self.speech_ring.len();
-                        Some(self.speech_ring[len - TAKEOVER_SHORT_SAMPLES..].to_vec())
+                        Some(self.speech_ring[win_samples - TAKEOVER_SHORT_SAMPLES..].to_vec())
                     } else {
                         None
                     };
-                    let takeover_thresh = (t + 0.03).min(0.88);
+                    let short_thresh =
+                        (effective_onset_threshold(t, TAKEOVER_SHORT_SAMPLES) + 0.03).min(0.85);
                     self.frames_since_dispatch = 0;
                     if self.sync_mode {
                         let runner = self.sync_runner.get_or_insert_with(CamPlusRunner::new);
@@ -680,15 +727,22 @@ impl VoiceprintEngine {
                                 .embed_16k(&slice)
                                 .map(|emb| profile.cosine_similarity(&emb))
                         });
-                        self.apply_verify_result(full_sim, short_sim, takeover_thresh, false);
+                        self.apply_verify_result(
+                            full_sim,
+                            win_samples,
+                            short_sim,
+                            short_thresh,
+                            false,
+                        );
                     } else if let Some(tx) = &self.req_tx {
                         let sent = tx
                             .send(WorkerReq::Verify {
                                 generation: self.verify_gen,
                                 profile: Box::new(profile),
                                 pcm_16k: self.speech_ring.clone(),
+                                win_samples,
                                 short_pcm_16k,
-                                takeover_thresh,
+                                short_thresh,
                                 is_hold: false,
                             })
                             .is_ok();
@@ -703,21 +757,41 @@ impl VoiceprintEngine {
                 let len = self.speech_ring.len();
                 let start = len.saturating_sub(HOLD_WINDOW_SAMPLES);
                 let hold_slice = &self.speech_ring[start..len];
+                let win_samples = hold_slice.len();
+                let short_pcm_16k = if len >= HOLD_SHORT_WINDOW_SAMPLES + 3_200 {
+                    Some(self.speech_ring[len - HOLD_SHORT_WINDOW_SAMPLES..].to_vec())
+                } else {
+                    None
+                };
+                let short_thresh =
+                    (effective_onset_threshold(t, HOLD_SHORT_WINDOW_SAMPLES) - 0.14).max(0.20);
                 self.frames_since_dispatch = 0;
                 if self.sync_mode {
                     let runner = self.sync_runner.get_or_insert_with(CamPlusRunner::new);
                     let full_sim = runner
                         .embed_16k(hold_slice)
                         .map(|emb| profile.cosine_similarity(&emb));
-                    self.apply_verify_result(full_sim, None, 1.0, true);
+                    let short_sim = short_pcm_16k.and_then(|slice| {
+                        runner
+                            .embed_16k(&slice)
+                            .map(|emb| profile.cosine_similarity(&emb))
+                    });
+                    self.apply_verify_result(
+                        full_sim,
+                        win_samples,
+                        short_sim,
+                        short_thresh,
+                        true,
+                    );
                 } else if let Some(tx) = &self.req_tx {
                     let sent = tx
                         .send(WorkerReq::Verify {
                             generation: self.verify_gen,
                             profile: Box::new(profile),
                             pcm_16k: hold_slice.to_vec(),
-                            short_pcm_16k: None,
-                            takeover_thresh: 1.0,
+                            win_samples,
+                            short_pcm_16k,
+                            short_thresh,
                             is_hold: true,
                         })
                         .is_ok();
@@ -728,8 +802,13 @@ impl VoiceprintEngine {
             }
         }
 
-        let onset_ok = self.has_utterance_score && self.verified_score >= t;
-        let hold_ok = !self.has_utterance_score || self.verified_score >= (t - 0.08).max(0.28);
+        let eff_onset = effective_onset_threshold(t, self.verified_samples.max(ONSET_MIN_SAMPLES));
+        let eff_hold =
+            (effective_onset_threshold(t, self.verified_samples.max(HOLD_MIN_RING_SAMPLES)) - 0.08)
+                .max(0.22);
+        let onset_ok = self.has_utterance_score && self.verified_score >= eff_onset;
+        let hold_ok =
+            !self.has_utterance_score || (!self.hold_short_failed && self.verified_score >= eff_hold);
         let score = if self.has_utterance_score {
             self.verified_score.clamp(0.0, 1.0)
         } else {
@@ -819,6 +898,26 @@ mod tests {
     }
 
     #[test]
+    fn effective_onset_threshold_monotonic_and_bounded() {
+        let short = effective_onset_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 6_400); // 0.40 s
+        let mid = effective_onset_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 11_200); // 0.70 s
+        let full = effective_onset_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 16_000); // 1.00 s
+        let longer = effective_onset_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 40_000); // 2.50 s
+        assert!((short - (DEFAULT_VOICEPRINT_THRESHOLD - 0.04)).abs() < 1e-5);
+        assert!(short < mid && mid < full);
+        assert!((full - DEFAULT_VOICEPRINT_THRESHOLD).abs() < 1e-5);
+        assert!((longer - DEFAULT_VOICEPRINT_THRESHOLD).abs() < 1e-5);
+        assert_eq!(
+            effective_onset_threshold(VOICEPRINT_MIN_THRESHOLD, 1_600),
+            VOICEPRINT_MIN_THRESHOLD
+        );
+        assert_eq!(
+            effective_onset_threshold(1.2, 40_000),
+            VOICEPRINT_MAX_THRESHOLD
+        );
+    }
+
+    #[test]
     fn async_worker_roundtrip_and_stale_generation_discard() {
         let mut eng = VoiceprintEngine::new();
         let profile = SpeakerVoiceprint {
@@ -832,9 +931,13 @@ mod tests {
         for (i, s) in frame.iter_mut().enumerate() {
             *s = 0.15 * (std::f32::consts::TAU * 160.0 * i as f32 / 16_000.0).sin();
         }
+        let min_onset = effective_onset_threshold(
+            DEFAULT_VOICEPRINT_THRESHOLD,
+            VOICEPRINT_ONSET_MIN_FRAMES * 160,
+        );
         for _ in 0..40 {
             let r = eng.evaluate_16k(&frame, 0.9, -20.0, DEFAULT_VOICEPRINT_THRESHOLD, false);
-            assert!(!r.onset_ok || r.score >= DEFAULT_VOICEPRINT_THRESHOLD);
+            assert!(!r.onset_ok || r.score >= min_onset);
         }
         // Reset immediately increments generation so any in-flight result is discarded cleanly.
         eng.reset_utterance();
@@ -938,7 +1041,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires downloaded Chinese speaker WAVs in /tmp/vp_research"]
+    #[ignore = "requires downloaded Chinese/English speaker WAVs in /tmp/vp_research"]
     fn real_chinese_tx_pipeline_voiceprint_discriminates_speakers() {
         use crate::denoise::DeepFilterStrength;
         use crate::diagnostics::AtomicAudioDiagnostics;
@@ -946,22 +1049,12 @@ mod tests {
         use crate::vad::VadGateReason;
         use crate::FRAME_SAMPLES_10MS;
 
-        let enroll_sets = [
-            (
-                "fangjun",
-                &[
-                    "/tmp/vp_research/fangjun-sr-1.wav",
-                    "/tmp/vp_research/fangjun-sr-2.wav",
-                    "/tmp/vp_research/fangjun-sr-3.wav",
-                ][..],
-            ),
-            (
-                "leijun",
-                &[
-                    "/tmp/vp_research/leijun-sr-1.wav",
-                    "/tmp/vp_research/leijun-sr-2.wav",
-                ][..],
-            ),
+        let single_enrolls = [
+            ("fangjun", "/tmp/vp_research/fangjun-sr-2.wav"),
+            ("leijun", "/tmp/vp_research/leijun-sr-1.wav"),
+            ("liudehua", "/tmp/vp_research/liudehua-sr-2.wav"),
+            ("cn1", "/tmp/vp_research/3d/speaker1_a_cn_16k.wav"),
+            ("en1", "/tmp/vp_research/3d/speaker1_a_en_16k.wav"),
         ];
         let test_files = [
             ("fangjun", "/tmp/vp_research/fangjun-test-sr-1.wav"),
@@ -971,30 +1064,38 @@ mod tests {
             ("leijun", "/tmp/vp_research/leijun-test-sr-3.wav"),
             ("liudehua", "/tmp/vp_research/liudehua-test-sr-1.wav"),
             ("liudehua", "/tmp/vp_research/liudehua-test-sr-2.wav"),
+            ("cn1", "/tmp/vp_research/3d/speaker1_b_cn_16k.wav"),
+            ("cn2", "/tmp/vp_research/3d/speaker2_a_cn_16k.wav"),
+            ("en1", "/tmp/vp_research/3d/speaker1_b_en_16k.wav"),
+            ("en2", "/tmp/vp_research/3d/speaker2_a_en_16k.wav"),
         ];
 
-        for (owner, enroll_paths) in enroll_sets {
-            let base_cfg = TxConfig {
+        let mut enrolled_profiles = Vec::new();
+        for (owner, enroll_path) in single_enrolls {
+            let enroll_cfg = TxConfig {
                 transmit_mode: TransmitMode::Vad,
-                denoise_strength: DeepFilterStrength::Off,
+                denoise_strength: DeepFilterStrength::Balanced18dB,
                 enable_hpf: true,
-                enable_agc2: false,
+                enable_agc2: true,
                 vad_min_db: -60.0,
                 voiceprint_enabled: true,
                 voiceprint_threshold: DEFAULT_VOICEPRINT_THRESHOLD,
                 speaker_profile: None,
                 ..TxConfig::default()
             };
-            let mut tx = TxPipeline::new(base_cfg).unwrap();
+            let mut tx = TxPipeline::new(enroll_cfg).unwrap();
             tx.set_voiceprint_sync_mode(true);
             let diag = AtomicAudioDiagnostics::new();
             tx.start_voiceprint_enroll();
 
+            let single_pcm_48k = upsample_16k_to_48k(&read_wav_16k_mono(enroll_path));
             let mut profile = None;
-            'enroll: for path in enroll_paths {
-                let pcm_48k = upsample_16k_to_48k(&read_wav_16k_mono(path));
-                for frame in pcm_48k.as_chunks::<FRAME_SAMPLES_10MS>().0 {
-                    assert!(tx.process_capture_10ms(frame, false, false, Some(&diag)).is_none());
+            'enroll: for _pass in 0..4 {
+                for frame in single_pcm_48k.as_chunks::<FRAME_SAMPLES_10MS>().0 {
+                    assert!(
+                        tx.process_capture_10ms(frame, false, false, Some(&diag))
+                            .is_none()
+                    );
                     if let Some(p) = tx.take_completed_voiceprint() {
                         profile = Some(p);
                         break 'enroll;
@@ -1003,54 +1104,119 @@ mod tests {
             }
             let profile = profile.unwrap_or_else(|| panic!("enrollment failed for {owner}"));
             println!(
-                "\n=== Enrolled {owner} (frames={}, self_sim={:.3}) ===",
+                "\n=== Enrolled {owner} from {enroll_path} (frames={}, self_sim={:.3}) ===",
                 profile.sample_frames, profile.enroll_self_sim
             );
             assert!(profile.is_valid());
+            enrolled_profiles.push((owner, profile));
+        }
 
-            for (spk, test_path) in test_files {
-                let eval_cfg = TxConfig {
-                    speaker_profile: Some(profile),
-                    ..base_cfg
-                };
-                let mut eval_tx = TxPipeline::new(eval_cfg).unwrap();
-                eval_tx.set_voiceprint_sync_mode(true);
-                let eval_diag = AtomicAudioDiagnostics::new();
+        let loaded_tests: Vec<(&str, &str, Vec<f32>)> = test_files
+            .iter()
+            .map(|&(spk, test_path)| {
                 let pcm_48k = upsample_16k_to_48k(&read_wav_16k_mono(test_path));
-                let mut emitted = 0usize;
-                let mut max_score = -1.0f32;
-                let mut saw_vp_block = false;
-                for frame in pcm_48k.as_chunks::<FRAME_SAMPLES_10MS>().0 {
-                    if eval_tx
-                        .process_capture_10ms(frame, false, false, Some(&eval_diag))
-                        .is_some()
-                    {
-                        emitted += 1;
-                        while eval_tx.take_pending_packet().is_some() {
-                            emitted += 1;
-                        }
-                    }
-                    let snap = eval_diag.snapshot();
-                    max_score = max_score.max(snap.voiceprint_score);
-                    if snap.vad_gate_reason == VadGateReason::BlockedByVoiceprint as u8 {
-                        saw_vp_block = true;
-                    }
+                (spk, test_path, pcm_48k)
+            })
+            .collect();
+
+        let scenarios = [
+            ("Clean (Bal18)", DeepFilterStrength::Balanced18dB, 0.0f32),
+            ("Quiet -24dB (Bal18)", DeepFilterStrength::Balanced18dB, -24.0f32),
+            ("Mismatched DF3 (Bal18->Max)", DeepFilterStrength::Max, 0.0f32),
+        ];
+
+        for (sc_name, df_strength, gain_db) in scenarios {
+            println!("\n--- Scenario: {sc_name} (threshold={DEFAULT_VOICEPRINT_THRESHOLD:.2}) ---");
+            let gain = 10.0f32.powf(gain_db / 20.0);
+            let owner_results: Vec<(Vec<String>, Option<String>)> = std::thread::scope(|s| {
+                let handles: Vec<_> = enrolled_profiles
+                    .iter()
+                    .map(|&(owner, profile)| {
+                        let loaded_tests = &loaded_tests;
+                        s.spawn(move || {
+                            let mut lines = Vec::with_capacity(loaded_tests.len());
+                            let mut first_failure = None;
+                            for (spk, test_path, raw_pcm_48k) in loaded_tests {
+                                let eval_cfg = TxConfig {
+                                    transmit_mode: TransmitMode::Vad,
+                                    denoise_strength: df_strength,
+                                    enable_hpf: true,
+                                    enable_agc2: true,
+                                    vad_min_db: -60.0,
+                                    voiceprint_enabled: true,
+                                    voiceprint_threshold: DEFAULT_VOICEPRINT_THRESHOLD,
+                                    speaker_profile: Some(profile),
+                                    ..TxConfig::default()
+                                };
+                                let mut eval_tx = TxPipeline::new(eval_cfg).unwrap();
+                                eval_tx.set_voiceprint_sync_mode(true);
+                                let eval_diag = AtomicAudioDiagnostics::new();
+                                let pcm_48k: Vec<f32> = raw_pcm_48k
+                                    .iter()
+                                    .map(|&sample| (sample * gain).clamp(-0.99, 0.99))
+                                    .collect();
+                                let mut emitted = 0usize;
+                                let mut max_score = -1.0f32;
+                                let mut saw_vp_block = false;
+                                for frame in pcm_48k.as_chunks::<FRAME_SAMPLES_10MS>().0 {
+                                    if eval_tx
+                                        .process_capture_10ms(frame, false, false, Some(&eval_diag))
+                                        .is_some()
+                                    {
+                                        emitted += 1;
+                                        while eval_tx.take_pending_packet().is_some() {
+                                            emitted += 1;
+                                        }
+                                    }
+                                    let snap = eval_diag.snapshot();
+                                    max_score = max_score.max(snap.voiceprint_score);
+                                    if snap.vad_gate_reason == VadGateReason::BlockedByVoiceprint as u8
+                                    {
+                                        saw_vp_block = true;
+                                    }
+                                }
+                                let short = test_path.rsplit('/').next().unwrap_or(test_path);
+                                lines.push(format!(
+                                    "  owner={owner:<8} test={short:<24} (true={spk:<8}): emitted={emitted:3} pkts, max_score={max_score:.3}, blocked={saw_vp_block}"
+                                ));
+                                if first_failure.is_none() {
+                                    if *spk == owner {
+                                        if emitted == 0 {
+                                            first_failure = Some(format!(
+                                                "[{sc_name}] enrolled owner {owner} was rejected on {test_path} (max_score={max_score:.3})"
+                                            ));
+                                        }
+                                    } else if emitted != 0 {
+                                        first_failure = Some(format!(
+                                            "[{sc_name}] impostor {spk} leaked {emitted} pkts against {owner} on {test_path} (max_score={max_score:.3})"
+                                        ));
+                                    }
+                                }
+                            }
+                            (lines, first_failure)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("owner eval thread panicked"))
+                    .collect()
+            });
+
+            let mut failures = Vec::new();
+            for (lines, failure) in owner_results {
+                for line in lines {
+                    println!("{line}");
                 }
-                println!(
-                    "  test {test_path:<40} (true={spk:<8}): emitted={emitted:3} pkts, max_score={max_score:.3}, blocked={saw_vp_block}"
-                );
-                if spk == owner {
-                    assert!(
-                        emitted > 0,
-                        "enrolled owner {owner} was rejected on {test_path} (max_score={max_score:.3})"
-                    );
-                } else {
-                    assert_eq!(
-                        emitted, 0,
-                        "impostor {spk} leaked {emitted} pkts against {owner} on {test_path} (max_score={max_score:.3})"
-                    );
+                if let Some(msg) = failure {
+                    failures.push(msg);
                 }
             }
+            assert!(
+                failures.is_empty(),
+                "scenario {sc_name} failures:\n{}",
+                failures.join("\n")
+            );
         }
     }
 }

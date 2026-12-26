@@ -64,6 +64,7 @@ pub use tx_pipeline::{TransmitMode, TxConfig, TxEncodedPacket, TxNsLevel, TxPipe
 pub use vad::{DEFAULT_PREROLL_MS, MAX_PREROLL_FRAMES, SileroVadGate, VadDecision, VadGateReason};
 pub use voiceprint::{
     DEFAULT_VOICEPRINT_THRESHOLD, SpeakerVoiceprint, VOICEPRINT_EMBED_DIM,
-    VOICEPRINT_ENROLL_TARGET_FRAMES, VOICEPRINT_ONSET_MIN_FRAMES, VOICEPRINT_PREROLL_FLOOR_FRAMES,
-    VOICEPRINT_PROFILE_VERSION, VoiceprintEngine, VoiceprintVerifyResult,
+    VOICEPRINT_ENROLL_TARGET_FRAMES, VOICEPRINT_MAX_THRESHOLD, VOICEPRINT_MIN_THRESHOLD,
+    VOICEPRINT_ONSET_MIN_FRAMES, VOICEPRINT_PREROLL_FLOOR_FRAMES, VOICEPRINT_PROFILE_VERSION,
+    VoiceprintEngine, VoiceprintVerifyResult, effective_onset_threshold,
 };

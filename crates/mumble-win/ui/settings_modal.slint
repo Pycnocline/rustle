@@ -254,7 +254,7 @@ export component SettingsModal inherits Rectangle {
     in property <bool> set-vp-has-profile: false;
     in property <bool> set-vp-legacy: false;
     in property <int> set-vp-frames: 0;
-    in-out property <float> set-vp-thresh-pct: 52.0;
+    in-out property <float> set-vp-thresh-pct: 46.0;
     in property <bool> set-vp-enrolling: false;
     in property <float> set-vp-enroll-pct: 0.0;
     in property <float> set-live-rms-norm: 0.0;
@@ -773,17 +773,21 @@ export component SettingsModal inherits Rectangle {
                                                     ? Theme.surface-alt
                                                     : (root.set-live-gate-reason == 1
                                                         ? Theme.ok-soft
-                                                        : (root.set-live-gate-reason == 2 || root.set-live-gate-reason == 3
-                                                            ? Theme.warn-soft
-                                                            : Theme.surface-alt));
+                                                        : (root.set-live-gate-reason == 3 && root.set-live-vp-score < 0.0
+                                                            ? Theme.accent-soft
+                                                            : (root.set-live-gate-reason == 2 || root.set-live-gate-reason == 3
+                                                                ? Theme.warn-soft
+                                                                : Theme.surface-alt)));
                                                 border-width: 1px;
                                                 border-color: !root.set-live-audio-active
                                                     ? Theme.border
                                                     : (root.set-live-gate-reason == 1
                                                         ? Theme.ok-border
-                                                        : (root.set-live-gate-reason == 2 || root.set-live-gate-reason == 3
-                                                            ? Theme.warn-border
-                                                            : Theme.border));
+                                                        : (root.set-live-gate-reason == 3 && root.set-live-vp-score < 0.0
+                                                            ? Theme.accent-border
+                                                            : (root.set-live-gate-reason == 2 || root.set-live-gate-reason == 3
+                                                                ? Theme.warn-border
+                                                                : Theme.border)));
                                                 HorizontalLayout {
                                                     padding-left: 6px;
                                                     padding-right: 6px;
@@ -795,7 +799,9 @@ export component SettingsModal inherits Rectangle {
                                                                 : (root.set-live-gate-reason == 2
                                                                     ? (I18n.zh ? "音量低于门槛" : "Below floor")
                                                                     : (root.set-live-gate-reason == 3
-                                                                        ? (I18n.zh ? "声纹不匹配" : "Voice mismatch")
+                                                                        ? (root.set-live-vp-score < 0.0
+                                                                            ? (I18n.zh ? "声纹检测中" : "Checking…")
+                                                                            : (I18n.zh ? "声纹不匹配" : "Voice mismatch"))
                                                                         : (I18n.zh ? "静默" : "Idle"))));
                                                         font-size: Theme.fs-label-sm;
                                                         font-weight: 500;
@@ -803,9 +809,11 @@ export component SettingsModal inherits Rectangle {
                                                             ? Theme.text-muted
                                                             : (root.set-live-gate-reason == 1
                                                                 ? Theme.ok-text
-                                                                : (root.set-live-gate-reason == 2 || root.set-live-gate-reason == 3
-                                                                    ? Theme.warn-text
-                                                                    : Theme.text-muted));
+                                                                : (root.set-live-gate-reason == 3 && root.set-live-vp-score < 0.0
+                                                                    ? Theme.accent-soft-text
+                                                                    : (root.set-live-gate-reason == 2 || root.set-live-gate-reason == 3
+                                                                        ? Theme.warn-text
+                                                                        : Theme.text-muted)));
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -854,9 +862,11 @@ export component SettingsModal inherits Rectangle {
                                                     border-radius: 4px;
                                                     background: root.set-live-gate-reason == 1
                                                         ? Theme.ok
-                                                        : (root.set-live-gate-reason == 2 || root.set-live-gate-reason == 3
-                                                            ? Theme.warn
-                                                            : Theme.accent);
+                                                        : (root.set-live-gate-reason == 3 && root.set-live-vp-score < 0.0
+                                                            ? Theme.accent
+                                                            : (root.set-live-gate-reason == 2 || root.set-live-gate-reason == 3
+                                                                ? Theme.warn
+                                                                : Theme.accent));
                                                 }
 
                                                 if root.set-tx-idx == 1 && root.set-vad-min-db > -59.5 : Rectangle {
@@ -869,7 +879,7 @@ export component SettingsModal inherits Rectangle {
                                             }
                                         }
                                         Text {
-                                            width: 56px;
+                                            width: (root.set-tx-idx == 1 && root.set-vp-has-profile && root.set-vp-enabled) ? 74px : 56px;
                                             text: root.set-live-rms-text;
                                             font-family: Theme.font-mono;
                                             font-size: Theme.fs-mono-sm;
@@ -914,14 +924,69 @@ export component SettingsModal inherits Rectangle {
                                             }
                                         }
                                         Text {
-                                            width: root.set-live-vp-score >= 0.0 ? 108px : 56px;
-                                            text: Math.round(clamp(root.set-live-vad-prob, 0.0, 1.0) * 100.0) + "%"
-                                                + (root.set-live-vp-score >= 0.0
-                                                    ? ((I18n.zh ? " · 声纹 " : " · VP ") + Math.round(clamp(root.set-live-vp-score, 0.0, 1.0) * 100.0) + "%")
-                                                    : "");
+                                            width: (root.set-tx-idx == 1 && root.set-vp-has-profile && root.set-vp-enabled) ? 74px : 56px;
+                                            text: Math.round(clamp(root.set-live-vad-prob, 0.0, 1.0) * 100.0) + "%";
                                             font-family: Theme.font-mono;
                                             font-size: Theme.fs-mono-sm;
                                             color: Theme.text-muted;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    // Dedicated speaker voiceprint similarity meter (0..100%) with strictness marker
+                                    if root.set-tx-idx == 1 && root.set-vp-has-profile && root.set-vp-enabled : HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { width: 62px; text: I18n.zh ? "声纹匹配" : "Voiceprint"; font-size: Theme.fs-label-sm; color: Theme.text-muted; vertical-alignment: center; }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            alignment: center;
+                                            Rectangle {
+                                                height: 6px;
+                                                border-radius: 3px;
+                                                background: Theme.slider-track;
+                                                clip: true;
+
+                                                Rectangle {
+                                                    x: 0px;
+                                                    y: 0px;
+                                                    width: root.set-live-vp-score >= 0.0
+                                                        ? parent.width * clamp(root.set-live-vp-score, 0.0, 1.0)
+                                                        : 0px;
+                                                    height: parent.height;
+                                                    border-radius: 3px;
+                                                    background: root.set-live-gate-reason == 1
+                                                        ? Theme.ok
+                                                        : (root.set-live-gate-reason == 3 && root.set-live-vp-score >= 0.0
+                                                            ? Theme.warn
+                                                            : (root.set-live-vp-score * 100.0 >= root.set-vp-thresh-pct
+                                                                ? Theme.ok
+                                                                : Theme.accent));
+                                                }
+
+                                                Rectangle {
+                                                    x: clamp((parent.width - 2px) * clamp(root.set-vp-thresh-pct / 100.0, 0.0, 1.0), 0px, parent.width - 2px);
+                                                    y: 0px;
+                                                    width: 2px;
+                                                    height: parent.height;
+                                                    background: Theme.text;
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            width: 74px;
+                                            text: (root.set-live-vp-score >= 0.0
+                                                ? (Math.round(clamp(root.set-live-vp-score, 0.0, 1.0) * 100.0) + "%")
+                                                : "--")
+                                                + " / " + Math.round(root.set-vp-thresh-pct) + "%";
+                                            font-family: Theme.font-mono;
+                                            font-size: Theme.fs-mono-sm;
+                                            color: root.set-live-vp-score < 0.0
+                                                ? Theme.text-muted
+                                                : (root.set-live-gate-reason == 1
+                                                    ? Theme.ok-text
+                                                    : (root.set-live-gate-reason == 3 ? Theme.warn-text : Theme.text));
                                             horizontal-alignment: right;
                                             vertical-alignment: center;
                                         }
@@ -1109,6 +1174,43 @@ export component SettingsModal inherits Rectangle {
                                                 ? Theme.ok-text
                                                 : (root.set-vp-legacy ? Theme.warn-text : Theme.text-muted);
                                             wrap: word-wrap;
+                                        }
+                                        if root.set-vp-has-profile && root.set-vp-enabled && !root.set-vp-enrolling : VerticalLayout {
+                                            spacing: 3px;
+                                            HorizontalLayout {
+                                                spacing: 12px;
+                                                Text { width: 96px; text: I18n.zh ? "声纹匹配严格度" : "Strictness"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    alignment: center;
+                                                    AppSlider {
+                                                        minimum: 25.0;
+                                                        maximum: 80.0;
+                                                        step: 1.0;
+                                                        value <=> root.set-vp-thresh-pct;
+                                                        changed(_v) => { root.preview-audio-changed(); }
+                                                    }
+                                                }
+                                                Text {
+                                                    width: 60px;
+                                                    text: Math.round(root.set-vp-thresh-pct) + "%";
+                                                    font-family: Theme.font-mono;
+                                                    font-size: Theme.fs-mono-sm;
+                                                    color: Theme.text;
+                                                    horizontal-alignment: right;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            Text {
+                                                width: 100%;
+                                                text: I18n.zh
+                                                    ? "默认 46%；本人说话容易被拦请适当调低，旁人声音误触发请适当调高。"
+                                                    : "Default 46%. Lower if your own voice is blocked; raise if bystanders trigger.";
+                                                font-size: Theme.fs-label-sm;
+                                                color: Theme.text-muted;
+                                                wrap: word-wrap;
+                                            }
                                         }
                                     }
                                 }
@@ -1342,23 +1444,6 @@ export component SettingsModal inherits Rectangle {
                                             horizontal-alignment: right;
                                             vertical-alignment: center;
                                         }
-                                    }
-
-                                    HorizontalLayout {
-                                        spacing: 12px;
-                                        Text { width: 96px; text: I18n.zh ? "声纹匹配严格度" : "Voiceprint"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
-                                        VerticalLayout {
-                                            horizontal-stretch: 1; min-width: 0px; alignment: center;
-                                            AppSlider {
-                                                minimum: 35.0;
-                                                maximum: 85.0;
-                                                step: 1.0;
-                                                disabled: !root.set-vp-has-profile || !root.set-vp-enabled;
-                                                value <=> root.set-vp-thresh-pct;
-                                                changed(_v) => { root.preview-audio-changed(); }
-                                            }
-                                        }
-                                        Text { width: 64px; text: Math.round(root.set-vp-thresh-pct) + "%"; font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
                                     }
                                 }
 

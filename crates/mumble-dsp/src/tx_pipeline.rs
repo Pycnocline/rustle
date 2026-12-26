@@ -15,6 +15,7 @@ use bytes::Bytes;
 use crate::codec::{TxRedundancyMode, VoiceEncoder};
 use crate::denoise::{DeepFilterEngine, DeepFilterStrength};
 use crate::diagnostics::{AtomicAudioDiagnostics, linear_to_dbfs};
+use crate::resampler::Decimator3to1;
 use crate::vad::{DEFAULT_PREROLL_MS, MAX_PREROLL_FRAMES, SileroVadGate, VadGateReason};
 use crate::voiceprint::{
     DEFAULT_VOICEPRINT_THRESHOLD, SpeakerVoiceprint, VOICEPRINT_PREROLL_FLOOR_FRAMES,
@@ -250,6 +251,11 @@ pub struct TxPipeline {
     simple_hpf: SimpleHpf80Hz,
     vad: Option<SileroVadGate>,
     voiceprint: Option<Box<VoiceprintEngine>>,
+    vp_decimator: Decimator3to1,
+    vp_decim_scratch: [f32; 160],
+    vp_pre_delay: [[f32; 160]; 2],
+    vp_pre_delay_pos: usize,
+    vp_pre_delay_filled: usize,
     completed_voiceprint: Option<SpeakerVoiceprint>,
     encoder: VoiceEncoder,
     hpf_10ms: [f32; FRAME_SAMPLES_10MS],
@@ -333,6 +339,11 @@ impl TxPipeline {
             simple_hpf: SimpleHpf80Hz::new(),
             vad,
             voiceprint,
+            vp_decimator: Decimator3to1::new(),
+            vp_decim_scratch: [0.0; 160],
+            vp_pre_delay: [[0.0; 160]; 2],
+            vp_pre_delay_pos: 0,
+            vp_pre_delay_filled: 0,
             completed_voiceprint: None,
             encoder,
             hpf_10ms: [0.0; FRAME_SAMPLES_10MS],
@@ -399,8 +410,43 @@ impl TxPipeline {
         }
     }
 
+    fn reset_vp_frontend(&mut self) {
+        self.vp_decimator.reset();
+        self.vp_decim_scratch.fill(0.0);
+        self.vp_pre_delay = [[0.0; 160]; 2];
+        self.vp_pre_delay_pos = 0;
+        self.vp_pre_delay_filled = 0;
+    }
+
+    fn feed_vp_pre_df_10ms(
+        &mut self,
+        pre_df_48k: &[f32; FRAME_SAMPLES_10MS],
+        use_df_delay: bool,
+    ) -> [f32; 160] {
+        let produced = self
+            .vp_decimator
+            .process_48k_to_16k(pre_df_48k, &mut self.vp_decim_scratch);
+        let mut cur = [0.0f32; 160];
+        let n = produced.min(160);
+        cur[..n].copy_from_slice(&self.vp_decim_scratch[..n]);
+        if !use_df_delay {
+            return cur;
+        }
+        let slot = self.vp_pre_delay_pos;
+        let out = if self.vp_pre_delay_filled >= 2 {
+            self.vp_pre_delay[slot]
+        } else {
+            self.vp_pre_delay_filled += 1;
+            [0.0; 160]
+        };
+        self.vp_pre_delay[slot] = cur;
+        self.vp_pre_delay_pos = (slot + 1) % 2;
+        out
+    }
+
     pub fn start_voiceprint_enroll(&mut self) {
         self.completed_voiceprint = None;
+        self.reset_vp_frontend();
         if self.voiceprint.is_none() {
             self.voiceprint = Some(self.make_voiceprint_engine());
         }
@@ -420,6 +466,7 @@ impl TxPipeline {
     }
 
     pub fn cancel_voiceprint_enroll(&mut self) {
+        self.reset_vp_frontend();
         if let Some(vp) = self.voiceprint.as_mut() {
             vp.cancel_enroll();
         }
@@ -483,8 +530,14 @@ impl TxPipeline {
         let bitrate_changed = self.config.bitrate_bps != config.bitrate_bps;
         let red_changed = self.config.redundancy_mode != config.redundancy_mode;
         let profile_changed = self.config.speaker_profile != config.speaker_profile;
+        let df_enabled_changed =
+            self.config.denoise_strength.is_enabled() != config.denoise_strength.is_enabled();
         self.config = config;
         self.mic_gain_lin = Self::calc_mic_gain_lin(config.mic_gain_db);
+
+        if mode_changed || df_enabled_changed || profile_changed {
+            self.reset_vp_frontend();
+        }
 
         let enrolling = self.is_voiceprint_enrolling();
         if config.voiceprint_enabled && config.speaker_profile.is_some() {
@@ -723,6 +776,7 @@ impl TxPipeline {
             if let Some(vp) = self.voiceprint.as_mut() {
                 vp.reset_utterance();
             }
+            self.reset_vp_frontend();
             self.processed_10ms.fill(0.0);
             if let Some(vad) = self.vad.as_mut() {
                 vad.reset();
@@ -786,8 +840,22 @@ impl TxPipeline {
             self.processed_10ms.copy_from_slice(&self.gained_10ms);
         }
 
+        // Tap post-HPF/Gain/AEC3, pre-DF3 16 kHz audio (delay-aligned to DF3 lookahead)
+        // so DeepFilterNet3 spectral suppression never distorts speaker embeddings.
+        let need_vp_audio = enrolling
+            || (self.config.transmit_mode == TransmitMode::Vad
+                && self.config.voiceprint_enabled
+                && self.config.speaker_profile.is_some());
+        let vp_pcm_16k = if need_vp_audio {
+            let use_df_delay = self.df_engine.is_some();
+            let pre_df_48k = self.processed_10ms;
+            self.feed_vp_pre_df_10ms(&pre_df_48k, use_df_delay)
+        } else {
+            [0.0; 160]
+        };
+
         // Stage 3b: Continuous DeepFilterNet3 AI Denoise + Dereverb so room noise floor
-        // stays tracked and Silero VAD / voiceprint always evaluate clean speech.
+        // stays tracked and Silero VAD / TX speech always evaluate clean audio.
         let mut inst_ns_reduction_db = 0.0f32;
         let inst_rms = if let Some(df) = self.df_engine.as_mut() {
             let pre_rms = frame_rms(&self.processed_10ms);
@@ -821,12 +889,13 @@ impl TxPipeline {
                     self.config.vad_preroll_ms,
                 )
             });
-            let (vad_prob, pcm_16k) = vad.feed_and_score_10ms(&self.processed_10ms);
+            let (vad_prob, _post_df_16k) = vad.feed_and_score_10ms(&self.processed_10ms);
             let (still_enrolling, enroll_pct) = if let Some(vp) = self.voiceprint.as_mut() {
-                if let Some(done) = vp.push_enroll_frame(pcm_16k, vad_prob, gate_rms_db) {
+                if let Some(done) = vp.push_enroll_frame(&vp_pcm_16k, vad_prob, gate_rms_db) {
                     self.completed_voiceprint = Some(done);
                     vp.set_profile(Some(done));
                     vad.reset();
+                    self.reset_vp_frontend();
                     // Keep enrolling=true at 100% until EngineCmd::VoiceprintEnrolled commits cfg.
                     (true, 100)
                 } else {
@@ -873,10 +942,11 @@ impl TxPipeline {
                         if let Some(vp) = self.voiceprint.as_mut() {
                             vp.reset_utterance();
                         }
+                        self.reset_vp_frontend();
                         (true, 1.0, true, false, VadGateReason::Open, -1.0)
                     } else {
                         let gate_was_open = vad.is_open();
-                        let (vad_prob, pcm_16k) = vad.feed_and_score_10ms(&self.processed_10ms);
+                        let (vad_prob, _post_df_16k) = vad.feed_and_score_10ms(&self.processed_10ms);
                         let (level_onset_ok, level_hold_ok) = if self.config.vad_min_db <= -59.5 {
                             (true, true)
                         } else {
@@ -891,7 +961,7 @@ impl TxPipeline {
                                 && let Some(vp_eng) = self.voiceprint.as_mut()
                             {
                                 let vp = vp_eng.evaluate_16k(
-                                    pcm_16k,
+                                    &vp_pcm_16k,
                                     vad_prob,
                                     gate_rms_db,
                                     self.config.voiceprint_threshold,
@@ -1908,5 +1978,136 @@ mod tests {
             "expected continuous transmission of quiet clean speech, got {gate_open_frames}/135"
         );
         assert!(emitted_packets >= 60, "expected >=60 Opus packets, got {emitted_packets}");
+    }
+
+    fn synth_syllabic_speech_48k(duration_s: f32, target_rms: f32) -> Vec<f32> {
+        const VOWELS: [(f32, f32, f32); 4] = [
+            (730.0, 1090.0, 2440.0),
+            (270.0, 2290.0, 3010.0),
+            (530.0, 1840.0, 2480.0),
+            (300.0, 870.0, 2240.0),
+        ];
+        let sr = 48_000.0f32;
+        let n_frames = ((duration_s * 100.0).round() as usize).max(1);
+        let mut raw = vec![0.0f32; n_frames * FRAME_SAMPLES_10MS];
+        let mut phase = 0.0f32;
+        let mut seed = 0x1357_2468u32;
+        let mut active_sq = 0.0f32;
+        let mut active_n = 0usize;
+
+        for (i, s) in raw.iter_mut().enumerate() {
+            let t = i as f32 / sr;
+            let syl = ((t * 4.0) as usize) % VOWELS.len();
+            let frac = (t * 4.0).fract();
+            let (f1, f2, f3) = VOWELS[syl];
+            let f0 = 125.0 + 25.0 * (TAU * 0.9 * t).sin() + 10.0 * (TAU * 2.3 * t).cos();
+            phase += f0 / sr;
+            if phase >= 1.0 {
+                phase -= 1.0;
+            }
+            let env = if frac < 0.08 {
+                frac / 0.08
+            } else if frac < 0.75 {
+                1.0
+            } else if frac < 0.85 {
+                (0.85 - frac) / 0.10
+            } else {
+                0.0
+            };
+            let mut v = 0.0f32;
+            for h in 1..30 {
+                let f = f0 * h as f32;
+                let g1 = (-((f - f1) / 90.0).powi(2)).exp();
+                let g2 = 0.65 * (-((f - f2) / 130.0).powi(2)).exp();
+                let g3 = 0.30 * (-((f - f3) / 180.0).powi(2)).exp();
+                let tilt = 1.0 / (1.0 + (f / 1200.0));
+                v += (g1 + g2 + g3) * tilt * (TAU * h as f32 * phase).sin();
+            }
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let wn = ((seed >> 8) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+            let fric = if frac < 0.10 { wn * 0.10 * env } else { 0.0 };
+            let sample = v * env + fric;
+            *s = sample;
+            if (0.15..0.70).contains(&frac) {
+                active_sq += sample * sample;
+                active_n += 1;
+            }
+        }
+        let active_rms = (active_sq / active_n.max(1) as f32).sqrt().max(1e-6);
+        let gain = target_rms / active_rms;
+        for s in &mut raw {
+            *s = (*s * gain).clamp(-0.95, 0.95);
+        }
+        raw
+    }
+
+    #[test]
+    fn tx_pipeline_voiceprint_survives_df3_strength_changes_and_quiet_mic() {
+        let base_cfg = TxConfig {
+            transmit_mode: TransmitMode::Vad,
+            denoise_strength: DeepFilterStrength::Balanced18dB,
+            enable_hpf: true,
+            enable_agc2: true,
+            vad_threshold: 0.45,
+            vad_min_db: -60.0,
+            vad_preroll_ms: 120,
+            voiceprint_enabled: true,
+            voiceprint_threshold: DEFAULT_VOICEPRINT_THRESHOLD,
+            speaker_profile: None,
+            ..TxConfig::default()
+        };
+        let mut tx = TxPipeline::new(base_cfg).unwrap();
+        tx.set_voiceprint_sync_mode(true);
+        let diag = AtomicAudioDiagnostics::new();
+        tx.set_vad_prob_override(Some(0.92));
+
+        let spk = synth_syllabic_speech_48k(7.5, 0.10);
+        tx.start_voiceprint_enroll();
+        let mut profile = None;
+        for arr in spk.as_chunks::<FRAME_SAMPLES_10MS>().0 {
+            assert!(tx.process_capture_10ms(arr, false, false, Some(&diag)).is_none());
+            if let Some(p) = tx.take_completed_voiceprint() {
+                profile = Some(p);
+                break;
+            }
+        }
+        let profile = profile.expect("enrollment under Balanced18dB should succeed");
+        assert!(profile.is_valid());
+
+        for (label, strength, gain_db) in [
+            ("Max", DeepFilterStrength::Max, 0.0f32),
+            ("Off", DeepFilterStrength::Off, 0.0f32),
+            ("Quiet -24dB", DeepFilterStrength::Balanced18dB, -24.0f32),
+        ] {
+            let mut eval_tx = TxPipeline::new(TxConfig {
+                denoise_strength: strength,
+                speaker_profile: Some(profile),
+                ..base_cfg
+            })
+            .unwrap();
+            eval_tx.set_voiceprint_sync_mode(true);
+            eval_tx.set_vad_prob_override(Some(0.92));
+            let eval_diag = AtomicAudioDiagnostics::new();
+            let scale = 10.0f32.powf(gain_db / 20.0);
+            let eval_pcm: Vec<f32> = spk[..96_000].iter().map(|&s| s * scale).collect();
+            let mut emitted = 0usize;
+            let mut max_score = -1.0f32;
+            for arr in eval_pcm.as_chunks::<FRAME_SAMPLES_10MS>().0 {
+                if eval_tx
+                    .process_capture_10ms(arr, false, false, Some(&eval_diag))
+                    .is_some()
+                {
+                    emitted += 1;
+                    while eval_tx.take_pending_packet().is_some() {
+                        emitted += 1;
+                    }
+                }
+                max_score = max_score.max(eval_diag.snapshot().voiceprint_score);
+            }
+            assert!(
+                emitted > 0 && max_score > 0.85,
+                "[{label}] expected strong owner match, got emitted={emitted}, max_score={max_score:.3}"
+            );
+        }
     }
 }

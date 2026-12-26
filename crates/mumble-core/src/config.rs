@@ -7,7 +7,7 @@ use mumble_dsp::{
     DeEsserMode, DeepFilterStrength, MixerConfig, OpusDecoderConfig, OpusDecoderEnhanceMode,
     RxEqPreset, SpatialConfig, SpatialSeatMode, SpatialStrength, SpeakerVoiceprint, TransmitMode,
     TxConfig, TxRedundancyMode, UserRxNsOverride, UserSpatialSeatOverride, VOICEPRINT_EMBED_DIM,
-    VOICEPRINT_PROFILE_VERSION,
+    VOICEPRINT_MAX_THRESHOLD, VOICEPRINT_MIN_THRESHOLD, VOICEPRINT_PROFILE_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
@@ -502,6 +502,10 @@ impl From<SpeakerVoiceprint> for ConfigSpeakerVoiceprint {
     }
 }
 
+/// Calibration schema version for `AudioSettings::voiceprint_threshold`.
+/// Bumping this resets uncalibrated thresholds from legacy MFCC / pre-duration-aware CAM++ builds.
+pub const VOICEPRINT_CALIB_VERSION: u8 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AudioSettings {
     /// None = Default device with Windows Automatic Stream Routing.
@@ -542,6 +546,8 @@ pub struct AudioSettings {
     pub voiceprint_enabled: bool,
     #[serde(default = "default_voiceprint_threshold")]
     pub voiceprint_threshold: f32,
+    #[serde(default)]
+    pub voiceprint_calib_version: u8,
     #[serde(default)]
     pub speaker_profile: Option<ConfigSpeakerVoiceprint>,
     #[serde(default = "default_bitrate")]
@@ -637,6 +643,7 @@ impl Default for AudioSettings {
             vad_preroll_ms: DEFAULT_PREROLL_MS,
             voiceprint_enabled: false,
             voiceprint_threshold: default_voiceprint_threshold(),
+            voiceprint_calib_version: VOICEPRINT_CALIB_VERSION,
             speaker_profile: None,
             opus_bitrate_bps: 40_000,
             tx_redundancy_mode: ConfigTxRedundancyMode::AutoAdaptive,
@@ -705,6 +712,19 @@ pub fn mumble_bitrate_bounds(max_bandwidth_bps: Option<u32>, force_tcp: bool) ->
 }
 
 impl AudioSettings {
+    /// Migrates legacy/uncalibrated voiceprint thresholds (from v1.2.x MFCC or pre-duration-aware
+    /// v1.3.0 CAM++ builds) onto the current calibrated scale while preserving user-tuned values
+    /// saved under the current calibration version.
+    pub fn migrate_voiceprint_calibration(&mut self) {
+        if self.voiceprint_calib_version < VOICEPRINT_CALIB_VERSION {
+            self.voiceprint_threshold = DEFAULT_VOICEPRINT_THRESHOLD;
+            self.voiceprint_calib_version = VOICEPRINT_CALIB_VERSION;
+        }
+        self.voiceprint_threshold = self
+            .voiceprint_threshold
+            .clamp(VOICEPRINT_MIN_THRESHOLD, VOICEPRINT_MAX_THRESHOLD);
+    }
+
     pub fn to_tx_config(&self) -> TxConfig {
         let denoise_strength = if !self.enable_ns {
             DeepFilterStrength::Off
@@ -730,7 +750,9 @@ impl AudioSettings {
             mic_gain_db: self.mic_gain_db.clamp(-12.0, 24.0),
             redundancy_mode: self.tx_redundancy_mode.into(),
             voiceprint_enabled: self.voiceprint_enabled && dsp_profile.is_some(),
-            voiceprint_threshold: self.voiceprint_threshold.clamp(0.35, 0.85),
+            voiceprint_threshold: self
+                .voiceprint_threshold
+                .clamp(VOICEPRINT_MIN_THRESHOLD, VOICEPRINT_MAX_THRESHOLD),
             speaker_profile: dsp_profile,
         }
     }
@@ -1088,7 +1110,10 @@ impl AppConfig {
         let path = dir.join("config.toml");
         match fs::read_to_string(&path) {
             Ok(content) => match toml::from_str::<Self>(&content) {
-                Ok(parsed) => return parsed,
+                Ok(mut parsed) => {
+                    parsed.audio.migrate_voiceprint_calibration();
+                    return parsed;
+                }
                 Err(err) => {
                     tracing::warn!(
                         "Failed to parse {}: {err}; backing up to config.toml.bak",
@@ -1582,5 +1607,63 @@ sample_frames = 220
         let tx = decoded.audio.to_tx_config();
         assert!(tx.speaker_profile.is_none());
         assert!(!tx.voiceprint_enabled);
+    }
+
+    #[test]
+    fn voiceprint_calibration_migration_resets_legacy_and_preserves_current() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustle-vp-calib-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Legacy v2 profile with high threshold (0.72) and missing calib version -> resets to default & disables profile
+        let v2_toml = r#"
+[audio]
+voiceprint_enabled = true
+voiceprint_threshold = 0.72
+
+[audio.speaker_profile]
+version = 2
+sample_frames = 220
+"#;
+        fs::write(dir.join("config.toml"), v2_toml).unwrap();
+        let cfg_v2 = AppConfig::load_from_dir(&dir);
+        assert_eq!(cfg_v2.audio.voiceprint_calib_version, VOICEPRINT_CALIB_VERSION);
+        assert!((cfg_v2.audio.voiceprint_threshold - DEFAULT_VOICEPRINT_THRESHOLD).abs() < 1e-4);
+        assert!(!cfg_v2.audio.to_tx_config().voiceprint_enabled);
+
+        // 2. Uncalibrated v1.3.0 CAM++ profile (version = 3, threshold = 0.68, missing calib version) -> keeps valid profile, resets threshold
+        let inv_sqrt_dim = 1.0 / (VOICEPRINT_EMBED_DIM as f32).sqrt();
+        let mut v3_uncalib = AppConfig::default();
+        v3_uncalib.audio.voiceprint_enabled = true;
+        v3_uncalib.audio.voiceprint_threshold = 0.68;
+        v3_uncalib.audio.voiceprint_calib_version = 0;
+        v3_uncalib.audio.speaker_profile = Some(ConfigSpeakerVoiceprint {
+            version: VOICEPRINT_PROFILE_VERSION,
+            embedding: vec![inv_sqrt_dim; VOICEPRINT_EMBED_DIM],
+            enroll_self_sim: 0.90,
+            sample_frames: 400,
+        });
+        v3_uncalib.save_to_dir(&dir).unwrap();
+        let cfg_v3 = AppConfig::load_from_dir(&dir);
+        assert_eq!(cfg_v3.audio.voiceprint_calib_version, VOICEPRINT_CALIB_VERSION);
+        assert!((cfg_v3.audio.voiceprint_threshold - DEFAULT_VOICEPRINT_THRESHOLD).abs() < 1e-4);
+        assert!(cfg_v3.audio.to_tx_config().voiceprint_enabled);
+        assert!(cfg_v3.audio.speaker_profile.as_ref().unwrap().is_valid());
+
+        // 3. Calibrated config (calib version = current, threshold = 0.55) -> preserves user tuning
+        let mut calibrated = cfg_v3.clone();
+        calibrated.audio.voiceprint_threshold = 0.55;
+        calibrated.save_to_dir(&dir).unwrap();
+        let cfg_cur = AppConfig::load_from_dir(&dir);
+        assert_eq!(cfg_cur.audio.voiceprint_calib_version, VOICEPRINT_CALIB_VERSION);
+        assert!((cfg_cur.audio.voiceprint_threshold - 0.55).abs() < 1e-4);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -462,6 +462,16 @@ impl KaldiFbank80 {
 
     /// Computes global-mean-normalized 80-dim Kaldi log-Mel Fbank in `[80, T]` row-major layout.
     fn compute_cmn(&mut self, pcm: &[f32], out: &mut Vec<f32>) -> usize {
+        let mut sum_sq = 0.0f64;
+        for &s in pcm {
+            if s.is_finite() {
+                let v = f64::from(s);
+                sum_sq += v * v;
+            }
+        }
+        let rms = (sum_sq / pcm.len().max(1) as f64).sqrt() as f32;
+        let gain = if rms > 1e-7 { 0.1 / rms } else { 1.0 };
+
         let num_frames = if pcm.len() < FBANK_WIN_LEN {
             1
         } else {
@@ -473,7 +483,7 @@ impl KaldiFbank80 {
             let start = t * FBANK_HOP_LEN;
             for (i, dst) in self.frame_buf.iter_mut().enumerate() {
                 let s = pcm.get(start + i).copied().unwrap_or(0.0);
-                *dst = if s.is_finite() { s } else { 0.0 };
+                *dst = if s.is_finite() { s * gain } else { 0.0 };
             }
 
             // DC removal
@@ -1193,6 +1203,54 @@ mod tests {
             sim > 0.995,
             "expected CAM++ embedding volume invariance > 0.995, got {sim}"
         );
+    }
+
+    #[test]
+    fn campplus_embedding_is_gain_invariant_down_to_minus_36_db() {
+        let mut runner = CamPlusRunner::new();
+        let mut base = vec![0.0f32; 16_000];
+        let mut phase = 0.0f32;
+        const VOWELS: [(f32, f32, f32); 5] = [
+            (730.0, 1090.0, 2440.0),
+            (530.0, 1840.0, 2480.0),
+            (270.0, 2290.0, 3010.0),
+            (570.0, 840.0, 2410.0),
+            (300.0, 870.0, 2240.0),
+        ];
+        for (i, out) in base.iter_mut().enumerate() {
+            let t = i as f32 / SAMPLE_RATE_16K;
+            let (f1, f2, f3) = VOWELS[(i / 3_200) % VOWELS.len()];
+            let f0 = 135.0 + 18.0 * (TAU * 2.5 * t).sin();
+            phase += f0 / SAMPLE_RATE_16K;
+            if phase >= 1.0 {
+                phase -= 1.0;
+            }
+            let mut v = 0.0f32;
+            for h in 1..28 {
+                let f = f0 * h as f32;
+                if f >= 7_800.0 {
+                    break;
+                }
+                let g1 = (-((f - f1) / 95.0).powi(2)).exp();
+                let g2 = 0.65 * (-((f - f2) / 140.0).powi(2)).exp();
+                let g3 = 0.30 * (-((f - f3) / 190.0).powi(2)).exp();
+                let tilt = 1.0 / (1.0 + f / 1200.0);
+                v += (g1 + g2 + g3) * tilt * (TAU * h as f32 * phase).sin();
+            }
+            *out = (v * 0.10).clamp(-0.95, 0.95);
+        }
+
+        let e_ref = runner.embed_16k(&base).expect("embed 0 dB");
+        for g_db in [-24.0f32, -36.0f32] {
+            let scale = 10.0f32.powf(g_db / 20.0);
+            let scaled: Vec<f32> = base.iter().map(|&s| s * scale).collect();
+            let e = runner.embed_16k(&scaled).expect("embed scaled");
+            let sim = cosine(&e_ref, &e);
+            assert!(
+                sim > 0.999,
+                "expected gain invariance > 0.999 at {g_db} dB, got {sim}"
+            );
+        }
     }
 
     fn extract_active_speech_16k(pcm: &[f32]) -> Vec<f32> {
