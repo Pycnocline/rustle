@@ -7,6 +7,7 @@ import {
     I18n,
     ModalBackdrop,
     ModalCloseBtn,
+    ModalHeaderDragArea,
     RegisteredUserModel,
     RichBlockModel,
     RichImageModel,
@@ -28,8 +29,6 @@ export component ServerModal inherits Rectangle {
     in property <[RichBlockModel]> sh-welcome-blocks: [];
     in property <[RichLinkModel]> sh-welcome-links: [];
     in property <[RichImageModel]> sh-welcome-images: [];
-    in-out property <string> sh-own-comment: "";
-    in property <bool> sh-own-comment-loading: false;
     in property <bool> sh-self-registered: false;
     in property <bool> sh-has-cert-fp: false;
     in-out property <string> sh-new-token: "";
@@ -57,8 +56,6 @@ export component ServerModal inherits Rectangle {
     in property <[ContextActionRowModel]> context-actions: [];
 
     callback close-clicked();
-    callback save-own-comment(string);
-    callback own-comment-edited(string);
     callback copy-server-url();
     callback copy-server-cert();
     callback register-self();
@@ -68,6 +65,7 @@ export component ServerModal inherits Rectangle {
     callback refresh-ban-list();
     callback remove-ban-at(int);
     callback add-ban-clicked(string, string, string, string, string);
+    callback apply-ban-list();
     callback save-ban-list();
     callback refresh-registered-users();
     callback reg-filter-changed(string);
@@ -98,6 +96,8 @@ export component ServerModal inherits Rectangle {
         border-color: Theme.border-strong;
         clip: true;
 
+        TouchArea {}
+
         VerticalLayout {
             spacing: 0px;
 
@@ -106,6 +106,7 @@ export component ServerModal inherits Rectangle {
                 height: 48px;
                 clip: true;
                 background: Theme.surface-bar;
+                ModalHeaderDragArea { }
                 HorizontalLayout {
                     padding-left: 16px;
                     padding-right: 12px;
@@ -485,33 +486,30 @@ export component ServerModal inherits Rectangle {
 
                         Rectangle { height: 1px; background: Theme.border; }
                         SectionLabel { text: I18n.zh ? "我的账户" : "My Account"; }
-                        if root.sh-own-comment-loading : Text {
-                            text: I18n.zh ? "正在加载个人备注…" : "Loading comment…";
-                            font-size: Theme.fs-label-sm;
-                            color: Theme.accent;
-                        }
                         HorizontalLayout {
-                            spacing: 8px;
-                            AppLineEdit {
+                            spacing: 12px;
+                            Text {
                                 horizontal-stretch: 1;
                                 min-width: 0px;
-                                text <=> root.sh-own-comment;
-                                clearable: true;
-                                placeholder-text: I18n.zh ? "个人备注" : "Personal comment";
-                                edited(txt) => { root.own-comment-edited(txt); }
-                                accepted(txt) => { root.save-own-comment(txt); }
-                            }
-                            AppButton {
-                                text: I18n.zh ? "保存备注" : "Save";
-                                clicked => { root.save-own-comment(root.sh-own-comment); }
-                            }
-                            AppButton {
                                 text: root.sh-self-registered
-                                    ? (I18n.zh ? "已注册" : "Registered")
-                                    : (I18n.zh ? "注册账号" : "Register");
-                                primary: !root.sh-self-registered;
-                                disabled: root.sh-self-registered;
-                                clicked => { root.register-self(); }
+                                    ? (I18n.zh ? "当前身份已向服务器注册。" : "This identity is registered on the server.")
+                                    : (I18n.zh ? "未注册，注册后服务器将绑定你的客户端证书。" : "Unregistered. Registering binds your client certificate to this server.");
+                                font-size: Theme.fs-body-sm;
+                                color: Theme.text-muted;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                AppButton {
+                                    text: root.sh-self-registered
+                                        ? (I18n.zh ? "已注册" : "Registered")
+                                        : (I18n.zh ? "注册账号" : "Register");
+                                    primary: !root.sh-self-registered;
+                                    disabled: root.sh-self-registered;
+                                    clicked => { root.register-self(); }
+                                }
                             }
                         }
                     }
@@ -635,7 +633,8 @@ export component ServerModal inherits Rectangle {
                                 }
                             }
                             AppButton { ghost: true; text: I18n.zh ? "刷新" : "Refresh"; clicked => { root.refresh-ban-list(); } }
-                            AppButton { text: I18n.zh ? "保存" : "Save"; primary: true; clicked => { root.save-ban-list(); } }
+                            AppButton { text: I18n.zh ? "应用" : "Apply"; clicked => { root.apply-ban-list(); } }
+                            AppButton { text: I18n.zh ? "确定" : "OK"; primary: true; clicked => { root.save-ban-list(); } }
                         }
 
                         VerticalLayout {

@@ -13,6 +13,7 @@ import {
     KnownCertModel,
     ModalBackdrop,
     ModalCloseBtn,
+    ModalHeaderDragArea,
     SectionLabel,
     Theme,
     Tooltip,
@@ -222,6 +223,7 @@ export component SettingsModal inherits Rectangle {
 
     // Tab 0: Presets, Devices & Master
     in-out property <string> set-preset-notice: "";
+    in-out property <string> set-applied-notice: "";
     in property <[string]> set-in-devices: ["System Default"];
     in-out property <int> set-in-idx: 0;
     in-out property <string> set-in-val: "System Default";
@@ -393,6 +395,7 @@ export component SettingsModal inherits Rectangle {
 
     callback close-clicked();
     callback save-clicked();
+    callback apply-clicked();
     callback apply-audio-preset(int);
     callback toggle-mic-preview(bool);
     callback toggle-loopback-test(bool);
@@ -423,6 +426,7 @@ export component SettingsModal inherits Rectangle {
 
     changed set-tab => {
         set-scroll.content-y = 0px;
+        root.set-applied-notice = "";
         ComboPopup.close();
         Tooltip.hide();
         if (root.set-hotkey-capture-slot >= 0 || root.set-ptt-capturing) {
@@ -447,6 +451,8 @@ export component SettingsModal inherits Rectangle {
         border-color: Theme.border-strong;
         clip: true;
 
+        TouchArea {}
+
         VerticalLayout {
             spacing: 0px;
 
@@ -455,6 +461,7 @@ export component SettingsModal inherits Rectangle {
                 height: 48px;
                 clip: true;
                 background: Theme.surface-bar;
+                ModalHeaderDragArea { }
                 HorizontalLayout {
                     padding-left: 16px;
                     padding-right: 12px;
@@ -2701,7 +2708,7 @@ export component SettingsModal inherits Rectangle {
 
             Rectangle { height: 1px; background: Theme.border; }
 
-            // Footer (56px, surface-bar: left ghost Reset Defaults, right Cancel + Apply)
+            // Footer (56px, surface-bar: left ghost Reset Defaults, right Cancel + Apply + OK)
             Rectangle {
                 height: 56px;
                 clip: true;
@@ -2723,6 +2730,15 @@ export component SettingsModal inherits Rectangle {
 
                     Rectangle { horizontal-stretch: 1; min-width: 0px; }
 
+                    if root.set-applied-notice != "" : Text {
+                        horizontal-stretch: 0;
+                        text: root.set-applied-notice;
+                        font-size: Theme.fs-label-sm;
+                        color: Theme.ok;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
                     VerticalLayout {
                         alignment: center;
                         horizontal-stretch: 0;
@@ -2736,7 +2752,15 @@ export component SettingsModal inherits Rectangle {
                         alignment: center;
                         horizontal-stretch: 0;
                         AppButton {
-                            text: I18n.zh ? "应用设置" : "Apply";
+                            text: I18n.zh ? "应用" : "Apply";
+                            clicked => { ComboPopup.close(); Tooltip.hide(); root.apply-clicked(); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        AppButton {
+                            text: I18n.zh ? "确定" : "OK";
                             primary: true;
                             clicked => { ComboPopup.close(); Tooltip.hide(); root.save-clicked(); }
                         }

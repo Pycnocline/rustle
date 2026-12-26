@@ -8,10 +8,11 @@ use mumble_core::{
     BanView, ChannelView, ChatImage, ConfigComfortAmbience, ConfigDeEsserMode,
     ConfigDeepFilterStrength, ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigSpatialSeatMode,
     ConfigSpatialStrength, ConfigTransmitMode, ConfigTxRedundancyMode, ConnectionStatus, CueKind,
-    DecodedAvatar, NetworkSettings, PttKeyBind, RichBlockKind, RichLink, SavedServer,
-    ShortcutsConfig, TofuPrompt, TofuReason, TransportKind, TtsSettings, UiLanguage, UiSettings,
-    UiSnapshot, UiTheme, UserRxNsOverride, UserSpatialSeatOverride, UserStatsView, UserView,
-    WhisperConfig, WhisperTargetMode, extract_inline_chat_images, html_has_complex_markup,
+    DecodedAvatar, ExtractedRichImage, NetworkSettings, PttKeyBind, RichBlockKind, RichLink,
+    SavedServer, ShortcutsConfig, TofuPrompt, TofuReason, TransportKind, TtsSettings, UiLanguage,
+    UiSettings, UiSnapshot, UiTheme, UserRxNsOverride, UserSpatialSeatOverride, UserStatsView,
+    UserView, WhisperConfig, WhisperTargetMode, expand_rich_editor_images,
+    extract_inline_chat_images, extract_rich_editor_images, html_has_complex_markup_for_editor,
     html_to_rich_markdown, normalize_acl_group_target, parse_mumble_url,
     parse_rich_markdown_blocks, rich_markdown_to_mumble_html, strip_html_basic,
 };
@@ -21,7 +22,8 @@ use crate::app_ui::sync_model_rc;
 use crate::i18n::{format_ping_badge, is_zh, tr};
 use crate::{
     AclRuleModel, AppWindow, BanEntryModel, BookmarkRowModel, ContextActionRowModel, CueRowModel,
-    KnownCertModel, RegisteredUserModel, RichBlockModel, RichImageModel, RichLinkModel,
+    KnownCertModel, PendingChatImageModel, RegisteredUserModel, RichBlockModel, RichImageModel,
+    RichLinkModel,
 };
 
 pub const USER_VOL_CHOICES: &[(f32, &str)] = &[
@@ -1596,6 +1598,7 @@ pub fn open_settings_modal(
     app.set_set_ptt_val(ptt_names[ptt_idx].clone());
 
     app.set_set_preset_notice("".into());
+    app.set_set_applied_notice("".into());
     app.set_set_vad_thresh_pct((cfg.audio.vad_threshold.clamp(0.10, 0.90) * 100.0).round());
     app.set_set_vad_min_db(cfg.audio.vad_min_db.clamp(-60.0, -15.0).round());
     app.set_set_vad_hangover_ms(cfg.audio.vad_hangover_ms.clamp(100, 1500) as f32);
@@ -2718,6 +2721,16 @@ pub fn sync_user_modal_live(
         app.set_um_has_avatar_wash(false);
     }
     app.set_um_comment(user.comment.clone().unwrap_or_default().into());
+    let comment_raw = user
+        .comment_html
+        .as_deref()
+        .or(user.comment.as_deref())
+        .unwrap_or_default();
+    let comment_blocks =
+        build_rich_block_models(comment_raw, None, &user.comment_images, avatar_cache);
+    sync_model_rc(&app.get_um_comment_blocks(), comment_blocks, |m| {
+        app.set_um_comment_blocks(m)
+    });
     sync_model_rc(
         &app.get_um_comment_links(),
         rich_links_vec(&user.comment_links),
@@ -2836,10 +2849,36 @@ pub fn open_user_modal(
     move_ids
 }
 
+/// Builds the thumbnail strip model shown below a `RichTextEditor` for embedded images.
+pub fn rich_editor_images_model(
+    images: &[ExtractedRichImage],
+    avatar_cache: &mut HashMap<String, slint::Image>,
+) -> Vec<PendingChatImageModel> {
+    images
+        .iter()
+        .map(|im| {
+            let key = format!("richimg:{}", im.decoded.id);
+            let slint_img = avatar_cache
+                .entry(key)
+                .or_insert_with(|| chat_image_to_slint(&im.decoded))
+                .clone();
+            PendingChatImageModel {
+                img: slint_img,
+                label: SharedString::from(format!(
+                    "#{} · {}×{}",
+                    im.id, im.decoded.orig_width, im.decoded.orig_height
+                )),
+            }
+        })
+        .collect()
+}
+
 pub fn sync_channel_modal_live(
     app: &AppWindow,
     snap: &UiSnapshot,
     ch: &ChannelView,
+    cm_desc_loaded_src: &mut Option<String>,
+    cm_desc_images: &mut Vec<ExtractedRichImage>,
     avatar_cache: &mut HashMap<String, slint::Image>,
 ) {
     let zh = app.global::<crate::I18n>().get_zh();
@@ -2874,6 +2913,16 @@ pub fn sync_channel_modal_live(
     };
     app.set_cm_info_summary(summary.into());
     app.set_cm_description_ro(ch.description.clone().unwrap_or_default().into());
+    let raw_src = ch
+        .description_html
+        .as_deref()
+        .or(ch.description.as_deref())
+        .unwrap_or_default();
+    let desc_blocks =
+        build_rich_block_models(raw_src, None, &ch.description_images, avatar_cache);
+    sync_model_rc(&app.get_cm_desc_blocks(), desc_blocks, |m| {
+        app.set_cm_desc_blocks(m)
+    });
     sync_model_rc(
         &app.get_cm_desc_links(),
         rich_links_vec(&ch.description_links),
@@ -2884,14 +2933,15 @@ pub fn sync_channel_modal_live(
         rich_images_vec(&ch.description_images, avatar_cache),
         |m| app.set_cm_desc_images(m),
     );
-    app.set_cm_desc_loading(ch.description_hash.is_some() && ch.description_html.is_none());
-    if !app.get_cm_create_mode() && !app.get_cm_edit_desc_dirty() {
-        let raw_src = ch
-            .description_html
-            .as_deref()
-            .or(ch.description.as_deref())
-            .unwrap_or_default();
-        populate_channel_edit_desc(app, raw_src);
+    let loading = ch.description_hash.is_some() && ch.description_html.is_none();
+    app.set_cm_desc_loading(loading);
+    if !app.get_cm_create_mode()
+        && !app.get_cm_edit_desc_dirty()
+        && !loading
+        && cm_desc_loaded_src.as_deref() != Some(raw_src)
+    {
+        *cm_desc_loaded_src = Some(raw_src.to_owned());
+        populate_channel_edit_desc(app, raw_src, cm_desc_images, avatar_cache);
     }
 
     let link_names: Vec<String> = ch
@@ -2921,44 +2971,121 @@ pub fn sync_channel_modal_live(
     app.set_cm_listen_vol_val(USER_VOL_CHOICES[lv_idx].1.into());
 }
 
-/// Populates the channel description editor in HTML mode when complex markup is present
-/// (e.g. embedded images or custom styles), otherwise converts standard Mumble HTML to Markdown.
-pub fn populate_channel_edit_desc(app: &AppWindow, raw_src: &str) {
+/// Populates the channel description editor, extracting embedded base64 images into compact
+/// `rustle-img:{id}` tokens so standard HTML with images edits cleanly in Markdown mode.
+pub fn populate_channel_edit_desc(
+    app: &AppWindow,
+    raw_src: &str,
+    images_out: &mut Vec<ExtractedRichImage>,
+    avatar_cache: &mut HashMap<String, slint::Image>,
+) {
     let trimmed = raw_src.trim();
+    app.set_cm_edit_error("".into());
+    app.set_cm_edit_desc_scroll_y(0.0);
     if trimmed.is_empty() {
+        images_out.clear();
+        sync_model_rc(&app.get_cm_edit_images(), Vec::new(), |m| {
+            app.set_cm_edit_images(m)
+        });
         app.set_cm_edit_desc_html_mode(false);
         app.set_cm_edit_desc("".into());
         return;
     }
-    if html_has_complex_markup(trimmed) {
+    let (tokenized, extracted) = extract_rich_editor_images(trimmed);
+    *images_out = extracted;
+    sync_model_rc(
+        &app.get_cm_edit_images(),
+        rich_editor_images_model(images_out, avatar_cache),
+        |m| app.set_cm_edit_images(m),
+    );
+    if html_has_complex_markup_for_editor(&tokenized) {
         app.set_cm_edit_desc_html_mode(true);
-        app.set_cm_edit_desc(trimmed.into());
+        app.set_cm_edit_desc(tokenized.into());
     } else {
         app.set_cm_edit_desc_html_mode(false);
-        app.set_cm_edit_desc(html_to_rich_markdown(trimmed).into());
+        app.set_cm_edit_desc(html_to_rich_markdown(&tokenized).into());
     }
 }
 
-/// Rebuilds the preview blocks model for the channel modal Edit/Create description preview tab.
+/// Rebuilds the preview blocks model for the channel modal Edit/Create description preview tab,
+/// expanding image tokens and decoding inline images in both Markdown and HTML modes.
 pub fn sync_channel_desc_preview(
     app: &AppWindow,
     raw: &str,
     html_mode: bool,
+    editor_images: &[ExtractedRichImage],
+    preview_images_out: &mut Vec<Arc<ChatImage>>,
     avatar_cache: &mut HashMap<String, slint::Image>,
 ) {
-    let src = if html_mode {
+    let html = if html_mode {
         raw.to_owned()
     } else {
         rich_markdown_to_mumble_html(raw)
     };
-    let imgs = if html_mode {
-        extract_inline_chat_images(&src)
-    } else {
-        Vec::new()
-    };
-    let blocks = build_rich_block_models(&src, None, &imgs, avatar_cache);
+    let expanded = expand_rich_editor_images(&html, editor_images);
+    let imgs = extract_inline_chat_images(&expanded);
+    *preview_images_out = imgs.clone();
+    let blocks = build_rich_block_models(&expanded, None, &imgs, avatar_cache);
     sync_model_rc(&app.get_cm_edit_desc_preview_blocks(), blocks, |m| {
         app.set_cm_edit_desc_preview_blocks(m)
+    });
+}
+
+/// Populates the standalone personal comment editor, extracting embedded base64 images into compact
+/// `rustle-img:{id}` tokens so standard HTML with images edits cleanly in Markdown mode.
+pub fn populate_own_comment_editor(
+    app: &AppWindow,
+    raw_src: &str,
+    images_out: &mut Vec<ExtractedRichImage>,
+    avatar_cache: &mut HashMap<String, slint::Image>,
+) {
+    let trimmed = raw_src.trim();
+    app.set_oc_error("".into());
+    app.set_oc_scroll_y(0.0);
+    if trimmed.is_empty() {
+        images_out.clear();
+        sync_model_rc(&app.get_oc_images(), Vec::new(), |m| app.set_oc_images(m));
+        app.set_oc_html_mode(false);
+        app.set_oc_text("".into());
+        return;
+    }
+    let (tokenized, extracted) = extract_rich_editor_images(trimmed);
+    *images_out = extracted;
+    sync_model_rc(
+        &app.get_oc_images(),
+        rich_editor_images_model(images_out, avatar_cache),
+        |m| app.set_oc_images(m),
+    );
+    if html_has_complex_markup_for_editor(&tokenized) {
+        app.set_oc_html_mode(true);
+        app.set_oc_text(tokenized.into());
+    } else {
+        app.set_oc_html_mode(false);
+        app.set_oc_text(html_to_rich_markdown(&tokenized).into());
+    }
+}
+
+/// Rebuilds the preview blocks model for the standalone personal comment editor modal,
+/// expanding image tokens and decoding inline images in both Markdown and HTML modes.
+pub fn sync_own_comment_preview(
+    app: &AppWindow,
+    raw: &str,
+    html_mode: bool,
+    editor_images: &[ExtractedRichImage],
+    preview_images_out: &mut Vec<Arc<ChatImage>>,
+    avatar_cache: &mut HashMap<String, slint::Image>,
+) {
+    let html = if html_mode {
+        raw.to_owned()
+    } else {
+        rich_markdown_to_mumble_html(raw)
+    };
+    let expanded = expand_rich_editor_images(&html, editor_images);
+    let imgs = extract_inline_chat_images(&expanded);
+    *preview_images_out = imgs.clone();
+    let blocks = build_rich_block_models(&expanded, None, &imgs, avatar_cache);
+    sync_model_rc(&app.get_oc_preview_blocks(), blocks, |m| {
+        app.set_oc_preview_blocks(m)
     });
 }
 
@@ -3110,6 +3237,8 @@ pub fn open_channel_modal(
     app: &AppWindow,
     snap: &UiSnapshot,
     ch: &ChannelView,
+    cm_desc_loaded_src: &mut Option<String>,
+    cm_desc_images: &mut Vec<ExtractedRichImage>,
     avatar_cache: &mut HashMap<String, slint::Image>,
 ) -> Vec<u32> {
     app.set_cm_tab(0);
@@ -3117,11 +3246,23 @@ pub fn open_channel_modal(
     app.set_cm_create_mode(false);
     app.set_cm_edit_desc_dirty(false);
     app.set_cm_edit_desc_preview(false);
+    app.set_cm_edit_error("".into());
+    app.set_cm_edit_notice("".into());
+    app.set_cm_edit_desc_scroll_y(0.0);
     app.set_cm_acl_error("".into());
+    *cm_desc_loaded_src = None;
+    cm_desc_images.clear();
+    sync_model_rc(&app.get_cm_edit_images(), Vec::new(), |m| {
+        app.set_cm_edit_images(m)
+    });
     sync_model_rc(&app.get_cm_edit_desc_preview_blocks(), Vec::new(), |m| {
         app.set_cm_edit_desc_preview_blocks(m)
     });
-    sync_channel_modal_live(app, snap, ch, avatar_cache);
+    if ch.description_hash.is_some() && ch.description_html.is_none() {
+        app.set_cm_edit_desc_html_mode(false);
+        app.set_cm_edit_desc("".into());
+    }
+    sync_channel_modal_live(app, snap, ch, cm_desc_loaded_src, cm_desc_images, avatar_cache);
 
     let others: Vec<&ChannelView> = ordered_channels(snap)
         .into_iter()
@@ -3143,12 +3284,6 @@ pub fn open_channel_modal(
     sync_channel_modal_parent_list(app, snap, ch.id, &mut parent_ids, false);
 
     app.set_cm_edit_name(ch.name.clone().into());
-    let raw_src = ch
-        .description_html
-        .as_deref()
-        .or(ch.description.as_deref())
-        .unwrap_or_default();
-    populate_channel_edit_desc(app, raw_src);
     app.set_cm_edit_pos(ch.position.to_string().into());
     app.set_cm_edit_max_users(ch.max_users.unwrap_or(0).to_string().into());
     app.set_cm_edit_temp(false);
@@ -3507,7 +3642,6 @@ pub fn localize_server_list_error(err: &str, is_ban_list: bool, zh: bool) -> Str
 pub fn sync_server_hub_models(
     app: &AppWindow,
     snap: &UiSnapshot,
-    own_comment_dirty: bool,
     avatar_cache: &mut HashMap<String, slint::Image>,
 ) {
     let zh = app.global::<crate::I18n>().get_zh();
@@ -3711,17 +3845,6 @@ pub fn sync_server_hub_models(
     }
 
     app.set_sh_self_registered(own_user.is_some_and(|u| u.user_id.is_some()));
-    app.set_sh_own_comment_loading(
-        own_user.is_some_and(|u| u.comment_hash.is_some() && u.comment_html.is_none()),
-    );
-    if !own_comment_dirty {
-        let next_comment = own_user
-            .and_then(|u| u.comment_html.as_deref().or(u.comment.as_deref()))
-            .unwrap_or_default();
-        if app.get_sh_own_comment().as_str() != next_comment {
-            app.set_sh_own_comment(next_comment.into());
-        }
-    }
 
     let tokens: Vec<SharedString> = snap
         .access_tokens
@@ -3870,7 +3993,7 @@ pub fn open_server_hub_modal_tab(
     app.set_sh_ban_mins("0".into());
     app.set_sh_ban_error("".into());
     app.set_sh_ban_dirty(false);
-    sync_server_hub_models(app, snap, false, avatar_cache);
+    sync_server_hub_models(app, snap, avatar_cache);
     sync_ban_list_model(app, &snap.ban_list);
     app.invoke_dismiss_overlays();
     app.set_active_modal("server".into());

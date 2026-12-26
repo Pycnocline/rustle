@@ -4,6 +4,7 @@ import {
     I18n,
     ModalBackdrop,
     ModalCloseBtn,
+    ModalHeaderDragArea,
     RichBlockModel,
     RichImageModel,
     RichLinkModel,
@@ -39,7 +40,8 @@ export component DetailModal inherits Rectangle {
     background: transparent;
 
     ModalBackdrop {
-        TouchArea { clicked => { Tooltip.hide(); root.close-clicked(); } }
+        dismiss-on-click: true;
+        backdrop-clicked => { Tooltip.hide(); root.close-clicked(); }
     }
 
     Rectangle {
@@ -62,6 +64,7 @@ export component DetailModal inherits Rectangle {
             Rectangle {
                 height: 48px;
                 background: Theme.surface-bar;
+                ModalHeaderDragArea { }
                 HorizontalLayout {
                     padding-left: 16px;
                     padding-right: 12px;

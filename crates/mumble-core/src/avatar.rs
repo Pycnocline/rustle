@@ -798,10 +798,10 @@ fn find_data_uri_end(html: &str, start: usize) -> usize {
     .unwrap_or(rest_orig.len())
 }
 
-/// Extracts and decodes all inline `<img src="data:image/...;base64,...">` images (up to 4),
+/// Extracts and decodes all inline `<img src="data:image/...;base64,...">` images (up to 8),
 /// including Qt `QUrl::toEncoded()` percent-escaped base64 payloads used by official Mumble clients.
 pub fn extract_inline_chat_images(html: &str) -> Vec<std::sync::Arc<ChatImage>> {
-    const MAX_IMAGES: usize = 4;
+    const MAX_IMAGES: usize = 8;
     const MAX_ENCODED_BYTES: usize = 7_500_000;
     const MAX_DECODED_BYTES: usize = 5_600_000;
 
@@ -1657,6 +1657,35 @@ fn parse_markdown_plain_into(
                 continue;
             }
         }
+        if trimmed.starts_with("![")
+            && let Some(mid_rel) = trimmed[2..].find("](")
+            && trimmed.ends_with(')')
+        {
+            let mid_idx = 2 + mid_rel;
+            let url_start = mid_idx + 2;
+            let url_end = trimmed.len() - 1;
+            let url = trimmed[url_start..url_end].trim();
+            if url_end > url_start && !url.contains(')') && is_supported_link_url(url) {
+                let url_lower = url.to_ascii_lowercase();
+                if url_lower.starts_with("http://") || url_lower.starts_with("https://") {
+                    let alt = trimmed[2..mid_idx].trim();
+                    if already_emitted.insert(url_lower) {
+                        out.push(RichBlock {
+                            kind: RichBlockKind::MediaLink,
+                            text: if alt.is_empty() {
+                                format!("[IMG] {url}")
+                            } else {
+                                format!("[IMG] {alt}")
+                            },
+                            url: Some(url.to_owned()),
+                            image_index: None,
+                            heading_level: 0,
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
         let cleaned = trimmed.replace('`', "");
         out.push(RichBlock {
             kind: RichBlockKind::Paragraph,
@@ -2010,6 +2039,341 @@ pub fn html_has_complex_markup(html: &str) -> bool {
         || lower.contains("<div ")
 }
 
+/// Returns true if tokenized editor HTML contains layout/style markup that should stay in raw HTML mode.
+/// Unlike [`html_has_complex_markup`], `<img src="rustle-img:N"/>` and remote `<img>` tags are allowed
+/// in Markdown mode because the editor converts them cleanly to `![alt](src)`.
+pub fn html_has_complex_markup_for_editor(tokenized_html: &str) -> bool {
+    let lower = tokenized_html.to_ascii_lowercase();
+    lower.contains("<table")
+        || lower.contains("style=")
+        || lower.contains("<font")
+        || lower.contains("<span")
+        || lower.contains("<iframe")
+        || lower.contains("<div ")
+}
+
+/// An inline embedded `data:image/...` image extracted from a rich-text editor payload and replaced
+/// with a short `rustle-img:{id}` token while editing.
+#[derive(Clone, Debug)]
+pub struct ExtractedRichImage {
+    pub id: u32,
+    pub data_uri: String,
+    pub alt: String,
+    pub decoded: std::sync::Arc<ChatImage>,
+}
+
+fn is_supported_image_src(src: &str) -> bool {
+    let s = src.trim();
+    if s.is_empty()
+        || s.chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+    {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(id_part) = lower.strip_prefix("rustle-img:") {
+        return !id_part.is_empty() && id_part.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(rest) = lower.strip_prefix("data:image/") {
+        if let Some((subtype, b64)) = rest.split_once(";base64,") {
+            let mime = subtype.split(';').next().unwrap_or("");
+            return !mime.is_empty()
+                && mime
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'+' || b == b'.')
+                && !b64.is_empty();
+        }
+        return false;
+    }
+    if let Some(rest) = lower.strip_prefix("https://") {
+        return !rest.is_empty();
+    }
+    if let Some(rest) = lower.strip_prefix("http://") {
+        return !rest.is_empty();
+    }
+    false
+}
+
+/// Encodes raw image bytes into a normalized `data:image/...;base64,...` URI guaranteed to fit
+/// within `max_html_bytes` (including `<img src="..."/>` tag framing).
+pub fn encode_embedded_image_data_uri(
+    raw_bytes: &[u8],
+    allow_html: bool,
+    max_html_bytes: usize,
+) -> Result<(String, std::sync::Arc<ChatImage>), String> {
+    if !allow_html {
+        return Err("Server does not allow HTML or embedded images.".to_owned());
+    }
+    if raw_bytes.is_empty() {
+        return Err("Image payload is empty.".to_owned());
+    }
+    let budget = if max_html_bytes == 0 {
+        1_900_000
+    } else {
+        max_html_bytes.min(7 * 1024 * 1024)
+    };
+    if budget < 256 {
+        return Err(format!(
+            "Image exceeds server limit ({budget} bytes)."
+        ));
+    }
+    let (tag, decoded) = encode_single_chat_img_tag(raw_bytes, budget)?;
+    let uri = tag
+        .strip_prefix("<img src=\"")
+        .and_then(|s| s.strip_suffix("\"/>"))
+        .ok_or_else(|| "Unexpected encoded image tag format.".to_owned())?
+        .to_owned();
+    Ok((uri, decoded))
+}
+
+fn find_tag_end_respecting_quotes(html: &str, open_lt: usize) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    let bytes = html.as_bytes();
+    let mut i = open_lt + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn escape_html_attr(input: &str) -> String {
+    escape_html_text(input).replace('\n', " ")
+}
+
+fn sanitize_md_alt(input: &str) -> String {
+    input
+        .replace(['[', ']', '\r', '\n'], " ")
+        .trim()
+        .to_owned()
+}
+
+/// Replaces embedded `<img src="data:image/...;base64,...">` tags (up to 8, including Qt
+/// percent-encoded base64 payloads) with short `<img src="rustle-img:{id}" .../>` placeholders and
+/// returns the decoded preview images for editor thumbnail strips and re-expansion on preview/save.
+pub fn extract_rich_editor_images(html: &str) -> (String, Vec<ExtractedRichImage>) {
+    const MAX_EDITOR_IMAGES: usize = 8;
+    const MAX_ENCODED_BYTES: usize = 7_500_000;
+    const MAX_DECODED_BYTES: usize = 5_600_000;
+
+    let mut out = String::with_capacity(html.len().min(4096));
+    let mut extracted = Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < html.len() {
+        let Some(rel_lt) = html[cursor..].find('<') else {
+            out.push_str(&html[cursor..]);
+            break;
+        };
+        let lt = cursor + rel_lt;
+        out.push_str(&html[cursor..lt]);
+        let Some(gt) = find_tag_end_respecting_quotes(html, lt) else {
+            out.push_str(&html[lt..]);
+            break;
+        };
+        let raw_tag = &html[lt..=gt];
+        let inner = html[lt + 1..gt].trim();
+        let inner_trimmed = inner.trim_end_matches('/').trim();
+        let tag_name_end = inner_trimmed
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(inner_trimmed.len());
+        let tag_name_is_img = inner_trimmed[..tag_name_end].eq_ignore_ascii_case("img");
+
+        if tag_name_is_img && extracted.len() < MAX_EDITOR_IMAGES {
+            let inner_lower = inner_trimmed.to_ascii_lowercase();
+            if let Some(raw_src) = extract_tag_attr(inner_trimmed, &inner_lower, "src") {
+                let src_unesc = unescape_basic_html_entities(raw_src.trim());
+                let src_lower = src_unesc.to_ascii_lowercase();
+                if src_lower.starts_with("data:image/")
+                    && let Some(b64_marker) = src_lower.find(";base64,")
+                {
+                    let raw_subtype = src_lower[..b64_marker]
+                        .strip_prefix("data:image/")
+                        .and_then(|s| s.split(';').next())
+                        .unwrap_or("png");
+                    let mime_subtype = if !raw_subtype.is_empty()
+                        && raw_subtype
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'+')
+                    {
+                        raw_subtype
+                    } else {
+                        "png"
+                    };
+                    let raw_b64 = &src_unesc[b64_marker + ";base64,".len()..];
+                    let unescaped = if raw_b64.contains('%') || raw_b64.contains("&amp;") {
+                        std::borrow::Cow::Owned(percent_decode(&raw_b64.replace("&amp;", "&")))
+                    } else {
+                        std::borrow::Cow::Borrowed(raw_b64)
+                    };
+                    let clean_b64: String = unescaped
+                        .chars()
+                        .filter(|c| !c.is_ascii_whitespace())
+                        .collect();
+                    if let Some(bytes) =
+                        decode_base64_ascii(&clean_b64, MAX_ENCODED_BYTES, MAX_DECODED_BYTES)
+                        && let Some(decoded) =
+                            decode_chat_image(&bytes, CHAT_THUMB_MAX_DIM, Some(mime_subtype))
+                    {
+                        let alt = extract_tag_attr(inner_trimmed, &inner_lower, "alt")
+                            .map(|a| unescape_basic_html_entities(a.trim()))
+                            .unwrap_or_default();
+                        let id = (extracted.len() as u32) + 1;
+                        let data_uri = format!("data:image/{mime_subtype};base64,{clean_b64}");
+                        extracted.push(ExtractedRichImage {
+                            id,
+                            data_uri,
+                            alt: alt.clone(),
+                            decoded: std::sync::Arc::new(decoded),
+                        });
+                        if alt.is_empty() {
+                            out.push_str(&format!("<img src=\"rustle-img:{id}\"/>"));
+                        } else {
+                            out.push_str(&format!(
+                                "<img src=\"rustle-img:{id}\" alt=\"{}\"/>",
+                                escape_html_attr(&alt)
+                            ));
+                        }
+                        cursor = gt + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        out.push_str(raw_tag);
+        cursor = gt + 1;
+    }
+
+    (out, extracted)
+}
+
+/// Expands `rustle-img:{id}` tokens in HTML back into their full `data:image/...` URIs, matching
+/// exact numeric boundaries so `rustle-img:1` never collides with `rustle-img:10`.
+pub fn expand_rich_editor_images(html: &str, images: &[ExtractedRichImage]) -> String {
+    if images.is_empty() || !html.contains("rustle-img:") {
+        return html.to_owned();
+    }
+    const PREFIX: &str = "rustle-img:";
+    let mut out = String::with_capacity(html.len() + 256);
+    let mut cursor = 0usize;
+    let bytes = html.as_bytes();
+    while cursor < html.len() {
+        let Some(rel) = html[cursor..].find(PREFIX) else {
+            out.push_str(&html[cursor..]);
+            break;
+        };
+        let start = cursor + rel;
+        let id_start = start + PREFIX.len();
+        let mut id_end = id_start;
+        while id_end < bytes.len() && bytes[id_end].is_ascii_digit() {
+            id_end += 1;
+        }
+        if id_end > id_start
+            && let Ok(id) = html[id_start..id_end].parse::<u32>()
+            && let Some(found) = images.iter().find(|im| im.id == id)
+        {
+            out.push_str(&html[cursor..start]);
+            out.push_str(&found.data_uri);
+            cursor = id_end;
+        } else {
+            out.push_str(&html[cursor..id_end.max(id_start)]);
+            cursor = id_end.max(id_start);
+        }
+    }
+    out
+}
+
+/// Removes Markdown `![...](rustle-img:{id})` and HTML `<img ... src="rustle-img:{id}" ...>`
+/// references matching `image_id` exactly, collapsing resulting excess blank lines.
+pub fn strip_rich_editor_image_refs(text: &str, image_id: u32) -> String {
+    let target = format!("rustle-img:{image_id}");
+    let mut stage1 = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+
+    // Pass 1: strip Markdown ![...](rustle-img:{id})
+    while cursor < text.len() {
+        let Some(rel) = text[cursor..].find("![") else {
+            stage1.push_str(&text[cursor..]);
+            break;
+        };
+        let start = cursor + rel;
+        stage1.push_str(&text[cursor..start]);
+        if let Some(mid_rel) = text[start + 2..].find("](") {
+            let url_start = start + 2 + mid_rel + 2;
+            if let Some(close_rel) = text[url_start..].find(')') {
+                let url_end = url_start + close_rel;
+                if text[url_start..url_end].trim() == target {
+                    cursor = url_end + 1;
+                    continue;
+                }
+            }
+        }
+        stage1.push_str("![");
+        cursor = start + 2;
+    }
+
+    // Pass 2: strip HTML <img ... src="rustle-img:{id}" ...>
+    let mut stage2 = String::with_capacity(stage1.len());
+    cursor = 0;
+    while cursor < stage1.len() {
+        let Some(rel_lt) = stage1[cursor..].find('<') else {
+            stage2.push_str(&stage1[cursor..]);
+            break;
+        };
+        let lt = cursor + rel_lt;
+        stage2.push_str(&stage1[cursor..lt]);
+        let Some(gt) = find_tag_end_respecting_quotes(&stage1, lt) else {
+            stage2.push_str(&stage1[lt..]);
+            break;
+        };
+        let inner_trimmed = stage1[lt + 1..gt].trim().trim_end_matches('/').trim();
+        let tag_name_end = inner_trimmed
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(inner_trimmed.len());
+        if inner_trimmed[..tag_name_end].eq_ignore_ascii_case("img") {
+            let inner_lower = inner_trimmed.to_ascii_lowercase();
+            if let Some(src) = extract_tag_attr(inner_trimmed, &inner_lower, "src")
+                && unescape_basic_html_entities(src.trim()) == target
+            {
+                cursor = gt + 1;
+                continue;
+            }
+        }
+        stage2.push_str(&stage1[lt..=gt]);
+        cursor = gt + 1;
+    }
+
+    // Collapse runs of >= 3 newlines down to 2, and trim trailing spaces left on blank lines.
+    let lines: Vec<&str> = stage2
+        .lines()
+        .map(|l| l.trim_end_matches([' ', '\t']))
+        .collect();
+    let mut cleaned_lines: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut blank_run = 0usize;
+    for l in lines {
+        if l.is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 {
+                cleaned_lines.push("");
+            }
+        } else {
+            blank_run = 0;
+            cleaned_lines.push(l);
+        }
+    }
+    cleaned_lines.join("\n").trim().to_owned()
+}
+
 /// Converts standard Mumble HTML into readable multi-line Markdown for editing.
 /// Already-plain/Markdown inputs pass through with normalized line endings.
 pub fn html_to_rich_markdown(html: &str) -> String {
@@ -2241,6 +2605,36 @@ pub fn html_to_rich_markdown(html: &str) -> String {
                         link_text.clear();
                     }
                 }
+                "img" => {
+                    if !is_close {
+                        let body_lower = body.to_ascii_lowercase();
+                        if let Some(src_raw) = extract_tag_attr(body, &body_lower, "src") {
+                            let src = unescape_basic_html_entities(src_raw.trim());
+                            let src_trim = src.trim();
+                            if is_supported_image_src(src_trim) {
+                                let alt = extract_tag_attr(body, &body_lower, "alt")
+                                    .map(|a| sanitize_md_alt(&unescape_basic_html_entities(a.trim())))
+                                    .unwrap_or_default();
+                                let md_img = format!("![{alt}]({src_trim})");
+                                if link_href.is_some() {
+                                    if !link_text.is_empty() && !link_text.ends_with(' ') {
+                                        link_text.push(' ');
+                                    }
+                                    link_text.push_str(&md_img);
+                                } else {
+                                    ensure_quote_prefix(
+                                        &mut out,
+                                        &mut line_start,
+                                        in_quote,
+                                        in_pre,
+                                    );
+                                    out.push_str(&md_img);
+                                    line_start = false;
+                                }
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
             continue;
@@ -2307,6 +2701,34 @@ fn format_markdown_inline_html(text: &str) -> String {
             out.push_str("</code>");
             i += rel_end + 2;
             continue;
+        }
+        // Markdown image: ![alt](src)
+        if text[i..].starts_with("![")
+            && let Some(close_bracket_rel) = text[i + 2..].find("](")
+        {
+            let alt_start = i + 2;
+            let alt_end = alt_start + close_bracket_rel;
+            let src_start = alt_end + 2;
+            if let Some(close_paren_rel) = text[src_start..].find(')') {
+                let raw_alt = text[alt_start..alt_end].trim();
+                let raw_src = text[src_start..src_start + close_paren_rel].trim();
+                if is_supported_image_src(raw_src) {
+                    let esc_src = escape_html_attr(raw_src);
+                    if raw_alt.is_empty() {
+                        out.push_str("<img src=\"");
+                        out.push_str(&esc_src);
+                        out.push_str("\"/>");
+                    } else {
+                        out.push_str("<img src=\"");
+                        out.push_str(&esc_src);
+                        out.push_str("\" alt=\"");
+                        out.push_str(&escape_html_attr(raw_alt));
+                        out.push_str("\"/>");
+                    }
+                    i = src_start + close_paren_rel + 1;
+                    continue;
+                }
+            }
         }
         // Markdown link: [label](url)
         if bytes[i] == b'['
@@ -3177,5 +3599,82 @@ mod tests {
         assert!(blocks.iter().any(|b| b.kind == RichBlockKind::ListItem));
         assert!(blocks.iter().any(|b| b.kind == RichBlockKind::Code));
         assert!(blocks.iter().any(|b| b.kind == RichBlockKind::Link && b.url.as_deref() == Some("https://mumble.info/docs")));
+    }
+
+    #[test]
+    fn rich_editor_image_roundtrip_qt_escape_and_xss_safety() {
+        let img = RgbaImage::from_pixel(16, 12, image::Rgba([220, 80, 40, 255]));
+        let mut png = Vec::new();
+        PngEncoder::new_with_quality(&mut png, PngCompressionType::Fast, PngFilterType::NoFilter)
+            .write_image(img.as_raw(), 16, 12, ExtendedColorType::Rgba8)
+            .unwrap();
+
+        let (uri, decoded) = encode_embedded_image_data_uri(&png, true, 65_536)
+            .expect("valid PNG encodes to data URI");
+        assert!(uri.starts_with("data:image/png;base64,"));
+        assert_eq!((decoded.orig_width, decoded.orig_height), (16, 12));
+        assert!(encode_embedded_image_data_uri(&png, false, 65_536).is_err());
+
+        // Simulate Qt percent-escaped base64 payload (+, /, = escaped)
+        let b64 = uri.split_once(";base64,").unwrap().1;
+        let qt_b64 = b64
+            .replace('+', "%2B")
+            .replace('/', "%2F")
+            .replace('=', "%3D");
+        let html_in = format!(
+            "<h3>Title</h3><p><img src=\"data:image/png;base64,{qt_b64}\" alt=\"banner\"/></p><p><img src=\"https://example.com/a.png\" alt=\"remote\"/></p>"
+        );
+
+        let (tokenized, extracted) = extract_rich_editor_images(&html_in);
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].id, 1);
+        assert_eq!(extracted[0].alt, "banner");
+        assert!(tokenized.contains("rustle-img:1"));
+        assert!(!tokenized.contains("data:image/"));
+        assert!(!html_has_complex_markup_for_editor(&tokenized));
+
+        let md = html_to_rich_markdown(&tokenized);
+        assert!(md.contains("![banner](rustle-img:1)"));
+        assert!(md.contains("![remote](https://example.com/a.png)"));
+
+        // Plain Markdown standalone remote image becomes MediaLink without raw paragraph dupe
+        let plain_blocks = parse_rich_markdown_blocks("![remote](https://example.com/a.png)", None, 0);
+        assert_eq!(plain_blocks.len(), 1);
+        assert_eq!(plain_blocks[0].kind, RichBlockKind::MediaLink);
+        assert_eq!(plain_blocks[0].url.as_deref(), Some("https://example.com/a.png"));
+
+        let html_out = rich_markdown_to_mumble_html(&md);
+        assert!(html_out.contains("<img src=\"rustle-img:1\" alt=\"banner\"/>"));
+        assert!(html_out.contains("<img src=\"https://example.com/a.png\" alt=\"remote\"/>"));
+
+        let expanded = expand_rich_editor_images(&html_out, &extracted);
+        assert!(expanded.contains("data:image/png;base64,"));
+        let decoded_imgs = extract_inline_chat_images(&expanded);
+        assert_eq!(decoded_imgs.len(), 1);
+        let blocks = parse_rich_markdown_blocks(&expanded, None, decoded_imgs.len());
+        assert!(blocks.iter().any(|b| b.kind == RichBlockKind::Image && b.image_index == Some(0)));
+        assert!(blocks.iter().any(|b| b.kind == RichBlockKind::MediaLink && b.url.as_deref() == Some("https://example.com/a.png")));
+
+        // XSS rejection
+        let unsafe_html = rich_markdown_to_mumble_html(
+            "![x](javascript:alert(1)) ![y](data:text/html;base64,PHNjcmlwdD4=)",
+        );
+        assert!(!unsafe_html.contains("<img"));
+
+        // Exact numeric ID boundary for expand and strip
+        let mut im10 = extracted[0].clone();
+        im10.id = 10;
+        im10.data_uri = "data:image/png;base64,TEN".to_owned();
+        let multi = "![a](rustle-img:1)\n\n![b](rustle-img:10)";
+        let stripped = strip_rich_editor_image_refs(multi, 1);
+        assert!(!stripped.contains("rustle-img:1)"));
+        assert!(stripped.contains("![b](rustle-img:10)"));
+
+        let multi_html = "<img src=\"rustle-img:1\"/><img src=\"rustle-img:10\"/>";
+        let expanded_multi = expand_rich_editor_images(multi_html, &[extracted[0].clone(), im10]);
+        assert!(expanded_multi.contains(&extracted[0].data_uri));
+        assert!(expanded_multi.contains("data:image/png;base64,TEN"));
+        let stripped_html = strip_rich_editor_image_refs(multi_html, 1);
+        assert_eq!(stripped_html, "<img src=\"rustle-img:10\"/>");
     }
 }

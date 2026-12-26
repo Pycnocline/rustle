@@ -5,10 +5,14 @@ import {
     AppComboBox,
     AppLineEdit,
     AppSlider,
+    AppTextArea,
     AvatarThumb,
     I18n,
     ModalBackdrop,
     ModalCloseBtn,
+    ModalHeaderDragArea,
+    RichBlockList,
+    RichBlockModel,
     RichImageModel,
     RichLinkModel,
     SectionLabel,
@@ -33,6 +37,7 @@ export component UserModal inherits Rectangle {
     in property <string> um-badges: "";
     in property <string> um-telemetry: "";
     in property <string> um-comment: "";
+    in property <[RichBlockModel]> um-comment-blocks: [];
     in property <[RichLinkModel]> um-comment-links: [];
     in property <[RichImageModel]> um-comment-images: [];
     in property <bool> um-comment-loading: false;
@@ -96,6 +101,8 @@ export component UserModal inherits Rectangle {
         border-color: Theme.border-strong;
         clip: true;
 
+        TouchArea {}
+
         VerticalLayout {
             spacing: 0px;
 
@@ -104,6 +111,8 @@ export component UserModal inherits Rectangle {
                 height: 56px;
                 clip: true;
                 background: Theme.surface-bar;
+
+                ModalHeaderDragArea { }
 
                 if root.um-has-avatar-wash : Image {
                     x: parent.width - self.width;
@@ -495,7 +504,7 @@ export component UserModal inherits Rectangle {
                     if root.um-tab == 1 : VerticalLayout {
                         spacing: 12px;
 
-                        SectionLabel { text: I18n.zh ? "个人备注" : "Comment"; }
+                        SectionLabel { text: I18n.zh ? "个人签名" : "Comment"; }
 
                         if root.um-comment-loading : Text {
                             width: 100%;
@@ -504,93 +513,38 @@ export component UserModal inherits Rectangle {
                             color: Theme.accent;
                         }
 
-                        Text {
-                            width: 100%;
-                            text: root.um-comment != ""
-                                ? root.um-comment
-                                : ((root.um-comment-links.length == 0 && root.um-comment-images.length == 0)
-                                    ? (I18n.zh ? "未设置备注。" : "No comment set.")
-                                    : "");
-                            font-size: Theme.fs-body-sm;
-                            color: root.um-comment != "" ? Theme.text : Theme.text-muted;
-                            wrap: word-wrap;
-                        }
-
-                        if root.um-comment-links.length > 0 : VerticalLayout {
-                            spacing: 4px;
-                            for lnk in root.um-comment-links : Rectangle {
-                                height: 30px;
-                                border-radius: Theme.radius-sm;
-                                border-width: 1px;
-                                border-color: ucl-ta.has-hover ? Theme.accent-border : Theme.border;
-                                background: ucl-ta.has-hover ? Theme.surface-hover : Theme.surface-modal;
-                                HorizontalLayout {
-                                    padding-left: 8px;
-                                    padding-right: 8px;
-                                    spacing: 6px;
-                                    VerticalLayout {
-                                        alignment: center;
-                                        horizontal-stretch: 0;
-                                        VectorIcon { name: "link"; icon-size: 12px; icon-color: Theme.accent; }
-                                    }
-                                    Text {
-                                        horizontal-stretch: 1;
-                                        min-width: 0px;
-                                        text: lnk.label == lnk.url ? lnk.url : (lnk.label + " · " + lnk.url);
-                                        font-size: Theme.fs-label-sm;
-                                        color: Theme.accent;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-                                }
-                                ucl-ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.open-url(lnk.url); }
-                                }
-                            }
-                        }
-
-                        if root.um-comment-images.length > 0 : HorizontalLayout {
-                            spacing: 6px;
-                            alignment: start;
-                            for im[idx] in root.um-comment-images : Rectangle {
-                                property <float> r: min(1.0, min(140.0 / max(1.0, im.width-px), 90.0 / max(1.0, im.height-px)));
-                                width: max(36.0, im.width-px * self.r) * 1px;
-                                height: max(28.0, im.height-px * self.r) * 1px;
-                                border-radius: Theme.radius-sm;
-                                border-width: 1px;
-                                border-color: uci-ta.has-hover ? Theme.accent : Theme.border;
-                                background: Theme.surface-rail;
-                                clip: true;
-                                Image {
-                                    width: 100%;
-                                    height: 100%;
-                                    source: im.img;
-                                    image-fit: contain;
-                                }
-                                uci-ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.open-comment-image(idx); }
-                                }
-                            }
+                        RichBlockList {
+                            blocks: root.um-comment-blocks;
+                            empty-text: I18n.zh ? "未设置个人签名。" : "No comment set.";
+                            open-url(u) => { root.open-url(u); }
+                            open-image(idx) => { root.open-comment-image(idx); }
                         }
 
                         if !root.um-is-self : VerticalLayout {
                             spacing: 6px;
                             Rectangle { height: 1px; background: Theme.border; }
                             SectionLabel { text: I18n.zh ? "本地备注" : "Local Note"; }
+                            AppTextArea {
+                                height: 84px;
+                                area-height: 84px;
+                                min-area-height: 72px;
+                                text <=> root.um-local-comment;
+                                placeholder-text: I18n.zh ? "仅自己可见（支持多行）" : "Private note (multi-line)";
+                            }
                             HorizontalLayout {
                                 spacing: 8px;
-                                AppLineEdit {
-                                    horizontal-stretch: 1;
-                                    min-width: 0px;
-                                    text <=> root.um-local-comment;
-                                    clearable: true;
-                                    placeholder-text: I18n.zh ? "仅自己可见" : "Private note";
+                                alignment: end;
+                                AppButton {
+                                    text: I18n.zh ? "应用" : "Apply";
+                                    clicked => { root.save-local-comment(root.um-session, root.um-local-comment); }
                                 }
                                 AppButton {
-                                    text: I18n.zh ? "保存" : "Save";
-                                    clicked => { root.save-local-comment(root.um-session, root.um-local-comment); }
+                                    text: I18n.zh ? "确定" : "OK";
+                                    primary: true;
+                                    clicked => {
+                                        root.save-local-comment(root.um-session, root.um-local-comment);
+                                        root.close-clicked();
+                                    }
                                 }
                             }
                         }
@@ -657,7 +611,6 @@ export component UserModal inherits Rectangle {
                             alignment: start;
                             AppButton {
                                 text: I18n.zh ? "应用" : "Apply";
-                                primary: true;
                                 clicked => {
                                     root.apply-admin-user-state(
                                         root.um-session,
@@ -668,6 +621,25 @@ export component UserModal inherits Rectangle {
                                     );
                                 }
                             }
+                            AppButton {
+                                text: I18n.zh ? "确定" : "OK";
+                                primary: true;
+                                clicked => {
+                                    root.apply-admin-user-state(
+                                        root.um-session,
+                                        root.um-server-muted,
+                                        root.um-server-deafened,
+                                        root.um-server-suppress,
+                                        root.um-server-priority
+                                    );
+                                    root.close-clicked();
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
                             if !root.um-registered : AppButton {
                                 text: I18n.zh ? "注册此用户" : "Register User";
                                 clicked => { root.register-other-user(root.um-session); }

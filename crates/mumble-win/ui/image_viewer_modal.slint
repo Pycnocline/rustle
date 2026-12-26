@@ -1,4 +1,4 @@
-import { AppButton, I18n, IconBtn, ModalBackdrop, ModalCloseBtn, Theme, Tooltip } from "common.slint";
+import { AppButton, I18n, IconBtn, ModalBackdrop, ModalCloseBtn, ModalHeaderDragArea, Theme, Tooltip } from "common.slint";
 import { VectorIcon } from "icons.slint";
 
 export component ImageViewerModal inherits Rectangle {
@@ -86,7 +86,8 @@ export component ImageViewerModal inherits Rectangle {
     background: transparent;
 
     ModalBackdrop {
-        TouchArea { clicked => { Tooltip.hide(); root.close-clicked(); } }
+        dismiss-on-click: true;
+        backdrop-clicked => { Tooltip.hide(); root.close-clicked(); }
     }
 
     Rectangle {
@@ -110,6 +111,7 @@ export component ImageViewerModal inherits Rectangle {
                 height: 48px;
                 clip: true;
                 background: Theme.surface-bar;
+                ModalHeaderDragArea { }
                 HorizontalLayout {
                     padding-left: 16px;
                     padding-right: 12px;

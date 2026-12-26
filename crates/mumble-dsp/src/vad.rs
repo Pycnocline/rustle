@@ -5,6 +5,9 @@ use crate::{FRAME_SAMPLES_10MS, VAD_FRAME_SAMPLES};
 /// Maximum pre-roll capacity in 10 ms frames (`440 ms`, strictly below `AdaptiveJitterBuffer`'s 24-packet cap).
 pub const MAX_PREROLL_FRAMES: usize = 44;
 pub const DEFAULT_PREROLL_MS: u32 = 120;
+const VP_DEFERRED_QUIET_FRAMES: u32 = 45;
+const VP_DEFERRED_QUIET_PENDING_MAX: u32 = 90;
+const VP_PREROLL_FREEZE_QUIET_FRAMES: u32 = 6;
 
 /// Why the VAD gate is currently open or blocking speech onset.
 #[repr(u8)]
@@ -48,6 +51,9 @@ pub struct SileroVadGate {
     user_preroll_frames: usize,
     voiceprint_preroll_floor: usize,
     preroll_target_frames: usize,
+    vp_candidate_frames: usize,
+    vp_quiet_frames: u32,
+    preroll_frozen: bool,
     preroll: Box<[[f32; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES]>,
     preroll_write: usize,
     preroll_count: usize,
@@ -74,6 +80,9 @@ impl SileroVadGate {
             user_preroll_frames,
             voiceprint_preroll_floor: 0,
             preroll_target_frames: user_preroll_frames,
+            vp_candidate_frames: 0,
+            vp_quiet_frames: 0,
+            preroll_frozen: false,
             preroll: Box::new([[0.0; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES]),
             preroll_write: 0,
             preroll_count: 0,
@@ -136,6 +145,9 @@ impl SileroVadGate {
         self.hangover_remaining = 0;
         self.prev_open = false;
         self.quiet_closed_frames = 0;
+        self.vp_candidate_frames = 0;
+        self.vp_quiet_frames = 0;
+        self.preroll_frozen = false;
         self.preroll_write = 0;
         self.preroll_count = 0;
     }
@@ -207,6 +219,30 @@ impl SileroVadGate {
         speaker_onset_ok: bool,
         speaker_hold_ok: bool,
     ) -> VadDecision {
+        self.evaluate_gate_ex(
+            frame_48k,
+            effective_prob,
+            level_onset_ok,
+            level_hold_ok,
+            speaker_onset_ok,
+            speaker_hold_ok,
+            false,
+        )
+    }
+
+    /// Extended gate evaluation aware of whether asynchronous voiceprint verification is still
+    /// pending so short finished utterances keep their frozen pre-roll until a verdict arrives.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_gate_ex(
+        &mut self,
+        frame_48k: &[f32; FRAME_SAMPLES_10MS],
+        effective_prob: f32,
+        level_onset_ok: bool,
+        level_hold_ok: bool,
+        speaker_onset_ok: bool,
+        speaker_hold_ok: bool,
+        speaker_pending: bool,
+    ) -> VadDecision {
         // Schmitt-trigger hysteresis prevents stuttering on syllables near threshold
         let onset_thresh = self.threshold;
         let offset_thresh = (self.threshold - 0.15).max(0.08);
@@ -225,14 +261,27 @@ impl SileroVadGate {
         } else {
             speaker_onset_ok
         };
+        let quiet_limit = if speaker_pending {
+            VP_DEFERRED_QUIET_PENDING_MAX
+        } else {
+            VP_DEFERRED_QUIET_FRAMES
+        };
         let is_speech_now = prob_ok && level_ok && speaker_ok;
+        let deferred_vp_open = !self.prev_open
+            && !is_speech_now
+            && self.vp_candidate_frames > 0
+            && self.vp_quiet_frames < quiet_limit
+            && speaker_onset_ok;
         if is_speech_now {
             self.hangover_remaining = self.hangover_frames;
+        } else if deferred_vp_open {
+            // Short verified phrase just finished: flush preroll with a brief 80 ms tail.
+            self.hangover_remaining = self.hangover_frames.min(8);
         } else if self.hangover_remaining > 0 {
             self.hangover_remaining -= 1;
         }
 
-        let gate_open = is_speech_now || self.hangover_remaining > 0;
+        let gate_open = is_speech_now || deferred_vp_open || self.hangover_remaining > 0;
         let just_opened = !self.prev_open && gate_open;
         let is_terminator = self.prev_open && !gate_open;
         self.prev_open = gate_open;
@@ -248,8 +297,62 @@ impl SileroVadGate {
         }
 
         if !gate_open {
-            // Keep rolling 0-150 ms pre-roll while closed so onset preserves consonants cleanly.
-            self.push_preroll(frame_48k);
+            let freeze_preroll = self.vp_candidate_frames > 0
+                && self.vp_quiet_frames >= VP_PREROLL_FREEZE_QUIET_FRAMES
+                && effective_prob < 0.15;
+            if freeze_preroll {
+                self.preroll_frozen = true;
+            } else {
+                if self.preroll_frozen && self.vp_candidate_frames == 0 {
+                    self.preroll_count = 0;
+                }
+                self.preroll_frozen = false;
+                // Keep rolling pre-roll while closed so onset preserves consonants cleanly.
+                self.push_preroll(frame_48k);
+            }
+            if prob_ok && level_onset_ok && !speaker_onset_ok {
+                self.vp_candidate_frames = self
+                    .vp_candidate_frames
+                    .saturating_add(1)
+                    .min(MAX_PREROLL_FRAMES);
+                self.vp_quiet_frames = 0;
+            } else if self.vp_candidate_frames > 0 {
+                if effective_prob < 0.15 {
+                    self.vp_quiet_frames = self.vp_quiet_frames.saturating_add(1);
+                    if self.vp_quiet_frames >= quiet_limit {
+                        self.vp_candidate_frames = 0;
+                        self.vp_quiet_frames = 0;
+                        if self.preroll_frozen {
+                            self.preroll_count = 0;
+                            self.preroll_frozen = false;
+                        }
+                    }
+                } else {
+                    self.vp_candidate_frames = self
+                        .vp_candidate_frames
+                        .saturating_add(1)
+                        .min(MAX_PREROLL_FRAMES);
+                    self.vp_quiet_frames = 0;
+                }
+            }
+        } else if just_opened {
+            if self.voiceprint_preroll_floor > 0 && self.vp_candidate_frames > 0 {
+                let quiet_pushed = self.vp_quiet_frames.min(VP_PREROLL_FREEZE_QUIET_FRAMES) as usize;
+                let smart_frames = self
+                    .vp_candidate_frames
+                    .saturating_add(quiet_pushed)
+                    .saturating_add(self.user_preroll_frames)
+                    .min(self.preroll_target_frames);
+                self.preroll_count = self.preroll_count.min(smart_frames);
+            }
+            self.vp_candidate_frames = 0;
+            self.vp_quiet_frames = 0;
+            self.preroll_frozen = false;
+        }
+        if is_terminator {
+            self.vp_candidate_frames = 0;
+            self.vp_quiet_frames = 0;
+            self.preroll_frozen = false;
         }
 
         let gate_reason = if gate_open {
@@ -499,5 +602,191 @@ mod tests {
 
         vad.set_voiceprint_preroll_floor(0);
         assert_eq!(vad.preroll_frames(), 12);
+    }
+
+    #[test]
+    fn voiceprint_smart_preroll_trims_leading_silence_on_early_open() {
+        let mut vad = SileroVadGate::new(0.45, 300, 60); // user_preroll_frames = 6
+        vad.set_voiceprint_preroll_floor(40);
+
+        for tag in 1..=40u32 {
+            let mut f = [0.0f32; FRAME_SAMPLES_10MS];
+            f[0] = (tag as f32) * 1e-4;
+            let d = vad.evaluate_gate(&f, 0.01, true, true, false, false);
+            assert!(!d.gate_open);
+        }
+        for tag in 41..=64u32 {
+            let mut f = [0.0f32; FRAME_SAMPLES_10MS];
+            f[0] = (tag as f32) * 1e-4;
+            let d = vad.evaluate_gate(&f, 0.90, true, true, false, false);
+            assert!(!d.gate_open);
+            assert_eq!(d.gate_reason, VadGateReason::BlockedByVoiceprint);
+        }
+        let mut open_frame = [0.0f32; FRAME_SAMPLES_10MS];
+        open_frame[0] = 65.0 * 1e-4;
+        let d_open = vad.evaluate_gate(&open_frame, 0.90, true, true, true, true);
+        assert!(d_open.gate_open && d_open.just_opened);
+
+        let mut out = Box::new([[0.0f32; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES]);
+        let count = vad.take_preroll_into(&mut out);
+        assert_eq!(
+            count, 30,
+            "expected 24 candidate + 6 user preroll frames (30), got {count}"
+        );
+        for (i, slot) in out.iter().enumerate().take(count) {
+            let expected = (35 + i) as f32 * 1e-4;
+            assert!(
+                (slot[0] - expected).abs() < 1e-7,
+                "frame {i} mismatch: got {}, expected {expected}",
+                slot[0]
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_voiceprint_open_flushes_preroll_after_short_speech_ends() {
+        let mut vad = SileroVadGate::new(0.45, 420, 60); // user_preroll = 6
+        vad.set_voiceprint_preroll_floor(40);
+
+        for tag in 1..=30u32 {
+            let mut f = [0.0f32; FRAME_SAMPLES_10MS];
+            f[0] = (tag as f32) * 1e-4;
+            let d = vad.evaluate_gate(&f, 0.01, true, true, false, false);
+            assert!(!d.gate_open);
+        }
+        for tag in 31..=46u32 {
+            let mut f = [0.0f32; FRAME_SAMPLES_10MS];
+            f[0] = (tag as f32) * 1e-4;
+            let d = vad.evaluate_gate(&f, 0.90, true, true, false, false);
+            assert!(!d.gate_open);
+            assert_eq!(d.gate_reason, VadGateReason::BlockedByVoiceprint);
+        }
+        for tag in 47..=49u32 {
+            let mut f = [0.0f32; FRAME_SAMPLES_10MS];
+            f[0] = (tag as f32) * 1e-4;
+            let d = vad.evaluate_gate(&f, 0.05, false, false, false, false);
+            assert!(!d.gate_open);
+        }
+        let mut open_frame = [0.0f32; FRAME_SAMPLES_10MS];
+        open_frame[0] = 50.0 * 1e-4;
+        let d_open = vad.evaluate_gate(&open_frame, 0.05, false, false, true, true);
+        assert!(
+            d_open.gate_open && d_open.just_opened,
+            "deferred voiceprint completion right after short speech ended must open gate"
+        );
+
+        let mut out = Box::new([[0.0f32; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES]);
+        let count = vad.take_preroll_into(&mut out);
+        assert_eq!(
+            count, 25,
+            "expected 16 candidate + 3 trailing quiet + 6 user preroll = 25, got {count}"
+        );
+        for (i, slot) in out.iter().enumerate().take(count) {
+            let expected = (25 + i) as f32 * 1e-4;
+            assert!(
+                (slot[0] - expected).abs() < 1e-7,
+                "frame {i} mismatch: got {}, expected {expected}",
+                slot[0]
+            );
+        }
+
+        // Post-flush tail must close quickly (<= 10 quiet frames), not hold 420ms dead air.
+        let silence = [0.0f32; FRAME_SAMPLES_10MS];
+        let mut still_open = 0usize;
+        for _ in 0..12 {
+            if vad.evaluate_gate(&silence, 0.01, false, false, true, true).gate_open {
+                still_open += 1;
+            }
+        }
+        assert!(still_open <= 10, "expected short post-flush tail <= 10 frames, got {still_open}");
+    }
+
+    #[test]
+    fn deferred_voiceprint_freezes_preroll_and_waits_while_pending() {
+        let mut vad = SileroVadGate::new(0.45, 420, 60); // user_preroll = 6
+        vad.set_voiceprint_preroll_floor(44);
+
+        for tag in 1..=20u32 {
+            let mut f = [0.0f32; FRAME_SAMPLES_10MS];
+            f[0] = (tag as f32) * 1e-4;
+            let d = vad.evaluate_gate_ex(&f, 0.01, true, true, false, false, false);
+            assert!(!d.gate_open);
+        }
+        for tag in 21..=36u32 {
+            let mut f = [0.0f32; FRAME_SAMPLES_10MS];
+            f[0] = (tag as f32) * 1e-4;
+            let d = vad.evaluate_gate_ex(&f, 0.90, true, true, false, false, true);
+            assert!(!d.gate_open);
+            assert_eq!(d.gate_reason, VadGateReason::BlockedByVoiceprint);
+        }
+        // 35 quiet frames (350 ms) while async verification is pending: preroll freezes after 6 quiet frames.
+        for tag in 37..=71u32 {
+            let mut f = [0.0f32; FRAME_SAMPLES_10MS];
+            f[0] = (tag as f32) * 1e-4;
+            let d = vad.evaluate_gate_ex(&f, 0.05, false, false, false, false, true);
+            assert!(!d.gate_open);
+        }
+        let mut open_frame = [0.0f32; FRAME_SAMPLES_10MS];
+        open_frame[0] = 72.0 * 1e-4;
+        let d_open = vad.evaluate_gate_ex(&open_frame, 0.05, false, false, true, true, false);
+        assert!(
+            d_open.gate_open && d_open.just_opened,
+            "deferred voiceprint completion while pending at 350ms must still open gate"
+        );
+
+        let mut out = Box::new([[0.0f32; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES]);
+        let count = vad.take_preroll_into(&mut out);
+        assert_eq!(
+            count, 28,
+            "expected 16 candidate + 6 frozen-release quiet + 6 user preroll = 28, got {count}"
+        );
+        for (i, slot) in out.iter().enumerate().take(count) {
+            let expected = (15 + i) as f32 * 1e-4;
+            assert!(
+                (slot[0] - expected).abs() < 1e-7,
+                "frame {i} mismatch: got {}, expected {expected}",
+                slot[0]
+            );
+        }
+    }
+
+    #[test]
+    fn expired_frozen_preroll_is_cleared_so_rejected_speaker_never_leaks() {
+        let mut vad = SileroVadGate::new(0.45, 420, 60); // user_preroll = 6
+        vad.set_voiceprint_preroll_floor(44);
+
+        for tag in 1..=20u32 {
+            let mut f = [0.0f32; FRAME_SAMPLES_10MS];
+            f[0] = (tag as f32) * 1e-4;
+            let d = vad.evaluate_gate_ex(&f, 0.01, true, true, false, false, false);
+            assert!(!d.gate_open);
+        }
+        for tag in 21..=36u32 {
+            let mut f = [0.0f32; FRAME_SAMPLES_10MS];
+            f[0] = (tag as f32) * 1e-4;
+            let d = vad.evaluate_gate_ex(&f, 0.90, true, true, false, false, false);
+            assert!(!d.gate_open);
+            assert_eq!(d.gate_reason, VadGateReason::BlockedByVoiceprint);
+        }
+        for tag in 37..=81u32 {
+            let mut f = [0.0f32; FRAME_SAMPLES_10MS];
+            f[0] = (tag as f32) * 1e-4;
+            let d = vad.evaluate_gate_ex(&f, 0.05, false, false, false, false, false);
+            assert!(!d.gate_open);
+        }
+        let mut late_open = [0.0f32; FRAME_SAMPLES_10MS];
+        late_open[0] = 82.0 * 1e-4;
+        let d_late = vad.evaluate_gate_ex(&late_open, 0.05, false, false, true, true, false);
+        assert!(
+            !d_late.gate_open,
+            "expired candidate must not open gate after quiet timeout"
+        );
+        let mut out = Box::new([[0.0f32; FRAME_SAMPLES_10MS]; MAX_PREROLL_FRAMES]);
+        let count = vad.take_preroll_into(&mut out);
+        assert_eq!(
+            count, 1,
+            "expected expired frozen preroll to be cleared (only post-expiry frame 82 pushed), got {count}"
+        );
+        assert!((out[0][0] - 82.0 * 1e-4).abs() < 1e-7);
     }
 }

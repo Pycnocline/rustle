@@ -1,0 +1,287 @@
+import {
+    AppButton,
+    I18n,
+    ModalBackdrop,
+    ModalCloseBtn,
+    ModalHeaderDragArea,
+    Theme,
+} from "common.slint";
+import { VectorIcon } from "icons.slint";
+
+export component UpdateModal inherits Rectangle {
+    in property <length> host-width: 1000px;
+    in property <length> host-height: 680px;
+    in property <string> app-version: "";
+    in property <string> mono-font: "Consolas";
+
+    // 0=idle, 1=checking, 2=up-to-date, 3=available, 4=error, 5=downloading, 6=restarting/done
+    in-out property <int> update-check-state: 0;
+    in-out property <string> update-check-text: "";
+    in-out property <string> update-latest-version: "";
+    in-out property <string> update-download-url: "https://github.com/Pycnocline/rustle/releases";
+    in-out property <float> update-progress-pct: 0.0;
+    in-out property <bool> update-can-install: false;
+
+    callback close-clicked();
+    callback check-for-updates();
+    callback install-update();
+    callback open-url(string);
+
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    ModalBackdrop {
+        dismiss-on-click: root.update-check-state != 1 && root.update-check-state != 5 && root.update-check-state != 6;
+        backdrop-clicked => { root.close-clicked(); }
+    }
+
+    Rectangle {
+        x: (host-width - self.width) / 2;
+        y: (host-height - self.height) / 2;
+        width: min(480px, host-width - 32px);
+        height: update-layout.preferred-height;
+        border-radius: Theme.radius-md;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        background: Theme.surface-modal;
+        clip: true;
+
+        TouchArea {}
+
+        update-layout := VerticalLayout {
+            padding: 0px;
+            spacing: 0px;
+
+            // Header
+            Rectangle {
+                height: 48px;
+                clip: true;
+                background: Theme.surface-bar;
+                ModalHeaderDragArea { }
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        VectorIcon {
+                            name: "download";
+                            icon-size: 16px;
+                            icon-color: Theme.accent;
+                        }
+                    }
+                    Text {
+                        text: I18n.zh ? "检查更新" : "Check for Updates";
+                        font-size: Theme.fs-title-sm;
+                        font-weight: 600;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        ModalCloseBtn {
+                            tooltip: I18n.zh ? "关闭" : "Close";
+                            clicked => { root.close-clicked(); }
+                        }
+                    }
+                }
+                Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: Theme.border; }
+            }
+
+            // Body
+            VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                // Version summary row
+                HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Image {
+                            source: @image-url("icons/rustle-app.png");
+                            width: 32px;
+                            height: 32px;
+                            image-fit: contain;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: "Rustle";
+                            font-size: Theme.fs-title-md;
+                            font-weight: 600;
+                            color: Theme.text;
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            alignment: start;
+                            Text {
+                                text: root.app-version != ""
+                                    ? (I18n.zh ? "当前版本：v" + root.app-version : "Current: v" + root.app-version)
+                                    : (I18n.zh ? "当前版本：未知" : "Current: unknown");
+                                font-size: Theme.fs-label-sm;
+                                color: Theme.text-muted;
+                            }
+                            if root.update-latest-version != "" : Text {
+                                text: I18n.zh
+                                    ? "最新版本：v" + root.update-latest-version
+                                    : "Latest: v" + root.update-latest-version;
+                                font-size: Theme.fs-label-sm;
+                                font-weight: 600;
+                                color: root.update-check-state == 3 ? Theme.accent : Theme.ok-text;
+                            }
+                        }
+                    }
+                }
+
+                // Status & Progress card
+                Rectangle {
+                    border-radius: Theme.radius-sm;
+                    border-width: 1px;
+                    border-color: root.update-check-state == 2 || root.update-check-state == 6
+                        ? Theme.ok-border
+                        : (root.update-check-state == 3 || root.update-check-state == 5
+                            ? Theme.accent-border
+                            : (root.update-check-state == 4 ? Theme.warn-border : Theme.border));
+                    background: Theme.surface-rail;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                text: root.update-check-state == 0
+                                    ? (I18n.zh
+                                        ? "点击“检查更新”从 GitHub Releases 获取最新版本。"
+                                        : "Click Check Now to query GitHub Releases.")
+                                    : root.update-check-text;
+                                font-size: Theme.fs-body-sm;
+                                font-weight: root.update-check-state == 3 || root.update-check-state == 5 ? 500 : 400;
+                                color: root.update-check-state == 2 || root.update-check-state == 6
+                                    ? Theme.ok-text
+                                    : (root.update-check-state == 3 || root.update-check-state == 5
+                                        ? Theme.accent
+                                        : (root.update-check-state == 4 ? Theme.warn-text : Theme.text));
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                            }
+                            if root.update-check-state == 5 || root.update-check-state == 6 : Text {
+                                horizontal-stretch: 0;
+                                text: Math.round(clamp(root.update-progress-pct, 0.0, 100.0)) + "%";
+                                font-family: root.mono-font;
+                                font-size: Theme.fs-label-sm;
+                                font-weight: 600;
+                                color: root.update-check-state == 6 ? Theme.ok-text : Theme.accent;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        if root.update-check-state == 5 || root.update-check-state == 6 : Rectangle {
+                            height: 8px;
+                            border-radius: 4px;
+                            background: Theme.slider-track;
+                            clip: true;
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width * clamp(root.update-progress-pct / 100.0, 0.0, 1.0);
+                                height: 100%;
+                                border-radius: 4px;
+                                background: root.update-check-state == 6 ? Theme.ok : Theme.accent;
+                            }
+                        }
+
+                        if root.update-check-state == 3 && root.update-can-install : Text {
+                            text: I18n.zh
+                                ? "自动下载发布包、校验 SHA-256 并在完成后重启应用。"
+                                : "Downloads the release archive, verifies SHA-256, and restarts automatically.";
+                            font-size: Theme.fs-label-sm;
+                            color: Theme.text-muted;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+
+            // Footer
+            Rectangle {
+                height: 56px;
+                background: Theme.surface-bar;
+                Rectangle { y: 0px; width: 100%; height: 1px; background: Theme.border; }
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 8px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        AppButton {
+                            text: "Releases";
+                            icon-name: "link";
+                            ghost: true;
+                            clicked => {
+                                root.open-url(root.update-check-state == 3
+                                    ? root.update-download-url
+                                    : "https://github.com/Pycnocline/rustle/releases");
+                            }
+                        }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; min-width: 0px; }
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        AppButton {
+                            text: root.update-check-state == 0
+                                ? (I18n.zh ? "检查更新" : "Check Now")
+                                : (I18n.zh ? "重新检查" : "Check Again");
+                            ghost: root.update-check-state == 3;
+                            disabled: root.update-check-state == 1 || root.update-check-state == 5 || root.update-check-state == 6;
+                            clicked => { root.check-for-updates(); }
+                        }
+                    }
+                    if root.update-check-state == 3 : VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        AppButton {
+                            text: root.update-can-install
+                                ? (I18n.zh ? "立即更新" : "Update Now")
+                                : (I18n.zh ? "下载更新" : "Download");
+                            primary: true;
+                            icon-name: "download";
+                            clicked => {
+                                if (root.update-can-install) {
+                                    root.install-update();
+                                } else {
+                                    root.open-url(root.update-download-url);
+                                }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        AppButton {
+                            text: I18n.zh ? "关闭" : "Close";
+                            clicked => { root.close-clicked(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

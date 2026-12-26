@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::f32::consts::TAU;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 pub const CAMPPLUS_EMBED_DIM: usize = 192;
@@ -12,6 +13,7 @@ const FBANK_HALF_BINS: usize = FBANK_FFT_SIZE / 2; // 256
 const N_MELS: usize = 80;
 const SEG_LEN: usize = 100; // 100 frames after stride-2 TDNN (~2.0 s)
 const MIN_AUDIO_SAMPLES: usize = 1_600; // 100 ms @ 16 kHz
+const DENSE_CAP: usize = 1024;
 
 struct QuantConv {
     cout: usize,
@@ -35,6 +37,38 @@ impl QuantConv {
             }
         }
     }
+
+    fn dequant_to_f32(&self) -> F32Conv {
+        let mut weights = Vec::new();
+        self.dequant_into(&mut weights);
+        F32Conv {
+            cout: self.cout,
+            weights,
+            bias: self.bias.clone(),
+        }
+    }
+
+    /// Reorders Conv1d weights from `[cout, cin, k]` to `[cout, k, cin]` so time-major
+    /// slices `[t + kk, 0..cin]` can be copied contiguously without striding.
+    fn reorder_cin_k_to_k_cin(&mut self, cin: usize, k: usize) {
+        debug_assert_eq!(self.cin_k, cin * k);
+        let mut reordered = vec![0i8; self.weights_i8.len()];
+        for oc in 0..self.cout {
+            let base = oc * self.cin_k;
+            for c in 0..cin {
+                for kk in 0..k {
+                    reordered[base + kk * cin + c] = self.weights_i8[base + c * k + kk];
+                }
+            }
+        }
+        self.weights_i8 = reordered;
+    }
+}
+
+struct F32Conv {
+    cout: usize,
+    weights: Vec<f32>,
+    bias: Option<Vec<f32>>,
 }
 
 struct BnParams {
@@ -57,18 +91,18 @@ struct CamBlockWeights {
 }
 
 struct ResBlockWeights {
-    conv1: QuantConv,
-    conv2: QuantConv,
-    shortcut: Option<QuantConv>,
+    conv1: F32Conv,
+    conv2: F32Conv,
+    shortcut: Option<F32Conv>,
 }
 
 struct CamPlusWeights {
-    head_conv1: QuantConv,
+    head_conv1: F32Conv,
     head_l1_0: ResBlockWeights,
     head_l1_1: ResBlockWeights,
     head_l2_0: ResBlockWeights,
     head_l2_1: ResBlockWeights,
-    head_conv2: QuantConv,
+    head_conv2: F32Conv,
     tdnn: QuantConv,
     blocks: [CamBlockWeights; 3],
     dense: QuantConv,
@@ -226,39 +260,54 @@ fn parse_weights(bytes: &[u8]) -> Result<CamPlusWeights, String> {
         Ok(BnParams { scale, shift })
     }
 
-    let head_conv1 = take_conv(&mut map, "head.conv1", &[32, 1, 3, 3], true)?;
+    let head_conv1 = take_conv(&mut map, "head.conv1", &[32, 1, 3, 3], true)?.dequant_to_f32();
     let head_l1_0 = ResBlockWeights {
-        conv1: take_conv(&mut map, "head.layer1.0.conv1", &[32, 32, 3, 3], true)?,
-        conv2: take_conv(&mut map, "head.layer1.0.conv2", &[32, 32, 3, 3], true)?,
-        shortcut: Some(take_conv(
-            &mut map,
-            "head.layer1.0.shortcut",
-            &[32, 32, 1, 1],
-            true,
-        )?),
+        conv1: take_conv(&mut map, "head.layer1.0.conv1", &[32, 32, 3, 3], true)?
+            .dequant_to_f32(),
+        conv2: take_conv(&mut map, "head.layer1.0.conv2", &[32, 32, 3, 3], true)?
+            .dequant_to_f32(),
+        shortcut: Some(
+            take_conv(
+                &mut map,
+                "head.layer1.0.shortcut",
+                &[32, 32, 1, 1],
+                true,
+            )?
+            .dequant_to_f32(),
+        ),
     };
     let head_l1_1 = ResBlockWeights {
-        conv1: take_conv(&mut map, "head.layer1.1.conv1", &[32, 32, 3, 3], true)?,
-        conv2: take_conv(&mut map, "head.layer1.1.conv2", &[32, 32, 3, 3], true)?,
+        conv1: take_conv(&mut map, "head.layer1.1.conv1", &[32, 32, 3, 3], true)?
+            .dequant_to_f32(),
+        conv2: take_conv(&mut map, "head.layer1.1.conv2", &[32, 32, 3, 3], true)?
+            .dequant_to_f32(),
         shortcut: None,
     };
     let head_l2_0 = ResBlockWeights {
-        conv1: take_conv(&mut map, "head.layer2.0.conv1", &[32, 32, 3, 3], true)?,
-        conv2: take_conv(&mut map, "head.layer2.0.conv2", &[32, 32, 3, 3], true)?,
-        shortcut: Some(take_conv(
-            &mut map,
-            "head.layer2.0.shortcut",
-            &[32, 32, 1, 1],
-            true,
-        )?),
+        conv1: take_conv(&mut map, "head.layer2.0.conv1", &[32, 32, 3, 3], true)?
+            .dequant_to_f32(),
+        conv2: take_conv(&mut map, "head.layer2.0.conv2", &[32, 32, 3, 3], true)?
+            .dequant_to_f32(),
+        shortcut: Some(
+            take_conv(
+                &mut map,
+                "head.layer2.0.shortcut",
+                &[32, 32, 1, 1],
+                true,
+            )?
+            .dequant_to_f32(),
+        ),
     };
     let head_l2_1 = ResBlockWeights {
-        conv1: take_conv(&mut map, "head.layer2.1.conv1", &[32, 32, 3, 3], true)?,
-        conv2: take_conv(&mut map, "head.layer2.1.conv2", &[32, 32, 3, 3], true)?,
+        conv1: take_conv(&mut map, "head.layer2.1.conv1", &[32, 32, 3, 3], true)?
+            .dequant_to_f32(),
+        conv2: take_conv(&mut map, "head.layer2.1.conv2", &[32, 32, 3, 3], true)?
+            .dequant_to_f32(),
         shortcut: None,
     };
-    let head_conv2 = take_conv(&mut map, "head.conv2", &[32, 32, 3, 3], true)?;
-    let tdnn = take_conv(&mut map, "xvector.tdnn", &[128, 320, 5], true)?;
+    let head_conv2 = take_conv(&mut map, "head.conv2", &[32, 32, 3, 3], true)?.dequant_to_f32();
+    let mut tdnn = take_conv(&mut map, "xvector.tdnn", &[128, 320, 5], true)?;
+    tdnn.reorder_cin_k_to_k_cin(320, 5);
 
     let mut c_in = 128usize;
     let mut blocks_vec = Vec::with_capacity(3);
@@ -268,7 +317,8 @@ fn parse_weights(bytes: &[u8]) -> Result<CamPlusWeights, String> {
             let pfx = format!("xvector.block{b_idx}.tdnnd{l_idx}");
             let bn = take_bn(&mut map, &format!("{pfx}.bn"), c_in)?;
             let linear1 = take_conv(&mut map, &format!("{pfx}.linear1"), &[128, c_in, 1], true)?;
-            let local = take_conv(&mut map, &format!("{pfx}.local"), &[32, 128, 3], false)?;
+            let mut local = take_conv(&mut map, &format!("{pfx}.local"), &[32, 128, 3], false)?;
+            local.reorder_cin_k_to_k_cin(128, 3);
             let cam1 = take_conv(&mut map, &format!("{pfx}.cam1"), &[64, 128, 1], true)?;
             let cam2 = take_conv(&mut map, &format!("{pfx}.cam2"), &[32, 64, 1], true)?;
             layers.push(CamLayerWeights {
@@ -567,47 +617,345 @@ impl KaldiFbank80 {
     }
 }
 
+#[inline]
+fn gemm_i8_bt_scalar(
+    w: &QuantConv,
+    b_t: &[f32],
+    n: usize,
+    dst_t: &mut [f32],
+    dst_stride: usize,
+    relu: bool,
+) {
+    let m = w.cout;
+    let k = w.cin_k;
+    let bias = w.bias.as_deref();
+    debug_assert_eq!(b_t.len(), n * k);
+    for oc in 0..m {
+        let sc = w.scales[oc];
+        let bi = bias.map_or(0.0, |bs| bs[oc]);
+        let w_row = &w.weights_i8[oc * k..(oc + 1) * k];
+        for t in 0..n {
+            let x_row = &b_t[t * k..(t + 1) * k];
+            let mut acc = 0.0f32;
+            for (&q, &x) in w_row.iter().zip(x_row.iter()) {
+                acc += f32::from(q) * x;
+            }
+            let y = acc * sc + bi;
+            dst_t[t * dst_stride + oc] = if relu && y < 0.0 { 0.0 } else { y };
+        }
+    }
+}
+
+#[inline]
+fn dot_i8_f32_scalar(w: &[i8], x: &[f32]) -> f32 {
+    let mut acc = 0.0f32;
+    for (&q, &v) in w.iter().zip(x.iter()) {
+        acc += f32::from(q) * v;
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hsum_m256(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps(v, 1);
+    let lo = _mm256_castps256_ps128(v);
+    let sum4 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehl_ps(sum4, sum4);
+    let sum2 = _mm_add_ps(sum4, shuf);
+    let sum1 = _mm_shuffle_ps(sum2, sum2, 1);
+    _mm_cvtss_f32(_mm_add_ss(sum2, sum1))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_i8_f32_avx2(w: &[i8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let len = w.len().min(x.len());
+    let wp = w.as_ptr();
+    let xp = x.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    unsafe {
+        while i + 16 <= len {
+            let w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                wp.add(i) as *const __m128i
+            )));
+            let x0 = _mm256_loadu_ps(xp.add(i));
+            acc0 = _mm256_fmadd_ps(w0, x0, acc0);
+
+            let w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                wp.add(i + 8) as *const __m128i
+            )));
+            let x1 = _mm256_loadu_ps(xp.add(i + 8));
+            acc1 = _mm256_fmadd_ps(w1, x1, acc1);
+            i += 16;
+        }
+        if i + 8 <= len {
+            let w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                wp.add(i) as *const __m128i
+            )));
+            let x0 = _mm256_loadu_ps(xp.add(i));
+            acc0 = _mm256_fmadd_ps(w0, x0, acc0);
+            i += 8;
+        }
+        let mut sum = hsum_m256(_mm256_add_ps(acc0, acc1));
+        while i < len {
+            sum += f32::from(*wp.add(i)) * *xp.add(i);
+            i += 1;
+        }
+        sum
+    }
+}
+
+/// Fused int8-weight x f32-activation GEMM using AVX2+FMA with a `2 x 6` register tile.
+/// Expects `m % 2 == 0` and `k % 8 == 0` (guaranteed for all CAM++ TDNN/CAM/Transit layers).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gemm_i8_bt_avx2(
+    w: &QuantConv,
+    b_t: &[f32],
+    n: usize,
+    dst_t: &mut [f32],
+    dst_stride: usize,
+    relu: bool,
+) {
+    use std::arch::x86_64::*;
+    let m = w.cout;
+    let k = w.cin_k;
+    let bias = w.bias.as_deref();
+    let wp = w.weights_i8.as_ptr();
+    let bp = b_t.as_ptr();
+    let dp = dst_t.as_mut_ptr();
+
+    unsafe {
+        let mut oc = 0usize;
+        while oc + 2 <= m {
+            let w0p = wp.add(oc * k);
+            let w1p = w0p.add(k);
+            let s0 = w.scales[oc];
+            let s1 = w.scales[oc + 1];
+            let b0 = bias.map_or(0.0, |bs| bs[oc]);
+            let b1 = bias.map_or(0.0, |bs| bs[oc + 1]);
+
+            let mut t = 0usize;
+            while t + 6 <= n {
+                let bp0 = bp.add(t * k);
+                let bp1 = bp0.add(k);
+                let bp2 = bp1.add(k);
+                let bp3 = bp2.add(k);
+                let bp4 = bp3.add(k);
+                let bp5 = bp4.add(k);
+
+                let mut a00 = _mm256_setzero_ps();
+                let mut a01 = _mm256_setzero_ps();
+                let mut a02 = _mm256_setzero_ps();
+                let mut a03 = _mm256_setzero_ps();
+                let mut a04 = _mm256_setzero_ps();
+                let mut a05 = _mm256_setzero_ps();
+
+                let mut a10 = _mm256_setzero_ps();
+                let mut a11 = _mm256_setzero_ps();
+                let mut a12 = _mm256_setzero_ps();
+                let mut a13 = _mm256_setzero_ps();
+                let mut a14 = _mm256_setzero_ps();
+                let mut a15 = _mm256_setzero_ps();
+
+                let mut kk = 0usize;
+                while kk + 8 <= k {
+                    let wv0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                        w0p.add(kk) as *const __m128i,
+                    )));
+                    let wv1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                        w1p.add(kk) as *const __m128i,
+                    )));
+
+                    let bv0 = _mm256_loadu_ps(bp0.add(kk));
+                    a00 = _mm256_fmadd_ps(wv0, bv0, a00);
+                    a10 = _mm256_fmadd_ps(wv1, bv0, a10);
+
+                    let bv1 = _mm256_loadu_ps(bp1.add(kk));
+                    a01 = _mm256_fmadd_ps(wv0, bv1, a01);
+                    a11 = _mm256_fmadd_ps(wv1, bv1, a11);
+
+                    let bv2 = _mm256_loadu_ps(bp2.add(kk));
+                    a02 = _mm256_fmadd_ps(wv0, bv2, a02);
+                    a12 = _mm256_fmadd_ps(wv1, bv2, a12);
+
+                    let bv3 = _mm256_loadu_ps(bp3.add(kk));
+                    a03 = _mm256_fmadd_ps(wv0, bv3, a03);
+                    a13 = _mm256_fmadd_ps(wv1, bv3, a13);
+
+                    let bv4 = _mm256_loadu_ps(bp4.add(kk));
+                    a04 = _mm256_fmadd_ps(wv0, bv4, a04);
+                    a14 = _mm256_fmadd_ps(wv1, bv4, a14);
+
+                    let bv5 = _mm256_loadu_ps(bp5.add(kk));
+                    a05 = _mm256_fmadd_ps(wv0, bv5, a05);
+                    a15 = _mm256_fmadd_ps(wv1, bv5, a15);
+
+                    kk += 8;
+                }
+
+                let sums0 = [
+                    hsum_m256(a00),
+                    hsum_m256(a01),
+                    hsum_m256(a02),
+                    hsum_m256(a03),
+                    hsum_m256(a04),
+                    hsum_m256(a05),
+                ];
+                let sums1 = [
+                    hsum_m256(a10),
+                    hsum_m256(a11),
+                    hsum_m256(a12),
+                    hsum_m256(a13),
+                    hsum_m256(a14),
+                    hsum_m256(a15),
+                ];
+                for j in 0..6 {
+                    let mut y0 = sums0[j] * s0 + b0;
+                    let mut y1 = sums1[j] * s1 + b1;
+                    if relu {
+                        if y0 < 0.0 {
+                            y0 = 0.0;
+                        }
+                        if y1 < 0.0 {
+                            y1 = 0.0;
+                        }
+                    }
+                    let row = dp.add((t + j) * dst_stride + oc);
+                    *row = y0;
+                    *row.add(1) = y1;
+                }
+                t += 6;
+            }
+
+            while t < n {
+                let bpt = bp.add(t * k);
+                let mut a0 = _mm256_setzero_ps();
+                let mut a1 = _mm256_setzero_ps();
+                let mut kk = 0usize;
+                while kk + 8 <= k {
+                    let wv0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                        w0p.add(kk) as *const __m128i,
+                    )));
+                    let wv1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                        w1p.add(kk) as *const __m128i,
+                    )));
+                    let bv = _mm256_loadu_ps(bpt.add(kk));
+                    a0 = _mm256_fmadd_ps(wv0, bv, a0);
+                    a1 = _mm256_fmadd_ps(wv1, bv, a1);
+                    kk += 8;
+                }
+                let mut y0 = hsum_m256(a0) * s0 + b0;
+                let mut y1 = hsum_m256(a1) * s1 + b1;
+                if relu {
+                    if y0 < 0.0 {
+                        y0 = 0.0;
+                    }
+                    if y1 < 0.0 {
+                        y1 = 0.0;
+                    }
+                }
+                let row = dp.add(t * dst_stride + oc);
+                *row = y0;
+                *row.add(1) = y1;
+                t += 1;
+            }
+            oc += 2;
+        }
+    }
+}
+
+#[inline]
+fn dot_i8_f32(w: &[i8], x: &[f32], use_avx2: bool) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: Caller verified runtime AVX2+FMA support.
+        return unsafe { dot_i8_f32_avx2(w, x) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2;
+    dot_i8_f32_scalar(w, x)
+}
+
+#[inline]
+fn gemm_i8_bt(
+    w: &QuantConv,
+    b_t: &[f32],
+    n: usize,
+    dst_t: &mut [f32],
+    dst_stride: usize,
+    relu: bool,
+    use_avx2: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 && w.cout.is_multiple_of(2) && w.cin_k.is_multiple_of(8) {
+        // SAFETY: Caller verified runtime AVX2+FMA support and tile divisibility.
+        unsafe {
+            gemm_i8_bt_avx2(w, b_t, n, dst_t, dst_stride, relu);
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2;
+    gemm_i8_bt_scalar(w, b_t, n, dst_t, dst_stride, relu);
+}
+
+#[inline]
+fn is_cancelled(cancel: Option<(&AtomicU64, u64)>) -> bool {
+    cancel.is_some_and(|(atom, expected_gen)| atom.load(Ordering::Relaxed) != expected_gen)
+}
+
 /// Pure-Rust inference runner for Alibaba 3D-Speaker CAM++ (ZH/EN, 192-dim L2-normalized embedding).
 /// Holds reusable scratch buffers and an `Arc` to lazily-parsed int8 weights (~6.83 MiB).
 pub(crate) struct CamPlusRunner {
     weights: Arc<CamPlusWeights>,
     fbank: KaldiFbank80,
-    w_scratch: Vec<f32>,
+    use_avx2: bool,
     feat_buf: Vec<f32>,
     fcm_a: Vec<f32>,
     fcm_b: Vec<f32>,
     fcm_c: Vec<f32>,
+    fcm_bt: Vec<f32>,
     im2col: Vec<f32>,
     dense_a: Vec<f32>,
     dense_b: Vec<f32>,
-    bn_buf: Vec<f32>,
-    mid_buf: Vec<f32>,
-    local_buf: Vec<f32>,
+    bn_t: Vec<f32>,
+    mid_t: Vec<f32>,
+    local_t: Vec<f32>,
 }
 
 impl CamPlusRunner {
     pub(crate) fn new() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
         Self {
             weights: shared_weights(),
             fbank: KaldiFbank80::new(),
-            w_scratch: Vec::with_capacity(512 * 1024),
+            use_avx2,
             feat_buf: Vec::new(),
             fcm_a: Vec::new(),
             fcm_b: Vec::new(),
             fcm_c: Vec::new(),
+            fcm_bt: Vec::new(),
             im2col: Vec::new(),
             dense_a: Vec::new(),
             dense_b: Vec::new(),
-            bn_buf: Vec::new(),
-            mid_buf: Vec::new(),
-            local_buf: Vec::new(),
+            bn_t: Vec::new(),
+            mid_t: Vec::new(),
+            local_t: Vec::new(),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn conv2d_k3_p1(
-        w: &QuantConv,
-        w_scratch: &mut Vec<f32>,
+    fn conv2d_k3_p1_f32(
+        w: &F32Conv,
         im2col: &mut Vec<f32>,
         src: &[f32],
         cin: usize,
@@ -623,7 +971,6 @@ impl CamPlusRunner {
         let k_dim = cin * 9;
         im2col.resize(k_dim * spatial, 0.0);
         let col = &mut im2col[..k_dim * spatial];
-        col.fill(0.0);
 
         for c in 0..cin {
             let ch_off = c * fin * tin;
@@ -632,32 +979,36 @@ impl CamPlusRunner {
                     let row_off = (c * 9 + kf * 3 + kt) * spatial;
                     for fo in 0..fout {
                         let fi = fo * stride_f + kf;
+                        let dst_row = &mut col[row_off + fo * tout..row_off + (fo + 1) * tout];
                         if fi == 0 || fi > fin {
+                            dst_row.fill(0.0);
                             continue;
                         }
                         let src_row = &src[ch_off + (fi - 1) * tin..ch_off + fi * tin];
-                        let dst_row = &mut col[row_off + fo * tout..row_off + (fo + 1) * tout];
                         if kt == 0 {
+                            dst_row[0] = 0.0;
                             if tout > 1 {
                                 dst_row[1..tout].copy_from_slice(&src_row[0..tout - 1]);
                             }
                         } else if kt == 1 {
                             dst_row.copy_from_slice(src_row);
-                        } else if tout > 1 {
-                            dst_row[0..tout - 1].copy_from_slice(&src_row[1..tout]);
+                        } else {
+                            if tout > 1 {
+                                dst_row[0..tout - 1].copy_from_slice(&src_row[1..tout]);
+                            }
+                            dst_row[tout - 1] = 0.0;
                         }
                     }
                 }
             }
         }
 
-        w.dequant_into(w_scratch);
         dst.resize(w.cout * spatial, 0.0);
         sgemm(
             w.cout,
             spatial,
             k_dim,
-            &w_scratch[..w.cout * k_dim],
+            &w.weights[..w.cout * k_dim],
             col,
             &mut dst[..w.cout * spatial],
         );
@@ -681,9 +1032,8 @@ impl CamPlusRunner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn conv2d_k1_stride_f2(
-        w: &QuantConv,
-        w_scratch: &mut Vec<f32>,
+    fn conv2d_k1_stride_f2_f32(
+        w: &F32Conv,
         im2col: &mut Vec<f32>,
         src: &[f32],
         cin: usize,
@@ -704,13 +1054,12 @@ impl CamPlusRunner {
                     .copy_from_slice(&src[src_ch + fi * tin..src_ch + (fi + 1) * tin]);
             }
         }
-        w.dequant_into(w_scratch);
         dst.resize(w.cout * spatial, 0.0);
         sgemm(
             w.cout,
             spatial,
             cin,
-            &w_scratch[..w.cout * cin],
+            &w.weights[..w.cout * cin],
             col,
             &mut dst[..w.cout * spatial],
         );
@@ -726,9 +1075,8 @@ impl CamPlusRunner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_res_block(
+    fn run_res_block_f32(
         blk: &ResBlockWeights,
-        w_scratch: &mut Vec<f32>,
         im2col: &mut Vec<f32>,
         src: &[f32],
         fin: usize,
@@ -738,15 +1086,13 @@ impl CamPlusRunner {
         dst: &mut Vec<f32>,
         sc_buf: &mut Vec<f32>,
     ) -> usize {
-        let fout = Self::conv2d_k3_p1(
-            &blk.conv1, w_scratch, im2col, src, 32, fin, tin, stride_f, true, tmp,
+        let fout = Self::conv2d_k3_p1_f32(
+            &blk.conv1, im2col, src, 32, fin, tin, stride_f, true, tmp,
         );
-        Self::conv2d_k3_p1(
-            &blk.conv2, w_scratch, im2col, tmp, 32, fout, tin, 1, false, dst,
-        );
+        Self::conv2d_k3_p1_f32(&blk.conv2, im2col, tmp, 32, fout, tin, 1, false, dst);
         let len = 32 * fout * tin;
         if let Some(sc) = &blk.shortcut {
-            Self::conv2d_k1_stride_f2(sc, w_scratch, im2col, src, 32, fin, tin, sc_buf);
+            Self::conv2d_k1_stride_f2_f32(sc, im2col, src, 32, fin, tin, sc_buf);
             for (d, &s) in dst[..len].iter_mut().zip(&sc_buf[..len]) {
                 let y = *d + s;
                 *d = if y > 0.0 { y } else { 0.0 };
@@ -760,16 +1106,15 @@ impl CamPlusRunner {
         fout
     }
 
-    fn bn_relu_into(src: &[f32], c: usize, t: usize, bn: &BnParams, dst: &mut Vec<f32>) {
-        dst.resize(c * t, 0.0);
-        for ch in 0..c {
-            let sc = bn.scale[ch];
-            let sh = bn.shift[ch];
-            let s_row = &src[ch * t..(ch + 1) * t];
-            let d_row = &mut dst[ch * t..(ch + 1) * t];
-            for (d, &s) in d_row.iter_mut().zip(s_row.iter()) {
-                let y = s * sc + sh;
-                *d = if y > 0.0 { y } else { 0.0 };
+    #[inline]
+    fn bn_relu_time_major(dense_t: &[f32], c: usize, t_half: usize, bn: &BnParams, dst_t: &mut Vec<f32>) {
+        dst_t.resize(t_half * c, 0.0);
+        for t in 0..t_half {
+            let src_row = &dense_t[t * DENSE_CAP..t * DENSE_CAP + c];
+            let dst_row = &mut dst_t[t * c..(t + 1) * c];
+            for ch in 0..c {
+                let y = src_row[ch] * bn.scale[ch] + bn.shift[ch];
+                dst_row[ch] = if y > 0.0 { y } else { 0.0 };
             }
         }
     }
@@ -777,7 +1122,17 @@ impl CamPlusRunner {
     /// Extracts an L2-normalized 192-dim speaker embedding from 16 kHz mono PCM (`[-1, 1]`).
     /// Returns `None` for clips shorter than 100 ms or near-digital silence.
     pub(crate) fn embed_16k(&mut self, pcm_16k: &[f32]) -> Option<[f32; CAMPPLUS_EMBED_DIM]> {
-        if pcm_16k.len() < MIN_AUDIO_SAMPLES {
+        self.embed_16k_cancellable(pcm_16k, None)
+    }
+
+    /// Like [`Self::embed_16k`], aborting early and returning `None` if `cancel`'s atomic
+    /// generation diverges from the expected value.
+    pub(crate) fn embed_16k_cancellable(
+        &mut self,
+        pcm_16k: &[f32],
+        cancel: Option<(&AtomicU64, u64)>,
+    ) -> Option<[f32; CAMPPLUS_EMBED_DIM]> {
+        if pcm_16k.len() < MIN_AUDIO_SAMPLES || is_cancelled(cancel) {
             return None;
         }
         let energy: f32 = pcm_16k
@@ -791,15 +1146,15 @@ impl CamPlusRunner {
         }
 
         let w = Arc::clone(&self.weights);
+        let use_avx2 = self.use_avx2;
         let t_frames = self.fbank.compute_cmn(pcm_16k, &mut self.feat_buf);
-        if t_frames < 4 {
+        if t_frames < 4 || is_cancelled(cancel) {
             return None;
         }
 
         // 1. FCM 2D residual front-end: [1, 80, T] -> [32, 10, T] == [320, T]
-        let f0 = Self::conv2d_k3_p1(
+        let f0 = Self::conv2d_k3_p1_f32(
             &w.head_conv1,
-            &mut self.w_scratch,
             &mut self.im2col,
             &self.feat_buf,
             1,
@@ -809,9 +1164,8 @@ impl CamPlusRunner {
             true,
             &mut self.fcm_a,
         );
-        let f1 = Self::run_res_block(
+        let f1 = Self::run_res_block_f32(
             &w.head_l1_0,
-            &mut self.w_scratch,
             &mut self.im2col,
             &self.fcm_a,
             f0,
@@ -819,11 +1173,10 @@ impl CamPlusRunner {
             2,
             &mut self.fcm_b,
             &mut self.fcm_c,
-            &mut self.bn_buf,
+            &mut self.bn_t,
         );
-        let f2 = Self::run_res_block(
+        let f2 = Self::run_res_block_f32(
             &w.head_l1_1,
-            &mut self.w_scratch,
             &mut self.im2col,
             &self.fcm_c,
             f1,
@@ -831,11 +1184,10 @@ impl CamPlusRunner {
             1,
             &mut self.fcm_b,
             &mut self.fcm_a,
-            &mut self.bn_buf,
+            &mut self.bn_t,
         );
-        let f3 = Self::run_res_block(
+        let f3 = Self::run_res_block_f32(
             &w.head_l2_0,
-            &mut self.w_scratch,
             &mut self.im2col,
             &self.fcm_a,
             f2,
@@ -843,11 +1195,10 @@ impl CamPlusRunner {
             2,
             &mut self.fcm_b,
             &mut self.fcm_c,
-            &mut self.bn_buf,
+            &mut self.bn_t,
         );
-        let f4 = Self::run_res_block(
+        let f4 = Self::run_res_block_f32(
             &w.head_l2_1,
-            &mut self.w_scratch,
             &mut self.im2col,
             &self.fcm_c,
             f3,
@@ -855,11 +1206,10 @@ impl CamPlusRunner {
             1,
             &mut self.fcm_b,
             &mut self.fcm_a,
-            &mut self.bn_buf,
+            &mut self.bn_t,
         );
-        let f5 = Self::conv2d_k3_p1(
+        let f5 = Self::conv2d_k3_p1_f32(
             &w.head_conv2,
-            &mut self.w_scratch,
             &mut self.im2col,
             &self.fcm_a,
             32,
@@ -870,211 +1220,217 @@ impl CamPlusRunner {
             &mut self.fcm_b,
         );
         debug_assert_eq!(f5, 10);
+        if is_cancelled(cancel) {
+            return None;
+        }
 
-        // 2. TDNN stem: Conv1d(320 -> 128, k=5, s=2, p=2) + bias + ReLU
-        let t_half = t_frames.div_ceil(2);
+        // Transpose FCM output [320, t_frames] once into time-major [t_frames, 320].
         let tdnn_cin = 320usize;
-        let tdnn_k = tdnn_cin * 5;
-        self.im2col.resize(tdnn_k * t_half, 0.0);
-        let col = &mut self.im2col[..tdnn_k * t_half];
-        col.fill(0.0);
+        self.fcm_bt.resize(t_frames * tdnn_cin, 0.0);
         for c in 0..tdnn_cin {
             let src_row = &self.fcm_b[c * t_frames..(c + 1) * t_frames];
+            for (t, &v) in src_row.iter().enumerate() {
+                self.fcm_bt[t * tdnn_cin + c] = v;
+            }
+        }
+
+        // 2. TDNN stem: Conv1d(320 -> 128, k=5, s=2, p=2) + bias + ReLU (k-first contiguous copies)
+        let t_half = t_frames.div_ceil(2);
+        let tdnn_k = tdnn_cin * 5;
+        self.im2col.resize(t_half * tdnn_k, 0.0);
+        for to in 0..t_half {
+            let dst_base = to * tdnn_k;
             for kk in 0..5usize {
-                let dst_row = &mut col[(c * 5 + kk) * t_half..(c * 5 + kk + 1) * t_half];
-                for (to, d) in dst_row.iter_mut().enumerate() {
-                    let ti = to * 2 + kk;
-                    if ti >= 2 && ti - 2 < t_frames {
-                        *d = src_row[ti - 2];
-                    }
+                let dst_slice =
+                    &mut self.im2col[dst_base + kk * tdnn_cin..dst_base + (kk + 1) * tdnn_cin];
+                let ti = to * 2 + kk;
+                if ti >= 2 && ti - 2 < t_frames {
+                    let src_off = (ti - 2) * tdnn_cin;
+                    dst_slice.copy_from_slice(&self.fcm_bt[src_off..src_off + tdnn_cin]);
+                } else {
+                    dst_slice.fill(0.0);
                 }
             }
         }
-        w.tdnn.dequant_into(&mut self.w_scratch);
-        // Reserve max dense block capacity (1024 * t_half) so concatenation appends in place.
-        self.dense_a.resize(1024 * t_half, 0.0);
-        sgemm(
-            128,
+        self.dense_a.resize(t_half * DENSE_CAP, 0.0);
+        gemm_i8_bt(
+            &w.tdnn,
+            &self.im2col[..t_half * tdnn_k],
             t_half,
-            tdnn_k,
-            &self.w_scratch[..128 * tdnn_k],
-            col,
-            &mut self.dense_a[..128 * t_half],
+            &mut self.dense_a,
+            DENSE_CAP,
+            true,
+            use_avx2,
         );
-        let tdnn_b = w.tdnn.bias.as_deref().unwrap();
-        for oc in 0..128 {
-            let b = tdnn_b[oc];
-            for v in &mut self.dense_a[oc * t_half..(oc + 1) * t_half] {
-                let y = *v + b;
-                *v = if y > 0.0 { y } else { 0.0 };
-            }
+        if is_cancelled(cancel) {
+            return None;
         }
 
-        // 3. Three CAMDenseTDNN blocks + Transit layers
+        // 3. Three CAMDenseTDNN blocks + Transit layers (fully time-major, zero transposes)
         let mut c_cur = 128usize;
         let inv_t_half = 1.0 / t_half as f32;
         let mut g_mean = [0.0f32; 128];
+        let mut seg_sum = [0.0f32; 128];
         let mut ctx = [0.0f32; 128];
         let mut h64 = [0.0f32; 64];
         let mut mask = [0.0f32; 32];
+        self.mid_t.resize(t_half * 128, 0.0);
+        self.local_t.resize(t_half * 32, 0.0);
 
         for (b_idx, (block, dilation)) in w.blocks.iter().zip([1usize, 2, 2]).enumerate() {
-            for layer in &block.layers {
-                // Pre-act BN + ReLU
-                Self::bn_relu_into(&self.dense_a, c_cur, t_half, &layer.bn, &mut self.bn_buf);
+            for (l_idx, layer) in block.layers.iter().enumerate() {
+                if l_idx > 0 && l_idx.is_multiple_of(8) && is_cancelled(cancel) {
+                    return None;
+                }
 
-                // Bottleneck 1x1 Conv: c_cur -> 128 + bias + ReLU
-                layer.linear1.dequant_into(&mut self.w_scratch);
-                self.mid_buf.resize(128 * t_half, 0.0);
-                sgemm(
+                // Pre-act BN + ReLU directly into packed [t_half, c_cur]
+                Self::bn_relu_time_major(&self.dense_a, c_cur, t_half, &layer.bn, &mut self.bn_t);
+
+                // Bottleneck 1x1 Conv: c_cur -> 128 + bias + ReLU into time-major mid_t
+                gemm_i8_bt(
+                    &layer.linear1,
+                    &self.bn_t[..t_half * c_cur],
+                    t_half,
+                    &mut self.mid_t,
                     128,
-                    t_half,
-                    c_cur,
-                    &self.w_scratch[..128 * c_cur],
-                    &self.bn_buf[..c_cur * t_half],
-                    &mut self.mid_buf[..128 * t_half],
+                    true,
+                    use_avx2,
                 );
-                let l1_b = layer.linear1.bias.as_deref().unwrap();
-                for oc in 0..128 {
-                    let b = l1_b[oc];
-                    let row = &mut self.mid_buf[oc * t_half..(oc + 1) * t_half];
-                    let mut sum = 0.0f32;
-                    for v in row.iter_mut() {
-                        let y = *v + b;
-                        let r = if y > 0.0 { y } else { 0.0 };
-                        *v = r;
-                        sum += r;
+                g_mean.fill(0.0);
+                for t in 0..t_half {
+                    let row = &self.mid_t[t * 128..(t + 1) * 128];
+                    for c in 0..128 {
+                        g_mean[c] += row[c];
                     }
-                    g_mean[oc] = sum * inv_t_half;
+                }
+                for m in &mut g_mean {
+                    *m *= inv_t_half;
                 }
 
-                // Local dilated Conv1d: 128 -> 32, k=3, d=dilation, p=dilation (no bias)
+                // Local dilated Conv1d: 128 -> 32, k=3, d=dilation, p=dilation (k-first contiguous copies)
                 let k_dim = 128 * 3;
-                self.im2col.resize(k_dim * t_half, 0.0);
-                let col = &mut self.im2col[..k_dim * t_half];
-                col.fill(0.0);
-                for c in 0..128usize {
-                    let src_row = &self.mid_buf[c * t_half..(c + 1) * t_half];
-                    let r0 = (c * 3) * t_half;
-                    let r1 = (c * 3 + 1) * t_half;
-                    let r2 = (c * 3 + 2) * t_half;
-                    if t_half > dilation {
-                        col[r0 + dilation..r0 + t_half]
-                            .copy_from_slice(&src_row[0..t_half - dilation]);
-                        col[r2..r2 + t_half - dilation]
-                            .copy_from_slice(&src_row[dilation..t_half]);
+                self.im2col.resize(t_half * k_dim, 0.0);
+                for t in 0..t_half {
+                    let col_base = t * k_dim;
+                    if t >= dilation {
+                        let off = (t - dilation) * 128;
+                        self.im2col[col_base..col_base + 128]
+                            .copy_from_slice(&self.mid_t[off..off + 128]);
+                    } else {
+                        self.im2col[col_base..col_base + 128].fill(0.0);
                     }
-                    col[r1..r1 + t_half].copy_from_slice(src_row);
+                    let mid_off = t * 128;
+                    self.im2col[col_base + 128..col_base + 256]
+                        .copy_from_slice(&self.mid_t[mid_off..mid_off + 128]);
+                    if t + dilation < t_half {
+                        let off = (t + dilation) * 128;
+                        self.im2col[col_base + 256..col_base + 384]
+                            .copy_from_slice(&self.mid_t[off..off + 128]);
+                    } else {
+                        self.im2col[col_base + 256..col_base + 384].fill(0.0);
+                    }
                 }
-                layer.local.dequant_into(&mut self.w_scratch);
-                self.local_buf.resize(32 * t_half, 0.0);
-                sgemm(
-                    32,
+                gemm_i8_bt(
+                    &layer.local,
+                    &self.im2col[..t_half * k_dim],
                     t_half,
-                    k_dim,
-                    &self.w_scratch[..32 * k_dim],
-                    col,
-                    &mut self.local_buf[..32 * t_half],
+                    &mut self.local_t,
+                    32,
+                    false,
+                    use_avx2,
                 );
 
                 // CAM segment context masking using EXACT actual segment length
-                // (avoids the ONNX ceil_mode partial-segment bug seen in upstream exports).
                 let c1_b = layer.cam1.bias.as_deref().unwrap();
                 let c2_b = layer.cam2.bias.as_deref().unwrap();
                 let mut t0 = 0usize;
                 while t0 < t_half {
                     let t1 = (t0 + SEG_LEN).min(t_half);
                     let seg_inv = 1.0 / (t1 - t0) as f32;
+                    seg_sum.fill(0.0);
+                    for t in t0..t1 {
+                        let row = &self.mid_t[t * 128..(t + 1) * 128];
+                        for c in 0..128 {
+                            seg_sum[c] += row[c];
+                        }
+                    }
                     for c in 0..128 {
-                        let s: f32 = self.mid_buf[c * t_half + t0..c * t_half + t1].iter().sum();
-                        ctx[c] = g_mean[c] + s * seg_inv;
+                        ctx[c] = g_mean[c] + seg_sum[c] * seg_inv;
                     }
                     // cam1: [64, 128] * [128] + bias -> ReLU
                     for oc in 0..64 {
-                        let s = layer.cam1.scales[oc];
+                        let sc = layer.cam1.scales[oc];
                         let base = oc * 128;
-                        let mut acc = 0.0f32;
-                        for (&q, &x) in layer.cam1.weights_i8[base..base + 128]
-                            .iter()
-                            .zip(ctx.iter())
-                        {
-                            acc += f32::from(q) * x;
-                        }
-                        let y = acc * s + c1_b[oc];
+                        let acc = dot_i8_f32(&layer.cam1.weights_i8[base..base + 128], &ctx, use_avx2);
+                        let y = acc * sc + c1_b[oc];
                         h64[oc] = if y > 0.0 { y } else { 0.0 };
                     }
                     // cam2: [32, 64] * [64] + bias -> Sigmoid
                     for oc in 0..32 {
-                        let s = layer.cam2.scales[oc];
+                        let sc = layer.cam2.scales[oc];
                         let base = oc * 64;
-                        let mut acc = 0.0f32;
-                        for (&q, &x) in layer.cam2.weights_i8[base..base + 64]
-                            .iter()
-                            .zip(h64.iter())
-                        {
-                            acc += f32::from(q) * x;
-                        }
-                        let logit = acc * s + c2_b[oc];
+                        let acc = dot_i8_f32(&layer.cam2.weights_i8[base..base + 64], &h64, use_avx2);
+                        let logit = acc * sc + c2_b[oc];
                         mask[oc] = 1.0 / (1.0 + (-logit).exp());
                     }
-                    for oc in 0..32 {
-                        let m = mask[oc];
-                        let dst_row = &mut self.local_buf[oc * t_half + t0..oc * t_half + t1];
-                        for v in dst_row.iter_mut() {
-                            *v *= m;
+                    for t in t0..t1 {
+                        let src_row = &self.local_t[t * 32..(t + 1) * 32];
+                        let dst_row = &mut self.dense_a[t * DENSE_CAP + c_cur..t * DENSE_CAP + c_cur + 32];
+                        for oc in 0..32 {
+                            dst_row[oc] = src_row[oc] * mask[oc];
                         }
                     }
                     t0 = t1;
                 }
-
-                // Append [32, t_half] directly to dense buffer
-                let out_off = c_cur * t_half;
-                self.dense_a[out_off..out_off + 32 * t_half]
-                    .copy_from_slice(&self.local_buf[..32 * t_half]);
                 c_cur += 32;
             }
 
-            // TransitLayer: pre-act BN -> ReLU -> 1x1 Conv (block 3 adds folded bias + out ReLU)
-            Self::bn_relu_into(&self.dense_a, c_cur, t_half, &block.transit_bn, &mut self.bn_buf);
-            let c_out = block.transit_conv.cout;
-            block.transit_conv.dequant_into(&mut self.w_scratch);
-            self.dense_b.resize(1024 * t_half, 0.0);
-            sgemm(
-                c_out,
-                t_half,
-                c_cur,
-                &self.w_scratch[..c_out * c_cur],
-                &self.bn_buf[..c_cur * t_half],
-                &mut self.dense_b[..c_out * t_half],
-            );
-            if b_idx == 2 {
-                let tb = block.transit_conv.bias.as_deref().unwrap();
-                for oc in 0..c_out {
-                    let b = tb[oc];
-                    for v in &mut self.dense_b[oc * t_half..(oc + 1) * t_half] {
-                        let y = *v + b;
-                        *v = if y > 0.0 { y } else { 0.0 };
-                    }
-                }
+            if is_cancelled(cancel) {
+                return None;
             }
+
+            // TransitLayer: pre-act BN -> ReLU -> 1x1 Conv (block 3 adds folded bias + out ReLU)
+            Self::bn_relu_time_major(&self.dense_a, c_cur, t_half, &block.transit_bn, &mut self.bn_t);
+            let c_out = block.transit_conv.cout;
+            self.dense_b.resize(t_half * DENSE_CAP, 0.0);
+            gemm_i8_bt(
+                &block.transit_conv,
+                &self.bn_t[..t_half * c_cur],
+                t_half,
+                &mut self.dense_b,
+                DENSE_CAP,
+                b_idx == 2,
+                use_avx2,
+            );
             std::mem::swap(&mut self.dense_a, &mut self.dense_b);
             c_cur = c_out;
         }
         debug_assert_eq!(c_cur, 512);
+        if is_cancelled(cancel) {
+            return None;
+        }
 
         // 4. Statistics pooling: mean[512] || unbiased_std[512] -> [1024]
         let mut stats = [0.0f32; 1024];
         let var_denom = (t_half.saturating_sub(1)).max(1) as f32;
-        for c in 0..512 {
-            let row = &self.dense_a[c * t_half..(c + 1) * t_half];
-            let mean: f32 = row.iter().copied().sum::<f32>() * inv_t_half;
-            let mut var_sum = 0.0f32;
-            for &x in row {
-                let d = x - mean;
-                var_sum += d * d;
+        for t in 0..t_half {
+            let row = &self.dense_a[t * DENSE_CAP..t * DENSE_CAP + 512];
+            for c in 0..512 {
+                stats[c] += row[c];
             }
-            stats[c] = mean;
-            stats[512 + c] = (var_sum / var_denom).max(0.0).sqrt();
+        }
+        for c in 0..512 {
+            stats[c] *= inv_t_half;
+        }
+        for t in 0..t_half {
+            let row = &self.dense_a[t * DENSE_CAP..t * DENSE_CAP + 512];
+            for c in 0..512 {
+                let d = row[c] - stats[c];
+                stats[512 + c] += d * d;
+            }
+        }
+        for c in 0..512 {
+            stats[512 + c] = (stats[512 + c] / var_denom).max(0.0).sqrt();
         }
 
         // 5. Dense projection (with folded affine-free BatchNorm) + L2 normalize
@@ -1084,13 +1440,7 @@ impl CamPlusRunner {
         for oc in 0..CAMPPLUS_EMBED_DIM {
             let sc = w.dense.scales[oc];
             let base = oc * 1024;
-            let mut acc = 0.0f32;
-            for (&q, &x) in w.dense.weights_i8[base..base + 1024]
-                .iter()
-                .zip(stats.iter())
-            {
-                acc += f32::from(q) * x;
-            }
+            let acc = dot_i8_f32(&w.dense.weights_i8[base..base + 1024], &stats, use_avx2);
             let val = acc * sc + db[oc];
             if !val.is_finite() {
                 return None;
@@ -1378,5 +1728,96 @@ mod tests {
             min_same > 0.70 && max_diff < 0.52 && (min_same - max_diff) > 0.25,
             "poor full-clip separation: min_same={min_same}, max_diff={max_diff}"
         );
+    }
+
+    #[test]
+    #[ignore = "microbenchmark for CAM++ inference latency"]
+    fn campplus_latency_benchmark() {
+        let mut runner = CamPlusRunner::new();
+        let make_sig = |len: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; len];
+            let mut seed = 0x517c_c1b7u32;
+            for (i, s) in out.iter_mut().enumerate() {
+                let t = i as f32 / SAMPLE_RATE_16K;
+                let mut v = 0.0f32;
+                for h in 1..20 {
+                    v += (TAU * 140.0 * h as f32 * t).sin() / (h as f32 * 0.8 + 0.5);
+                }
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let wn = ((seed >> 8) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+                *s = v * 0.12 + wn * 0.015;
+            }
+            out
+        };
+
+        // Warmup once
+        let warm = make_sig(6_400);
+        let _ = runner.embed_16k(&warm);
+
+        for secs in [0.24f32, 0.40, 0.60, 0.80, 1.00, 1.20, 1.80] {
+            let len = (secs * 16_000.0).round() as usize;
+            let sig = make_sig(len);
+            let mut times = Vec::with_capacity(5);
+            let mut emb = [0.0f32; CAMPPLUS_EMBED_DIM];
+            for _ in 0..5 {
+                let t0 = std::time::Instant::now();
+                emb = runner.embed_16k(&sig).expect("embed");
+                times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            times.sort_by(|a, b| a.total_cmp(b));
+            let avg = times.iter().sum::<f64>() / times.len() as f64;
+            println!(
+                "len={secs:.2}s ({len:5} smp): min={:6.2} ms, med={:6.2} ms, avg={:6.2} ms | e0..4=[{:.5}, {:.5}, {:.5}, {:.5}]",
+                times[0], times[2], avg, emb[0], emb[1], emb[2], emb[3]
+            );
+        }
+    }
+
+    #[test]
+    fn campplus_avx2_matches_scalar_reference_across_odd_lengths() {
+        let mut runner = CamPlusRunner::new();
+        for len in [3_840usize, 6_400, 9_600, 16_000] {
+            let mut sig = vec![0.0f32; len];
+            let mut seed = 0x517c_c1b7u32 ^ len as u32;
+            for (i, s) in sig.iter_mut().enumerate() {
+                let t = i as f32 / SAMPLE_RATE_16K;
+                let mut v = 0.0f32;
+                for h in 1..20 {
+                    v += (TAU * 140.0 * h as f32 * t).sin() / (h as f32 * 0.8 + 0.5);
+                }
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let wn = ((seed >> 8) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+                *s = v * 0.12 + wn * 0.015;
+            }
+            let e_fast = runner.embed_16k(&sig).expect("fast embed");
+            let prev = runner.use_avx2;
+            runner.use_avx2 = false;
+            let e_scalar = runner.embed_16k(&sig).expect("scalar embed");
+            runner.use_avx2 = prev;
+
+            let sim = cosine(&e_fast, &e_scalar);
+            let max_diff = e_fast
+                .iter()
+                .zip(e_scalar.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                sim > 0.99995 && max_diff < 1e-3,
+                "len={len}: AVX2 vs scalar drift sim={sim:.6}, max_diff={max_diff:.6}"
+            );
+        }
+    }
+
+    #[test]
+    fn campplus_cancellable_aborts_immediately_when_generation_changes() {
+        let mut runner = CamPlusRunner::new();
+        let mut sig = vec![0.0f32; 6_400];
+        for (i, s) in sig.iter_mut().enumerate() {
+            *s = 0.15 * (TAU * 180.0 * i as f32 / SAMPLE_RATE_16K).sin();
+        }
+        let cancel_gen = AtomicU64::new(7);
+        assert!(runner.embed_16k_cancellable(&sig, Some((&cancel_gen, 7))).is_some());
+        cancel_gen.store(8, Ordering::Release);
+        assert!(runner.embed_16k_cancellable(&sig, Some((&cancel_gen, 7))).is_none());
     }
 }

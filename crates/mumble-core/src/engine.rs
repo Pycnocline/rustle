@@ -2425,6 +2425,52 @@ fn cue_hold_ms(clip_ms: u64, cold_start: bool) -> u64 {
     clip_ms.saturating_add(margin).clamp(420, 5_600)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelPresenceCue {
+    Join,
+    Leave,
+}
+
+fn channel_presence_cue_for_user_update(
+    own_session: Option<u32>,
+    own_channel_id: Option<u32>,
+    user_session: u32,
+    user_channel_id: u32,
+    joined: bool,
+    moved_from: Option<u32>,
+) -> Option<ChannelPresenceCue> {
+    if own_session == Some(user_session) {
+        return None;
+    }
+    let own_ch = own_channel_id?;
+    if joined {
+        return (user_channel_id == own_ch).then_some(ChannelPresenceCue::Join);
+    }
+    if let Some(from_ch) = moved_from
+        && from_ch != user_channel_id
+    {
+        if user_channel_id == own_ch {
+            return Some(ChannelPresenceCue::Join);
+        }
+        if from_ch == own_ch {
+            return Some(ChannelPresenceCue::Leave);
+        }
+    }
+    None
+}
+
+fn channel_presence_cue_for_user_removed(
+    own_session: Option<u32>,
+    own_channel_id: Option<u32>,
+    removed_session: u32,
+    removed_channel_id: u32,
+) -> Option<ChannelPresenceCue> {
+    if own_session == Some(removed_session) {
+        return None;
+    }
+    (own_channel_id == Some(removed_channel_id)).then_some(ChannelPresenceCue::Leave)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn network_control_loop(
     config_dir: PathBuf,
@@ -5425,53 +5471,53 @@ fn handle_protocol_event(
                         send_whisper_target(&sess.handle, &whisper_cfg, &state);
                     }
                 }
-                if change.joined && state.session != Some(change.user.session) {
-                    if audio_cfg.audio_cues_enabled && audio_cfg.cue_user_join_leave {
-                        let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::UserJoin));
-                    }
-                    if tts_cfg.enabled && tts_cfg.announce_user_join_leave && !self_deaf {
-                        let zh = current_lang_zh(config);
-                        tts_engine.speak(
-                            crate::tts::format_tts_user_join(&change.user.name, zh),
-                            tts_cfg.volume,
-                            tts_cfg.rate,
-                            false,
-                        );
-                    }
-                } else if !change.joined
-                    && state.session != Some(change.user.session)
-                    && let Some(from_ch) = change.moved_from
-                    && from_ch != change.user.channel_id
-                    && let Some(own_ch) = new_own_ch
-                {
-                    if change.user.channel_id == own_ch {
-                        if audio_cfg.audio_cues_enabled && audio_cfg.cue_user_join_leave {
-                            let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::UserJoin));
-                        }
-                        if tts_cfg.enabled && tts_cfg.announce_user_join_leave && !self_deaf {
-                            let zh = current_lang_zh(config);
-                            tts_engine.speak(
-                                crate::tts::format_tts_user_join(&change.user.name, zh),
-                                tts_cfg.volume,
-                                tts_cfg.rate,
-                                false,
+                if let Some(cue) = channel_presence_cue_for_user_update(
+                    state.session,
+                    new_own_ch,
+                    change.user.session,
+                    change.user.channel_id,
+                    change.joined,
+                    change.moved_from,
+                ) {
+                    match cue {
+                        ChannelPresenceCue::Join => {
+                            if audio_cfg.audio_cues_enabled && audio_cfg.cue_user_join_leave {
+                                let _ = mixer_tx
+                                    .send(MixerMessage::PlayCue(mumble_dsp::CueKind::UserJoin));
+                            }
+                            if tts_cfg.enabled && tts_cfg.announce_user_join_leave && !self_deaf {
+                                let zh = current_lang_zh(config);
+                                tts_engine.speak(
+                                    crate::tts::format_tts_user_join(&change.user.name, zh),
+                                    tts_cfg.volume,
+                                    tts_cfg.rate,
+                                    false,
+                                );
+                            }
+                            push_system_log(
+                                snapshot,
+                                &format!("{} entered your channel.", change.user.name),
                             );
                         }
-                        push_system_log(snapshot, &format!("{} entered your channel.", change.user.name));
-                    } else if from_ch == own_ch {
-                        if audio_cfg.audio_cues_enabled && audio_cfg.cue_user_join_leave {
-                            let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::UserLeave));
-                        }
-                        if tts_cfg.enabled && tts_cfg.announce_user_join_leave && !self_deaf {
-                            let zh = current_lang_zh(config);
-                            tts_engine.speak(
-                                crate::tts::format_tts_user_leave(&change.user.name, zh),
-                                tts_cfg.volume,
-                                tts_cfg.rate,
-                                false,
+                        ChannelPresenceCue::Leave => {
+                            if audio_cfg.audio_cues_enabled && audio_cfg.cue_user_join_leave {
+                                let _ = mixer_tx
+                                    .send(MixerMessage::PlayCue(mumble_dsp::CueKind::UserLeave));
+                            }
+                            if tts_cfg.enabled && tts_cfg.announce_user_join_leave && !self_deaf {
+                                let zh = current_lang_zh(config);
+                                tts_engine.speak(
+                                    crate::tts::format_tts_user_leave(&change.user.name, zh),
+                                    tts_cfg.volume,
+                                    tts_cfg.rate,
+                                    false,
+                                );
+                            }
+                            push_system_log(
+                                snapshot,
+                                &format!("{} left your channel.", change.user.name),
                             );
                         }
-                        push_system_log(snapshot, &format!("{} left your channel.", change.user.name));
                     }
                 }
                 notify_structural(snapshot_version, ui_notify);
@@ -5482,7 +5528,7 @@ fn handle_protocol_event(
             last_sent_mixer_prefs.remove(&user.session);
             live_volume_overrides.remove(&user.session);
             session_channels.remove(&user.session);
-            if let Some(sess) = active {
+            let (own_session, own_ch) = if let Some(sess) = active {
                 let state = sess.handle.state();
                 sync_server_state(
                     &state,
@@ -5505,18 +5551,29 @@ fn handle_protocol_event(
                     server_rx_deaf,
                     tx_wake,
                 );
-            }
-            if audio_cfg.audio_cues_enabled && audio_cfg.cue_user_join_leave {
-                let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::UserLeave));
-            }
-            if tts_cfg.enabled && tts_cfg.announce_user_join_leave && !self_deaf {
-                let zh = current_lang_zh(config);
-                tts_engine.speak(
-                    crate::tts::format_tts_user_leave(&user.name, zh),
-                    tts_cfg.volume,
-                    tts_cfg.rate,
-                    false,
-                );
+                (state.session, state.own_user().map(|u| u.channel_id))
+            } else {
+                (None, None)
+            };
+            if channel_presence_cue_for_user_removed(
+                own_session,
+                own_ch,
+                user.session,
+                user.channel_id,
+            ) == Some(ChannelPresenceCue::Leave)
+            {
+                if audio_cfg.audio_cues_enabled && audio_cfg.cue_user_join_leave {
+                    let _ = mixer_tx.send(MixerMessage::PlayCue(mumble_dsp::CueKind::UserLeave));
+                }
+                if tts_cfg.enabled && tts_cfg.announce_user_join_leave && !self_deaf {
+                    let zh = current_lang_zh(config);
+                    tts_engine.speak(
+                        crate::tts::format_tts_user_leave(&user.name, zh),
+                        tts_cfg.volume,
+                        tts_cfg.rate,
+                        false,
+                    );
+                }
             }
             let detail = match reason.as_deref() {
                 Some(r) if !r.trim().is_empty() => format!(" ({r})"),
@@ -8115,5 +8172,57 @@ mod tests {
         assert_eq!(format_rfc3339_to_local("20261225T133000"), expected);
         assert_eq!(format_rfc3339_to_local("2026-12-25 13:30:00"), expected);
         assert_eq!(format_rfc3339_to_local("not-a-timestamp"), "not-a-timestamp");
+    }
+
+    #[test]
+    fn channel_presence_cue_only_fires_for_own_channel() {
+        // 1. Server join into different channel -> None
+        assert_eq!(
+            channel_presence_cue_for_user_update(Some(1), Some(5), 2, 0, true, None),
+            None
+        );
+        // 2. Server join directly into own channel -> Some(Join)
+        assert_eq!(
+            channel_presence_cue_for_user_update(Some(1), Some(5), 2, 5, true, None),
+            Some(ChannelPresenceCue::Join)
+        );
+        // 3. Move into own channel -> Some(Join)
+        assert_eq!(
+            channel_presence_cue_for_user_update(Some(1), Some(5), 2, 5, false, Some(0)),
+            Some(ChannelPresenceCue::Join)
+        );
+        // 4. Move out of own channel -> Some(Leave)
+        assert_eq!(
+            channel_presence_cue_for_user_update(Some(1), Some(5), 2, 0, false, Some(5)),
+            Some(ChannelPresenceCue::Leave)
+        );
+        // 5. Move between two other channels -> None
+        assert_eq!(
+            channel_presence_cue_for_user_update(Some(1), Some(5), 2, 3, false, Some(0)),
+            None
+        );
+        // 6. Disconnect from different channel -> None
+        assert_eq!(
+            channel_presence_cue_for_user_removed(Some(1), Some(5), 2, 0),
+            None
+        );
+        // 7. Disconnect from own channel -> Some(Leave)
+        assert_eq!(
+            channel_presence_cue_for_user_removed(Some(1), Some(5), 2, 5),
+            Some(ChannelPresenceCue::Leave)
+        );
+        // 8. Self join / move / remove -> None
+        assert_eq!(
+            channel_presence_cue_for_user_update(Some(1), Some(5), 1, 5, true, None),
+            None
+        );
+        assert_eq!(
+            channel_presence_cue_for_user_update(Some(1), Some(5), 1, 5, false, Some(0)),
+            None
+        );
+        assert_eq!(
+            channel_presence_cue_for_user_removed(Some(1), Some(5), 1, 5),
+            None
+        );
     }
 }

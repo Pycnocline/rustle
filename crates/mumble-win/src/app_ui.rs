@@ -10,7 +10,8 @@ use mumble_core::{
     CoreCommand, CoreEngine, CueKind, DecodedAvatar, PttKeyBind, SavedServer, ShortcutsConfig,
     TofuDecision, UiLanguage, UiSnapshot, UiTheme, UserRxNsOverride, UserRxPrefs,
     UserSpatialSeatOverride, UserView, WhisperTargetMode, build_mumble_url, decode_chat_image,
-    decode_chat_image_full_rgba, parse_mumble_url, prepare_upload_avatar_png,
+    decode_chat_image_full_rgba, encode_embedded_image_data_uri, expand_rich_editor_images,
+    ExtractedRichImage, parse_mumble_url, prepare_upload_avatar_png, strip_rich_editor_image_refs,
 };
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{
@@ -28,6 +29,7 @@ use crate::i18n::{
 };
 use crate::{
     AppWindow, ChatRowModel, ContextMenuItemModel, PendingChatImageModel, RichHover, TreeRowModel,
+    WindowDrag,
 };
 
 pub fn sync_model_rc<T: Clone + PartialEq + 'static>(
@@ -71,14 +73,15 @@ pub use crate::ui_modals::{
     open_connect_modal, open_server_hub_modal, open_server_hub_modal_tab, open_settings_modal,
     open_tofu_modal, open_user_modal, ordered_channels, parse_ban_inputs, parse_channel_path,
     parse_connect_inputs, parse_tokens_csv, perm_mask_labels, populate_channel_edit_desc,
-    read_audio_preview_from_ui, read_new_acl_rule_from_ui, read_settings_from_ui,
-    rich_images_to_model, rich_links_to_model, sync_acl_model, sync_acl_model_with_names,
-    sync_ban_list_model, sync_bookmarks_model, sync_channel_desc_preview, sync_channel_modal_live,
-    sync_channel_modal_other_list, sync_channel_modal_parent_list, sync_cue_rows,
-    sync_detail_modal, sync_known_certs_model, sync_mic_monitor, sync_mic_monitor_cached,
-    sync_server_hub_models, sync_settings_channel_list, sync_settings_choice_labels,
-    sync_settings_device_models, sync_settings_server_limits, sync_troubleshooting_summary,
-    sync_user_modal_channel_list, sync_user_modal_live, sync_user_stats_text,
+    populate_own_comment_editor, read_audio_preview_from_ui, read_new_acl_rule_from_ui,
+    read_settings_from_ui, rich_editor_images_model, rich_images_to_model, rich_links_to_model,
+    sync_acl_model, sync_acl_model_with_names, sync_ban_list_model, sync_bookmarks_model,
+    sync_channel_desc_preview, sync_channel_modal_live, sync_channel_modal_other_list,
+    sync_channel_modal_parent_list, sync_cue_rows, sync_detail_modal, sync_known_certs_model,
+    sync_mic_monitor, sync_mic_monitor_cached, sync_own_comment_preview, sync_server_hub_models,
+    sync_settings_channel_list, sync_settings_choice_labels, sync_settings_device_models,
+    sync_settings_server_limits, sync_troubleshooting_summary, sync_user_modal_channel_list,
+    sync_user_modal_live, sync_user_stats_text,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +222,12 @@ pub struct UiState {
     pub last_ban_seq: u64,
     pub bans_dirty: bool,
     pub own_comment_dirty: bool,
+    pub own_comment_loaded_src: Option<String>,
+    pub cm_desc_loaded_src: Option<String>,
+    pub cm_desc_images: Vec<ExtractedRichImage>,
+    pub cm_preview_images: Vec<Arc<ChatImage>>,
+    pub oc_images: Vec<ExtractedRichImage>,
+    pub oc_preview_images: Vec<Arc<ChatImage>>,
     pub pending_tofu_id: Option<u64>,
     pub answered_tofu_id: Option<u64>,
     pub last_chat_seq: u64,
@@ -272,6 +281,12 @@ impl Default for UiState {
             last_ban_seq: 0,
             bans_dirty: false,
             own_comment_dirty: false,
+            own_comment_loaded_src: None,
+            cm_desc_loaded_src: None,
+            cm_desc_images: Vec::new(),
+            cm_preview_images: Vec::new(),
+            oc_images: Vec::new(),
+            oc_preview_images: Vec::new(),
             pending_tofu_id: None,
             answered_tofu_id: None,
             last_chat_seq: 0,
@@ -1481,6 +1496,226 @@ fn append_draft_text(app: &AppWindow, text: &str) {
     app.set_chat_draft(next.into());
 }
 
+fn rich_editor_server_limits(core: &Rc<RefCell<CoreEngine>>) -> (bool, usize) {
+    core.borrow().with_snapshot(|snap| match &snap.server_info {
+        Some(si) => {
+            let max_img = si.max_image_message_length.unwrap_or(131_072);
+            let total_limit = if max_img == 0 {
+                1_900_000
+            } else {
+                (max_img as usize).min(7 * 1024 * 1024)
+            };
+            (si.allow_html, total_limit)
+        }
+        None => (true, 131_072),
+    })
+}
+
+fn validate_rich_editor_payload(
+    expanded_html: &str,
+    allow_html: bool,
+    total_limit: usize,
+    zh: bool,
+) -> Result<(), String> {
+    if !expanded_html.to_ascii_lowercase().contains("<img") {
+        return Ok(());
+    }
+    if !allow_html {
+        return Err(tr(
+            zh,
+            "当前服务器禁止 HTML 或嵌入图片。",
+            "This server does not allow HTML or embedded images.",
+        )
+        .to_owned());
+    }
+    if total_limit > 0 && expanded_html.len() > total_limit {
+        return Err(if zh {
+            format!(
+                "包含图片的内容超过服务器大小限制（{} / {} 字节）。",
+                expanded_html.len(),
+                total_limit
+            )
+        } else {
+            format!(
+                "Content with images exceeds server limit ({} / {} bytes).",
+                expanded_html.len(),
+                total_limit
+            )
+        });
+    }
+    Ok(())
+}
+
+fn append_rich_image_token(current: &str, id: u32, html_mode: bool) -> String {
+    let token = if html_mode {
+        format!("<img src=\"rustle-img:{id}\"/>")
+    } else {
+        format!("![](rustle-img:{id})")
+    };
+    let mut out = current.to_owned();
+    if !out.trim().is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+    }
+    out.push_str(&token);
+    out.push('\n');
+    out
+}
+
+fn insert_rich_editor_image(
+    app: &AppWindow,
+    core: &Rc<RefCell<CoreEngine>>,
+    rt: &Rc<UiRuntime>,
+    is_channel: bool,
+    raw_bytes: &[u8],
+) -> bool {
+    const MAX_EDITOR_IMAGES: usize = 8;
+    let zh = app.global::<crate::I18n>().get_zh();
+    let set_err = |msg: String| {
+        if is_channel {
+            app.set_cm_edit_error(msg.into());
+        } else {
+            app.set_oc_error(msg.into());
+        }
+    };
+    let (cur_text, html_mode, preview_open, count) = {
+        let st = rt.state.borrow();
+        if is_channel {
+            (
+                app.get_cm_edit_desc().to_string(),
+                app.get_cm_edit_desc_html_mode(),
+                app.get_cm_edit_desc_preview(),
+                st.cm_desc_images.len(),
+            )
+        } else {
+            (
+                app.get_oc_text().to_string(),
+                app.get_oc_html_mode(),
+                app.get_oc_preview(),
+                st.oc_images.len(),
+            )
+        }
+    };
+    if count >= MAX_EDITOR_IMAGES {
+        set_err(
+            tr(
+                zh,
+                "最多只能嵌入 8 张图片。",
+                "Maximum 8 embedded images allowed.",
+            )
+            .to_owned(),
+        );
+        return false;
+    }
+
+    let (allow_html, total_limit) = rich_editor_server_limits(core);
+    let cur_html = if html_mode {
+        cur_text.clone()
+    } else {
+        mumble_core::rich_markdown_to_mumble_html(&cur_text)
+    };
+    let used_bytes = {
+        let st = rt.state.borrow();
+        let imgs = if is_channel {
+            &st.cm_desc_images
+        } else {
+            &st.oc_images
+        };
+        expand_rich_editor_images(&cur_html, imgs).len() + 64
+    };
+    if !allow_html {
+        set_err(
+            tr(
+                zh,
+                "当前服务器禁止 HTML 或嵌入图片。",
+                "This server does not allow HTML or embedded images.",
+            )
+            .to_owned(),
+        );
+        return false;
+    }
+    let remaining_budget = total_limit.saturating_sub(used_bytes);
+    let (data_uri, decoded) =
+        match encode_embedded_image_data_uri(raw_bytes, allow_html, remaining_budget) {
+            Ok(v) => v,
+            Err(e) => {
+                set_err(if zh {
+                    format!("无法嵌入图片：{e}")
+                } else {
+                    format!("Failed to embed image: {e}")
+                });
+                return false;
+            }
+        };
+
+    let mut st = rt.state.borrow_mut();
+    let UiState {
+        ref mut cm_desc_images,
+        ref mut cm_preview_images,
+        ref mut oc_images,
+        ref mut oc_preview_images,
+        ref mut own_comment_dirty,
+        ref mut avatar_cache,
+        ..
+    } = *st;
+    let images = if is_channel {
+        cm_desc_images
+    } else {
+        oc_images
+    };
+    let next_id = images.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+    images.push(ExtractedRichImage {
+        id: next_id,
+        data_uri,
+        alt: String::new(),
+        decoded,
+    });
+    let next_text = append_rich_image_token(&cur_text, next_id, html_mode);
+    let strip_model = rich_editor_images_model(images, avatar_cache);
+    if is_channel {
+        app.set_cm_edit_desc(next_text.clone().into());
+        app.set_cm_edit_desc_dirty(true);
+        app.set_cm_edit_error("".into());
+        app.set_cm_edit_notice("".into());
+        sync_model_rc(&app.get_cm_edit_images(), strip_model, |m| {
+            app.set_cm_edit_images(m)
+        });
+        if preview_open {
+            sync_channel_desc_preview(
+                app,
+                &next_text,
+                html_mode,
+                images,
+                cm_preview_images,
+                avatar_cache,
+            );
+        }
+    } else {
+        app.set_oc_text(next_text.clone().into());
+        app.set_oc_error("".into());
+        app.set_oc_notice("".into());
+        *own_comment_dirty = true;
+        sync_model_rc(&app.get_oc_images(), strip_model, |m| {
+            app.set_oc_images(m)
+        });
+        if preview_open {
+            sync_own_comment_preview(
+                app,
+                &next_text,
+                html_mode,
+                images,
+                oc_preview_images,
+                avatar_cache,
+            );
+        }
+    }
+    true
+}
+
 pub fn handle_dropped_file(
     app: &AppWindow,
     core: &Rc<RefCell<CoreEngine>>,
@@ -1496,6 +1731,49 @@ pub fn handle_dropped_file(
     }
     if is_supported_image_ext(path) {
         const MAX_DROP_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+        let active_modal = app.get_active_modal();
+        let target_editor: Option<bool> =
+            if active_modal == "channel-menu" && app.get_cm_tab() == 1 && !app.get_cm_edit_desc_preview()
+            {
+                Some(true)
+            } else if active_modal == "own-comment" && !app.get_oc_preview() {
+                Some(false)
+            } else {
+                None
+            };
+        if let Some(is_channel) = target_editor {
+            if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_DROP_IMAGE_BYTES) {
+                let msg = tr(zh, "图片文件超过 16 MB 上限，无法加载。", "Image file exceeds 16 MB limit.");
+                if is_channel {
+                    app.set_cm_edit_error(msg.into());
+                } else {
+                    app.set_oc_error(msg.into());
+                }
+                return;
+            }
+            match std::fs::read(path) {
+                Ok(raw) if (raw.len() as u64) <= MAX_DROP_IMAGE_BYTES => {
+                    insert_rich_editor_image(app, core, rt, is_channel, &raw);
+                }
+                Ok(_) => {
+                    let msg = tr(zh, "图片文件超过 16 MB 上限，无法加载。", "Image file exceeds 16 MB limit.");
+                    if is_channel {
+                        app.set_cm_edit_error(msg.into());
+                    } else {
+                        app.set_oc_error(msg.into());
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("{}: {e}", tr(zh, "读取拖入文件失败", "Failed to read dropped file"));
+                    if is_channel {
+                        app.set_cm_edit_error(msg.into());
+                    } else {
+                        app.set_oc_error(msg.into());
+                    }
+                }
+            }
+            return;
+        }
         if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_DROP_IMAGE_BYTES) {
             core.borrow().push_system_notice(tr(
                 zh,
@@ -2196,17 +2474,6 @@ pub fn build_context_menu_for_channel(
         },
     ]);
 
-    if ch.is_some_and(|c| channel_comment_key_sig(c).is_some()) {
-        items.push(ContextMenuItemModel {
-            id: SharedString::from(format!("ch:view_desc:{cid}")),
-            label: SharedString::from(tr(zh, "查看频道描述", "View Description")),
-            icon: SharedString::from("note"),
-            separator_before: false,
-            checked: false,
-            danger: false,
-            disabled: false,
-        });
-    }
     if snap.server_info.is_some() {
         items.push(ContextMenuItemModel {
             id: SharedString::from(format!("ch:copy_url:{cid}")),
@@ -2237,9 +2504,9 @@ pub fn build_context_menu_for_channel(
 
     items.extend([
         ContextMenuItemModel {
-            id: SharedString::from(format!("ch:props:{cid}")),
-            label: SharedString::from(tr(zh, "编辑频道 / ACL 权限...", "Edit / Permissions...")),
-            icon: SharedString::from("settings"),
+            id: SharedString::from(format!("ch:edit:{cid}")),
+            label: SharedString::from(tr(zh, "编辑频道...", "Edit Channel...")),
+            icon: SharedString::from("note"),
             separator_before: true,
             checked: false,
             danger: false,
@@ -2249,6 +2516,24 @@ pub fn build_context_menu_for_channel(
             id: SharedString::from(format!("ch:sub:{cid}")),
             label: SharedString::from(tr(zh, "新建子频道...", "Create Subchannel...")),
             icon: SharedString::from("expand-all"),
+            separator_before: false,
+            checked: false,
+            danger: false,
+            disabled: false,
+        },
+        ContextMenuItemModel {
+            id: SharedString::from(format!("ch:acl:{cid}")),
+            label: SharedString::from(tr(zh, "权限控制 (ACL)...", "Permissions (ACL)...")),
+            icon: SharedString::from("shield"),
+            separator_before: false,
+            checked: false,
+            danger: false,
+            disabled: false,
+        },
+        ContextMenuItemModel {
+            id: SharedString::from(format!("ch:props:{cid}")),
+            label: SharedString::from(tr(zh, "频道详情与旁听...", "Channel Details & Listen...")),
+            icon: SharedString::from("settings"),
             separator_before: false,
             checked: false,
             danger: false,
@@ -2321,55 +2606,22 @@ pub fn build_context_menu_for_user(
         });
         items.push(ContextMenuItemModel {
             id: SharedString::from(format!("u:self_comment:{sid}")),
-            label: SharedString::from(tr(zh, "修改个人签名...", "Edit Own Comment...")),
+            label: SharedString::from(tr(zh, "个人签名...", "Personal Comment...")),
             icon: SharedString::from("note"),
             separator_before: true,
             checked: false,
             danger: false,
             disabled: false,
         });
-        if user.is_some_and(|u| user_comment_key_sig(u).is_some()) {
-            items.push(ContextMenuItemModel {
-                id: SharedString::from(format!("u:view_comment:{sid}")),
-                label: SharedString::from(tr(zh, "查看个人签名", "View Comment")),
-                icon: SharedString::from("note"),
-                separator_before: false,
-                checked: false,
-                danger: false,
-                disabled: false,
-            });
-            items.push(ContextMenuItemModel {
-                id: SharedString::from(format!("u:self_clear_comment:{sid}")),
-                label: SharedString::from(tr(zh, "清空个人签名", "Clear Own Comment")),
-                icon: SharedString::from("clear"),
-                separator_before: false,
-                checked: false,
-                danger: false,
-                disabled: false,
-            });
-        }
         items.push(ContextMenuItemModel {
             id: SharedString::from(format!("u:self_avatar:{sid}")),
-            label: SharedString::from(tr(zh, "更换个人头像...", "Change Avatar...")),
+            label: SharedString::from(tr(zh, "个人头像与名牌...", "Avatar & Nameplate...")),
             icon: SharedString::from("user"),
             separator_before: false,
             checked: false,
             danger: false,
             disabled: false,
         });
-        if user.is_some_and(|u| u.avatar.is_some() || u.texture_hash.is_some())
-            || snap.own_avatar.is_some()
-        {
-            items.push(ContextMenuItemModel {
-                id: SharedString::from(format!("u:self_clear_avatar:{sid}")),
-                label: SharedString::from(tr(zh, "清除个人头像", "Remove Avatar")),
-                icon: SharedString::from("clear"),
-                separator_before: false,
-                checked: false,
-                danger: false,
-                disabled: false,
-            });
-        }
         if user.is_some_and(|u| u.user_id.is_none()) {
             items.push(ContextMenuItemModel {
                 id: SharedString::from(format!("u:self_register:{sid}")),
@@ -2810,6 +3062,7 @@ impl UiRuntime {
                     st.last_ban_seq = 0;
                     st.bans_dirty = false;
                     st.own_comment_dirty = false;
+                    st.own_comment_loaded_src = None;
                     st.edit_parent_ids.clear();
                     app.set_ctx_menu_open(false);
                     app.set_tree_drag_active(false);
@@ -3107,9 +3360,24 @@ impl UiRuntime {
             if let Some(ch) = snap.channels.get(&cid) {
                 {
                     let mut st = self.state.borrow_mut();
-                    sync_channel_modal_live(app, snap, ch, &mut st.avatar_cache);
-                    sync_channel_modal_other_list(app, snap, cid, &mut st.link_other_ids);
-                    sync_channel_modal_parent_list(app, snap, cid, &mut st.edit_parent_ids, true);
+                    let UiState {
+                        ref mut cm_desc_loaded_src,
+                        ref mut cm_desc_images,
+                        ref mut avatar_cache,
+                        ref mut link_other_ids,
+                        ref mut edit_parent_ids,
+                        ..
+                    } = *st;
+                    sync_channel_modal_live(
+                        app,
+                        snap,
+                        ch,
+                        cm_desc_loaded_src,
+                        cm_desc_images,
+                        avatar_cache,
+                    );
+                    sync_channel_modal_other_list(app, snap, cid, link_other_ids);
+                    sync_channel_modal_parent_list(app, snap, cid, edit_parent_ids, true);
                 }
                 if ch.description_hash.is_some() && ch.description_html.is_none() {
                     request_missing_channel_desc(&self.core.borrow(), snap, cid);
@@ -3184,19 +3452,61 @@ impl UiRuntime {
                     }
                 }
                 let bans = st.editing_bans.clone();
-                let own_dirty = st.own_comment_dirty;
                 let bans_dirty = st.bans_dirty;
-                sync_server_hub_models(app, snap, own_dirty, &mut st.avatar_cache);
+                sync_server_hub_models(app, snap, &mut st.avatar_cache);
                 (bans, bans_dirty)
             };
             app.set_sh_ban_dirty(dirty);
             sync_ban_list_model(app, &editing_bans);
+        } else if modal == "own-comment" {
+            let own_user = snap.own_session.and_then(|sid| snap.users.get(&sid));
+            let loading = own_user
+                .is_some_and(|u| u.comment_hash.is_some() && u.comment_html.is_none());
+            let has_saved = own_user.is_some_and(|u| user_comment_key_sig(u).is_some());
+            app.set_oc_loading(loading);
+            app.set_oc_has_saved(has_saved);
             if let Some(own_sid) = snap.own_session
-                && let Some(me) = snap.users.get(&own_sid)
-                && me.comment_hash.is_some()
-                && me.comment_html.is_none()
+                && loading
             {
                 request_missing_user_comment(&self.core.borrow(), snap, own_sid);
+            } else if !loading {
+                let raw_src = own_user
+                    .and_then(|u| u.comment_html.as_deref().or(u.comment.as_deref()))
+                    .unwrap_or_default()
+                    .to_owned();
+                let should_load = {
+                    let mut st = self.state.borrow_mut();
+                    if !st.own_comment_dirty
+                        && st.own_comment_loaded_src.as_deref() != Some(raw_src.as_str())
+                    {
+                        st.own_comment_loaded_src = Some(raw_src.clone());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_load {
+                    let mut st = self.state.borrow_mut();
+                    let UiState {
+                        ref mut oc_images,
+                        ref mut oc_preview_images,
+                        ref mut avatar_cache,
+                        ..
+                    } = *st;
+                    populate_own_comment_editor(app, &raw_src, oc_images, avatar_cache);
+                    if app.get_oc_preview() {
+                        let raw_ed = app.get_oc_text().to_string();
+                        let html_mode = app.get_oc_html_mode();
+                        sync_own_comment_preview(
+                            app,
+                            &raw_ed,
+                            html_mode,
+                            oc_images,
+                            oc_preview_images,
+                            avatar_cache,
+                        );
+                    }
+                }
             }
         } else if modal == "detail" {
             let detail_tgt = self.state.borrow().detail_target.clone();
@@ -3411,6 +3721,7 @@ impl UiRuntime {
 
     pub fn cleanup_settings_modal_on_dismiss(&self, app: Option<&AppWindow>) {
         if let Some(a) = app {
+            a.set_set_applied_notice("".into());
             if a.get_set_ptt_capturing() || a.get_set_hotkey_capture_slot() >= 0 {
                 a.set_set_ptt_capturing(false);
                 a.set_set_hotkey_capture_slot(-1);
@@ -3502,6 +3813,57 @@ impl UiRuntime {
     }
 }
 
+fn open_own_comment_modal(
+    app: &AppWindow,
+    core: &Rc<RefCell<CoreEngine>>,
+    rt: &Rc<UiRuntime>,
+) {
+    let c = core.borrow();
+    c.with_snapshot(|snap| {
+        let own_user = snap.own_session.and_then(|sid| snap.users.get(&sid));
+        let loading = own_user
+            .is_some_and(|u| u.comment_hash.is_some() && u.comment_html.is_none());
+        let has_saved = own_user.is_some_and(|u| user_comment_key_sig(u).is_some());
+        if let Some(sid) = snap.own_session
+            && loading
+        {
+            request_missing_user_comment(&c, snap, sid);
+        }
+        app.set_oc_loading(loading);
+        app.set_oc_has_saved(has_saved);
+        app.set_oc_preview(false);
+        app.set_oc_notice("".into());
+        app.set_oc_error("".into());
+        app.set_oc_scroll_y(0.0);
+        sync_model_rc(&app.get_oc_preview_blocks(), Vec::new(), |m| {
+            app.set_oc_preview_blocks(m)
+        });
+        let mut st = rt.state.borrow_mut();
+        st.own_comment_dirty = false;
+        st.oc_preview_images.clear();
+        if loading {
+            st.own_comment_loaded_src = None;
+            st.oc_images.clear();
+            sync_model_rc(&app.get_oc_images(), Vec::new(), |m| app.set_oc_images(m));
+            app.set_oc_html_mode(false);
+            app.set_oc_text("".into());
+        } else {
+            let raw_src = own_user
+                .and_then(|u| u.comment_html.as_deref().or(u.comment.as_deref()))
+                .unwrap_or_default();
+            st.own_comment_loaded_src = Some(raw_src.to_owned());
+            let UiState {
+                ref mut oc_images,
+                ref mut avatar_cache,
+                ..
+            } = *st;
+            populate_own_comment_editor(app, raw_src, oc_images, avatar_cache);
+        }
+    });
+    app.invoke_dismiss_overlays();
+    app.set_active_modal("own-comment".into());
+}
+
 fn open_server_hub_at_tab(
     app: &AppWindow,
     core: &Rc<RefCell<CoreEngine>>,
@@ -3511,13 +3873,9 @@ fn open_server_hub_at_tab(
     let clamped = tab.clamp(0, 4);
     let c = core.borrow();
     c.with_snapshot(|snap| {
-        if let Some(sid) = snap.own_session {
-            request_missing_user_comment(&c, snap, sid);
-        }
         {
             let mut st = rt.state.borrow_mut();
             st.bans_dirty = false;
-            st.own_comment_dirty = false;
             st.last_ban_snapshot = snap.ban_list.clone();
             st.last_ban_seq = if clamped == 2 { 0 } else { snap.ban_list_seq };
             st.editing_bans = snap.ban_list.clone();
@@ -4454,24 +4812,45 @@ pub fn bind_app_window(
                         drop(c);
                         rt.refresh_from_core(&app);
                     }
-                    "props" => {
+                    "props" | "edit" | "acl" => {
                         if let Some(ch) = snap.channels.get(&cid) {
                             let others = {
                                 let mut st = rt.state.borrow_mut();
                                 st.last_acl_snapshot = None;
                                 st.last_acl_seq = 0;
                                 st.editing_acl = None;
-                                let o = open_channel_modal(&app, &snap, ch, &mut st.avatar_cache);
+                                let UiState {
+                                    ref mut cm_desc_loaded_src,
+                                    ref mut cm_desc_images,
+                                    ref mut avatar_cache,
+                                    ref mut edit_parent_ids,
+                                    ..
+                                } = *st;
+                                let o = open_channel_modal(
+                                    &app,
+                                    &snap,
+                                    ch,
+                                    cm_desc_loaded_src,
+                                    cm_desc_images,
+                                    avatar_cache,
+                                );
                                 sync_channel_modal_parent_list(
                                     &app,
                                     &snap,
                                     cid,
-                                    &mut st.edit_parent_ids,
+                                    edit_parent_ids,
                                     false,
                                 );
                                 o
                             };
                             rt.state.borrow_mut().link_other_ids = others;
+                            let target_tab = match op {
+                                "edit" => 1,
+                                "acl" => 2,
+                                _ => 0,
+                            };
+                            app.set_cm_tab(target_tab);
+                            app.set_cm_create_mode(false);
                             app.set_cm_acl_error("".into());
                             request_missing_channel_desc(&c, &snap, cid);
                             c.send(CoreCommand::QueryAcl(cid));
@@ -4484,12 +4863,30 @@ pub fn bind_app_window(
                                 st.last_acl_snapshot = None;
                                 st.last_acl_seq = 0;
                                 st.editing_acl = None;
-                                let o = open_channel_modal(&app, &snap, ch, &mut st.avatar_cache);
+                                let UiState {
+                                    ref mut cm_desc_loaded_src,
+                                    ref mut cm_desc_images,
+                                    ref mut cm_preview_images,
+                                    ref mut avatar_cache,
+                                    ref mut edit_parent_ids,
+                                    ..
+                                } = *st;
+                                let o = open_channel_modal(
+                                    &app,
+                                    &snap,
+                                    ch,
+                                    cm_desc_loaded_src,
+                                    cm_desc_images,
+                                    avatar_cache,
+                                );
+                                *cm_desc_loaded_src = None;
+                                cm_desc_images.clear();
+                                cm_preview_images.clear();
                                 sync_channel_modal_parent_list(
                                     &app,
                                     &snap,
                                     cid,
-                                    &mut st.edit_parent_ids,
+                                    edit_parent_ids,
                                     false,
                                 );
                                 o
@@ -4502,6 +4899,12 @@ pub fn bind_app_window(
                             app.set_cm_edit_desc("".into());
                             app.set_cm_edit_desc_dirty(false);
                             app.set_cm_edit_desc_preview(false);
+                            app.set_cm_edit_error("".into());
+                            app.set_cm_edit_notice("".into());
+                            app.set_cm_edit_desc_scroll_y(0.0);
+                            sync_model_rc(&app.get_cm_edit_images(), Vec::new(), |m| {
+                                app.set_cm_edit_images(m)
+                            });
                             app.set_cm_edit_pos("0".into());
                             app.set_cm_edit_max_users("0".into());
                             app.set_cm_edit_temp(false);
@@ -4712,10 +5115,7 @@ pub fn bind_app_window(
                     }
                     "self_comment" => {
                         drop(c);
-                        open_server_hub_at_tab(&app, &core, &rt, 0);
-                    }
-                    "self_clear_comment" => {
-                        c.send(CoreCommand::SetOwnComment(String::new()));
+                        open_own_comment_modal(&app, &core, &rt);
                     }
                     "self_avatar" => {
                         let diag = c.diagnostics_snapshot();
@@ -4992,6 +5392,7 @@ pub fn bind_app_window(
                 *guard = None;
             }
             app.set_update_can_install(false);
+            app.set_update_latest_version("".into());
             app.set_update_progress_pct(0.0);
             app.set_update_check_state(1);
             app.set_update_check_text(tr(zh, "正在检查更新…", "Checking for updates…").into());
@@ -5025,6 +5426,7 @@ pub fn bind_app_window(
                     match outcome {
                         crate::update_check::UpdateCheckOutcome::UpToDate { latest, .. } => {
                             app.set_update_can_install(false);
+                            app.set_update_latest_version(latest.clone().into());
                             app.set_update_check_state(2);
                             app.set_update_check_text(
                                 if zh {
@@ -5043,6 +5445,7 @@ pub fn bind_app_window(
                         } => {
                             let can_install = zip_asset.is_some();
                             app.set_update_download_url(url.into());
+                            app.set_update_latest_version(latest.clone().into());
                             app.set_update_can_install(can_install);
                             app.set_update_progress_pct(0.0);
                             app.set_update_check_state(3);
@@ -5542,12 +5945,26 @@ pub fn bind_app_window(
                             st.last_acl_snapshot = None;
                             st.last_acl_seq = 0;
                             st.editing_acl = None;
-                            let o = open_channel_modal(&app, &snap, ch, &mut st.avatar_cache);
+                            let UiState {
+                                ref mut cm_desc_loaded_src,
+                                ref mut cm_desc_images,
+                                ref mut avatar_cache,
+                                ref mut edit_parent_ids,
+                                ..
+                            } = *st;
+                            let o = open_channel_modal(
+                                &app,
+                                &snap,
+                                ch,
+                                cm_desc_loaded_src,
+                                cm_desc_images,
+                                avatar_cache,
+                            );
                             sync_channel_modal_parent_list(
                                 &app,
                                 &snap,
                                 id,
-                                &mut st.edit_parent_ids,
+                                edit_parent_ids,
                                 false,
                             );
                             o
@@ -5563,7 +5980,7 @@ pub fn bind_app_window(
                 "user" if snap.users.get(&id).is_some_and(|u| u.is_self) => {
                     rt.state.borrow_mut().detail_target = None;
                     drop(c);
-                    open_server_hub_at_tab(&app, &core, &rt, 0);
+                    open_own_comment_modal(&app, &core, &rt);
                 }
                 _ => {}
             }
@@ -5808,68 +6225,84 @@ pub fn bind_app_window(
     }
 
     // ---- Settings ----
-    {
-        let core = Rc::clone(&core);
-        let rt = Rc::clone(&runtime);
-        let app_w = app.as_weak();
-        let hotkeys_cb = Rc::clone(&hooks.on_hotkeys_changed);
-        let capture_cb = Rc::clone(&hooks.on_set_ptt_capture);
-        app.on_save_settings_clicked(move || {
-            let Some(app) = app_w.upgrade() else { return };
-            if app.get_set_hotkey_capture_slot() >= 0 || app.get_set_ptt_capturing() {
-                app.set_set_hotkey_capture_slot(-1);
-                app.set_set_ptt_capturing(false);
-                capture_cb(false);
-            }
-            if app.get_set_vp_enrolling()
-                || core.borrow().diagnostics_snapshot().voiceprint_enrolling
-            {
-                app.set_set_vp_enrolling(false);
-                app.set_set_vp_enroll_pct(0.0);
-                core.borrow().send(CoreCommand::CancelVoiceprintEnroll);
-            }
-            let (cfg, snap) = {
-                let c = core.borrow();
-                (c.config_copy(), c.snapshot())
-            };
-            let choices = rt.state.borrow().settings_choices.clone();
-            let (mut new_audio, new_shortcuts, new_whisper, new_network, new_ui, new_tts) =
-                read_settings_from_ui(&app, &cfg, &snap.devices, &snap, &choices);
-            new_audio.custom_cue_paths = rt.state.borrow().pending_custom_cues.clone();
+    fn commit_settings_from_ui(
+        app: &AppWindow,
+        core: &Rc<RefCell<CoreEngine>>,
+        rt: &Rc<UiRuntime>,
+        hotkeys_cb: &Rc<dyn Fn(bool, PttKeyBind, ShortcutsConfig)>,
+        capture_cb: &Rc<dyn Fn(bool)>,
+        close_after: bool,
+    ) {
+        if app.get_set_hotkey_capture_slot() >= 0 || app.get_set_ptt_capturing() {
+            app.set_set_hotkey_capture_slot(-1);
+            app.set_set_ptt_capturing(false);
+            capture_cb(false);
+        }
+        if close_after
+            && (app.get_set_vp_enrolling()
+                || core.borrow().diagnostics_snapshot().voiceprint_enrolling)
+        {
+            app.set_set_vp_enrolling(false);
+            app.set_set_vp_enroll_pct(0.0);
+            core.borrow().send(CoreCommand::CancelVoiceprintEnroll);
+        }
+        let (cfg, snap) = {
+            let c = core.borrow();
+            (c.config_copy(), c.snapshot())
+        };
+        let choices = rt.state.borrow().settings_choices.clone();
+        let (mut new_audio, new_shortcuts, new_whisper, new_network, new_ui, new_tts) =
+            read_settings_from_ui(app, &cfg, &snap.devices, &snap, &choices);
+        new_audio.custom_cue_paths = rt.state.borrow().pending_custom_cues.clone();
 
-            {
-                let c = core.borrow();
-                c.update_ui_settings(|cfg_mut| {
-                    cfg_mut.ui = new_ui;
-                    cfg_mut.audio = new_audio.clone();
-                    cfg_mut.tts = new_tts.clone();
-                    cfg_mut.shortcuts = new_shortcuts;
-                    cfg_mut.whisper = new_whisper.clone();
-                    cfg_mut.network = new_network.clone();
-                });
-                c.update_audio_config(new_audio.clone());
-                c.send(CoreCommand::UpdateTtsSettings(new_tts));
-                c.send(CoreCommand::UpdateShortcutsConfig(new_shortcuts));
-                c.send(CoreCommand::UpdateWhisperConfig(new_whisper));
-                c.send(CoreCommand::UpdateNetworkConfig(new_network));
-            }
+        let saved_theme = new_ui.theme;
+        let saved_lang = new_ui.language;
+        {
+            let c = core.borrow();
+            c.update_ui_settings(|cfg_mut| {
+                cfg_mut.ui = new_ui;
+                cfg_mut.audio = new_audio.clone();
+                cfg_mut.tts = new_tts.clone();
+                cfg_mut.shortcuts = new_shortcuts;
+                cfg_mut.whisper = new_whisper.clone();
+                cfg_mut.network = new_network.clone();
+            });
+            c.update_audio_config(new_audio.clone());
+            c.send(CoreCommand::UpdateTtsSettings(new_tts));
+            c.send(CoreCommand::UpdateShortcutsConfig(new_shortcuts));
+            c.send(CoreCommand::UpdateWhisperConfig(new_whisper));
+            c.send(CoreCommand::UpdateNetworkConfig(new_network));
+        }
 
-            let (was_preview, was_loopback) = {
-                let mut st = rt.state.borrow_mut();
-                let p = st.mic_preview;
-                let l = st.loopback_test;
+        let (was_preview, was_loopback) = {
+            let mut st = rt.state.borrow_mut();
+            let p = st.mic_preview;
+            let l = st.loopback_test;
+            if close_after {
                 st.mic_preview = false;
                 st.loopback_test = false;
                 st.last_preview_audio = None;
                 st.vp_enroll_seen_active = false;
                 st.pending_custom_cues.clear();
                 st.settings_snapshot_before_open = None;
-                st.meta.transmit_mode = new_audio.transmit_mode;
-                st.meta.ptt_key = new_audio.ptt_key;
-                st.meta.aec_enabled = new_audio.enable_aec3 && new_audio.loopback_aec_enabled;
-                (p, l)
-            };
-            app.set_settings_vol_dragging(false);
+            } else {
+                if p || l || app.get_set_vp_enrolling() {
+                    st.last_preview_audio = Some(new_audio.clone());
+                }
+                st.settings_snapshot_before_open = Some(SettingsOpenSnapshot {
+                    theme: saved_theme,
+                    language: saved_lang,
+                    audio: new_audio.clone(),
+                });
+            }
+            st.meta.transmit_mode = new_audio.transmit_mode;
+            st.meta.ptt_key = new_audio.ptt_key;
+            st.meta.aec_enabled = new_audio.enable_aec3 && new_audio.loopback_aec_enabled;
+            (p, l)
+        };
+        app.set_settings_vol_dragging(false);
+        app.set_set_bitrate_edited(false);
+        if close_after {
             if was_preview {
                 app.set_set_mic_preview(false);
                 core.borrow().send(CoreCommand::SetAudioPreview(false));
@@ -5878,13 +6311,48 @@ pub fn bind_app_window(
                 app.set_set_loopback_test(false);
                 core.borrow().send(CoreCommand::SetLoopbackTest(false));
             }
-            hotkeys_cb(
-                new_audio.transmit_mode == ConfigTransmitMode::PushToTalk,
-                new_audio.ptt_key,
-                new_shortcuts,
-            );
+        }
+        hotkeys_cb(
+            new_audio.transmit_mode == ConfigTransmitMode::PushToTalk,
+            new_audio.ptt_key,
+            new_shortcuts,
+        );
+        if close_after {
+            app.set_set_applied_notice("".into());
             app.set_active_modal("".into());
-            rt.refresh_from_core(&app);
+            rt.refresh_from_core(app);
+        } else {
+            rt.refresh_from_core(app);
+            app.set_set_applied_notice(
+                if is_zh(saved_lang) {
+                    "已应用"
+                } else {
+                    "Applied"
+                }
+                .into(),
+            );
+        }
+    }
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        let hotkeys_cb = Rc::clone(&hooks.on_hotkeys_changed);
+        let capture_cb = Rc::clone(&hooks.on_set_ptt_capture);
+        app.on_save_settings_clicked(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            commit_settings_from_ui(&app, &core, &rt, &hotkeys_cb, &capture_cb, true);
+        });
+    }
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        let hotkeys_cb = Rc::clone(&hooks.on_hotkeys_changed);
+        let capture_cb = Rc::clone(&hooks.on_set_ptt_capture);
+        app.on_apply_settings_clicked(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            commit_settings_from_ui(&app, &core, &rt, &hotkeys_cb, &capture_cb, false);
         });
     }
 
@@ -5969,6 +6437,7 @@ pub fn bind_app_window(
         app.on_apply_audio_preset(move |preset_id| {
             let Some(app) = app_w.upgrade() else { return };
             let zh = app.get_set_lang_zh();
+            app.set_set_applied_notice("".into());
             apply_audio_preset_to_ui(&app, preset_id, zh);
             let c = core.borrow();
             if !(app.get_set_mic_preview()
@@ -6857,61 +7326,109 @@ pub fn bind_app_window(
         });
     }
 
+    fn submit_channel_edit_inner(
+        app: &AppWindow,
+        core: &Rc<RefCell<CoreEngine>>,
+        rt: &Rc<UiRuntime>,
+        close_after: bool,
+    ) {
+        let zh = app.global::<crate::I18n>().get_zh();
+        let cid = app.get_cm_id() as u32;
+        let name = app.get_cm_edit_name().trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        let raw_desc = app.get_cm_edit_desc().to_string();
+        let html_desc = if app.get_cm_edit_desc_html_mode() {
+            raw_desc
+        } else {
+            mumble_core::rich_markdown_to_mumble_html(&raw_desc)
+        };
+        let desc = {
+            let st = rt.state.borrow();
+            expand_rich_editor_images(&html_desc, &st.cm_desc_images)
+        };
+        let (allow_html, total_limit) = rich_editor_server_limits(core);
+        if (app.get_cm_create_mode() || app.get_cm_edit_desc_dirty())
+            && let Err(msg) = validate_rich_editor_payload(&desc, allow_html, total_limit, zh)
+        {
+            app.set_cm_edit_error(msg.into());
+            return;
+        }
+        app.set_cm_edit_error("".into());
+        let pos = app.get_cm_edit_pos().trim().parse::<i32>().unwrap_or(0);
+        let max_u = app.get_cm_edit_max_users().trim().parse::<u32>().unwrap_or(0);
+        if app.get_cm_create_mode() {
+            core.borrow().send(CoreCommand::CreateChannel {
+                parent: cid,
+                name,
+                description: desc.clone(),
+                temporary: app.get_cm_edit_temp(),
+                position: pos,
+                max_users: max_u,
+            });
+        } else {
+            let new_parent = if cid != 0 {
+                let sel_pid = rt
+                    .state
+                    .borrow()
+                    .edit_parent_ids
+                    .get(app.get_cm_parent_idx().max(0) as usize)
+                    .copied();
+                let cur_parent = core
+                    .borrow()
+                    .with_snapshot(|s| s.channels.get(&cid).and_then(|c| c.parent));
+                sel_pid.filter(|&pid| Some(pid) != cur_parent)
+            } else {
+                None
+            };
+            let send_desc = app.get_cm_edit_desc_dirty().then(|| desc.clone());
+            core.borrow().send(CoreCommand::EditChannel {
+                channel_id: cid,
+                parent: new_parent,
+                name: Some(name),
+                description: send_desc,
+                position: Some(pos),
+                max_users: Some(max_u),
+                add_links: Vec::new(),
+                remove_links: Vec::new(),
+            });
+        }
+        if close_after {
+            app.set_cm_edit_notice("".into());
+            app.set_active_modal("".into());
+            let mut st = rt.state.borrow_mut();
+            st.cm_desc_loaded_src = None;
+            st.cm_desc_images.clear();
+            st.cm_preview_images.clear();
+            sync_model_rc(&app.get_cm_edit_images(), Vec::new(), |m| {
+                app.set_cm_edit_images(m)
+            });
+            sync_model_rc(&app.get_cm_edit_desc_preview_blocks(), Vec::new(), |m| {
+                app.set_cm_edit_desc_preview_blocks(m)
+            });
+        } else {
+            app.set_cm_edit_desc_dirty(false);
+            app.set_cm_edit_notice(tr(zh, "已应用", "Applied").into());
+            rt.state.borrow_mut().cm_desc_loaded_src = Some(desc);
+        }
+    }
     {
         let core = Rc::clone(&core);
         let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         app.on_submit_channel_edit(move || {
             let Some(app) = app_w.upgrade() else { return };
-            let cid = app.get_cm_id() as u32;
-            let name = app.get_cm_edit_name().trim().to_owned();
-            if name.is_empty() {
-                return;
-            }
-            let raw_desc = app.get_cm_edit_desc().to_string();
-            let desc = if app.get_cm_edit_desc_html_mode() {
-                raw_desc
-            } else {
-                mumble_core::rich_markdown_to_mumble_html(&raw_desc)
-            };
-            let pos = app.get_cm_edit_pos().trim().parse::<i32>().unwrap_or(0);
-            let max_u = app.get_cm_edit_max_users().trim().parse::<u32>().unwrap_or(0);
-            if app.get_cm_create_mode() {
-                core.borrow().send(CoreCommand::CreateChannel {
-                    parent: cid,
-                    name,
-                    description: desc,
-                    temporary: app.get_cm_edit_temp(),
-                    position: pos,
-                    max_users: max_u,
-                });
-            } else {
-                let new_parent = if cid != 0 {
-                    let sel_pid = rt
-                        .state
-                        .borrow()
-                        .edit_parent_ids
-                        .get(app.get_cm_parent_idx().max(0) as usize)
-                        .copied();
-                    let cur_parent = core
-                        .borrow()
-                        .with_snapshot(|s| s.channels.get(&cid).and_then(|c| c.parent));
-                    sel_pid.filter(|&pid| Some(pid) != cur_parent)
-                } else {
-                    None
-                };
-                core.borrow().send(CoreCommand::EditChannel {
-                    channel_id: cid,
-                    parent: new_parent,
-                    name: Some(name),
-                    description: app.get_cm_edit_desc_dirty().then_some(desc),
-                    position: Some(pos),
-                    max_users: Some(max_u),
-                    add_links: Vec::new(),
-                    remove_links: Vec::new(),
-                });
-            }
-            app.set_active_modal("".into());
+            submit_channel_edit_inner(&app, &core, &rt, true);
+        });
+    }
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_apply_channel_edit(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            submit_channel_edit_inner(&app, &core, &rt, false);
         });
     }
 
@@ -6928,8 +7445,173 @@ pub fn bind_app_window(
             app.set_cm_edit_desc_dirty(true);
             if app.get_cm_edit_desc_preview() {
                 let mut st = rt.state.borrow_mut();
-                sync_channel_desc_preview(&app, &next, html_mode, &mut st.avatar_cache);
+                let UiState {
+                    ref cm_desc_images,
+                    ref mut cm_preview_images,
+                    ref mut avatar_cache,
+                    ..
+                } = *st;
+                sync_channel_desc_preview(
+                    &app,
+                    &next,
+                    html_mode,
+                    cm_desc_images,
+                    cm_preview_images,
+                    avatar_cache,
+                );
             }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_cm_desc_pick_image(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            let zh = app.global::<crate::I18n>().get_zh();
+            let Some(path) = pick_image_file(tr(zh, "选择要插入的图片", "Choose Image to Insert"))
+            else {
+                return;
+            };
+            const MAX_PICK_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+            if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_PICK_IMAGE_BYTES) {
+                app.set_cm_edit_error(
+                    tr(zh, "图片文件超过 16 MB 上限，无法加载。", "Image file exceeds 16 MB limit.")
+                        .into(),
+                );
+                return;
+            }
+            match std::fs::read(&path) {
+                Ok(raw) if (raw.len() as u64) <= MAX_PICK_IMAGE_BYTES => {
+                    insert_rich_editor_image(&app, &core, &rt, true, &raw);
+                }
+                Ok(_) => {
+                    app.set_cm_edit_error(
+                        tr(zh, "图片文件超过 16 MB 上限，无法加载。", "Image file exceeds 16 MB limit.")
+                            .into(),
+                    );
+                }
+                Err(e) => {
+                    app.set_cm_edit_error(
+                        format!("{}: {e}", tr(zh, "读取图片文件失败", "Failed to read image file"))
+                            .into(),
+                    );
+                }
+            }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_try_paste_cm_desc_image(move || {
+            let Some(media) = read_clipboard_media() else {
+                return false;
+            };
+            if media.images.is_empty() {
+                return false;
+            }
+            let Some(app) = app_w.upgrade() else {
+                return false;
+            };
+            for raw in &media.images {
+                if !insert_rich_editor_image(&app, &core, &rt, true, raw) {
+                    break;
+                }
+            }
+            true
+        });
+    }
+
+    {
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_cm_desc_remove_image(move |idx| {
+            if idx < 0 {
+                return;
+            }
+            let Some(app) = app_w.upgrade() else { return };
+            let mut st = rt.state.borrow_mut();
+            let i = idx as usize;
+            if i >= st.cm_desc_images.len() {
+                return;
+            }
+            let removed = st.cm_desc_images.remove(i);
+            let cur = app.get_cm_edit_desc().to_string();
+            let next = strip_rich_editor_image_refs(&cur, removed.id);
+            let html_mode = app.get_cm_edit_desc_html_mode();
+            app.set_cm_edit_desc(next.clone().into());
+            app.set_cm_edit_desc_dirty(true);
+            app.set_cm_edit_error("".into());
+            let UiState {
+                ref cm_desc_images,
+                ref mut cm_preview_images,
+                ref mut avatar_cache,
+                ..
+            } = *st;
+            sync_model_rc(
+                &app.get_cm_edit_images(),
+                rich_editor_images_model(cm_desc_images, avatar_cache),
+                |m| app.set_cm_edit_images(m),
+            );
+            if app.get_cm_edit_desc_preview() {
+                sync_channel_desc_preview(
+                    &app,
+                    &next,
+                    html_mode,
+                    cm_desc_images,
+                    cm_preview_images,
+                    avatar_cache,
+                );
+            }
+        });
+    }
+
+    {
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_cm_desc_open_embedded_image(move |idx| {
+            if idx < 0 {
+                return;
+            }
+            let Some(app) = app_w.upgrade() else { return };
+            let mut st = rt.state.borrow_mut();
+            let i = idx as usize;
+            if i >= st.cm_desc_images.len() {
+                return;
+            }
+            st.viewer_return_modal = "channel-menu".to_owned();
+            st.viewer_images = st.cm_desc_images.iter().map(|im| im.decoded.clone()).collect();
+            st.viewer_index = i;
+            st.viewer_title = app.get_cm_edit_name().to_string();
+            sync_image_viewer_ui(&app, &st, true);
+            app.invoke_dismiss_overlays();
+            app.set_active_modal("image-viewer".into());
+        });
+    }
+
+    {
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_cm_desc_open_preview_image(move |idx| {
+            if idx < 0 {
+                return;
+            }
+            let Some(app) = app_w.upgrade() else { return };
+            let mut st = rt.state.borrow_mut();
+            let i = idx as usize;
+            if i >= st.cm_preview_images.len() {
+                return;
+            }
+            st.viewer_return_modal = "channel-menu".to_owned();
+            st.viewer_images = st.cm_preview_images.clone();
+            st.viewer_index = i;
+            st.viewer_title = app.get_cm_edit_name().to_string();
+            sync_image_viewer_ui(&app, &st, true);
+            app.invoke_dismiss_overlays();
+            app.set_active_modal("image-viewer".into());
         });
     }
 
@@ -6948,7 +7630,20 @@ pub fn bind_app_window(
             app.set_cm_edit_desc(converted.clone().into());
             if app.get_cm_edit_desc_preview() {
                 let mut st = rt.state.borrow_mut();
-                sync_channel_desc_preview(&app, &converted, to_html, &mut st.avatar_cache);
+                let UiState {
+                    ref cm_desc_images,
+                    ref mut cm_preview_images,
+                    ref mut avatar_cache,
+                    ..
+                } = *st;
+                sync_channel_desc_preview(
+                    &app,
+                    &converted,
+                    to_html,
+                    cm_desc_images,
+                    cm_preview_images,
+                    avatar_cache,
+                );
             }
         });
     }
@@ -6963,7 +7658,20 @@ pub fn bind_app_window(
                 let raw = app.get_cm_edit_desc().to_string();
                 let html_mode = app.get_cm_edit_desc_html_mode();
                 let mut st = rt.state.borrow_mut();
-                sync_channel_desc_preview(&app, &raw, html_mode, &mut st.avatar_cache);
+                let UiState {
+                    ref cm_desc_images,
+                    ref mut cm_preview_images,
+                    ref mut avatar_cache,
+                    ..
+                } = *st;
+                sync_channel_desc_preview(
+                    &app,
+                    &raw,
+                    html_mode,
+                    cm_desc_images,
+                    cm_preview_images,
+                    avatar_cache,
+                );
             }
         });
     }
@@ -6976,7 +7684,20 @@ pub fn bind_app_window(
             if app.get_cm_edit_desc_preview() {
                 let html_mode = app.get_cm_edit_desc_html_mode();
                 let mut st = rt.state.borrow_mut();
-                sync_channel_desc_preview(&app, txt.as_str(), html_mode, &mut st.avatar_cache);
+                let UiState {
+                    ref cm_desc_images,
+                    ref mut cm_preview_images,
+                    ref mut avatar_cache,
+                    ..
+                } = *st;
+                sync_channel_desc_preview(
+                    &app,
+                    txt.as_str(),
+                    html_mode,
+                    cm_desc_images,
+                    cm_preview_images,
+                    avatar_cache,
+                );
             }
         });
     }
@@ -6989,10 +7710,20 @@ pub fn bind_app_window(
             let Some(app) = app_w.upgrade() else { return };
             app.set_cm_edit_desc_dirty(false);
             app.set_cm_edit_desc_preview(false);
+            app.set_cm_edit_error("".into());
+            app.set_cm_edit_notice("".into());
+            app.set_cm_edit_desc_scroll_y(0.0);
             sync_model_rc(&app.get_cm_edit_desc_preview_blocks(), Vec::new(), |m| {
                 app.set_cm_edit_desc_preview_blocks(m)
             });
             if create_mode {
+                let mut st = rt.state.borrow_mut();
+                st.cm_desc_loaded_src = None;
+                st.cm_desc_images.clear();
+                st.cm_preview_images.clear();
+                sync_model_rc(&app.get_cm_edit_images(), Vec::new(), |m| {
+                    app.set_cm_edit_images(m)
+                });
                 app.set_cm_edit_name("".into());
                 app.set_cm_edit_desc_html_mode(false);
                 app.set_cm_edit_desc("".into());
@@ -7009,13 +7740,15 @@ pub fn bind_app_window(
                 }
                 let c = core.borrow();
                 let snap = c.snapshot();
-                sync_channel_modal_parent_list(
-                    &app,
-                    &snap,
-                    cid,
-                    &mut rt.state.borrow_mut().edit_parent_ids,
-                    false,
-                );
+                let mut st = rt.state.borrow_mut();
+                let UiState {
+                    ref mut edit_parent_ids,
+                    ref mut cm_desc_loaded_src,
+                    ref mut cm_desc_images,
+                    ref mut avatar_cache,
+                    ..
+                } = *st;
+                sync_channel_modal_parent_list(&app, &snap, cid, edit_parent_ids, false);
                 if let Some(ch) = snap.channels.get(&cid) {
                     app.set_cm_edit_name(ch.name.clone().into());
                     let raw_src = ch
@@ -7023,7 +7756,8 @@ pub fn bind_app_window(
                         .as_deref()
                         .or(ch.description.as_deref())
                         .unwrap_or_default();
-                    populate_channel_edit_desc(&app, raw_src);
+                    *cm_desc_loaded_src = Some(raw_src.to_owned());
+                    populate_channel_edit_desc(&app, raw_src, cm_desc_images, avatar_cache);
                     app.set_cm_edit_pos(ch.position.to_string().into());
                     app.set_cm_edit_max_users(ch.max_users.unwrap_or(0).to_string().into());
                     app.set_cm_edit_temp(false);
@@ -7127,58 +7861,449 @@ pub fn bind_app_window(
         });
     }
 
+    fn submit_acl_inner(
+        app: &AppWindow,
+        core: &Rc<RefCell<CoreEngine>>,
+        rt: &Rc<UiRuntime>,
+        close_after: bool,
+    ) {
+        let cid = app.get_cm_id() as u32;
+        let cname = app.get_cm_name().to_string();
+        let mut acl = rt
+            .state
+            .borrow()
+            .editing_acl
+            .clone()
+            .filter(|a| a.channel_id == cid)
+            .unwrap_or(AclView {
+                channel_id: cid,
+                channel_name: cname,
+                inherit_acls: true,
+                groups: Vec::new(),
+                acls: Vec::new(),
+            });
+        acl.channel_id = cid;
+        acl.inherit_acls = app.get_cm_acl_inherit();
+        {
+            let mut st = rt.state.borrow_mut();
+            st.last_acl_snapshot = None;
+            st.last_acl_seq = 0;
+        }
+        app.set_cm_acl_error("".into());
+        let c = core.borrow();
+        c.send(CoreCommand::SendAcl(acl));
+        c.send(CoreCommand::QueryAcl(cid));
+        if close_after {
+            app.set_active_modal("".into());
+        }
+    }
     {
         let core = Rc::clone(&core);
         let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         app.on_save_acl_clicked(move || {
             let Some(app) = app_w.upgrade() else { return };
-            let cid = app.get_cm_id() as u32;
-            let cname = app.get_cm_name().to_string();
-            let mut acl = rt
-                .state
-                .borrow()
-                .editing_acl
-                .clone()
-                .filter(|a| a.channel_id == cid)
-                .unwrap_or(AclView {
-                    channel_id: cid,
-                    channel_name: cname,
-                    inherit_acls: true,
-                    groups: Vec::new(),
-                    acls: Vec::new(),
-                });
-            acl.channel_id = cid;
-            acl.inherit_acls = app.get_cm_acl_inherit();
+            submit_acl_inner(&app, &core, &rt, true);
+        });
+    }
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_apply_acl_clicked(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            submit_acl_inner(&app, &core, &rt, false);
+        });
+    }
+
+    // ---- Standalone Personal Comment Modal ----
+    fn submit_own_comment_inner(
+        app: &AppWindow,
+        core: &Rc<RefCell<CoreEngine>>,
+        rt: &Rc<UiRuntime>,
+        close_after: bool,
+    ) {
+        let zh = app.global::<crate::I18n>().get_zh();
+        let raw = app.get_oc_text().to_string();
+        let html_payload = if raw.trim().is_empty() {
+            String::new()
+        } else if app.get_oc_html_mode() {
+            raw.clone()
+        } else {
+            mumble_core::rich_markdown_to_mumble_html(&raw)
+        };
+        let payload = {
+            let st = rt.state.borrow();
+            expand_rich_editor_images(&html_payload, &st.oc_images)
+        };
+        let (allow_html, total_limit) = rich_editor_server_limits(core);
+        if let Err(msg) = validate_rich_editor_payload(&payload, allow_html, total_limit, zh) {
+            app.set_oc_error(msg.into());
+            return;
+        }
+        app.set_oc_error("".into());
+        {
+            let mut st = rt.state.borrow_mut();
+            st.own_comment_dirty = false;
+            st.own_comment_loaded_src = Some(payload.clone());
+        }
+        app.set_oc_has_saved(!payload.is_empty());
+        core.borrow().send(CoreCommand::SetOwnComment(payload));
+        if close_after {
+            app.set_oc_notice("".into());
+            app.set_active_modal("".into());
+            let mut st = rt.state.borrow_mut();
+            st.oc_images.clear();
+            st.oc_preview_images.clear();
+            sync_model_rc(&app.get_oc_images(), Vec::new(), |m| app.set_oc_images(m));
+            sync_model_rc(&app.get_oc_preview_blocks(), Vec::new(), |m| {
+                app.set_oc_preview_blocks(m)
+            });
+        } else {
+            app.set_oc_notice(tr(zh, "已应用", "Applied").into());
+            if app.get_oc_preview() {
+                let html_mode = app.get_oc_html_mode();
+                let mut st = rt.state.borrow_mut();
+                let UiState {
+                    ref oc_images,
+                    ref mut oc_preview_images,
+                    ref mut avatar_cache,
+                    ..
+                } = *st;
+                sync_own_comment_preview(
+                    app,
+                    &raw,
+                    html_mode,
+                    oc_images,
+                    oc_preview_images,
+                    avatar_cache,
+                );
+            }
+        }
+    }
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_open_own_comment(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            open_own_comment_modal(&app, &core, &rt);
+        });
+    }
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_save_own_comment_clicked(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            submit_own_comment_inner(&app, &core, &rt, true);
+        });
+    }
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_apply_own_comment_clicked(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            submit_own_comment_inner(&app, &core, &rt, false);
+        });
+    }
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_clear_own_comment_clicked(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            let zh = app.global::<crate::I18n>().get_zh();
+            app.set_oc_text("".into());
+            app.set_oc_html_mode(false);
+            app.set_oc_has_saved(false);
+            app.set_oc_error("".into());
+            app.set_oc_scroll_y(0.0);
+            sync_model_rc(&app.get_oc_images(), Vec::new(), |m| app.set_oc_images(m));
+            sync_model_rc(&app.get_oc_preview_blocks(), Vec::new(), |m| {
+                app.set_oc_preview_blocks(m)
+            });
             {
                 let mut st = rt.state.borrow_mut();
-                st.last_acl_snapshot = None;
-                st.last_acl_seq = 0;
+                st.own_comment_dirty = false;
+                st.own_comment_loaded_src = Some(String::new());
+                st.oc_images.clear();
+                st.oc_preview_images.clear();
             }
-            app.set_cm_acl_error("".into());
-            let c = core.borrow();
-            c.send(CoreCommand::SendAcl(acl));
-            c.send(CoreCommand::QueryAcl(cid));
+            core.borrow().send(CoreCommand::SetOwnComment(String::new()));
+            app.set_oc_notice(tr(zh, "已清空", "Cleared").into());
+        });
+    }
+    {
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_oc_format(move |op| {
+            let Some(app) = app_w.upgrade() else { return };
+            let zh = app.global::<crate::I18n>().get_zh();
+            let html_mode = app.get_oc_html_mode();
+            let cur = app.get_oc_text().to_string();
+            let next = apply_desc_format_snippet(&cur, op.as_str(), html_mode, zh);
+            app.set_oc_text(next.clone().into());
+            app.set_oc_notice("".into());
+            rt.state.borrow_mut().own_comment_dirty = true;
+            if app.get_oc_preview() {
+                let mut st = rt.state.borrow_mut();
+                let UiState {
+                    ref oc_images,
+                    ref mut oc_preview_images,
+                    ref mut avatar_cache,
+                    ..
+                } = *st;
+                sync_own_comment_preview(
+                    &app,
+                    &next,
+                    html_mode,
+                    oc_images,
+                    oc_preview_images,
+                    avatar_cache,
+                );
+            }
+        });
+    }
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_oc_pick_image(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            let zh = app.global::<crate::I18n>().get_zh();
+            let Some(path) = pick_image_file(tr(zh, "选择要插入的图片", "Choose Image to Insert"))
+            else {
+                return;
+            };
+            const MAX_PICK_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+            if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_PICK_IMAGE_BYTES) {
+                app.set_oc_error(
+                    tr(zh, "图片文件超过 16 MB 上限，无法加载。", "Image file exceeds 16 MB limit.")
+                        .into(),
+                );
+                return;
+            }
+            match std::fs::read(&path) {
+                Ok(raw) if (raw.len() as u64) <= MAX_PICK_IMAGE_BYTES => {
+                    insert_rich_editor_image(&app, &core, &rt, false, &raw);
+                }
+                Ok(_) => {
+                    app.set_oc_error(
+                        tr(zh, "图片文件超过 16 MB 上限，无法加载。", "Image file exceeds 16 MB limit.")
+                            .into(),
+                    );
+                }
+                Err(e) => {
+                    app.set_oc_error(
+                        format!("{}: {e}", tr(zh, "读取图片文件失败", "Failed to read image file"))
+                            .into(),
+                    );
+                }
+            }
+        });
+    }
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_try_paste_oc_image(move || {
+            let Some(media) = read_clipboard_media() else {
+                return false;
+            };
+            if media.images.is_empty() {
+                return false;
+            }
+            let Some(app) = app_w.upgrade() else {
+                return false;
+            };
+            for raw in &media.images {
+                if !insert_rich_editor_image(&app, &core, &rt, false, raw) {
+                    break;
+                }
+            }
+            true
+        });
+    }
+    {
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_oc_remove_image(move |idx| {
+            if idx < 0 {
+                return;
+            }
+            let Some(app) = app_w.upgrade() else { return };
+            let mut st = rt.state.borrow_mut();
+            let i = idx as usize;
+            if i >= st.oc_images.len() {
+                return;
+            }
+            let removed = st.oc_images.remove(i);
+            let cur = app.get_oc_text().to_string();
+            let next = strip_rich_editor_image_refs(&cur, removed.id);
+            let html_mode = app.get_oc_html_mode();
+            app.set_oc_text(next.clone().into());
+            app.set_oc_error("".into());
+            app.set_oc_notice("".into());
+            st.own_comment_dirty = true;
+            let UiState {
+                ref oc_images,
+                ref mut oc_preview_images,
+                ref mut avatar_cache,
+                ..
+            } = *st;
+            sync_model_rc(
+                &app.get_oc_images(),
+                rich_editor_images_model(oc_images, avatar_cache),
+                |m| app.set_oc_images(m),
+            );
+            if app.get_oc_preview() {
+                sync_own_comment_preview(
+                    &app,
+                    &next,
+                    html_mode,
+                    oc_images,
+                    oc_preview_images,
+                    avatar_cache,
+                );
+            }
+        });
+    }
+    {
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_oc_open_embedded_image(move |idx| {
+            if idx < 0 {
+                return;
+            }
+            let Some(app) = app_w.upgrade() else { return };
+            let zh = app.global::<crate::I18n>().get_zh();
+            let mut st = rt.state.borrow_mut();
+            let i = idx as usize;
+            if i >= st.oc_images.len() {
+                return;
+            }
+            st.viewer_return_modal = "own-comment".to_owned();
+            st.viewer_images = st.oc_images.iter().map(|im| im.decoded.clone()).collect();
+            st.viewer_index = i;
+            st.viewer_title = tr(zh, "个人签名", "Personal Comment").to_owned();
+            sync_image_viewer_ui(&app, &st, true);
+            app.invoke_dismiss_overlays();
+            app.set_active_modal("image-viewer".into());
+        });
+    }
+    {
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_oc_open_preview_image(move |idx| {
+            if idx < 0 {
+                return;
+            }
+            let Some(app) = app_w.upgrade() else { return };
+            let zh = app.global::<crate::I18n>().get_zh();
+            let mut st = rt.state.borrow_mut();
+            let i = idx as usize;
+            if i >= st.oc_preview_images.len() {
+                return;
+            }
+            st.viewer_return_modal = "own-comment".to_owned();
+            st.viewer_images = st.oc_preview_images.clone();
+            st.viewer_index = i;
+            st.viewer_title = tr(zh, "个人签名", "Personal Comment").to_owned();
+            sync_image_viewer_ui(&app, &st, true);
+            app.invoke_dismiss_overlays();
+            app.set_active_modal("image-viewer".into());
+        });
+    }
+    {
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_oc_toggle_html(move |to_html| {
+            let Some(app) = app_w.upgrade() else { return };
+            let cur = app.get_oc_text().to_string();
+            let converted = if to_html {
+                mumble_core::rich_markdown_to_mumble_html(&cur)
+            } else {
+                mumble_core::html_to_rich_markdown(&cur)
+            };
+            app.set_oc_html_mode(to_html);
+            app.set_oc_text(converted.clone().into());
+            app.set_oc_notice("".into());
+            if app.get_oc_preview() {
+                let mut st = rt.state.borrow_mut();
+                let UiState {
+                    ref oc_images,
+                    ref mut oc_preview_images,
+                    ref mut avatar_cache,
+                    ..
+                } = *st;
+                sync_own_comment_preview(
+                    &app,
+                    &converted,
+                    to_html,
+                    oc_images,
+                    oc_preview_images,
+                    avatar_cache,
+                );
+            }
+        });
+    }
+    {
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_oc_preview_toggled(move |show_preview| {
+            let Some(app) = app_w.upgrade() else { return };
+            app.set_oc_preview(show_preview);
+            if show_preview {
+                let raw = app.get_oc_text().to_string();
+                let html_mode = app.get_oc_html_mode();
+                let mut st = rt.state.borrow_mut();
+                let UiState {
+                    ref oc_images,
+                    ref mut oc_preview_images,
+                    ref mut avatar_cache,
+                    ..
+                } = *st;
+                sync_own_comment_preview(
+                    &app,
+                    &raw,
+                    html_mode,
+                    oc_images,
+                    oc_preview_images,
+                    avatar_cache,
+                );
+            }
+        });
+    }
+    {
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_oc_changed(move |txt| {
+            let Some(app) = app_w.upgrade() else { return };
+            let mut st = rt.state.borrow_mut();
+            st.own_comment_dirty = true;
+            if app.get_oc_preview() {
+                let html_mode = app.get_oc_html_mode();
+                let UiState {
+                    ref oc_images,
+                    ref mut oc_preview_images,
+                    ref mut avatar_cache,
+                    ..
+                } = *st;
+                sync_own_comment_preview(
+                    &app,
+                    txt.as_str(),
+                    html_mode,
+                    oc_images,
+                    oc_preview_images,
+                    avatar_cache,
+                );
+            }
         });
     }
 
     // ---- Server Hub Modal ----
-    {
-        let core = Rc::clone(&core);
-        let rt = Rc::clone(&runtime);
-        app.on_save_own_comment(move |comment| {
-            rt.state.borrow_mut().own_comment_dirty = false;
-            core.borrow()
-                .send(CoreCommand::SetOwnComment(comment.to_string()));
-        });
-    }
-
-    {
-        let rt = Rc::clone(&runtime);
-        app.on_own_comment_edited(move |_txt| {
-            rt.state.borrow_mut().own_comment_dirty = true;
-        });
-    }
 
     {
         let core = Rc::clone(&core);
@@ -7322,24 +8447,47 @@ pub fn bind_app_window(
         });
     }
 
+    fn submit_ban_list_inner(
+        app: Option<&AppWindow>,
+        core: &Rc<RefCell<CoreEngine>>,
+        rt: &Rc<UiRuntime>,
+        close_after: bool,
+    ) {
+        let bans = {
+            let mut st = rt.state.borrow_mut();
+            st.bans_dirty = false;
+            st.last_ban_seq = 0;
+            st.editing_bans.clone()
+        };
+        if let Some(app) = app {
+            app.set_sh_ban_dirty(false);
+            app.set_sh_ban_error("".into());
+        }
+        let c = core.borrow();
+        c.send(CoreCommand::SendBanList(bans));
+        c.send(CoreCommand::QueryBanList);
+        if close_after {
+            if let Some(app) = app {
+                app.set_active_modal("".into());
+            }
+        }
+    }
     {
         let core = Rc::clone(&core);
         let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         app.on_save_ban_list(move || {
-            let bans = {
-                let mut st = rt.state.borrow_mut();
-                st.bans_dirty = false;
-                st.last_ban_seq = 0;
-                st.editing_bans.clone()
-            };
-            if let Some(app) = app_w.upgrade() {
-                app.set_sh_ban_dirty(false);
-                app.set_sh_ban_error("".into());
-            }
-            let c = core.borrow();
-            c.send(CoreCommand::SendBanList(bans));
-            c.send(CoreCommand::QueryBanList);
+            let app = app_w.upgrade();
+            submit_ban_list_inner(app.as_ref(), &core, &rt, true);
+        });
+    }
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_apply_ban_list(move || {
+            let app = app_w.upgrade();
+            submit_ban_list_inner(app.as_ref(), &core, &rt, false);
         });
     }
 
@@ -7359,8 +8507,7 @@ pub fn bind_app_window(
             let c = core.borrow();
             c.with_snapshot(|snap| {
                 let mut st = rt.state.borrow_mut();
-                let own_dirty = st.own_comment_dirty;
-                sync_server_hub_models(&app, snap, own_dirty, &mut st.avatar_cache);
+                sync_server_hub_models(&app, snap, &mut st.avatar_cache);
             });
         });
     }
@@ -7492,8 +8639,20 @@ pub fn bind_app_window(
                 sync_model_rc(&app.get_um_comment_images(), Vec::new(), |m| {
                     app.set_um_comment_images(m)
                 });
+                sync_model_rc(&app.get_um_comment_blocks(), Vec::new(), |m| {
+                    app.set_um_comment_blocks(m)
+                });
                 sync_model_rc(&app.get_cm_desc_images(), Vec::new(), |m| {
                     app.set_cm_desc_images(m)
+                });
+                sync_model_rc(&app.get_cm_desc_blocks(), Vec::new(), |m| {
+                    app.set_cm_desc_blocks(m)
+                });
+                sync_model_rc(&app.get_cm_edit_desc_preview_blocks(), Vec::new(), |m| {
+                    app.set_cm_edit_desc_preview_blocks(m)
+                });
+                sync_model_rc(&app.get_cm_edit_images(), Vec::new(), |m| {
+                    app.set_cm_edit_images(m)
                 });
                 sync_model_rc(&app.get_sh_welcome_images(), Vec::new(), |m| {
                     app.set_sh_welcome_images(m)
@@ -7519,7 +8678,24 @@ pub fn bind_app_window(
                 sync_model_rc(&app.get_acl_rules(), Vec::new(), |m| {
                     app.set_acl_rules(m)
                 });
-                rt.state.borrow_mut().own_comment_dirty = false;
+                {
+                    let mut st = rt.state.borrow_mut();
+                    st.own_comment_dirty = false;
+                    st.own_comment_loaded_src = None;
+                    st.cm_desc_loaded_src = None;
+                    st.cm_desc_images.clear();
+                    st.cm_preview_images.clear();
+                    st.oc_images.clear();
+                    st.oc_preview_images.clear();
+                }
+                app.set_cm_edit_error("".into());
+                app.set_cm_edit_notice("".into());
+                app.set_oc_error("".into());
+                app.set_oc_notice("".into());
+                sync_model_rc(&app.get_oc_images(), Vec::new(), |m| app.set_oc_images(m));
+                sync_model_rc(&app.get_oc_preview_blocks(), Vec::new(), |m| {
+                    app.set_oc_preview_blocks(m)
+                });
                 app.set_iv_image(slint::Image::default());
                 if !app.global::<RichHover>().get_visible() {
                     let mut st = rt.state.borrow_mut();
@@ -7567,6 +8743,38 @@ pub fn bind_app_window(
     {
         let app_w = app.as_weak();
         app.on_window_toggle_maximize(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            let cur = app
+                .window()
+                .with_winit_window(|w| w.is_maximized())
+                .unwrap_or_else(|| app.get_window_maximized());
+            let next = !cur;
+            app.window().set_maximized(next);
+            app.set_window_maximized(next);
+        });
+    }
+
+    {
+        let app_w = app.as_weak();
+        app.global::<WindowDrag>().on_drag_start(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            app.window().with_winit_window(|w| {
+                let _ = w.drag_window();
+            });
+        });
+    }
+    {
+        let app_w = app.as_weak();
+        app.global::<WindowDrag>().on_show_system_menu(move |x, y| {
+            let Some(app) = app_w.upgrade() else { return };
+            app.window().with_winit_window(|w| {
+                w.show_window_menu(winit::dpi::LogicalPosition::new(f64::from(x), f64::from(y)));
+            });
+        });
+    }
+    {
+        let app_w = app.as_weak();
+        app.global::<WindowDrag>().on_toggle_maximize(move || {
             let Some(app) = app_w.upgrade() else { return };
             let cur = app
                 .window()

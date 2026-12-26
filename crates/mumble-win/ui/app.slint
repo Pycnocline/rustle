@@ -19,6 +19,7 @@ import {
     KnownCertModel,
     ModalBackdrop,
     ModalCloseBtn,
+    ModalHeaderDragArea,
     PendingChatImageModel,
     RegisteredUserModel,
     RichBlockModel,
@@ -31,6 +32,7 @@ import {
     ToolbarChip,
     Tooltip,
     TreeRowModel,
+    WindowDrag,
 } from "common.slint";
 import { VectorIcon } from "icons.slint";
 import { ContextMenu } from "context_menu.slint";
@@ -42,6 +44,9 @@ import { UserModal } from "user_modal.slint";
 import { TofuModal } from "tofu_modal.slint";
 import { DetailModal } from "detail_modal.slint";
 import { ImageViewerModal } from "image_viewer_modal.slint";
+import { AboutModal } from "about_modal.slint";
+import { UpdateModal } from "update_modal.slint";
+import { CommentModal } from "comment_modal.slint";
 
 export {
     I18n,
@@ -50,6 +55,7 @@ export {
     Tooltip,
     RichHover,
     ComboPopup,
+    WindowDrag,
     RichLinkModel,
     RichImageModel,
     RichBlockModel,
@@ -110,7 +116,7 @@ export component AppWindow inherits Window {
     background: Theme.surface-chat;
 
     // ---- Global Navigation / Status ----
-    in-out property <string> active-modal: ""; // "", "connect", "settings", "server", "channel-menu", "user-menu", "tofu", "detail", "image-viewer", "about"
+    in-out property <string> active-modal: ""; // "", "connect", "settings", "server", "channel-menu", "user-menu", "tofu", "detail", "image-viewer", "own-comment", "update", "about"
     public function clear-input-focus() {
         root-keys.focus();
     }
@@ -257,7 +263,7 @@ export component AppWindow inherits Window {
         } else if (id == "avatar-manage") {
             root.open-settings-tab(4);
         } else if (id == "comment") {
-            root.open-server-hub-tab(0);
+            root.open-own-comment();
         } else if (id == "register") {
             root.register-self();
         } else if (id == "self-stats") {
@@ -279,7 +285,7 @@ export component AppWindow inherits Window {
             root.collapse-all-channels();
         } else if (id == "update") {
             root.dismiss-overlays();
-            root.active-modal = "about";
+            root.active-modal = "update";
             root.check-for-updates();
         } else if (id == "about") {
             root.dismiss-overlays();
@@ -318,7 +324,7 @@ export component AppWindow inherits Window {
         { id: "self-mute", label: I18n.zh ? "静音麦克风" : "Mute Self", icon: root.self-muted ? "mic-off" : "mic", separator-before: false, checked: root.self-muted, danger: false, disabled: false },
         { id: "self-deaf", label: I18n.zh ? "拒听音频" : "Deafen Self", icon: root.self-deafened ? "headset-off" : "headset", separator-before: false, checked: root.self-deafened, danger: false, disabled: false },
         { id: "self-record", label: root.recording ? (I18n.zh ? "停止录音" : "Stop Recording") : (I18n.zh ? "开始录音" : "Start Recording"), icon: "record", separator-before: false, checked: root.recording, danger: false, disabled: !root.connected },
-        { id: "comment", label: I18n.zh ? "编辑个人签名…" : "Edit comment…", icon: "note", separator-before: true, checked: false, danger: false, disabled: !root.connected },
+        { id: "comment", label: I18n.zh ? "个人签名…" : "Personal Comment…", icon: "note", separator-before: true, checked: false, danger: false, disabled: !root.connected },
         { id: "avatar-manage", label: I18n.zh ? "管理头像与名牌…" : "Avatar & nameplate…", icon: "user", separator-before: false, checked: false, danger: false, disabled: false },
         { id: "register", label: root.self-registered ? (I18n.zh ? "已注册身份证书" : "Registered") : (I18n.zh ? "注册身份证书" : "Register on server"), icon: "shield", separator-before: false, checked: root.self-registered, danger: false, disabled: !root.connected || root.self-registered },
         { id: "self-stats", label: I18n.zh ? "连接与通话统计…" : "Connection stats…", icon: "volume", separator-before: true, checked: false, danger: false, disabled: !root.connected },
@@ -332,8 +338,8 @@ export component AppWindow inherits Window {
         { id: "lang", label: I18n.zh ? "Switch to English" : "切换到中文", icon: "globe", separator-before: false, checked: false, danger: false, disabled: false },
     ];
     property <[ContextMenuItemModel]> menu-help: [
-        { id: "update", label: I18n.zh ? "检查更新" : "Check for updates", icon: "download", separator-before: false, checked: false, danger: false, disabled: false },
-        { id: "about", label: I18n.zh ? "关于 Rustle" : "About Rustle", icon: "rustle", separator-before: true, checked: false, danger: false, disabled: false },
+        { id: "update", label: I18n.zh ? "检查更新…" : "Check for Updates…", icon: "download", separator-before: false, checked: false, danger: false, disabled: false },
+        { id: "about", label: I18n.zh ? "关于 Rustle…" : "About Rustle…", icon: "rustle", separator-before: true, checked: false, danger: false, disabled: false },
     ];
     property <[ContextMenuItemModel]> menu-txmode: [
         { id: "tx-ptt", label: I18n.zh ? "按键说话（" + root.ptt-key-name + "）" : "Push-to-talk (" + root.ptt-key-name + ")", icon: "mic", separator-before: false, checked: root.tx-mode-idx == 0, danger: false, disabled: false },
@@ -475,6 +481,7 @@ export component AppWindow inherits Window {
     in property <string> um-badges: "";
     in property <string> um-telemetry: "";
     in property <string> um-comment: "";
+    in property <[RichBlockModel]> um-comment-blocks: [];
     in property <[RichLinkModel]> um-comment-links: [];
     in property <[RichImageModel]> um-comment-images: [];
     in property <bool> um-comment-loading: false;
@@ -509,6 +516,7 @@ export component AppWindow inherits Window {
     in property <string> cm-name: "";
     in property <string> cm-info-summary: "";
     in property <string> cm-description-ro: "";
+    in property <[RichBlockModel]> cm-desc-blocks: [];
     in property <[RichLinkModel]> cm-desc-links: [];
     in property <[RichImageModel]> cm-desc-images: [];
     in property <bool> cm-desc-loading: false;
@@ -526,6 +534,10 @@ export component AppWindow inherits Window {
     in-out property <bool> cm-edit-desc-html-mode: false;
     in-out property <bool> cm-edit-desc-preview: false;
     in property <[RichBlockModel]> cm-edit-desc-preview-blocks: [];
+    in property <[PendingChatImageModel]> cm-edit-images: [];
+    in-out property <string> cm-edit-error: "";
+    in-out property <string> cm-edit-notice: "";
+    in-out property <length> cm-edit-desc-scroll-y: 0px;
     in-out property <string> cm-edit-pos: "0";
     in-out property <string> cm-edit-max-users: "0";
     in-out property <bool> cm-edit-temp: false;
@@ -559,10 +571,20 @@ export component AppWindow inherits Window {
     in property <[RichBlockModel]> sh-welcome-blocks: [];
     in property <[RichLinkModel]> sh-welcome-links: [];
     in property <[RichImageModel]> sh-welcome-images: [];
-    in-out property <string> sh-own-comment: "";
-    in property <bool> sh-own-comment-loading: false;
     in property <bool> sh-self-registered: false;
     in property <bool> sh-has-cert-fp: false;
+
+    // ---- Standalone Personal Comment Modal Props ----
+    in-out property <string> oc-text: "";
+    in property <bool> oc-loading: false;
+    in-out property <bool> oc-html-mode: false;
+    in-out property <bool> oc-preview: false;
+    in property <[RichBlockModel]> oc-preview-blocks: [];
+    in property <[PendingChatImageModel]> oc-images: [];
+    in-out property <string> oc-error: "";
+    in-out property <string> oc-notice: "";
+    in property <bool> oc-has-saved: false;
+    in-out property <length> oc-scroll-y: 0px;
     in-out property <string> sh-new-token: "";
     in property <[string]> access-tokens: [];
     in property <[BanEntryModel]> ban-entries: [];
@@ -704,6 +726,7 @@ export component AppWindow inherits Window {
     in property <string> set-diag-line-2: "";
     in property <bool> set-diag-warn: false;
     in-out property <string> set-preset-notice: "";
+    in-out property <string> set-applied-notice: "";
     in property <[string]> shortcut-key-names: ["Disabled", "Left Alt", "F1", "F2", "F3", "F4", "B", "V", "Caps Lock", "Right Alt", "Right Ctrl", "Mouse 4", "Mouse 5"];
     in-out property <int> set-hk-mute-idx: 0;
     in-out property <string> set-hk-mute-val: "Disabled";
@@ -785,6 +808,7 @@ export component AppWindow inherits Window {
     callback chat-sender-clicked(int);
     in-out property <int> update-check-state: 0; // 0=idle, 1=checking, 2=up-to-date, 3=available, 4=error, 5=downloading, 6=restarting/done
     in-out property <string> update-check-text: "";
+    in-out property <string> update-latest-version: "";
     in-out property <string> update-download-url: "https://github.com/Pycnocline/rustle/releases";
     in-out property <float> update-progress-pct: 0.0;
     in-out property <bool> update-can-install: false;
@@ -849,7 +873,13 @@ export component AppWindow inherits Window {
     callback channel-tab-changed(int);
     callback channel-create-mode-toggled(bool);
     callback submit-channel-edit();
+    callback apply-channel-edit();
     callback cm-desc-format(string);
+    callback cm-desc-pick-image();
+    callback cm-desc-remove-image(int);
+    callback cm-desc-open-embedded-image(int);
+    callback cm-desc-open-preview-image(int);
+    callback try-paste-cm-desc-image() -> bool;
     callback cm-desc-toggle-html(bool);
     callback cm-desc-preview-toggled(bool);
     callback cm-desc-changed(string);
@@ -857,12 +887,26 @@ export component AppWindow inherits Window {
     callback remove-acl-rule(int);
     callback add-acl-rule(bool);
     callback save-acl-clicked();
+    callback apply-acl-clicked();
     callback open-channel-desc-image(int);
+
+    // Standalone personal comment modal callbacks
+    callback open-own-comment();
+    callback save-own-comment-clicked();
+    callback apply-own-comment-clicked();
+    callback clear-own-comment-clicked();
+    callback oc-format(string);
+    callback oc-pick-image();
+    callback oc-remove-image(int);
+    callback oc-open-embedded-image(int);
+    callback oc-open-preview-image(int);
+    callback try-paste-oc-image() -> bool;
+    callback oc-toggle-html(bool);
+    callback oc-preview-toggled(bool);
+    callback oc-changed(string);
 
     // Server hub callbacks
     callback open-server-hub-tab(int);
-    callback save-own-comment(string);
-    callback own-comment-edited(string);
     callback copy-server-url();
     callback copy-server-cert();
     callback register-self();
@@ -873,6 +917,7 @@ export component AppWindow inherits Window {
     callback remove-ban-at(int);
     callback add-ban-clicked(string, string, string, string, string);
     callback save-ban-list();
+    callback apply-ban-list();
     callback refresh-registered-users();
     callback reg-filter-changed(string);
     callback rename-registered-user(int, string);
@@ -882,6 +927,7 @@ export component AppWindow inherits Window {
 
     // Settings callbacks
     callback save-settings-clicked();
+    callback apply-settings-clicked();
     callback apply-audio-preset(int);
     callback toggle-mic-preview(bool);
     callback toggle-loopback-test(bool);
@@ -922,6 +968,12 @@ export component AppWindow inherits Window {
                 return accept;
             }
             if (event.modifiers.control && (event.text == "v" || event.text == "V")) {
+                if (root.active-modal == "channel-menu" && root.cm-tab == 1 && !root.cm-edit-desc-preview && root.try-paste-cm-desc-image()) {
+                    return accept;
+                }
+                if (root.active-modal == "own-comment" && !root.oc-preview && root.try-paste-oc-image()) {
+                    return accept;
+                }
                 if (root.active-modal == "" && !root.compact-mode && !tree-filter-input.has-focus && root.try-paste-chat-image()) {
                     return accept;
                 }
@@ -1187,12 +1239,13 @@ export component AppWindow inherits Window {
                                 Rectangle {
                                     horizontal-stretch: 0;
                                     width: 8px;
-                                    height: 100%;
                                     background: transparent;
 
                                     Rectangle {
                                         x: 0px;
-                                        y: (parent.height - self.height) / 2;
+                                        // Optical +1px downward offset compensates for Segoe UI / YaHei ascent-heavy line metrics
+                                        // so the 8px status dot centers cleanly against 12px text glyphs (11..19px in 28px pill).
+                                        y: (parent.height - self.height) / 2 + 1px;
                                         width: 8px;
                                         height: 8px;
                                         border-radius: 4px;
@@ -1205,7 +1258,6 @@ export component AppWindow inherits Window {
 
                                 Text {
                                     min-width: 0px;
-                                    height: 100%;
                                     text: root.status-text;
                                     font-size: Theme.fs-label-sm;
                                     font-weight: 500;
@@ -2520,7 +2572,7 @@ export component AppWindow inherits Window {
                                     min-width: 0px;
                                     max-width: 160px;
                                     height: 32px;
-                                    border-radius: Theme.radius-default;
+                                    border-radius: Theme.radius-md;
                                     border-width: 1px;
                                     clip: true;
                                     background: root.chat-target-mode == 2 || root.chat-target-mode == 3
@@ -2584,6 +2636,7 @@ export component AppWindow inherits Window {
                                     horizontal-stretch: 1;
                                     min-width: 0px;
                                     input-height: 32px;
+                                    input-radius: Theme.radius-md;
                                     font-size: Theme.fs-body-sm;
                                     clearable: true;
                                     text <=> root.chat-draft;
@@ -2966,61 +3019,58 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // 5. Speaking Mode Dropdown (112x32, centered in 36px row, radius-md 8px)
-                    VerticalLayout {
-                        alignment: center;
+                    // 5. Speaking Mode Dropdown (min 112x36, matches dock buttons, radius-md 8px)
+                    Rectangle {
                         horizontal-stretch: 0;
-                        Rectangle {
-                            min-width: 112px;
-                            height: 32px;
-                            border-radius: Theme.radius-md;
-                            border-width: 1px;
-                            border-color: Theme.accent-border;
-                            background: Theme.accent-soft;
-                            opacity: mode-ta.has-hover ? 0.9 : 1.0;
+                        min-width: 112px;
+                        height: 36px;
+                        border-radius: Theme.radius-md;
+                        border-width: 1px;
+                        border-color: Theme.accent-border;
+                        background: Theme.accent-soft;
+                        opacity: mode-ta.has-hover ? 0.9 : 1.0;
 
-                            HorizontalLayout {
-                                padding-left: 10px;
-                                padding-right: 10px;
-                                spacing: 6px;
-                                Text {
-                                    horizontal-stretch: 1;
-                                    text: root.tx-mode-label;
-                                    font-size: Theme.fs-label-md;
-                                    font-weight: 500;
-                                    vertical-alignment: center;
-                                    color: Theme.accent-soft-text;
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
-                                    VectorIcon {
-                                        name: "chevron-down";
-                                        icon-size: 14px;
-                                        icon-color: Theme.accent-soft-text;
-                                    }
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 6px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.tx-mode-label;
+                                font-size: Theme.fs-label-md;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                                color: Theme.accent-soft-text;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                VectorIcon {
+                                    name: "chevron-down";
+                                    icon-size: 14px;
+                                    icon-color: Theme.accent-soft-text;
                                 }
                             }
+                        }
 
-                            mode-ta := TouchArea {
-                                mouse-cursor: pointer;
-                                changed has-hover => {
-                                    if (self.has-hover) {
-                                        Tooltip.show(
-                                            I18n.zh ? "切换发言模式" : "Speaking mode",
-                                            I18n.zh ? "按键说话 / 自由麦 (VAD) / 连续发送" : "Push-to-talk / VAD / Continuous",
-                                            self.absolute-position.x,
-                                            self.absolute-position.y,
-                                            self.width,
-                                            self.height
-                                        );
-                                    } else {
-                                        Tooltip.hide();
-                                    }
+                        mode-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            changed has-hover => {
+                                if (self.has-hover) {
+                                    Tooltip.show(
+                                        I18n.zh ? "切换发言模式" : "Speaking mode",
+                                        I18n.zh ? "按键说话 / 自由麦 (VAD) / 连续发送" : "Push-to-talk / VAD / Continuous",
+                                        self.absolute-position.x,
+                                        self.absolute-position.y,
+                                        self.width,
+                                        self.height
+                                    );
+                                } else {
+                                    Tooltip.hide();
                                 }
-                                clicked => {
-                                    root.open-bar-menu("txmode", self.absolute-position.x, self.absolute-position.y - root.menu-h(4, 1) - 6px);
-                                }
+                            }
+                            clicked => {
+                                root.open-bar-menu("txmode", self.absolute-position.x, self.absolute-position.y - root.menu-h(4, 1) - 6px);
                             }
                         }
                     }
@@ -3169,6 +3219,7 @@ export component AppWindow inherits Window {
         um-badges: root.um-badges;
         um-telemetry: root.um-telemetry;
         um-comment: root.um-comment;
+        um-comment-blocks: root.um-comment-blocks;
         um-comment-links: root.um-comment-links;
         um-comment-images: root.um-comment-images;
         um-comment-loading: root.um-comment-loading;
@@ -3223,6 +3274,7 @@ export component AppWindow inherits Window {
         cm-name: root.cm-name;
         cm-info-summary: root.cm-info-summary;
         cm-description-ro: root.cm-description-ro;
+        cm-desc-blocks: root.cm-desc-blocks;
         cm-desc-links: root.cm-desc-links;
         cm-desc-images: root.cm-desc-images;
         cm-desc-loading: root.cm-desc-loading;
@@ -3240,6 +3292,10 @@ export component AppWindow inherits Window {
         cm-edit-desc-html-mode <=> root.cm-edit-desc-html-mode;
         cm-edit-desc-preview <=> root.cm-edit-desc-preview;
         cm-edit-desc-preview-blocks: root.cm-edit-desc-preview-blocks;
+        cm-edit-images: root.cm-edit-images;
+        cm-edit-error <=> root.cm-edit-error;
+        cm-edit-notice <=> root.cm-edit-notice;
+        cm-edit-desc-scroll-y <=> root.cm-edit-desc-scroll-y;
         cm-edit-pos <=> root.cm-edit-pos;
         cm-edit-max-users <=> root.cm-edit-max-users;
         cm-edit-temp <=> root.cm-edit-temp;
@@ -3278,7 +3334,12 @@ export component AppWindow inherits Window {
         copy-channel-url(cid) => { root.copy-channel-url(cid); }
         remove-channel-clicked(cid) => { root.remove-channel-clicked(cid); }
         submit-channel-edit => { root.submit-channel-edit(); }
+        apply-channel-edit => { root.apply-channel-edit(); }
         cm-desc-format(op) => { root.cm-desc-format(op); }
+        cm-desc-pick-image => { root.cm-desc-pick-image(); }
+        cm-desc-remove-image(idx) => { root.cm-desc-remove-image(idx); }
+        cm-desc-open-embedded-image(idx) => { root.cm-desc-open-embedded-image(idx); }
+        cm-desc-open-preview-image(idx) => { root.cm-desc-open-preview-image(idx); }
         cm-desc-toggle-html(h) => { root.cm-desc-toggle-html(h); }
         cm-desc-preview-toggled(p) => { root.cm-desc-preview-toggled(p); }
         cm-desc-changed(txt) => { root.cm-desc-changed(txt); }
@@ -3286,6 +3347,7 @@ export component AppWindow inherits Window {
         remove-acl-rule(i) => { root.remove-acl-rule(i); }
         add-acl-rule(g) => { root.add-acl-rule(g); }
         save-acl-clicked => { root.save-acl-clicked(); }
+        apply-acl-clicked => { root.apply-acl-clicked(); }
         open-url(u) => { root.chat-link-clicked(u); }
         open-desc-image(idx) => { root.open-channel-desc-image(idx); }
     }
@@ -3299,8 +3361,6 @@ export component AppWindow inherits Window {
         sh-welcome-blocks: root.sh-welcome-blocks;
         sh-welcome-links: root.sh-welcome-links;
         sh-welcome-images: root.sh-welcome-images;
-        sh-own-comment <=> root.sh-own-comment;
-        sh-own-comment-loading: root.sh-own-comment-loading;
         sh-self-registered: root.sh-self-registered;
         sh-has-cert-fp: root.sh-has-cert-fp;
         sh-new-token <=> root.sh-new-token;
@@ -3327,8 +3387,6 @@ export component AppWindow inherits Window {
         sh-reg-delete-confirm-id <=> root.sh-reg-delete-confirm-id;
         context-actions: root.context-actions;
         close-clicked => { root.close-modal(); }
-        save-own-comment(c) => { root.save-own-comment(c); }
-        own-comment-edited(c) => { root.own-comment-edited(c); }
         copy-server-url => { root.copy-server-url(); }
         copy-server-cert => { root.copy-server-cert(); }
         register-self => { root.register-self(); }
@@ -3339,6 +3397,7 @@ export component AppWindow inherits Window {
         remove-ban-at(i) => { root.remove-ban-at(i); }
         add-ban-clicked(n, a, m, r, d) => { root.add-ban-clicked(n, a, m, r, d); }
         save-ban-list => { root.save-ban-list(); }
+        apply-ban-list => { root.apply-ban-list(); }
         refresh-registered-users => { root.refresh-registered-users(); }
         reg-filter-changed(f) => { root.reg-filter-changed(f); }
         rename-registered-user(uid, nm) => { root.rename-registered-user(uid, nm); }
@@ -3469,6 +3528,7 @@ export component AppWindow inherits Window {
         set-diag-line-2: root.set-diag-line-2;
         set-diag-warn: root.set-diag-warn;
         set-preset-notice <=> root.set-preset-notice;
+        set-applied-notice <=> root.set-applied-notice;
         shortcut-key-names: root.shortcut-key-names;
         set-hk-mute-idx <=> root.set-hk-mute-idx;
         set-hk-mute-val <=> root.set-hk-mute-val;
@@ -3511,6 +3571,7 @@ export component AppWindow inherits Window {
         known-certs: root.known-certs;
         close-clicked => { root.close-modal(); }
         save-clicked => { root.save-settings-clicked(); }
+        apply-clicked => { root.apply-settings-clicked(); }
         apply-audio-preset(id) => { root.apply-audio-preset(id); }
         toggle-mic-preview(en) => { root.toggle-mic-preview(en); }
         toggle-loopback-test(en) => { root.toggle-loopback-test(en); }
@@ -3636,193 +3697,60 @@ export component AppWindow inherits Window {
     }
 
     // ============================================================
-    // 7. ABOUT MODAL
+    // 7. ABOUT, UPDATE & PERSONAL COMMENT MODALS
     // ============================================================
-    if root.active-modal == "about" : Rectangle {
-        width: 100%;
-        height: 100%;
+    if root.active-modal == "about" : AboutModal {
+        host-width: root.width;
+        host-height: root.height;
+        app-version: root.app-version;
+        mono-font: root.mono-font;
+        close-clicked => { root.close-modal(); }
+        open-url(u) => { root.chat-link-clicked(u); }
+    }
 
-        ModalBackdrop {
-            TouchArea { clicked => { root.close-modal(); } }
-        }
+    if root.active-modal == "update" : UpdateModal {
+        host-width: root.width;
+        host-height: root.height;
+        app-version: root.app-version;
+        mono-font: root.mono-font;
+        update-check-state <=> root.update-check-state;
+        update-check-text <=> root.update-check-text;
+        update-latest-version <=> root.update-latest-version;
+        update-download-url <=> root.update-download-url;
+        update-progress-pct <=> root.update-progress-pct;
+        update-can-install <=> root.update-can-install;
+        close-clicked => { root.close-modal(); }
+        check-for-updates => { root.check-for-updates(); }
+        install-update => { root.install-update(); }
+        open-url(u) => { root.chat-link-clicked(u); }
+    }
 
-        Rectangle {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            width: min(500px, parent.width - 32px);
-            height: about-layout.preferred-height;
-            border-radius: Theme.radius-md;
-            border-width: 1px;
-            border-color: Theme.border;
-            background: Theme.surface-modal;
-            clip: true;
-
-            TouchArea { }
-
-            about-layout := VerticalLayout {
-                padding: 0px;
-                spacing: 0px;
-
-                Rectangle {
-                    height: 48px;
-                    background: Theme.surface-bar;
-                    HorizontalLayout {
-                        padding-left: 16px;
-                        padding-right: 12px;
-                        spacing: 8px;
-                        Text {
-                            text: I18n.zh ? "关于 Rustle" : "About Rustle";
-                            font-size: Theme.fs-title-sm;
-                            font-weight: 600;
-                            color: Theme.text;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            horizontal-stretch: 0;
-                            ModalCloseBtn {
-                                tooltip: I18n.zh ? "关闭" : "Close";
-                                clicked => { root.close-modal(); }
-                            }
-                        }
-                    }
-                    Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: Theme.border; }
-                }
-
-                HorizontalLayout {
-                    padding: 16px;
-                    spacing: 12px;
-                    VerticalLayout {
-                        alignment: center;
-                        horizontal-stretch: 0;
-                        Image {
-                            source: @image-url("icons/rustle-app.png");
-                            width: 40px;
-                            height: 40px;
-                            image-fit: contain;
-                        }
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        horizontal-stretch: 1;
-                        spacing: 2px;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            alignment: start;
-                            Text {
-                                text: "Rustle";
-                                font-size: Theme.fs-title-md;
-                                font-weight: 600;
-                                color: Theme.text;
-                                vertical-alignment: center;
-                            }
-                            if root.app-version != "" : Text {
-                                text: "v" + root.app-version;
-                                font-family: root.mono-font;
-                                font-size: Theme.fs-label-sm;
-                                color: Theme.text-muted;
-                                vertical-alignment: center;
-                            }
-                        }
-                        Text {
-                            text: I18n.zh ? "轻量级 Mumble 语音客户端。" : "Lightweight Mumble voice client.";
-                            font-size: Theme.fs-body-sm;
-                            color: Theme.text-muted;
-                            wrap: word-wrap;
-                        }
-                        if root.update-check-state != 0 && root.update-check-text != "" : Text {
-                            text: root.update-check-text;
-                            font-size: Theme.fs-label-sm;
-                            font-weight: root.update-check-state == 3 || root.update-check-state == 5 ? 500 : 400;
-                            color: root.update-check-state == 2 || root.update-check-state == 6
-                                ? Theme.ok-text
-                                : (root.update-check-state == 3 || root.update-check-state == 5
-                                    ? Theme.accent
-                                    : (root.update-check-state == 4 ? Theme.warn-text : Theme.text-muted));
-                            wrap: word-wrap;
-                        }
-                        if root.update-check-state == 5 : Rectangle {
-                            height: 6px;
-                            border-radius: 3px;
-                            background: Theme.slider-track;
-                            clip: true;
-                            Rectangle {
-                                x: 0px;
-                                y: 0px;
-                                width: parent.width * clamp(root.update-progress-pct / 100.0, 0.0, 1.0);
-                                height: 100%;
-                                border-radius: 3px;
-                                background: Theme.accent;
-                            }
-                        }
-                    }
-                }
-
-                Rectangle {
-                    height: 56px;
-                    background: Theme.surface-bar;
-                    Rectangle { y: 0px; width: 100%; height: 1px; background: Theme.border; }
-                    HorizontalLayout {
-                        padding-left: 16px;
-                        padding-right: 16px;
-                        alignment: end;
-                        spacing: 8px;
-                        VerticalLayout {
-                            alignment: center;
-                            AppButton {
-                                text: I18n.zh ? "检查更新" : "Check Updates";
-                                ghost: true;
-                                disabled: root.update-check-state == 1 || root.update-check-state == 5 || root.update-check-state == 6;
-                                clicked => { root.check-for-updates(); }
-                            }
-                        }
-                        if root.update-check-state == 3 || root.update-check-state == 4 : VerticalLayout {
-                            alignment: center;
-                            AppButton {
-                                text: "Releases";
-                                icon-name: "link";
-                                ghost: true;
-                                clicked => { root.chat-link-clicked(root.update-check-state == 3 ? root.update-download-url : "https://github.com/Pycnocline/rustle/releases"); }
-                            }
-                        }
-                        if root.update-check-state == 3 : VerticalLayout {
-                            alignment: center;
-                            AppButton {
-                                text: root.update-can-install
-                                    ? (I18n.zh ? "立即更新" : "Update Now")
-                                    : (I18n.zh ? "下载更新" : "Download");
-                                primary: true;
-                                icon-name: "download";
-                                clicked => {
-                                    if (root.update-can-install) {
-                                        root.install-update();
-                                    } else {
-                                        root.chat-link-clicked(root.update-download-url);
-                                    }
-                                }
-                            }
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            AppButton {
-                                text: "GitHub";
-                                icon-name: "link";
-                                ghost: true;
-                                clicked => { root.chat-link-clicked("https://github.com/Pycnocline/rustle"); }
-                            }
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            AppButton {
-                                text: I18n.zh ? "关闭" : "Close";
-                                clicked => { root.close-modal(); }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    if root.active-modal == "own-comment" : CommentModal {
+        host-width: root.width;
+        host-height: root.height;
+        oc-text <=> root.oc-text;
+        oc-loading: root.oc-loading;
+        oc-html-mode <=> root.oc-html-mode;
+        oc-preview <=> root.oc-preview;
+        oc-preview-blocks: root.oc-preview-blocks;
+        oc-images: root.oc-images;
+        oc-error <=> root.oc-error;
+        oc-notice <=> root.oc-notice;
+        oc-has-saved: root.oc-has-saved;
+        oc-scroll-y <=> root.oc-scroll-y;
+        close-clicked => { root.close-modal(); }
+        apply-clicked => { root.apply-own-comment-clicked(); }
+        save-clicked => { root.save-own-comment-clicked(); }
+        clear-clicked => { root.clear-own-comment-clicked(); }
+        format-clicked(op) => { root.oc-format(op); }
+        pick-image-clicked => { root.oc-pick-image(); }
+        remove-image-clicked(idx) => { root.oc-remove-image(idx); }
+        open-embedded-image(idx) => { root.oc-open-embedded-image(idx); }
+        open-preview-image(idx) => { root.oc-open-preview-image(idx); }
+        toggle-html(h) => { root.oc-toggle-html(h); }
+        preview-toggled(p) => { root.oc-preview-toggled(p); }
+        text-changed(txt) => { root.oc-changed(txt); }
+        open-url(u) => { root.chat-link-clicked(u); }
     }
 
     // ============================================================

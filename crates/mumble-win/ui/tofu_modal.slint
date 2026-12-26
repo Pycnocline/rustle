@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { AppButton, I18n, ModalBackdrop, ModalCloseBtn, SectionLabel, Theme, Tooltip } from "common.slint";
+import { AppButton, I18n, ModalBackdrop, ModalCloseBtn, ModalHeaderDragArea, SectionLabel, Theme, Tooltip } from "common.slint";
 import { VectorIcon } from "icons.slint";
 
 export component TofuModal inherits Rectangle {
@@ -35,6 +35,8 @@ export component TofuModal inherits Rectangle {
         border-color: root.mismatch ? Theme.danger-border : Theme.border-strong;
         clip: true;
 
+        TouchArea {}
+
         VerticalLayout {
             spacing: 0px;
 
@@ -43,6 +45,7 @@ export component TofuModal inherits Rectangle {
                 height: 48px;
                 clip: true;
                 background: root.mismatch ? Theme.danger-soft : Theme.surface-bar;
+                ModalHeaderDragArea { }
                 HorizontalLayout {
                     padding-left: 16px;
                     padding-right: 12px;

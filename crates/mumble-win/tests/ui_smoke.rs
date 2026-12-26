@@ -21,7 +21,8 @@ use mumble_core::{
     SavedServer, ServerInfoView, ServerPingView, ShortcutsConfig, TofuPrompt, TofuReason,
     TransportKind, TtsSettings, UiLanguage, UiSettings, UiSnapshot, UiTheme, UserRxNsOverride, UserRxPrefs,
     UserSpatialSeatOverride, UserStatsView, UserView, WhisperConfig, WhisperTargetMode,
-    decode_avatar_rgba, decode_chat_image,
+    decode_avatar_rgba, decode_chat_image, dib_to_bmp_bytes, encode_embedded_image_data_uri,
+    ExtractedRichImage,
 };
 use mumble_win::app_ui::{
     ChatSendTarget, DiagBarMeta, MeterCache, TreeDragAction, UiHostHooks,
@@ -29,13 +30,14 @@ use mumble_win::app_ui::{
     build_context_menu_for_channel, build_context_menu_for_user, evaluate_tree_drag_target,
     hit_test_tree_row_index, hotkey_idx_from_bind, is_channel_descendant, open_channel_modal,
     open_connect_modal, open_server_hub_modal, open_settings_modal, open_tofu_modal,
-    open_user_modal, parse_connect_inputs, populate_channel_edit_desc, read_new_acl_rule_from_ui,
-    read_settings_from_ui, stage_pending_chat_images, sync_acl_model, sync_channel_desc_preview,
-    sync_diagnostics, sync_mic_monitor, sync_server_hub_models, sync_settings_device_models,
+    open_user_modal, parse_connect_inputs, populate_channel_edit_desc,
+    populate_own_comment_editor, read_new_acl_rule_from_ui, read_settings_from_ui,
+    stage_pending_chat_images, sync_acl_model, sync_channel_desc_preview, sync_diagnostics,
+    sync_mic_monitor, sync_own_comment_preview, sync_server_hub_models, sync_settings_device_models,
     sync_structural, sync_user_modal_live, update_chat_target_ui,
 };
 use mumble_win::ui_modals::SettingsModalChoices;
-use mumble_win::{AppWindow, ComboPopup, I18n, RichHover, Theme, Tooltip};
+use mumble_win::{AppWindow, ComboPopup, I18n, RichHover, Theme, Tooltip, WindowDrag};
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, Model, PhysicalSize};
 
@@ -207,6 +209,143 @@ fn capture_and_save_png(app: &AppWindow, width: u32, height: u32, filename: &str
         "screenshot {filename} unexpectedly small"
     );
     out_path
+}
+
+fn assert_main_window_ui_alignment_and_radii(app: &AppWindow) {
+    let shot = app
+        .window()
+        .take_snapshot()
+        .expect("snapshot for UI alignment check");
+    let w = shot.width() as usize;
+    let h = shot.height() as usize;
+    assert_eq!((w, h), (1000, 680));
+    let bytes = shot.as_bytes();
+    let px = |x: usize, y: usize| -> [u8; 3] {
+        let i = (y * w + x) * 4;
+        [bytes[i], bytes[i + 1], bytes[i + 2]]
+    };
+    let color_dist = |a: [u8; 3], b: [u8; 3]| -> i32 {
+        (a[0] as i32 - b[0] as i32).abs()
+            + (a[1] as i32 - b[1] as i32).abs()
+            + (a[2] as i32 - b[2] as i32).abs()
+    };
+
+    // 1. Top-right status pill: green dot vs adjacent status text vertical alignment
+    let header_bg = px(600, 10);
+    let mut dot_ys = Vec::new();
+    let mut dot_max_x = 0usize;
+    for y in 1..60 {
+        for x in 650..900 {
+            let [r, g, b] = px(x, y);
+            if g > 100 && g as i32 > r as i32 + 40 && g as i32 > b as i32 + 30 {
+                dot_ys.push(y);
+                dot_max_x = dot_max_x.max(x);
+            }
+        }
+    }
+    assert!(!dot_ys.is_empty(), "status pill green dot not found");
+    let dot_min_y = *dot_ys.iter().min().unwrap();
+    let dot_max_y = *dot_ys.iter().max().unwrap();
+    let dot_center_y = (dot_min_y + dot_max_y) as f32 * 0.5;
+
+    let mut text_ys = Vec::new();
+    for y in 12..50 {
+        for x in (dot_max_x + 5)..(dot_max_x + 160).min(885) {
+            if color_dist(px(x, y), header_bg) > 45 {
+                text_ys.push(y);
+            }
+        }
+    }
+    assert!(!text_ys.is_empty(), "status pill text pixels not found");
+    let text_min_y = *text_ys.iter().min().unwrap();
+    let text_max_y = *text_ys.iter().max().unwrap();
+    let text_center_y = (text_min_y + text_max_y) as f32 * 0.5;
+    let delta_y = dot_center_y - text_center_y;
+    assert!(
+        delta_y.abs() <= 1.5 && delta_y >= -0.5,
+        "status dot center_y={dot_center_y:.2} ({dot_min_y}..={dot_max_y}) vs text center_y={text_center_y:.2} ({text_min_y}..={text_max_y}), delta={delta_y:.2}"
+    );
+
+    // 2. Bottom dock: Speaking Mode dropdown height must match Volume Capsule / Mic button (36px)
+    let dock_bg = px(980, 620);
+    // Find Mic toggle top & bottom rows (around x=34, y=615..675)
+    let mic_ys: Vec<usize> = (615..675)
+        .filter(|&y| color_dist(px(34, y), dock_bg) > 12)
+        .collect();
+    let mic_top = *mic_ys.first().expect("mic button top");
+    let mic_bot = *mic_ys.last().expect("mic button bottom");
+    let mic_h = mic_bot - mic_top + 1;
+    assert_eq!(mic_h, 36, "expected mic dock button height 36px, got {mic_h} ({mic_top}..={mic_bot})");
+
+    // Speaking mode button sits to the right of the volume capsule (accent-soft #E3EEFA fill).
+    let accent_soft = [227u8, 238, 250];
+    let mut mode_col_x = None;
+    for x in 240..420 {
+        if color_dist(px(x, 645), accent_soft) < 12 {
+            mode_col_x = Some(x);
+            break;
+        }
+    }
+    let mode_x = mode_col_x.expect("speaking mode dropdown accent-soft fill not found") + 10;
+    let mode_ys: Vec<usize> = (615..675)
+        .filter(|&y| color_dist(px(mode_x, y), dock_bg) > 12)
+        .collect();
+    let mode_top = *mode_ys.first().expect("mode button top");
+    let mode_bot = *mode_ys.last().expect("mode button bottom");
+    assert_eq!(
+        (mode_top, mode_bot),
+        (mic_top, mic_bot),
+        "speaking mode button rows ({mode_top}..={mode_bot}) must match dock button rows ({mic_top}..={mic_bot})"
+    );
+
+    // 3. Chat composer: send-target dropdown and chat-input-edit must both use 8px radius (Theme.radius-md)
+    // Composer starts after vertical divider at tree_w ≈ 420, bottom sits above dock hairline (y=610).
+    let composer_bg = px(980, 566);
+    // Scan horizontally along y=586 to find left edge of send-target chip and left edge of chat-input-edit.
+    let find_box_top_left = |x_start: usize, x_end: usize| -> (usize, usize) {
+        let mut left_x = None;
+        for x in x_start..x_end {
+            if color_dist(px(x, 586), composer_bg) > 15 {
+                left_x = Some(x);
+                break;
+            }
+        }
+        let lx = left_x.unwrap_or_else(|| panic!("box edge not found in x={x_start}..{x_end}"));
+        let top_y = (562..586)
+            .find(|&y| color_dist(px(lx + 16, y), composer_bg) > 15)
+            .unwrap_or_else(|| panic!("box top edge not found at x={}", lx + 16));
+        (lx, top_y)
+    };
+    let (chip_x, chip_y) = find_box_top_left(422, 460);
+    let mut chip_right = chip_x;
+    for x in (chip_x + 12)..640 {
+        if color_dist(px(x, chip_y + 1), composer_bg) > 15 {
+            chip_right = x;
+        } else if x > chip_right + 4 {
+            break;
+        }
+    }
+    let (input_x, input_y) = find_box_top_left(chip_right + 3, chip_right + 25);
+
+    // For a 1px bordered rectangle with border-radius = 8px (Theme.radius-md):
+    // top-left corner curve stays empty (bg) at (0,0), (1,0), (2,0), (3,0), (0,1), (0,2), (0,3)
+    // and starts curving near (1,1) == bg, whereas radius=4px hits border at (1,1) and radius=6px differs from 8px at (2,0)/(3,0)!
+    let assert_radius_md_corner = |label: &str, x0: usize, y0: usize| {
+        assert!(
+            color_dist(px(x0 + 2, y0), composer_bg) <= 10
+                && color_dist(px(x0 + 3, y0), composer_bg) <= 10
+                && color_dist(px(x0 + 1, y0 + 1), composer_bg) <= 10
+                && color_dist(px(x0, y0 + 2), composer_bg) <= 10
+                && color_dist(px(x0, y0 + 3), composer_bg) <= 10,
+            "{label} corner at ({x0},{y0}) is sharper than Theme.radius-md (8px): (2,0)={:?} (3,0)={:?} (1,1)={:?} (0,2)={:?} bg={composer_bg:?}",
+            px(x0 + 2, y0),
+            px(x0 + 3, y0),
+            px(x0 + 1, y0 + 1),
+            px(x0, y0 + 2)
+        );
+    };
+    assert_radius_md_corner("chat target chip", chip_x, chip_y);
+    assert_radius_md_corner("chat input edit", input_x, input_y);
 }
 
 fn tree_row_center_y(app: &AppWindow, is_channel: bool, target_id: i32) -> f32 {
@@ -1252,6 +1391,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
 
     // Screenshot 1: 01_main_light_zh.png (1000x680, Light, ZH, Stitch layout + wash avatars + meter + rich chat + URL pills)
     capture_and_save_png(&app, 1000, 680, "01_main_light_zh.png");
+    assert_main_window_ui_alignment_and_radii(&app);
 
     // Stitch menu bar: 配置 dropdown, footer speaking-mode dropdown, compact mode + hide-empty
     app.set_bar_menu_x(250.0);
@@ -1355,15 +1495,30 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.set_app_version("1.3.0".into());
     app.set_active_modal("about".into());
     capture_and_save_png(&app, 1000, 680, "01f_about_light_zh.png");
-    app.set_update_check_state(3);
+    app.invoke_apply_theme(true);
+    app.invoke_apply_language(false);
+    capture_and_save_png(&app, 1000, 680, "01f_about_dark_en.png");
+
+    app.invoke_apply_theme(false);
+    app.invoke_apply_language(true);
+    app.set_active_modal("update".into());
+    app.set_update_latest_version("1.3.1".into());
     app.set_update_can_install(true);
-    app.set_update_progress_pct(0.0);
-    app.set_update_check_text("发现新版本 v1.3.0，点击“立即更新”自动下载并校验。".into());
     app.set_update_check_state(5);
     app.set_update_progress_pct(64.0);
     app.set_update_check_text("正在下载更新… 17.2 / 26.9 MB".into());
-    capture_and_save_png(&app, 1000, 680, "01g_about_update_light_zh.png");
+    capture_and_save_png(&app, 1000, 680, "01g_update_progress_light_zh.png");
+
+    app.invoke_apply_theme(true);
+    app.invoke_apply_language(false);
+    app.set_update_check_state(3);
+    app.set_update_progress_pct(0.0);
+    app.set_update_check_text("Update available: v1.3.1. Click Update Now.".into());
+    capture_and_save_png(&app, 1000, 680, "01h_update_available_dark_en.png");
+
+    app.invoke_apply_language(true);
     app.set_update_check_state(0);
+    app.set_update_latest_version("".into());
     app.set_update_can_install(false);
     app.set_update_progress_pct(0.0);
     app.set_update_check_text("".into());
@@ -2082,17 +2237,57 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert!(app.get_um_stats_summary().contains("UDP"));
     assert!(app.get_um_telemetry().contains("降噪：运行中"));
     assert!(app.get_um_telemetry().contains("位置：左 13°"));
-    app.set_um_tab(0);
+    // Verify Tab 1 renders rich comment blocks and multi-line Local Note editor
+    app.set_um_tab(1);
+    assert!(app.get_um_comment_blocks().row_count() > 0);
+    app.set_um_local_comment("本地备注第一行：常驻开黑\n第二行：麦克风音量适中\n第三行：周六活动联系人".into());
     capture_and_save_png(&app, 960, 620, "09_user_modal_light_zh.png");
+    app.set_um_tab(0);
     app.set_um_spatial_seat_idx(2); // Front Left
     app.invoke_close_modal();
     assert_eq!(app.get_active_modal().as_str(), "");
+
+    // Helper: build a colorful 96x60 embedded data URI image for rich-text editor tests
+    let test_img_data_uri = {
+        let w = 96u32;
+        let h = 60u32;
+        let mut dib = vec![0u8; 40 + (w * h * 4) as usize];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&(w as i32).to_le_bytes());
+        dib[8..12].copy_from_slice(&(h as i32).to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[20..24].copy_from_slice(&(w * h * 4).to_le_bytes());
+        for y in 0..h {
+            for x in 0..w {
+                let off = 40 + ((y * w + x) * 4) as usize;
+                dib[off] = ((x * 255) / w) as u8;
+                dib[off + 1] = ((y * 255) / h) as u8;
+                dib[off + 2] = (200u32.saturating_sub(x)).min(255) as u8;
+                dib[off + 3] = 255;
+            }
+        }
+        let bmp = dib_to_bmp_bytes(&dib).expect("test BMP bytes");
+        let (uri, _) = encode_embedded_image_data_uri(&bmp, true, 65_536)
+            .expect("encode test embedded image");
+        uri
+    };
 
     // 6. Channel modal: screenshot 10 (Dark ZH, Info/Listen/Links) + ACL helper check
     app.invoke_apply_theme(true);
     app.invoke_apply_language(true);
     let ch1 = snap.channels.get(&1).expect("Channel 1 in mock snapshot");
-    let other_ids = open_channel_modal(&app, &snap, ch1, &mut avatar_cache);
+    let mut cm_loaded_src: Option<String> = None;
+    let mut cm_editor_images: Vec<ExtractedRichImage> = Vec::new();
+    let mut cm_preview_images = Vec::new();
+    let other_ids = open_channel_modal(
+        &app,
+        &snap,
+        ch1,
+        &mut cm_loaded_src,
+        &mut cm_editor_images,
+        &mut avatar_cache,
+    );
     assert!(!other_ids.is_empty());
     let parent_names = app.get_cm_parent_names();
     assert!(
@@ -2143,28 +2338,55 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.set_acl_perm_text(true);
     app.set_cm_tab(0);
     capture_and_save_png(&app, 960, 620, "10_channel_modal_dark_zh.png");
-    // Edit tab multi-line Markdown + toolbar snippet + Preview
+    // Edit tab: 25+ lines Markdown + embedded image extraction + real scroll test + Preview with rendered image
     app.set_cm_create_mode(false);
     app.set_cm_tab(1);
-    populate_channel_edit_desc(
-        &app,
-        "<h3>频道公告</h3><p>第一行说明</p><ul><li><b>重点</b>条目</li></ul><blockquote><p>引用提示</p></blockquote>",
+    let mut long_ch_html = format!(
+        "<h3>频道公告</h3><p>第一行说明</p><p><img src=\"{test_img_data_uri}\" alt=\"banner\"/></p><ul><li><b>重点</b>条目</li></ul><blockquote><p>引用提示</p></blockquote>"
     );
-    assert!(!app.get_cm_edit_desc_html_mode());
+    for i in 1..=22 {
+        long_ch_html.push_str(&format!("<p>第 {i} 行频道规则：保持礼貌交流与清晰麦位。</p>"));
+    }
+    populate_channel_edit_desc(&app, &long_ch_html, &mut cm_editor_images, &mut avatar_cache);
+    assert!(!app.get_cm_edit_desc_html_mode(), "standard HTML with embedded image must open in Markdown mode");
+    assert_eq!(app.get_cm_edit_images().row_count(), 1, "embedded image must populate thumbnail strip");
     let populated_md = app.get_cm_edit_desc().to_string();
-    assert!(populated_md.contains('\n'), "expected multi-line markdown, got: {populated_md:?}");
+    assert!(populated_md.contains("rustle-img:1"), "expected rustle-img:1 token, got: {populated_md:?}");
     let with_snippet = apply_desc_format_snippet(&populated_md, "link", false, true);
     app.set_cm_edit_desc(with_snippet.into());
     app.set_cm_edit_desc_preview(false);
     capture_and_save_png(&app, 960, 620, "10b_channel_edit_md_dark_zh.png");
+    // Real mouse-wheel scroll test inside ChannelModal AppTextArea
+    assert_eq!(app.get_cm_edit_desc_scroll_y(), 0.0);
+    app.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: slint::LogicalPosition::new(480.0, 360.0),
+        delta_x: 0.0,
+        delta_y: -140.0,
+    });
+    let _ = app.window().take_snapshot().expect("post-scroll snapshot");
+    assert!(
+        app.get_cm_edit_desc_scroll_y() < -10.0,
+        "ChannelModal AppTextArea must actually scroll on PointerScrolled, got {}",
+        app.get_cm_edit_desc_scroll_y()
+    );
+    app.set_cm_edit_desc_scroll_y(0.0);
     app.set_cm_edit_desc_preview(true);
     sync_channel_desc_preview(
         &app,
         app.get_cm_edit_desc().as_ref(),
         false,
+        &cm_editor_images,
+        &mut cm_preview_images,
         &mut avatar_cache,
     );
-    assert!(app.get_cm_edit_desc_preview_blocks().row_count() > 1);
+    let cm_blocks = app.get_cm_edit_desc_preview_blocks();
+    assert!(cm_blocks.row_count() > 5);
+    assert!(
+        (0..cm_blocks.row_count())
+            .filter_map(|i| cm_blocks.row_data(i))
+            .any(|b| b.kind == 7 && b.has_image && b.img_w > 0 && b.img_h > 0),
+        "ChannelModal Markdown Preview must render embedded image block (kind == 7)"
+    );
     capture_and_save_png(&app, 960, 620, "10c_channel_preview_dark_zh.png");
     app.set_cm_edit_desc_preview(false);
     // ACL tab loaded view
@@ -2226,11 +2448,11 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.set_sh_tab(3);
     capture_and_save_png(&app, 960, 620, "11b_server_users_light_zh.png");
     app.set_sh_reg_filter("alice".into());
-    sync_server_hub_models(&app, &snap, false, &mut avatar_cache);
+    sync_server_hub_models(&app, &snap, &mut avatar_cache);
     assert_eq!(app.get_registered_users().row_count(), 1);
     assert_eq!(app.get_sh_reg_total_count(), 3);
     app.set_sh_reg_filter("".into());
-    sync_server_hub_models(&app, &snap, false, &mut avatar_cache);
+    sync_server_hub_models(&app, &snap, &mut avatar_cache);
     assert_eq!(app.get_registered_users().row_count(), 3);
 
     // Tab 3: Non-admin PermissionDenied + online registered users fallback (Dark ZH)
@@ -2240,7 +2462,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     snap_denied.registered_users_loaded = false;
     snap_denied.registered_users_loading = false;
     snap_denied.registered_users_error = Some("Permission denied: Register".to_owned());
-    sync_server_hub_models(&app, &snap_denied, false, &mut avatar_cache);
+    sync_server_hub_models(&app, &snap_denied, &mut avatar_cache);
     assert!(!app.get_sh_reg_error().is_empty());
     assert_eq!(app.get_registered_users().row_count(), 0);
     assert!(
@@ -2250,6 +2472,64 @@ fn slint_ui_interactive_and_visual_screenshots() {
     capture_and_save_png(&app, 960, 620, "11c_server_users_denied_dark_zh.png");
     app.invoke_close_modal();
     assert_eq!(app.get_active_modal().as_str(), "");
+
+    // 7b. Standalone Markdown Personal Comment Modal screenshots + scroll & image preview checks
+    app.invoke_apply_theme(false);
+    app.invoke_apply_language(true);
+    app.set_oc_loading(false);
+    app.set_oc_has_saved(true);
+    app.set_oc_preview(false);
+    app.set_oc_notice("已应用".into());
+    let mut oc_editor_images: Vec<ExtractedRichImage> = Vec::new();
+    let mut oc_preview_images = Vec::new();
+    let mut long_oc_html = format!(
+        "<h3>关于我</h3><p>支持 <b>粗体</b>、<i>斜体</i> 与 <a href=\"https://github.com/Pycnocline/rustle\">项目主页</a></p><p><img src=\"{test_img_data_uri}\" alt=\"avatar-card\"/></p><ul><li>正在使用 Rustle 语音</li></ul><blockquote>欢迎随时私聊！</blockquote>"
+    );
+    for i in 1..=20 {
+        long_oc_html.push_str(&format!("<p>个人签名第 {i} 行：支持滚动与图文混排。</p>"));
+    }
+    populate_own_comment_editor(&app, &long_oc_html, &mut oc_editor_images, &mut avatar_cache);
+    assert!(!app.get_oc_html_mode(), "personal comment with embedded image must open in Markdown mode");
+    assert_eq!(app.get_oc_images().row_count(), 1);
+    app.set_active_modal("own-comment".into());
+    capture_and_save_png(&app, 960, 620, "11d_own_comment_light_zh.png");
+    // Real mouse-wheel scroll test inside CommentModal AppTextArea
+    assert_eq!(app.get_oc_scroll_y(), 0.0);
+    app.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: slint::LogicalPosition::new(480.0, 310.0),
+        delta_x: 0.0,
+        delta_y: -140.0,
+    });
+    let _ = app.window().take_snapshot().expect("oc post-scroll snapshot");
+    assert!(
+        app.get_oc_scroll_y() < -10.0,
+        "CommentModal AppTextArea must actually scroll on PointerScrolled, got {}",
+        app.get_oc_scroll_y()
+    );
+    app.set_oc_scroll_y(0.0);
+
+    app.invoke_apply_theme(true);
+    app.invoke_apply_language(false);
+    app.set_oc_notice("".into());
+    app.set_oc_preview(true);
+    sync_own_comment_preview(
+        &app,
+        app.get_oc_text().as_ref(),
+        false,
+        &oc_editor_images,
+        &mut oc_preview_images,
+        &mut avatar_cache,
+    );
+    let oc_blocks = app.get_oc_preview_blocks();
+    assert!(
+        (0..oc_blocks.row_count())
+            .filter_map(|i| oc_blocks.row_data(i))
+            .any(|b| b.kind == 7 && b.has_image && b.img_w > 0 && b.img_h > 0),
+        "CommentModal Markdown Preview must render embedded image block (kind == 7)"
+    );
+    capture_and_save_png(&app, 960, 620, "11e_own_comment_preview_dark_en.png");
+    app.set_oc_preview(false);
+    app.invoke_close_modal();
 
     // 8. TOFU fingerprint mismatch modal: screenshot 12 (Dark EN)
     app.invoke_apply_theme(true);
@@ -3016,13 +3296,34 @@ fn slint_ui_interactive_and_visual_screenshots() {
         assert_eq!(live_app.get_chat_target_mode(), 0);
 
         // Verify enriched self, remote user, and channel context menus + whisper routing action
-        let pre_snap = core.borrow().snapshot();
+        let mut pre_snap = core.borrow().snapshot();
+        if let Some(me) = pre_snap.users.get_mut(&10) {
+            me.comment = Some("Hello world".to_owned());
+            me.comment_html = Some("<p>Hello world</p>".into());
+        }
         let (_, self_menu) = build_context_menu_for_user(&pre_snap, 10, true);
         assert!(self_menu.iter().any(|i| i.id == "u:self_mute:10"));
         assert!(self_menu.iter().any(|i| i.id == "u:self_deaf:10"));
         assert!(self_menu.iter().any(|i| i.id == "u:self_comment:10"));
+        assert!(
+            !self_menu.iter().any(|i| i.id == "u:view_comment:10"),
+            "self menu must not include separate view_comment entry"
+        );
+        assert!(
+            !self_menu.iter().any(|i| i.id == "u:self_clear_comment:10"),
+            "self menu must not include separate self_clear_comment entry"
+        );
         assert!(self_menu.iter().any(|i| i.id == "u:self_avatar:10"));
+        assert!(
+            !self_menu.iter().any(|i| i.id == "u:self_clear_avatar:10"),
+            "self menu must merge avatar choose/clear into a single entry"
+        );
+        if let Some(alice) = pre_snap.users.get_mut(&11) {
+            alice.comment = Some("Alice note".to_owned());
+            alice.comment_html = Some("<p>Alice note</p>".into());
+        }
         let (_, remote_menu) = build_context_menu_for_user(&pre_snap, 11, true);
+        assert!(remote_menu.iter().any(|i| i.id == "u:view_comment:11"));
         assert!(remote_menu.iter().any(|i| i.id == "u:whisper:11"));
         assert!(remote_menu.iter().any(|i| i.id == "u:ns:11"));
         assert!(remote_menu.iter().any(|i| i.id == "u:reset_lufs:11"));
@@ -3034,6 +3335,14 @@ fn slint_ui_interactive_and_visual_screenshots() {
         assert!(ch2_menu.iter().any(|i| i.id == "ch:link_toggle:2"));
         assert!(ch2_menu.iter().any(|i| i.id == "ch:chat_ch:2"));
         assert!(ch2_menu.iter().any(|i| i.id == "ch:toggle_expand:2"));
+        assert!(ch2_menu.iter().any(|i| i.id == "ch:edit:2"));
+        assert!(ch2_menu.iter().any(|i| i.id == "ch:sub:2"));
+        assert!(ch2_menu.iter().any(|i| i.id == "ch:acl:2"));
+        assert!(ch2_menu.iter().any(|i| i.id == "ch:props:2"));
+        assert!(
+            !ch2_menu.iter().any(|i| i.id == "ch:view_desc:2"),
+            "channel context menu must not duplicate View Description"
+        );
 
         // Verify pure tree drag helpers & ChatSendTarget::Channel
         assert!(is_channel_descendant(&pre_snap, 2, 1));
@@ -3707,7 +4016,16 @@ fn slint_ui_interactive_and_visual_screenshots() {
         let base_snap = build_rich_snapshot();
         let ch1 = base_snap.channels.get(&1).expect("ch 1 in mock snapshot");
         let mut live_av_cache = HashMap::new();
-        open_channel_modal(&live_app, &base_snap, ch1, &mut live_av_cache);
+        let mut live_loaded_src: Option<String> = None;
+        let mut live_editor_images: Vec<ExtractedRichImage> = Vec::new();
+        open_channel_modal(
+            &live_app,
+            &base_snap,
+            ch1,
+            &mut live_loaded_src,
+            &mut live_editor_images,
+            &mut live_av_cache,
+        );
         live_app.set_cm_tab(2);
 
         let mut err_snap = base_snap.clone();
@@ -3776,6 +4094,319 @@ fn slint_ui_interactive_and_visual_screenshots() {
             "expected resolved username in ACL row, got: {resolved_target}"
         );
         live_app.invoke_close_modal();
+
+        // 9q. Separate Apply (keep open) vs OK (apply & close), plus Cancel-after-Apply
+        {
+            live_app.invoke_open_settings();
+            assert_eq!(live_app.get_active_modal().as_str(), "settings");
+            assert!(live_app.get_set_applied_notice().is_empty());
+
+            let orig_dark = matches!(core.borrow().config_copy().ui.theme, UiTheme::Dark);
+            let target_dark = !orig_dark;
+            let target_theme = if target_dark { UiTheme::Dark } else { UiTheme::Light };
+
+            live_app.set_set_vad_min_db(-42.0);
+            live_app.set_set_theme_dark(target_dark);
+            live_app.invoke_theme_toggled(target_dark);
+            live_app.invoke_apply_settings_clicked();
+
+            assert_eq!(
+                live_app.get_active_modal().as_str(),
+                "settings",
+                "Apply must keep Settings modal open"
+            );
+            assert!(
+                !live_app.get_set_applied_notice().is_empty(),
+                "Apply must show applied notice"
+            );
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    let c = core.borrow().config_copy();
+                    (c.audio.vad_min_db - (-42.0)).abs() < 0.01 && c.ui.theme == target_theme
+                }),
+                "Apply must persist VAD and theme changes"
+            );
+
+            // Edit again then Cancel -> must keep Applied values and revert post-Apply edits
+            live_app.set_set_vad_min_db(-25.0);
+            live_app.set_set_theme_dark(orig_dark);
+            live_app.invoke_theme_toggled(orig_dark);
+            live_app.invoke_close_modal();
+
+            assert_eq!(live_app.get_active_modal().as_str(), "");
+            assert!(live_app.get_set_applied_notice().is_empty());
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    let c = core.borrow().config_copy();
+                    (c.audio.vad_min_db - (-42.0)).abs() < 0.01 && c.ui.theme == target_theme
+                }),
+                "Cancel after Apply must preserve applied values and revert later edits"
+            );
+
+            // Re-open settings -> notice cleared -> OK closes and persists
+            live_app.invoke_open_settings();
+            assert_eq!(live_app.get_active_modal().as_str(), "settings");
+            assert!(live_app.get_set_applied_notice().is_empty());
+            live_app.set_set_vad_min_db(-38.0);
+            live_app.invoke_save_settings_clicked();
+            assert_eq!(
+                live_app.get_active_modal().as_str(),
+                "",
+                "OK must close Settings modal"
+            );
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    (core.borrow().config_copy().audio.vad_min_db - (-38.0)).abs() < 0.01
+                }),
+                "OK must persist VAD change"
+            );
+
+            // Channel edit: Apply keeps open & clears dirty; OK closes
+            let ch_snap = build_rich_snapshot();
+            let ch1_edit = ch_snap.channels.get(&1).expect("ch 1 in mock snapshot");
+            let mut ch_av_cache = HashMap::new();
+            let mut ch_loaded_src: Option<String> = None;
+            let mut ch_editor_images: Vec<ExtractedRichImage> = Vec::new();
+            open_channel_modal(
+                &live_app,
+                &ch_snap,
+                ch1_edit,
+                &mut ch_loaded_src,
+                &mut ch_editor_images,
+                &mut ch_av_cache,
+            );
+            live_app.set_cm_tab(1);
+            live_app.set_cm_create_mode(false);
+            live_app.set_cm_edit_name("UpdatedChannel".into());
+            live_app.set_cm_edit_desc_dirty(true);
+            live_app.invoke_apply_channel_edit();
+            assert_eq!(live_app.get_active_modal().as_str(), "channel-menu");
+            assert!(!live_app.get_cm_edit_desc_dirty());
+            assert!(!live_app.get_cm_edit_notice().is_empty());
+            live_app.invoke_submit_channel_edit();
+            assert_eq!(live_app.get_active_modal().as_str(), "");
+
+            // ACL: Apply keeps open; OK closes
+            open_channel_modal(
+                &live_app,
+                &ch_snap,
+                ch1_edit,
+                &mut ch_loaded_src,
+                &mut ch_editor_images,
+                &mut ch_av_cache,
+            );
+            live_app.set_cm_tab(2);
+            live_app.invoke_apply_acl_clicked();
+            assert_eq!(live_app.get_active_modal().as_str(), "channel-menu");
+            live_app.invoke_save_acl_clicked();
+            assert_eq!(live_app.get_active_modal().as_str(), "");
+
+            // Ban list: Apply keeps open; OK closes
+            live_app.invoke_open_server_hub_tab(2);
+            assert_eq!(live_app.get_active_modal().as_str(), "server");
+            live_app.invoke_apply_ban_list();
+            assert_eq!(live_app.get_active_modal().as_str(), "server");
+            live_app.invoke_save_ban_list();
+            assert_eq!(live_app.get_active_modal().as_str(), "");
+        }
+
+        // 9r. Modal window dragging (backdrop + header + card shield + dismiss-on-click vs drag)
+        {
+            live_app.window().set_size(PhysicalSize::new(1000, 680));
+            let drag_count = Rc::new(std::cell::Cell::new(0usize));
+            {
+                let dc = Rc::clone(&drag_count);
+                live_app.global::<WindowDrag>().on_drag_start(move || {
+                    dc.set(dc.get() + 1);
+                });
+            }
+
+            let dispatch_drag = |app: &AppWindow, x0: f32, y0: f32, x1: f32, y1: f32| {
+                let p0 = slint::LogicalPosition::new(x0, y0);
+                let p1 = slint::LogicalPosition::new(x1, y1);
+                let win = app.window();
+                win.dispatch_event(WindowEvent::PointerMoved { position: p0 });
+                win.dispatch_event(WindowEvent::PointerPressed {
+                    position: p0,
+                    button: slint::platform::PointerEventButton::Left,
+                });
+                win.dispatch_event(WindowEvent::PointerMoved { position: p1 });
+                win.dispatch_event(WindowEvent::PointerReleased {
+                    position: p1,
+                    button: slint::platform::PointerEventButton::Left,
+                });
+            };
+            let dispatch_click = |app: &AppWindow, x: f32, y: f32| {
+                let p = slint::LogicalPosition::new(x, y);
+                let win = app.window();
+                win.dispatch_event(WindowEvent::PointerMoved { position: p });
+                win.dispatch_event(WindowEvent::PointerPressed {
+                    position: p,
+                    button: slint::platform::PointerEventButton::Left,
+                });
+                win.dispatch_event(WindowEvent::PointerReleased {
+                    position: p,
+                    button: slint::platform::PointerEventButton::Left,
+                });
+            };
+
+            // Settings modal: backdrop drags, header drags, empty card footer is shielded
+            live_app.invoke_open_settings();
+            let _ = live_app.window().take_snapshot();
+
+            dispatch_drag(&live_app, 6.0, 6.0, 20.0, 6.0);
+            assert_eq!(drag_count.get(), 1, "settings backdrop drag must invoke WindowDrag");
+            assert_eq!(live_app.get_active_modal().as_str(), "settings");
+
+            dispatch_drag(&live_app, 500.0, 82.0, 520.0, 82.0);
+            assert_eq!(drag_count.get(), 2, "settings header drag must invoke WindowDrag");
+            assert_eq!(live_app.get_active_modal().as_str(), "settings");
+
+            dispatch_drag(&live_app, 400.0, 592.0, 420.0, 592.0);
+            assert_eq!(drag_count.get(), 2, "settings card footer spacer must block backdrop drag");
+            assert_eq!(live_app.get_active_modal().as_str(), "settings");
+            live_app.invoke_close_modal();
+
+            // Detail modal: drag keeps open & triggers drag; click dismisses
+            live_app.set_active_modal("detail".into());
+            let _ = live_app.window().take_snapshot();
+            dispatch_drag(&live_app, 6.0, 6.0, 20.0, 6.0);
+            assert_eq!(drag_count.get(), 3, "detail backdrop drag must invoke WindowDrag");
+            assert_eq!(live_app.get_active_modal().as_str(), "detail");
+            dispatch_click(&live_app, 6.0, 6.0);
+            assert_eq!(drag_count.get(), 3, "detail backdrop click must not invoke WindowDrag");
+            assert_eq!(live_app.get_active_modal().as_str(), "");
+
+            // About modal: drag keeps open & triggers drag; click dismisses
+            live_app.set_active_modal("about".into());
+            let _ = live_app.window().take_snapshot();
+            dispatch_drag(&live_app, 6.0, 6.0, 20.0, 6.0);
+            assert_eq!(drag_count.get(), 4, "about backdrop drag must invoke WindowDrag");
+            assert_eq!(live_app.get_active_modal().as_str(), "about");
+            dispatch_click(&live_app, 6.0, 6.0);
+            assert_eq!(drag_count.get(), 4, "about backdrop click must not invoke WindowDrag");
+            assert_eq!(live_app.get_active_modal().as_str(), "");
+
+            // 9s. Split UpdateModal backdrop dismiss-on-click vs downloading lock + drag
+            live_app.set_active_modal("update".into());
+            live_app.set_update_check_state(5);
+            live_app.set_update_progress_pct(50.0);
+            let _ = live_app.window().take_snapshot();
+            dispatch_drag(&live_app, 6.0, 6.0, 20.0, 6.0);
+            assert_eq!(drag_count.get(), 5, "update backdrop drag must invoke WindowDrag while downloading");
+            assert_eq!(live_app.get_active_modal().as_str(), "update");
+            dispatch_click(&live_app, 6.0, 6.0);
+            assert_eq!(
+                live_app.get_active_modal().as_str(),
+                "update",
+                "update backdrop click must not dismiss while downloading"
+            );
+            live_app.set_update_check_state(0);
+            live_app.set_update_progress_pct(0.0);
+            dispatch_click(&live_app, 6.0, 6.0);
+            assert_eq!(
+                live_app.get_active_modal().as_str(),
+                "",
+                "update backdrop click must dismiss when idle"
+            );
+
+            // Standalone CommentModal: open -> HTML to Markdown -> format -> HTML toggle -> preview -> Apply -> Clear -> OK
+            let mut oc_snap = core.borrow().snapshot();
+            if let Some(me) = oc_snap.users.get_mut(&10) {
+                me.comment_hash = None;
+                me.comment = Some("Hello <b>Rustle</b>".to_owned());
+                me.comment_html = Some("<p>Hello <b>Rustle</b></p>".into());
+            }
+            core.borrow().seed_snapshot_for_test(oc_snap);
+            live_app.invoke_open_own_comment();
+            assert_eq!(live_app.get_active_modal().as_str(), "own-comment");
+            assert!(!live_app.get_oc_html_mode());
+            assert!(
+                live_app.get_oc_text().as_str().contains("**Rustle**"),
+                "HTML comment should convert to Markdown on open, got: {}",
+                live_app.get_oc_text()
+            );
+
+            live_app.invoke_oc_format("bold".into());
+            assert!(!live_app.get_oc_text().is_empty());
+            live_app.invoke_oc_toggle_html(true);
+            assert!(live_app.get_oc_html_mode());
+            assert!(live_app.get_oc_text().as_str().contains("<"));
+            live_app.invoke_oc_toggle_html(false);
+            assert!(!live_app.get_oc_html_mode());
+
+            live_app.invoke_oc_preview_toggled(true);
+            assert!(live_app.get_oc_preview());
+            assert!(live_app.get_oc_preview_blocks().row_count() > 0);
+            live_app.invoke_oc_preview_toggled(false);
+
+            live_app.invoke_apply_own_comment_clicked();
+            assert_eq!(
+                live_app.get_active_modal().as_str(),
+                "own-comment",
+                "Apply in CommentModal must keep modal open"
+            );
+            assert!(
+                !live_app.get_oc_notice().is_empty(),
+                "Apply in CommentModal must show applied notice"
+            );
+
+            live_app.invoke_clear_own_comment_clicked();
+            assert_eq!(live_app.get_oc_text().as_str(), "");
+            assert!(!live_app.get_oc_has_saved());
+            assert!(!live_app.get_oc_notice().is_empty());
+
+            live_app.invoke_save_own_comment_clicked();
+            assert_eq!(live_app.get_active_modal().as_str(), "");
+            assert!(live_app.get_oc_notice().is_empty());
+
+            // DetailModal self-edit routes straight to standalone CommentModal
+            live_app.invoke_detail_edit_clicked("user".into(), 10);
+            assert_eq!(live_app.get_active_modal().as_str(), "own-comment");
+            live_app.invoke_close_modal();
+            assert_eq!(live_app.get_active_modal().as_str(), "");
+
+            // Channel context menu direct ch:edit (with embedded image -> remove) & ch:sub
+            let w = 16u32;
+            let h = 12u32;
+            let mut dib = vec![0u8; 40 + (w * h * 4) as usize];
+            dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+            dib[4..8].copy_from_slice(&(w as i32).to_le_bytes());
+            dib[8..12].copy_from_slice(&(h as i32).to_le_bytes());
+            dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+            dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+            dib[20..24].copy_from_slice(&(w * h * 4).to_le_bytes());
+            let bmp = dib_to_bmp_bytes(&dib).expect("tiny bmp");
+            let (tiny_uri, _) =
+                encode_embedded_image_data_uri(&bmp, true, 65_536).expect("tiny data uri");
+            let mut ch_img_snap = core.borrow().snapshot();
+            if let Some(ch1_mut) = ch_img_snap.channels.get_mut(&1) {
+                let html = format!("<p>规则</p><p><img src=\"{tiny_uri}\" alt=\"rule\"/></p>");
+                ch1_mut.description_html = Some(html.clone().into());
+                ch1_mut.description = Some("规则".to_owned());
+                ch1_mut.description_hash = Some("hash-ch1".to_owned());
+            }
+            core.borrow().seed_snapshot_for_test(ch_img_snap);
+            live_app.invoke_context_menu_action("ch:edit:1".into());
+            assert_eq!(live_app.get_active_modal().as_str(), "channel-menu");
+            assert_eq!(live_app.get_cm_tab(), 1);
+            assert!(!live_app.get_cm_create_mode());
+            assert!(!live_app.get_cm_edit_desc_html_mode());
+            assert_eq!(live_app.get_cm_edit_images().row_count(), 1);
+            assert!(live_app.get_cm_edit_desc().contains("rustle-img:1"));
+            live_app.invoke_cm_desc_remove_image(0);
+            assert_eq!(live_app.get_cm_edit_images().row_count(), 0);
+            assert!(!live_app.get_cm_edit_desc().contains("rustle-img:1"));
+            live_app.invoke_close_modal();
+
+            live_app.invoke_context_menu_action("ch:sub:1".into());
+            assert_eq!(live_app.get_active_modal().as_str(), "channel-menu");
+            assert_eq!(live_app.get_cm_tab(), 1);
+            assert!(live_app.get_cm_create_mode());
+            assert_eq!(live_app.get_cm_edit_images().row_count(), 0);
+            assert_eq!(live_app.get_cm_edit_desc().as_str(), "");
+            live_app.invoke_close_modal();
+        }
 
         drop(rt);
         drop(live_app);

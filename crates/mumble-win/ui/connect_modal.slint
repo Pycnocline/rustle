@@ -8,6 +8,7 @@ import {
     IconBtn,
     ModalBackdrop,
     ModalCloseBtn,
+    ModalHeaderDragArea,
     SectionLabel,
     Theme,
     Tooltip,
@@ -59,6 +60,8 @@ export component ConnectModal inherits Rectangle {
         border-color: Theme.border-strong;
         clip: true;
 
+        TouchArea {}
+
         VerticalLayout {
             spacing: 0px;
 
@@ -67,6 +70,7 @@ export component ConnectModal inherits Rectangle {
                 height: 48px;
                 clip: true;
                 background: Theme.surface-bar;
+                ModalHeaderDragArea { }
                 HorizontalLayout {
                     padding-left: 16px;
                     padding-right: 12px;

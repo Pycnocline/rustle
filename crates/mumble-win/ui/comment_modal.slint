@@ -1,0 +1,246 @@
+import {
+    AppButton,
+    I18n,
+    ModalBackdrop,
+    ModalCloseBtn,
+    ModalHeaderDragArea,
+    PendingChatImageModel,
+    RichBlockModel,
+    RichTextEditor,
+    Theme,
+    Tooltip,
+} from "common.slint";
+import { VectorIcon } from "icons.slint";
+
+export component CommentModal inherits Rectangle {
+    in property <length> host-width: 1000px;
+    in property <length> host-height: 680px;
+
+    in-out property <string> oc-text: "";
+    in property <bool> oc-loading: false;
+    in-out property <bool> oc-html-mode: false;
+    in-out property <bool> oc-preview: false;
+    in property <[RichBlockModel]> oc-preview-blocks: [];
+    in property <[PendingChatImageModel]> oc-images: [];
+    in-out property <string> oc-error: "";
+    in-out property <string> oc-notice: "";
+    in property <bool> oc-has-saved: false;
+    in-out property <length> oc-scroll-y: 0px;
+
+    callback close-clicked();
+    callback apply-clicked();
+    callback save-clicked();
+    callback clear-clicked();
+    callback format-clicked(string);
+    callback pick-image-clicked();
+    callback remove-image-clicked(int);
+    callback open-embedded-image(int);
+    callback open-preview-image(int);
+    callback toggle-html(bool);
+    callback preview-toggled(bool);
+    callback text-changed(string);
+    callback open-url(string);
+
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    ModalBackdrop { }
+
+    Rectangle {
+        width: min(640px, host-width - 32px);
+        height: min(540px, host-height - 32px);
+        x: (host-width - self.width) / 2;
+        y: (host-height - self.height) / 2;
+        border-radius: Theme.radius-md;
+        background: Theme.surface-modal;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        clip: true;
+
+        TouchArea {}
+
+        VerticalLayout {
+            spacing: 0px;
+
+            // Header
+            Rectangle {
+                height: 48px;
+                clip: true;
+                background: Theme.surface-bar;
+                ModalHeaderDragArea { }
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        VectorIcon {
+                            name: "note";
+                            icon-size: 16px;
+                            icon-color: Theme.accent;
+                        }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: I18n.zh ? "个人签名" : "Personal Comment";
+                        font-size: Theme.fs-title-md;
+                        font-weight: 600;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        ModalCloseBtn {
+                            tooltip: I18n.zh ? "关闭" : "Close";
+                            clicked => { root.close-clicked(); }
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border; }
+
+            // Body (no outer ScrollView so the editor and preview scroll independently with zero nesting conflicts)
+            VerticalLayout {
+                vertical-stretch: 1;
+                padding: 16px;
+                spacing: 8px;
+
+                if root.oc-loading : Text {
+                    vertical-stretch: 0;
+                    text: I18n.zh ? "正在加载个人签名…" : "Loading personal comment…";
+                    font-size: Theme.fs-label-sm;
+                    color: Theme.accent;
+                }
+
+                RichTextEditor {
+                    vertical-stretch: 1;
+                    min-editor-height: 110px;
+                    header-title: root.oc-preview
+                        ? (I18n.zh ? "签名预览" : "Comment Preview")
+                        : (root.oc-html-mode
+                            ? (I18n.zh ? "签名内容（HTML 源码）" : "Personal Comment (HTML)")
+                            : (I18n.zh ? "签名内容（支持 Markdown 与图片）" : "Personal Comment (Markdown & images)"));
+                    text <=> root.oc-text;
+                    html-mode <=> root.oc-html-mode;
+                    preview <=> root.oc-preview;
+                    preview-blocks: root.oc-preview-blocks;
+                    embedded-images: root.oc-images;
+                    error-text: root.oc-error;
+                    scroll-y <=> root.oc-scroll-y;
+                    placeholder-md: I18n.zh
+                        ? "输入个人签名（支持 Enter 换行、Ctrl+V 粘贴图片及 Markdown：# 标题、**粗体**、> 引用、- 列表、[链接](https://…)）…"
+                        : "Write multi-line Markdown (# heading, **bold**, > quote, - list, [link](https://…)) or paste images with Ctrl+V…";
+                    placeholder-html: I18n.zh
+                        ? "输入 Mumble HTML 个人签名，支持多行与嵌入图片…"
+                        : "Enter multi-line Mumble HTML comment…";
+                    empty-preview-text: I18n.zh ? "暂无签名内容。" : "No personal comment set.";
+                    format-clicked(op) => {
+                        root.oc-notice = "";
+                        root.format-clicked(op);
+                    }
+                    pick-image-clicked => {
+                        root.oc-notice = "";
+                        root.pick-image-clicked();
+                    }
+                    remove-image-clicked(idx) => {
+                        root.oc-notice = "";
+                        root.remove-image-clicked(idx);
+                    }
+                    open-embedded-image(idx) => { root.open-embedded-image(idx); }
+                    open-preview-image(idx) => { root.open-preview-image(idx); }
+                    toggle-html(h) => {
+                        root.oc-notice = "";
+                        root.toggle-html(h);
+                    }
+                    preview-toggled(p) => { root.preview-toggled(p); }
+                    text-changed(txt) => {
+                        root.oc-notice = "";
+                        root.text-changed(txt);
+                    }
+                    open-url(u) => { root.open-url(u); }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border; }
+
+            // Footer
+            Rectangle {
+                height: 56px;
+                clip: true;
+                background: Theme.surface-bar;
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 8px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        AppButton {
+                            danger: true;
+                            text: I18n.zh ? "清空签名" : "Clear";
+                            disabled: root.oc-text == "" && !root.oc-has-saved && root.oc-images.length == 0;
+                            clicked => {
+                                Tooltip.hide();
+                                root.clear-clicked();
+                            }
+                        }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; min-width: 0px; }
+
+                    if root.oc-notice != "" : Text {
+                        horizontal-stretch: 0;
+                        text: root.oc-notice;
+                        font-size: Theme.fs-label-sm;
+                        color: Theme.ok;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        AppButton {
+                            ghost: true;
+                            text: I18n.zh ? "取消" : "Cancel";
+                            clicked => {
+                                Tooltip.hide();
+                                root.close-clicked();
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        AppButton {
+                            text: I18n.zh ? "应用" : "Apply";
+                            clicked => {
+                                Tooltip.hide();
+                                root.apply-clicked();
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        AppButton {
+                            text: I18n.zh ? "确定" : "OK";
+                            primary: true;
+                            clicked => {
+                                Tooltip.hide();
+                                root.save-clicked();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

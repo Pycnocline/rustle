@@ -1,6 +1,7 @@
 #![cfg(windows)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -20,14 +21,16 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    GWLP_USERDATA, HICON, HWND_MESSAGE, ICONINFO, IDC_ARROW, LoadCursorW, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_INPUT, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GWLP_USERDATA, HICON, HWND_MESSAGE, ICONINFO, IDC_ARROW, LoadCursorW,
+    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, SM_CXSMICON,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP,
+    WM_DESTROY, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
+
+use crate::tray_icon::{TrayBaseState, TrayIconState, render_tray_icon_bgra_premul};
 
 const WM_APP_TRAY_CALLBACK: u32 = WM_APP + 10;
 const WM_APP_TRAY_SYNC: u32 = WM_APP + 11;
@@ -38,6 +41,7 @@ const IDM_SHOW: usize = 1001;
 const IDM_MUTE: usize = 1002;
 const IDM_DEAF: usize = 1003;
 const IDM_EXIT: usize = 1004;
+const IDM_RECORD: usize = 1005;
 
 const RI_MOUSE_MIDDLE_BUTTON_DOWN: u16 = 0x0010;
 const RI_MOUSE_MIDDLE_BUTTON_UP: u16 = 0x0020;
@@ -53,14 +57,6 @@ struct AlignedRawInputBuf([u8; 64]);
 
 const _: () = assert!(std::mem::size_of::<RAWINPUT>() <= 64);
 const _: () = assert!(std::mem::align_of::<RAWINPUT>() <= 8);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayStatusKind {
-    Disconnected,
-    Connected,
-    Muted,
-    SilentAlert,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HotkeyConfig {
@@ -81,15 +77,18 @@ pub enum TrayAction {
     ToggleRecord,
     PttChanged(bool),
     WhisperChanged(bool),
+    PushToMuteChanged(bool),
     PttKeyCaptured(Option<PttKeyBind>),
     QuitApp,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct TrayDesiredState {
-    status: TrayStatusKind,
+    state: TrayIconState,
+    connected: bool,
     muted: bool,
     deaf: bool,
+    recording: bool,
     zh: bool,
     tooltip: String,
     hotkeys: HotkeyConfig,
@@ -116,9 +115,14 @@ impl WinTray {
         on_action: TrayActionCallback,
     ) -> Result<Self, String> {
         let desired = Arc::new(Mutex::new(TrayDesiredState {
-            status: TrayStatusKind::Disconnected,
+            state: TrayIconState {
+                base: TrayBaseState::Disconnected,
+                recording: false,
+            },
+            connected: false,
             muted: false,
             deaf: false,
+            recording: false,
             zh: initial_zh,
             tooltip: if initial_zh {
                 "Rustle · 未连接".to_owned()
@@ -164,27 +168,34 @@ impl WinTray {
         self.post_msg(WM_APP_TRAY_SYNC);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_status(
         &self,
-        status: TrayStatusKind,
+        state: TrayIconState,
+        connected: bool,
         muted: bool,
         deaf: bool,
+        recording: bool,
         zh: bool,
         tooltip: &str,
     ) {
         let changed = {
             let mut d = self.desired.lock().unwrap_or_else(|e| e.into_inner());
-            if d.status == status
+            if d.state == state
+                && d.connected == connected
                 && d.muted == muted
                 && d.deaf == deaf
+                && d.recording == recording
                 && d.zh == zh
                 && d.tooltip == tooltip
             {
                 false
             } else {
-                d.status = status;
+                d.state = state;
+                d.connected = connected;
                 d.muted = muted;
                 d.deaf = deaf;
+                d.recording = recording;
                 d.zh = zh;
                 d.tooltip.clear();
                 d.tooltip.push_str(tooltip);
@@ -247,10 +258,13 @@ struct TrayWndData {
     capture_ptt: Arc<AtomicBool>,
     desired: Arc<Mutex<TrayDesiredState>>,
     on_action: TrayActionCallback,
-    icons: [HICON; 4],
-    applied_status: Cell<TrayStatusKind>,
+    icon_size: usize,
+    icon_cache: RefCell<HashMap<TrayIconState, HICON>>,
+    applied_state: Cell<TrayIconState>,
+    applied_connected: Cell<bool>,
     applied_muted: Cell<bool>,
     applied_deaf: Cell<bool>,
+    applied_recording: Cell<bool>,
     applied_zh: Cell<bool>,
     applied_tip: Mutex<String>,
     applied_hotkeys: Cell<HotkeyConfig>,
@@ -261,6 +275,15 @@ struct TrayWndData {
     mute_held: Cell<bool>,
     deaf_held: Cell<bool>,
     rec_held: Cell<bool>,
+}
+
+impl TrayWndData {
+    fn get_or_create_icon(&self, state: TrayIconState) -> HICON {
+        let mut cache = self.icon_cache.borrow_mut();
+        *cache
+            .entry(state)
+            .or_insert_with(|| create_tray_hicon(state, self.icon_size))
+    }
 }
 
 fn tray_thread_main(
@@ -293,12 +316,10 @@ fn tray_thread_main(
     }
 
     let init_desired = desired.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let icons = [
-        create_status_icon(0x76, 0x7B, 0x83), // Disconnected gray
-        create_status_icon(0x15, 0x80, 0x3D), // Connected green
-        create_status_icon(0xD9, 0x77, 0x06), // Muted amber
-        create_status_icon(0xDC, 0x26, 0x26), // Silent mic alert red
-    ];
+    let icon_size = (unsafe { GetSystemMetrics(SM_CXSMICON) }).clamp(16, 64) as usize;
+    let init_icon = create_tray_hicon(init_desired.state, icon_size);
+    let mut initial_cache = HashMap::new();
+    initial_cache.insert(init_desired.state, init_icon);
 
     let data = Box::new(TrayWndData {
         ptt_flag,
@@ -307,10 +328,13 @@ fn tray_thread_main(
         capture_ptt,
         desired,
         on_action,
-        icons,
-        applied_status: Cell::new(init_desired.status),
+        icon_size,
+        icon_cache: RefCell::new(initial_cache),
+        applied_state: Cell::new(init_desired.state),
+        applied_connected: Cell::new(init_desired.connected),
         applied_muted: Cell::new(init_desired.muted),
         applied_deaf: Cell::new(init_desired.deaf),
+        applied_recording: Cell::new(init_desired.recording),
         applied_zh: Cell::new(init_desired.zh),
         applied_tip: Mutex::new(init_desired.tooltip.clone()),
         applied_hotkeys: Cell::new(init_desired.hotkeys),
@@ -344,7 +368,7 @@ fn tray_thread_main(
         Err(e) => {
             unsafe {
                 let boxed = Box::from_raw(data_ptr);
-                destroy_icons(boxed.icons);
+                destroy_icon_cache(boxed.icon_cache.into_inner());
             }
             let _ = ready_tx.send(Err(format!("CreateWindowExW(HWND_MESSAGE) failed: {e}")));
             return;
@@ -363,7 +387,7 @@ fn tray_thread_main(
         uID: TRAY_ICON_ID,
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         uCallbackMessage: WM_APP_TRAY_CALLBACK,
-        hIcon: icons[icon_index(init_desired.status)],
+        hIcon: init_icon,
         ..Default::default()
     };
     write_tip(&mut nid.szTip, &init_desired.tooltip);
@@ -406,7 +430,7 @@ fn tray_thread_main(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
         let boxed = Box::from_raw(data_ptr);
-        destroy_icons(boxed.icons);
+        destroy_icon_cache(boxed.icon_cache.into_inner());
     }
 }
 
@@ -472,8 +496,11 @@ unsafe extern "system" fn tray_wnd_proc(
                         }
                     }
                     if next.hotkeys.push_to_mute != prev_hk.push_to_mute {
-                        st.push_to_mute_flag.store(false, Ordering::Relaxed);
-                        st.ptm_held.set(false);
+                        let was_on = st.push_to_mute_flag.swap(false, Ordering::Relaxed);
+                        let was_held = st.ptm_held.replace(false);
+                        if was_on || was_held {
+                            (st.on_action)(TrayAction::PushToMuteChanged(false));
+                        }
                     }
                     st.mute_held.set(false);
                     st.deaf_held.set(false);
@@ -481,20 +508,22 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 sync_raw_input_registration(hwnd, next.hotkeys, cap_now);
             }
+            st.applied_connected.set(next.connected);
             st.applied_muted.set(next.muted);
             st.applied_deaf.set(next.deaf);
+            st.applied_recording.set(next.recording);
             st.applied_zh.set(next.zh);
 
             let mut tip_guard = st.applied_tip.lock().unwrap_or_else(|e| e.into_inner());
-            if st.applied_status.get() != next.status || *tip_guard != next.tooltip {
-                st.applied_status.set(next.status);
+            if st.applied_state.get() != next.state || *tip_guard != next.tooltip {
+                st.applied_state.set(next.state);
                 *tip_guard = next.tooltip.clone();
                 let mut nid = NOTIFYICONDATAW {
                     cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                     hWnd: hwnd,
                     uID: TRAY_ICON_ID,
                     uFlags: NIF_ICON | NIF_TIP,
-                    hIcon: st.icons[icon_index(next.status)],
+                    hIcon: st.get_or_create_icon(next.state),
                     ..Default::default()
                 };
                 write_tip(&mut nid.szTip, &next.tooltip);
@@ -557,8 +586,10 @@ fn sync_raw_input_registration(hwnd: HWND, cfg: HotkeyConfig, capture_active: bo
 fn show_tray_menu(tray_hwnd: HWND, st: &TrayWndData) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
+        let connected = st.applied_connected.get();
         let muted = st.applied_muted.get();
         let deaf = st.applied_deaf.get();
+        let recording = st.applied_recording.get();
         let zh = st.applied_zh.get();
 
         let _ = AppendMenuW(
@@ -579,6 +610,16 @@ fn show_tray_menu(tray_hwnd: HWND, st: &TrayWndData) {
             MF_STRING | if deaf { MF_CHECKED } else { MF_UNCHECKED },
             IDM_DEAF,
             if zh { w!("拒听") } else { w!("Deafen") },
+        );
+        let mut rec_flags = MF_STRING | if recording { MF_CHECKED } else { MF_UNCHECKED };
+        if !connected {
+            rec_flags |= MF_GRAYED;
+        }
+        let _ = AppendMenuW(
+            menu,
+            rec_flags,
+            IDM_RECORD,
+            if zh { w!("录音") } else { w!("Recording") },
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
@@ -607,6 +648,7 @@ fn show_tray_menu(tray_hwnd: HWND, st: &TrayWndData) {
             IDM_SHOW => (st.on_action)(TrayAction::ShowMain),
             IDM_MUTE => (st.on_action)(TrayAction::ToggleMute),
             IDM_DEAF => (st.on_action)(TrayAction::ToggleDeaf),
+            IDM_RECORD => (st.on_action)(TrayAction::ToggleRecord),
             IDM_EXIT => (st.on_action)(TrayAction::QuitApp),
             _ => {}
         }
@@ -812,7 +854,9 @@ fn handle_raw_input(hwnd: HWND, hraw: HRAWINPUT, st: &TrayWndData) {
             && matches_keyboard(ptm, vkey, make_code, is_e0)
             && (is_modifier_bind(ptm) || allow_non_mod_down)
         {
-            dispatch_hotkey_edge(down, &st.ptm_held, Some(&st.push_to_mute_flag), |_| {});
+            dispatch_hotkey_edge(down, &st.ptm_held, Some(&st.push_to_mute_flag), |d| {
+                (st.on_action)(TrayAction::PushToMuteChanged(d));
+            });
         }
         if let Some(rec) = cfg.toggle_record
             && matches_keyboard(rec, vkey, make_code, is_e0)
@@ -885,7 +929,9 @@ fn handle_raw_input(hwnd: HWND, hraw: HRAWINPUT, st: &TrayWndData) {
         if let Some(ptm) = cfg.push_to_mute
             && let Some(down) = matches_mouse(ptm, btn_flags)
         {
-            dispatch_hotkey_edge(down, &st.ptm_held, Some(&st.push_to_mute_flag), |_| {});
+            dispatch_hotkey_edge(down, &st.ptm_held, Some(&st.push_to_mute_flag), |d| {
+                (st.on_action)(TrayAction::PushToMuteChanged(d));
+            });
         }
         if let Some(rec) = cfg.toggle_record
             && let Some(down) = matches_mouse(rec, btn_flags)
@@ -899,17 +945,8 @@ fn handle_raw_input(hwnd: HWND, hraw: HRAWINPUT, st: &TrayWndData) {
     }
 }
 
-fn icon_index(status: TrayStatusKind) -> usize {
-    match status {
-        TrayStatusKind::Disconnected => 0,
-        TrayStatusKind::Connected => 1,
-        TrayStatusKind::Muted => 2,
-        TrayStatusKind::SilentAlert => 3,
-    }
-}
-
-fn destroy_icons(icons: [HICON; 4]) {
-    for icon in icons {
+fn destroy_icon_cache(cache: HashMap<TrayIconState, HICON>) {
+    for icon in cache.into_values() {
         if !icon.is_invalid() {
             unsafe {
                 let _ = DestroyIcon(icon);
@@ -925,121 +962,27 @@ fn write_tip(dst: &mut [u16; 128], text: &str) {
     }
 }
 
-/// Signed distance to a rounded box centered at origin with half-size `(hx, hy)` and corner `rad`.
-#[inline]
-fn sd_rounded_box(px: f32, py: f32, hx: f32, hy: f32, rad: f32) -> f32 {
-    let qx = px.abs() - hx + rad;
-    let qy = py.abs() - hy + rad;
-    let ox = qx.max(0.0);
-    let oy = qy.max(0.0);
-    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - rad
-}
-
-/// Distance from point `(px, py)` to vertical capsule at `cx` spanning `y0..=y1`.
-#[inline]
-fn sd_v_capsule(px: f32, py: f32, cx: f32, y0: f32, y1: f32, rad: f32) -> f32 {
-    let cy = py.clamp(y0, y1);
-    let dx = px - cx;
-    let dy = py - cy;
-    (dx * dx + dy * dy).sqrt() - rad
-}
-
-/// Generates a crisp 16x16 32-bpp Rustle C2 Deep Slate tray icon purely in memory (4x SSAA).
-fn create_status_icon(r: u8, g: u8, b: u8) -> HICON {
-    const SZ: usize = 16;
-    const SS: usize = 4;
-    let mut pixels = [0u32; SZ * SZ];
-    let deg = 10.0f32.to_radians();
-    let cos_t = deg.cos();
-    let sin_t = deg.sin();
-
-    // Rotate 10 deg CW in SVG coordinates => inverse rotation is CCW (-10 deg) when sampling.
-    let blend = |dst: &mut [f32; 4], sr: f32, sg: f32, sb: f32, sa: f32| {
-        let inv = 1.0 - sa;
-        let out_a = sa + dst[3] * inv;
-        if out_a > 1e-6 {
-            dst[0] = (sr * sa + dst[0] * dst[3] * inv) / out_a;
-            dst[1] = (sg * sa + dst[1] * dst[3] * inv) / out_a;
-            dst[2] = (sb * sa + dst[2] * dst[3] * inv) / out_a;
-            dst[3] = out_a;
-        }
-    };
-
-    for y in 0..SZ {
-        for x in 0..SZ {
-            let mut acc = [0.0f32; 4];
-            for sy in 0..SS {
-                for sx in 0..SS {
-                    let fx = x as f32 + (sx as f32 + 0.5) / SS as f32;
-                    let fy = y as f32 + (sy as f32 + 0.5) / SS as f32;
-                    // Map 16x16 canvas onto 64x64 viewBox space.
-                    let vx = fx * 4.0;
-                    let vy = fy * 4.0;
-
-                    let mut col = [0.0f32; 4];
-                    // Squircle base: [2..62]x[2..62], rx=15
-                    if sd_rounded_box(vx - 32.0, vy - 32.0, 30.0, 30.0, 15.0) <= 0.0 {
-                        let t = ((vx - 6.0) + (vy - 6.0)).clamp(0.0, 104.0) / 104.0;
-                        let br = 0x35 as f32 + (0x18 as f32 - 0x35 as f32) * t;
-                        let bg = 0x42 as f32 + (0x20 as f32 - 0x42 as f32) * t;
-                        let bb = 0x52 as f32 + (0x29 as f32 - 0x52 as f32) * t;
-                        col = [br, bg, bb, 1.0];
-
-                        // Inverse-rotated glyph space centered at (32, 32)
-                        let dx = vx - 32.0;
-                        let dy = vy - 32.0;
-                        let gx = 32.0 + dx * cos_t + dy * sin_t;
-                        let gy = 32.0 - dx * sin_t + dy * cos_t;
-
-                        let hw = 3.8;
-                        let glyph_a = if sd_v_capsule(gx, gy, 18.0, 27.0, 37.0, hw) <= 0.0 {
-                            0.82
-                        } else if sd_v_capsule(gx, gy, 32.0, 15.0, 49.0, hw) <= 0.0 {
-                            1.0
-                        } else if sd_v_capsule(gx, gy, 46.0, 23.0, 41.0, hw) <= 0.0 {
-                            0.90
-                        } else {
-                            0.0
-                        };
-                        if glyph_a > 0.0 {
-                            blend(&mut col, 0xF5 as f32, 0xF7 as f32, 0xFA as f32, glyph_a);
-                        }
-                    }
-
-                    // Bottom-right status indicator badge (cx=12.5, cy=12.5 in 16px space)
-                    let sdx = fx - 12.5;
-                    let sdy = fy - 12.5;
-                    let dist = (sdx * sdx + sdy * sdy).sqrt();
-                    if dist <= 3.4 {
-                        if dist <= 2.5 {
-                            blend(&mut col, r as f32, g as f32, b as f32, 1.0);
-                        } else {
-                            blend(&mut col, 0x14 as f32, 0x18 as f32, 0x1F as f32, 1.0);
-                        }
-                    }
-
-                    acc[0] += col[0] * col[3];
-                    acc[1] += col[1] * col[3];
-                    acc[2] += col[2] * col[3];
-                    acc[3] += col[3];
-                }
-            }
-            let n = (SS * SS) as f32;
-            let a = (acc[3] / n).clamp(0.0, 1.0);
-            if a > 0.0 {
-                // Premultiplied BGRA (little-endian ARGB u32)
-                let pr = (acc[0] / n).round().clamp(0.0, 255.0) as u32;
-                let pg = (acc[1] / n).round().clamp(0.0, 255.0) as u32;
-                let pb = (acc[2] / n).round().clamp(0.0, 255.0) as u32;
-                let pa = (a * 255.0).round().clamp(0.0, 255.0) as u32;
-                pixels[y * SZ + x] = (pa << 24) | (pr << 16) | (pg << 8) | pb;
-            }
-        }
-    }
-    let mask_bits = [0u8; 16 * 4];
+/// Builds a native-DPI 32-bpp premultiplied BGRA `HICON` from `crate::tray_icon`.
+fn create_tray_hicon(state: TrayIconState, size: usize) -> HICON {
+    let sz = size.clamp(16, 64);
+    let pixels = render_tray_icon_bgra_premul(state, sz);
+    let stride = sz.div_ceil(16) * 2;
+    let mask_bits = vec![0u8; stride * sz];
     unsafe {
-        let color_bmp = CreateBitmap(16, 16, 1, 32, Some(pixels.as_ptr() as *const _));
-        let mask_bmp = CreateBitmap(16, 16, 1, 1, Some(mask_bits.as_ptr() as *const _));
+        let color_bmp = CreateBitmap(
+            sz as i32,
+            sz as i32,
+            1,
+            32,
+            Some(pixels.as_ptr() as *const _),
+        );
+        let mask_bmp = CreateBitmap(
+            sz as i32,
+            sz as i32,
+            1,
+            1,
+            Some(mask_bits.as_ptr() as *const _),
+        );
         let info = ICONINFO {
             fIcon: true.into(),
             xHotspot: 0,

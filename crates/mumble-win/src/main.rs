@@ -11,7 +11,9 @@ use mumble_core::{ConfigTransmitMode, ConnectionStatus, CueKind};
 #[cfg(windows)]
 use mumble_win::i18n::is_zh;
 #[cfg(windows)]
-use mumble_win::win_tray::{HotkeyConfig, TrayAction, TrayStatusKind, WinTray};
+use mumble_win::tray_icon::compute_tray_state;
+#[cfg(windows)]
+use mumble_win::win_tray::{HotkeyConfig, TrayAction, WinTray};
 use mumble_win::{
     AppWindow,
     app_ui::{UiHostHooks, UiRuntime, bind_app_window},
@@ -187,22 +189,7 @@ impl AppController {
                 self.ensure_window_visible();
             } else {
                 #[cfg(windows)]
-                if let Some(ref tray) = *self.tray.borrow() {
-                    let c = self.core.borrow();
-                    let audio_active = c.is_audio_active();
-                    let zh = c.with_config(|cfg| is_zh(cfg.ui.language));
-                    let (kind, self_mute, self_deaf, tooltip) = c.with_snapshot(|snap| {
-                        let (k, mut tip) = Self::compute_tray_status(snap, audio_active, zh);
-                        if snap.recording_active {
-                            tip.push_str(if zh { " (录音中)" } else { " (Recording)" });
-                        }
-                        if snap.whisper_active {
-                            tip.push_str(if zh { " (耳语)" } else { " (Whispering)" });
-                        }
-                        (k, snap.self_mute, snap.self_deaf, tip)
-                    });
-                    tray.update_status(kind, self_mute, self_deaf, zh, &tooltip);
-                }
+                self.sync_tray_from_core();
                 return;
             }
         }
@@ -211,7 +198,7 @@ impl AppController {
         if let Some(live) = live_opt {
             let cur_ver = self.core.borrow().snapshot_version();
             if !live.runtime.is_synced_version(cur_ver) {
-                let (ver, snap, cfg, audio_active, cfg_dir) = {
+                let (ver, snap, cfg, audio_active, push_to_mute, cfg_dir) = {
                     let c = self.core.borrow();
                     let ver = c.snapshot_version();
                     (
@@ -219,6 +206,7 @@ impl AppController {
                         c.snapshot(),
                         c.config_copy(),
                         c.is_audio_active(),
+                        c.push_to_mute_flag().load(Ordering::Relaxed),
                         c.config_dir().to_path_buf(),
                     )
                 };
@@ -227,125 +215,64 @@ impl AppController {
                 live.runtime.mark_synced_version(ver);
 
                 #[cfg(windows)]
-                if let Some(ref tray) = *self.tray.borrow() {
-                    let zh = is_zh(cfg.ui.language);
-                    let (kind, mut tooltip) = Self::compute_tray_status(&snap, audio_active, zh);
-                    if snap.recording_active {
-                        tooltip.push_str(if zh { " (录音中)" } else { " (Recording)" });
-                    }
-                    if snap.whisper_active {
-                        tooltip.push_str(if zh { " (耳语)" } else { " (Whispering)" });
-                    }
-                    tray.update_status(kind, snap.self_mute, snap.self_deaf, zh, &tooltip);
-                }
+                self.sync_tray_with(&snap, audio_active, push_to_mute, is_zh(cfg.ui.language));
 
                 #[cfg(not(windows))]
-                let _ = audio_active;
+                let _ = (audio_active, push_to_mute);
             } else {
                 #[cfg(windows)]
-                if let Some(ref tray) = *self.tray.borrow() {
-                    let c = self.core.borrow();
-                    let audio_active = c.is_audio_active();
-                    let zh = c.with_config(|cfg| is_zh(cfg.ui.language));
-                    let (kind, self_mute, self_deaf, tooltip) = c.with_snapshot(|snap| {
-                        let (k, mut tip) = Self::compute_tray_status(snap, audio_active, zh);
-                        if snap.recording_active {
-                            tip.push_str(if zh { " (录音中)" } else { " (Recording)" });
-                        }
-                        if snap.whisper_active {
-                            tip.push_str(if zh { " (耳语)" } else { " (Whispering)" });
-                        }
-                        (k, snap.self_mute, snap.self_deaf, tip)
-                    });
-                    tray.update_status(kind, self_mute, self_deaf, zh, &tooltip);
-                }
+                self.sync_tray_from_core();
             }
         }
     }
 
     #[cfg(windows)]
-    fn compute_tray_status(
+    fn sync_tray_with(
+        &self,
         snap: &mumble_core::UiSnapshot,
         audio_active: bool,
+        push_to_mute: bool,
         zh: bool,
-    ) -> (TrayStatusKind, String) {
-        if audio_active
-            && snap.diagnostics.capture_silent_alert
-            && !snap.self_mute
-            && !snap.self_deaf
-        {
-            (
-                TrayStatusKind::SilentAlert,
-                if zh {
-                    "Rustle · 检测到麦克风无声"
-                } else {
-                    "Rustle · Silent microphone detected"
-                }
-                .to_owned(),
-            )
-        } else if snap.self_deaf {
-            (
-                TrayStatusKind::Muted,
-                if zh {
-                    "Rustle · 已拒听"
-                } else {
-                    "Rustle · Deafened"
-                }
-                .to_owned(),
-            )
-        } else if snap.self_mute {
-            (
-                TrayStatusKind::Muted,
-                if zh {
-                    "Rustle · 已静音"
-                } else {
-                    "Rustle · Muted"
-                }
-                .to_owned(),
-            )
-        } else {
-            match &snap.status {
-                ConnectionStatus::Connected { host, port, .. } => (
-                    TrayStatusKind::Connected,
-                    if zh {
-                        format!("Rustle · 已连接 ({host}:{port})")
-                    } else {
-                        format!("Rustle · Connected ({host}:{port})")
-                    },
-                ),
-                ConnectionStatus::Connecting { host, port } => (
-                    TrayStatusKind::Disconnected,
-                    if snap.pending_tofu.is_some() {
-                        if zh {
-                            format!("Rustle · 待验证证书 ({host}:{port})")
-                        } else {
-                            format!("Rustle · Certificate Check ({host}:{port})")
-                        }
-                    } else if zh {
-                        format!("Rustle · 连接中 ({host}:{port})")
-                    } else {
-                        format!("Rustle · Connecting ({host}:{port})")
-                    },
-                ),
-                ConnectionStatus::Error(_) => (
-                    TrayStatusKind::SilentAlert,
-                    if zh {
-                        "Rustle · 连接异常"
-                    } else {
-                        "Rustle · Connection Error"
-                    }
-                    .to_owned(),
-                ),
-                ConnectionStatus::Disconnected => (
-                    TrayStatusKind::Disconnected,
-                    if zh {
-                        "Rustle · 未连接"
-                    } else {
-                        "Rustle · Disconnected"
-                    }
-                    .to_owned(),
-                ),
-            }
+    ) {
+        if let Some(ref tray) = *self.tray.borrow() {
+            let (state, tooltip) = compute_tray_state(snap, audio_active, push_to_mute, zh);
+            let connected = matches!(snap.status, ConnectionStatus::Connected { .. });
+            tray.update_status(
+                state,
+                connected,
+                snap.self_mute,
+                snap.self_deaf,
+                snap.recording_active,
+                zh,
+                &tooltip,
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    fn sync_tray_from_core(&self) {
+        let (zh, state, connected, self_mute, self_deaf, recording, tooltip) = {
+            let c = self.core.borrow();
+            let audio_active = c.is_audio_active();
+            let zh = c.with_config(|cfg| is_zh(cfg.ui.language));
+            let push_to_mute = c.push_to_mute_flag().load(Ordering::Relaxed);
+            let (state, connected, self_mute, self_deaf, recording, tooltip) =
+                c.with_snapshot(|snap| {
+                    let (state, tooltip) = compute_tray_state(snap, audio_active, push_to_mute, zh);
+                    let connected = matches!(snap.status, ConnectionStatus::Connected { .. });
+                    (
+                        state,
+                        connected,
+                        snap.self_mute,
+                        snap.self_deaf,
+                        snap.recording_active,
+                        tooltip,
+                    )
+                });
+            (zh, state, connected, self_mute, self_deaf, recording, tooltip)
+        };
+        if let Some(ref tray) = *self.tray.borrow() {
+            tray.update_status(state, connected, self_mute, self_deaf, recording, zh, &tooltip);
         }
     }
 
@@ -414,6 +341,10 @@ impl AppController {
                 if let Some(live) = self.live.borrow().clone() {
                     live.runtime.sync_diag_timer(&live.app, audio_active);
                 }
+                self.sync_tray_from_core();
+            }
+            TrayAction::PushToMuteChanged(_down) => {
+                self.sync_tray_from_core();
             }
             TrayAction::PttKeyCaptured(captured) => {
                 if let Some(live) = self.live.borrow().clone() {
@@ -529,6 +460,8 @@ fn main() {
     });
 
     controller.bind_existing_window(init_app);
+    #[cfg(windows)]
+    controller.sync_tray_from_core();
     slint::Timer::single_shot(std::time::Duration::from_millis(1800), || {
         mumble_core::trim_process_memory();
     });

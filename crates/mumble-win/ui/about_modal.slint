@@ -1,0 +1,306 @@
+import {
+    AppButton,
+    I18n,
+    ModalBackdrop,
+    ModalCloseBtn,
+    ModalHeaderDragArea,
+    Theme,
+    Tooltip,
+} from "common.slint";
+import { VectorIcon } from "icons.slint";
+
+component AboutLinkText inherits Rectangle {
+    in property <string> label: "";
+    in property <string> url: "";
+    in property <string> tooltip-text: "";
+    callback clicked(string);
+
+    height: txt.preferred-height;
+    horizontal-stretch: 0;
+    background: transparent;
+
+    txt := Text {
+        width: 100%;
+        text: root.label;
+        font-size: Theme.fs-label-sm;
+        font-weight: 500;
+        color: ta.has-hover ? Theme.accent-hover : Theme.accent;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        changed has-hover => {
+            if (self.has-hover && (root.tooltip-text != "" || root.url != "")) {
+                Tooltip.show(
+                    root.tooltip-text != "" ? root.tooltip-text : root.url,
+                    "",
+                    self.absolute-position.x,
+                    self.absolute-position.y,
+                    self.width,
+                    self.height
+                );
+            } else {
+                Tooltip.hide();
+            }
+        }
+        clicked => {
+            Tooltip.hide();
+            if (root.url != "") {
+                root.clicked(root.url);
+            }
+        }
+    }
+}
+
+export component AboutModal inherits Rectangle {
+    in property <length> host-width: 1000px;
+    in property <length> host-height: 680px;
+    in property <string> app-version: "";
+    in property <string> mono-font: "Consolas";
+
+    callback close-clicked();
+    callback open-url(string);
+
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    ModalBackdrop {
+        dismiss-on-click: true;
+        backdrop-clicked => { root.close-clicked(); }
+    }
+
+    Rectangle {
+        x: (host-width - self.width) / 2;
+        y: (host-height - self.height) / 2;
+        width: min(480px, host-width - 32px);
+        height: about-layout.preferred-height;
+        border-radius: Theme.radius-md;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        background: Theme.surface-modal;
+        clip: true;
+
+        TouchArea {}
+
+        about-layout := VerticalLayout {
+            padding: 0px;
+            spacing: 0px;
+
+            // Header
+            Rectangle {
+                height: 48px;
+                clip: true;
+                background: Theme.surface-bar;
+                ModalHeaderDragArea { }
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        VectorIcon {
+                            name: "rustle";
+                            icon-size: 16px;
+                            icon-color: Theme.accent;
+                        }
+                    }
+                    Text {
+                        text: I18n.zh ? "关于 Rustle" : "About Rustle";
+                        font-size: Theme.fs-title-sm;
+                        font-weight: 600;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        ModalCloseBtn {
+                            tooltip: I18n.zh ? "关闭" : "Close";
+                            clicked => { root.close-clicked(); }
+                        }
+                    }
+                }
+                Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: Theme.border; }
+            }
+
+            // Body
+            VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                HorizontalLayout {
+                    spacing: 14px;
+                    VerticalLayout {
+                        alignment: start;
+                        horizontal-stretch: 0;
+                        Image {
+                            source: @image-url("icons/rustle-app.png");
+                            width: 48px;
+                            height: 48px;
+                            image-fit: contain;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Text {
+                                text: "Rustle";
+                                font-size: Theme.fs-title-md;
+                                font-weight: 600;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                            if root.app-version != "" : Rectangle {
+                                height: 20px;
+                                border-radius: Theme.radius-sm;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                background: Theme.surface-rail;
+                                HorizontalLayout {
+                                    padding-left: 6px;
+                                    padding-right: 6px;
+                                    Text {
+                                        text: "v" + root.app-version;
+                                        font-family: root.mono-font;
+                                        font-size: Theme.fs-label-sm;
+                                        color: Theme.text-muted;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                        Text {
+                            text: I18n.zh
+                                ? "轻量级、0 MB GPU 显存占用的 Windows 原生 Mumble 语音客户端，基于 Rust 与 Slint 纯 CPU 软件渲染构建。"
+                                : "Lightweight Windows-native Mumble voice client with 0 MB GPU VRAM usage, built with Rust and Slint pure-CPU software rendering.";
+                            font-size: Theme.fs-body-sm;
+                            color: Theme.text-muted;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    border-radius: Theme.radius-sm;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    background: Theme.surface-rail;
+
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text {
+                                width: 68px;
+                                horizontal-stretch: 0;
+                                text: "GitHub";
+                                font-size: Theme.fs-label-sm;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                            AboutLinkText {
+                                horizontal-stretch: 1;
+                                label: "github.com/Pycnocline/rustle";
+                                url: "https://github.com/Pycnocline/rustle";
+                                clicked(u) => { root.open-url(u); }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text {
+                                width: 68px;
+                                horizontal-stretch: 0;
+                                text: I18n.zh ? "开源许可" : "License";
+                                font-size: Theme.fs-label-sm;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                            HorizontalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 6px;
+                                alignment: start;
+                                AboutLinkText {
+                                    label: "MIT License";
+                                    url: "https://github.com/Pycnocline/rustle/blob/main/LICENSE";
+                                    clicked(u) => { root.open-url(u); }
+                                }
+                                Text {
+                                    text: "· Copyright © 2026 Pycnocline";
+                                    font-size: Theme.fs-label-sm;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text {
+                                width: 68px;
+                                horizontal-stretch: 0;
+                                text: I18n.zh ? "作者" : "Authors";
+                                font-size: Theme.fs-label-sm;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                            AboutLinkText {
+                                horizontal-stretch: 1;
+                                label: I18n.zh ? "Pycnocline 及贡献者" : "Pycnocline & Contributors";
+                                url: "https://github.com/Pycnocline/rustle/graphs/contributors";
+                                tooltip-text: "https://github.com/Pycnocline/rustle/graphs/contributors";
+                                clicked(u) => { root.open-url(u); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Footer
+            Rectangle {
+                height: 56px;
+                background: Theme.surface-bar;
+                Rectangle { y: 0px; width: 100%; height: 1px; background: Theme.border; }
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    alignment: end;
+                    spacing: 8px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        AppButton {
+                            text: "GitHub";
+                            icon-name: "link";
+                            ghost: true;
+                            clicked => { root.open-url("https://github.com/Pycnocline/rustle"); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        AppButton {
+                            text: I18n.zh ? "关闭" : "Close";
+                            clicked => { root.close-clicked(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
