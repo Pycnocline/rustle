@@ -307,6 +307,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
+#[cfg(test)]
 #[inline]
 fn effective_tx_config(
     audio: &AudioSettings,
@@ -314,6 +315,20 @@ fn effective_tx_config(
     force_tcp: bool,
 ) -> TxConfig {
     let mut cfg = audio.to_tx_config();
+    let (min_bps, max_bps) = crate::config::mumble_bitrate_bounds(max_bandwidth_bps, force_tcp);
+    cfg.bitrate_bps = cfg.bitrate_bps.clamp(min_bps, max_bps);
+    cfg
+}
+
+#[inline]
+fn effective_tx_config_with_dir(
+    audio: &AudioSettings,
+    config_dir: &Path,
+    cached_ref_pcm: Option<Arc<Vec<f32>>>,
+    max_bandwidth_bps: Option<u32>,
+    force_tcp: bool,
+) -> TxConfig {
+    let mut cfg = audio.to_tx_config_with_dir(config_dir, cached_ref_pcm);
     let (min_bps, max_bps) = crate::config::mumble_bitrate_bounds(max_bandwidth_bps, force_tcp);
     cfg.bitrate_bps = cfg.bitrate_bps.clamp(min_bps, max_bps);
     cfg
@@ -376,7 +391,10 @@ enum EngineCmd {
         is_deaf_action: bool,
         generation: u64,
     },
-    VoiceprintEnrolled(Box<mumble_dsp::SpeakerVoiceprint>),
+    VoiceprintEnrolled {
+        profile: Box<mumble_dsp::SpeakerVoiceprint>,
+        ref_pcm_16k: Option<Vec<f32>>,
+    },
 }
 
 /// UI-independent headless Mumble client core:
@@ -455,7 +473,8 @@ impl CoreEngine {
         let tx_loss_hint = Arc::new(AtomicI32::new(0));
         let net_tx_active = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let tx_cfg_initial = initial_audio.to_tx_config();
+        let initial_vp_ref_pcm = crate::config::load_voiceprint_ref_wav(&config_dir).map(Arc::new);
+        let tx_cfg_initial = initial_audio.to_tx_config_with_dir(&config_dir, initial_vp_ref_pcm);
         let wake_gate = CaptureWakeGate {
             session_connected: Arc::new(AtomicBool::new(false)),
             ptt_active: Arc::clone(&ptt_active),
@@ -986,7 +1005,7 @@ fn tx_dsp_thread_main(
                         Ordering::Release,
                     );
                     if let Some(p) = pipeline.as_mut() {
-                        p.update_config(tx_cfg);
+                        p.update_config(tx_cfg.clone());
                     }
                 }
                 TxThreadMsg::StartEnroll => {
@@ -1161,7 +1180,7 @@ fn tx_dsp_thread_main(
         if pipeline.is_some() || !idle_skip {
             let pipe = match pipeline.as_mut() {
                 Some(p) => p,
-                None => match TxPipeline::new(tx_cfg) {
+                None => match TxPipeline::new(tx_cfg.clone()) {
                     Ok(mut p) => {
                         p.set_packet_loss_hint(last_loss_hint);
                         if pending_enroll || wake_gate.enroll_active.load(Ordering::Acquire) {
@@ -1270,9 +1289,13 @@ fn tx_dsp_thread_main(
                 prev_suppressed_tx = suppress_net_tx;
                 prev_loopback_tx = loop_now;
                 if let Some(vp) = pipe.take_completed_voiceprint() {
+                    let ref_pcm_16k = pipe.take_completed_voiceprint_ref_pcm();
                     post_enroll_hold_frames = 35; // Keep TX muted for 350 ms after enroll finishes
                     wake_gate.enroll_active.store(false, Ordering::Release);
-                    let _ = engine_tx.send(EngineCmd::VoiceprintEnrolled(Box::new(vp)));
+                    let _ = engine_tx.send(EngineCmd::VoiceprintEnrolled {
+                        profile: Box::new(vp),
+                        ref_pcm_16k,
+                    });
                 }
                 if recording_flag.load(Ordering::Relaxed)
                     && sess_live
@@ -2537,6 +2560,8 @@ async fn network_control_loop(
         let cfg = config.lock().unwrap_or_else(|e| e.into_inner());
         (cfg.audio.clone(), cfg.tts.clone(), cfg.network.force_tcp)
     };
+    let mut cached_vp_ref_pcm: Option<Arc<Vec<f32>>> =
+        crate::config::load_voiceprint_ref_wav(&config_dir).map(Arc::new);
     let mut tts_engine = crate::tts::TtsEngine::new();
     let mut cue_durations_ms: [u64; mumble_dsp::CueKind::COUNT] = std::array::from_fn(|i| {
         mumble_dsp::builtin_cue_duration_ms(mumble_dsp::CueKind::from_index(i).unwrap())
@@ -2676,8 +2701,10 @@ async fn network_control_loop(
                         let eff_audio = active_preview_audio.as_ref().unwrap_or(&applied_audio);
                         let bw = server_max_bw.load(Ordering::Acquire);
                         let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
-                            Box::new(effective_tx_config(
+                            Box::new(effective_tx_config_with_dir(
                                 eff_audio,
+                                &config_dir,
+                                cached_vp_ref_pcm.clone(),
                                 (bw > 0).then_some(bw),
                                 applied_force_tcp,
                             )),
@@ -2693,12 +2720,27 @@ async fn network_control_loop(
                             eff_deaf,
                         )));
                     }
-                    EngineCmd::VoiceprintEnrolled(vp) => {
+                    EngineCmd::VoiceprintEnrolled {
+                        profile: vp,
+                        ref_pcm_16k,
+                    } => {
                         if !enroll_active {
                             continue;
                         }
                         enroll_active = false;
                         wake_gate.enroll_active.store(false, Ordering::Release);
+                        if let Some(pcm) = ref_pcm_16k {
+                            if crate::config::save_voiceprint_ref_wav(&config_dir, &pcm).is_ok() {
+                                cached_vp_ref_pcm = Some(Arc::new(pcm));
+                            }
+                        }
+                        let next_mode = if applied_audio.effective_voiceprint_mode()
+                            == crate::config::ConfigVoiceprintMode::CausalTse
+                        {
+                            crate::config::ConfigVoiceprintMode::CausalTse
+                        } else {
+                            crate::config::ConfigVoiceprintMode::Gate
+                        };
                         let reset_thresh = applied_audio
                             .speaker_profile
                             .as_ref()
@@ -2707,7 +2749,7 @@ async fn network_control_loop(
                                 < crate::config::VOICEPRINT_CALIB_VERSION;
                         let profile = Some(crate::config::ConfigSpeakerVoiceprint::from(*vp));
                         applied_audio.speaker_profile = profile.clone();
-                        applied_audio.voiceprint_enabled = true;
+                        applied_audio.set_voiceprint_mode(next_mode);
                         if reset_thresh {
                             applied_audio.voiceprint_threshold =
                                 mumble_dsp::DEFAULT_VOICEPRINT_THRESHOLD;
@@ -2716,7 +2758,7 @@ async fn network_control_loop(
                         }
                         if let Some(prev) = active_preview_audio.as_mut() {
                             prev.speaker_profile = profile.clone();
-                            prev.voiceprint_enabled = true;
+                            prev.set_voiceprint_mode(next_mode);
                             if reset_thresh {
                                 prev.voiceprint_threshold =
                                     mumble_dsp::DEFAULT_VOICEPRINT_THRESHOLD;
@@ -2727,7 +2769,7 @@ async fn network_control_loop(
                         {
                             let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
                             cfg.audio.speaker_profile = profile.clone();
-                            cfg.audio.voiceprint_enabled = true;
+                            cfg.audio.set_voiceprint_mode(next_mode);
                             if reset_thresh {
                                 cfg.audio.voiceprint_threshold =
                                     mumble_dsp::DEFAULT_VOICEPRINT_THRESHOLD;
@@ -2743,8 +2785,10 @@ async fn network_control_loop(
                         let (cur_self_muted, _) = read_self_voice();
                         let bw = server_max_bw.load(Ordering::Relaxed);
                         let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
-                            Box::new(effective_tx_config(
+                            Box::new(effective_tx_config_with_dir(
                                 eff_audio,
+                                &config_dir,
+                                cached_vp_ref_pcm.clone(),
                                 (bw > 0).then_some(bw),
                                 applied_force_tcp,
                             )),
@@ -2755,7 +2799,7 @@ async fn network_control_loop(
                         }
                         if let Ok(mut s) = snapshot.write() {
                             s.audio_settings.speaker_profile = profile;
-                            s.audio_settings.voiceprint_enabled = true;
+                            s.audio_settings.set_voiceprint_mode(next_mode);
                             if reset_thresh {
                                 s.audio_settings.voiceprint_threshold =
                                     mumble_dsp::DEFAULT_VOICEPRINT_THRESHOLD;
@@ -3674,8 +3718,10 @@ async fn network_control_loop(
                             let bw = server_max_bw.load(Ordering::Acquire);
                             let cur_muted = read_self_voice().0;
                             let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
-                                Box::new(effective_tx_config(
+                                Box::new(effective_tx_config_with_dir(
                                     &applied_audio,
+                                    &config_dir,
+                                    cached_vp_ref_pcm.clone(),
                                     (bw > 0).then_some(bw),
                                     applied_force_tcp,
                                 )),
@@ -4174,8 +4220,10 @@ async fn network_control_loop(
                         }
                         let (cur_self_muted, cur_self_deaf) = read_self_voice();
                         let bw = server_max_bw.load(Ordering::Relaxed);
-                        let eff_tx = effective_tx_config(
+                        let eff_tx = effective_tx_config_with_dir(
                             &new_audio,
+                            &config_dir,
+                            cached_vp_ref_pcm.clone(),
                             (bw > 0).then_some(bw),
                             applied_force_tcp,
                         );
@@ -4226,8 +4274,10 @@ async fn network_control_loop(
                         };
                         let (cur_self_muted, cur_self_deaf) = read_self_voice();
                         let bw = server_max_bw.load(Ordering::Relaxed);
-                        let eff_tx = effective_tx_config(
+                        let eff_tx = effective_tx_config_with_dir(
                             &preview_audio,
+                            &config_dir,
+                            cached_vp_ref_pcm.clone(),
                             (bw > 0).then_some(bw),
                             applied_force_tcp,
                         );
@@ -4301,24 +4351,29 @@ async fn network_control_loop(
                         );
                     }
                     CoreCommand::ClearVoiceprint => {
+                        crate::config::clear_voiceprint_ref_wav(&config_dir);
+                        cached_vp_ref_pcm = None;
                         applied_audio.speaker_profile = None;
-                        applied_audio.voiceprint_enabled = false;
+                        applied_audio.set_voiceprint_mode(crate::config::ConfigVoiceprintMode::Off);
                         if let Some(prev) = active_preview_audio.as_mut() {
                             prev.speaker_profile = None;
-                            prev.voiceprint_enabled = false;
+                            prev.set_voiceprint_mode(crate::config::ConfigVoiceprintMode::Off);
                         }
                         {
                             let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
                             cfg.audio.speaker_profile = None;
-                            cfg.audio.voiceprint_enabled = false;
+                            cfg.audio
+                                .set_voiceprint_mode(crate::config::ConfigVoiceprintMode::Off);
                             let _ = cfg.save_to_dir(&config_dir);
                         }
                         let eff_audio = active_preview_audio.as_ref().unwrap_or(&applied_audio);
                         let (cur_self_muted, _) = read_self_voice();
                         let bw = server_max_bw.load(Ordering::Relaxed);
                         let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
-                            Box::new(effective_tx_config(
+                            Box::new(effective_tx_config_with_dir(
                                 eff_audio,
+                                &config_dir,
+                                cached_vp_ref_pcm.clone(),
                                 (bw > 0).then_some(bw),
                                 applied_force_tcp,
                             )),
@@ -4329,7 +4384,29 @@ async fn network_control_loop(
                         }
                         if let Ok(mut s) = snapshot.write() {
                             s.audio_settings.speaker_profile = None;
-                            s.audio_settings.voiceprint_enabled = false;
+                            s.audio_settings
+                                .set_voiceprint_mode(crate::config::ConfigVoiceprintMode::Off);
+                        }
+                        notify_structural(&snapshot_version, &ui_notify);
+                    }
+                    CoreCommand::ReloadTseAssets => {
+                        cached_vp_ref_pcm =
+                            crate::config::load_voiceprint_ref_wav(&config_dir).map(Arc::new);
+                        let eff_audio = active_preview_audio.as_ref().unwrap_or(&applied_audio);
+                        let (cur_self_muted, _) = read_self_voice();
+                        let bw = server_max_bw.load(Ordering::Relaxed);
+                        let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
+                            Box::new(effective_tx_config_with_dir(
+                                eff_audio,
+                                &config_dir,
+                                cached_vp_ref_pcm.clone(),
+                                (bw > 0).then_some(bw),
+                                applied_force_tcp,
+                            )),
+                            cur_self_muted,
+                        ));
+                        if let Some(t) = &tx_wake {
+                            t.unpark();
                         }
                         notify_structural(&snapshot_version, &ui_notify);
                     }
@@ -4583,8 +4660,10 @@ async fn network_control_loop(
                         let max_bw = state.server.max_bandwidth;
                         server_max_bw.store(max_bw.unwrap_or(0), Ordering::Release);
                         let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
-                            Box::new(effective_tx_config(
+                            Box::new(effective_tx_config_with_dir(
                                 &cfg_now.audio,
+                                &config_dir,
+                                cached_vp_ref_pcm.clone(),
                                 max_bw,
                                 cfg_now.network.force_tcp,
                             )),
@@ -4849,6 +4928,8 @@ async fn network_control_loop(
                             applied_force_tcp,
                             &applied_tts,
                             &mut tts_engine,
+                            &config_dir,
+                            cached_vp_ref_pcm.as_ref(),
                             &mut pending_acl_channel,
                             &mut list_state,
                         );
@@ -4856,7 +4937,13 @@ async fn network_control_loop(
                             wake_gate.session_connected.store(false, Ordering::Release);
                             let eff_audio = active_preview_audio.as_ref().unwrap_or(&applied_audio);
                             let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
-                                Box::new(effective_tx_config(eff_audio, None, applied_force_tcp)),
+                                Box::new(effective_tx_config_with_dir(
+                                    eff_audio,
+                                    &config_dir,
+                                    cached_vp_ref_pcm.clone(),
+                                    None,
+                                    applied_force_tcp,
+                                )),
                                 read_self_voice().0,
                             ));
                             if let Some(t) = &tx_wake {
@@ -4961,7 +5048,13 @@ async fn network_control_loop(
                             pending_acl_channel = None;
                             list_state = ServerListQueryState::default();
                             let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
-                                Box::new(effective_tx_config(eff_audio, None, applied_force_tcp)),
+                                Box::new(effective_tx_config_with_dir(
+                                    eff_audio,
+                                    &config_dir,
+                                    cached_vp_ref_pcm.clone(),
+                                    None,
+                                    applied_force_tcp,
+                                )),
                                 cur_self_muted,
                             ));
                             if let Some(t) = &tx_wake {
@@ -5311,6 +5404,8 @@ fn handle_protocol_event(
     force_tcp: bool,
     tts_cfg: &TtsSettings,
     tts_engine: &mut crate::tts::TtsEngine,
+    config_dir: &Path,
+    cached_vp_ref_pcm: Option<&Arc<Vec<f32>>>,
     pending_acl_channel: &mut Option<u32>,
     list_state: &mut ServerListQueryState,
 ) -> Option<DisconnectReason> {
@@ -5840,8 +5935,10 @@ fn handle_protocol_event(
             if let Some(bw) = info.max_bandwidth {
                 server_max_bw.store(bw, Ordering::Release);
                 let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
-                    Box::new(effective_tx_config(
+                    Box::new(effective_tx_config_with_dir(
                         &audio_cfg,
+                        config_dir,
+                        cached_vp_ref_pcm.cloned(),
                         (bw > 0).then_some(bw),
                         force_tcp,
                     )),
@@ -8110,10 +8207,13 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let mut engine = CoreEngine::start(dir.clone(), Arc::new(|| {}));
 
-        // Seed a saved voiceprint profile via UpdateAudioSettings
+        // Seed a saved voiceprint profile + reference WAV via UpdateAudioSettings
+        let ref_pcm = vec![0.1f32; mumble_dsp::TSE_ENROLL_SAMPLES];
+        crate::config::save_voiceprint_ref_wav(&dir, &ref_pcm).unwrap();
+        assert!(crate::config::voiceprint_ref_wav_path(&dir).is_file());
         let mut seeded = engine.config_copy().audio;
         seeded.vad_min_db = -40.0;
-        seeded.voiceprint_enabled = true;
+        seeded.set_voiceprint_mode(crate::config::ConfigVoiceprintMode::CausalTse);
         let inv_sqrt_dim = 1.0 / (mumble_dsp::VOICEPRINT_EMBED_DIM as f32).sqrt();
         seeded.speaker_profile = Some(crate::config::ConfigSpeakerVoiceprint {
             version: mumble_dsp::VOICEPRINT_PROFILE_VERSION,
@@ -8124,6 +8224,10 @@ mod tests {
         engine.update_audio_config(seeded.clone());
         thread::sleep(Duration::from_millis(80));
         assert!(engine.snapshot().audio_settings.speaker_profile.is_some());
+        assert_eq!(
+            engine.snapshot().audio_settings.effective_voiceprint_mode(),
+            crate::config::ConfigVoiceprintMode::CausalTse
+        );
 
         // PreviewAudioSettings must NOT write to config.toml or overwrite applied audio
         let mut preview = seeded.clone();
@@ -8144,14 +8248,27 @@ mod tests {
         thread::sleep(Duration::from_millis(80));
         assert!(!engine.diagnostics_snapshot().voiceprint_enrolling);
 
-        // ClearVoiceprint clears both snapshot and disk config
+        // ReloadTseAssets runs cleanly without mutating config
+        engine.send(CoreCommand::ReloadTseAssets);
+        thread::sleep(Duration::from_millis(40));
+
+        // ClearVoiceprint clears snapshot, disk config, mode, and reference WAV
         engine.send(CoreCommand::ClearVoiceprint);
         thread::sleep(Duration::from_millis(80));
         assert!(engine.snapshot().audio_settings.speaker_profile.is_none());
         assert!(!engine.snapshot().audio_settings.voiceprint_enabled);
+        assert_eq!(
+            engine.snapshot().audio_settings.effective_voiceprint_mode(),
+            crate::config::ConfigVoiceprintMode::Off
+        );
+        assert!(!crate::config::voiceprint_ref_wav_path(&dir).exists());
         let reloaded2 = AppConfig::load_from_dir(&dir);
         assert!(reloaded2.audio.speaker_profile.is_none());
         assert!(!reloaded2.audio.voiceprint_enabled);
+        assert_eq!(
+            reloaded2.audio.effective_voiceprint_mode(),
+            crate::config::ConfigVoiceprintMode::Off
+        );
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

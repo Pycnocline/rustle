@@ -654,6 +654,7 @@ pub enum CoreCommand {
     StartVoiceprintEnroll,
     CancelVoiceprintEnroll,
     ClearVoiceprint,
+    ReloadTseAssets,
     UpdateShortcutsConfig(ShortcutsConfig),
     UpdateWhisperConfig(WhisperConfig),
     UpdateNetworkConfig(NetworkSettings),

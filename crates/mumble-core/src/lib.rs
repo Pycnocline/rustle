@@ -25,11 +25,14 @@ pub use cert::{
 pub use config::{
     AppConfig, AudioSettings, ConfigComfortAmbience, ConfigDeEsserMode, ConfigDeepFilterStrength,
     ConfigNsMode, ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigSpatialSeatMode,
-    ConfigSpatialStrength, ConfigSpeakerVoiceprint, ConfigTransmitMode, ConfigTxNsLevel,
-    ConfigTxRedundancyMode, ConfigUserNsOverride, ConfigUserSpatialSeat,
-    MUMBLE_TCP_OVERHEAD_20MS_BPS, MUMBLE_UDP_OVERHEAD_20MS_BPS, NetworkSettings, PinnedCert,
-    PttKeyBind, SavedServer, SavedUserPrefs, ShortcutsConfig, TtsSettings, UiLanguage, UiSettings,
-    UiTheme, VOICEPRINT_CALIB_VERSION, WhisperConfig, WhisperTargetMode, mumble_bitrate_bounds,
+    ConfigSpatialStrength, ConfigSpeakerVoiceprint, ConfigTransmitMode, ConfigTseDevice,
+    ConfigTxNsLevel, ConfigTxRedundancyMode, ConfigUserNsOverride, ConfigUserSpatialSeat,
+    ConfigVoiceprintMode, MUMBLE_TCP_OVERHEAD_20MS_BPS, MUMBLE_UDP_OVERHEAD_20MS_BPS,
+    NetworkSettings, PinnedCert, PttKeyBind, SavedServer, SavedUserPrefs, ShortcutsConfig,
+    TtsSettings, UiLanguage, UiSettings, UiTheme, VOICEPRINT_CALIB_VERSION, WhisperConfig,
+    WhisperTargetMode, clear_voiceprint_ref_wav, has_voxlock_model_pair, load_voiceprint_ref_wav,
+    mumble_bitrate_bounds, sanitize_tse_chunk_frames, save_voiceprint_ref_wav, tse_dir,
+    tse_runtime_dir, tse_runtime_lib_path, tse_voxlock_model_dir, voiceprint_ref_wav_path,
 };
 pub use engine::{CoreEngine, UiNotifyCallback};
 pub use mem_trim::{trim_process_memory, trim_process_memory_now};
@@ -47,8 +50,9 @@ pub use mumble_dsp::{
     MAX_SPATIAL_ANGLE_DEG, MUMBLE_20MS_MAX_BITRATE_BPS, MixerConfig, OPUS_MAX_BITRATE_BPS,
     OPUS_MIN_BITRATE_BPS, OpusDecoderConfig, OpusDecoderEnhanceMode, RxEqPreset,
     RxNoiseSuppressionMode, SpatialConfig, SpatialSeatMode, SpatialStrength, SpeakerVoiceprint,
-    TransmitMode, TxNsLevel, TxRedundancyMode, UserRxNsOverride, UserRxPrefs,
+    TSE_DEFAULT_CHUNK_FRAMES, TSE_ENROLL_SAMPLES, TSE_SAMPLE_RATE, TransmitMode, TseBackendStatus,
+    TseDevicePreference, TxNsLevel, TxRedundancyMode, UserRxNsOverride, UserRxPrefs,
     UserSpatialSeatOverride, VOICEPRINT_EMBED_DIM, VOICEPRINT_ENROLL_TARGET_FRAMES,
     VOICEPRINT_MAX_THRESHOLD, VOICEPRINT_MIN_THRESHOLD, VOICEPRINT_PROFILE_VERSION, VadGateReason,
-    effective_onset_threshold, opus_backend_label, opus_supports_neural_decoder,
+    VoiceprintMode, effective_onset_threshold, opus_backend_label, opus_supports_neural_decoder,
 };

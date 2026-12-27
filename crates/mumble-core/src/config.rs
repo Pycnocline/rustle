@@ -1,13 +1,16 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mumble_dsp::{
     AutoLevelConfig, ComfortAmbienceMode, DEFAULT_PREROLL_MS, DEFAULT_VOICEPRINT_THRESHOLD,
     DeEsserMode, DeepFilterStrength, MixerConfig, OpusDecoderConfig, OpusDecoderEnhanceMode,
-    RxEqPreset, SpatialConfig, SpatialSeatMode, SpatialStrength, SpeakerVoiceprint, TransmitMode,
-    TxConfig, TxRedundancyMode, UserRxNsOverride, UserSpatialSeatOverride, VOICEPRINT_EMBED_DIM,
-    VOICEPRINT_MAX_THRESHOLD, VOICEPRINT_MIN_THRESHOLD, VOICEPRINT_PROFILE_VERSION,
+    RxEqPreset, SpatialConfig, SpatialSeatMode, SpatialStrength, SpeakerVoiceprint,
+    TSE_DEFAULT_CHUNK_FRAMES, TSE_SAMPLE_RATE, TransmitMode, TseDevicePreference,
+    TsePipelineConfig, TxConfig, TxRedundancyMode, UserRxNsOverride, UserSpatialSeatOverride,
+    VOICEPRINT_EMBED_DIM, VOICEPRINT_MAX_THRESHOLD, VOICEPRINT_MIN_THRESHOLD,
+    VOICEPRINT_PROFILE_VERSION, VoiceprintMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -506,6 +509,55 @@ impl From<SpeakerVoiceprint> for ConfigSpeakerVoiceprint {
 /// Bumping this resets uncalibrated thresholds from legacy MFCC / pre-duration-aware CAM++ builds.
 pub const VOICEPRINT_CALIB_VERSION: u8 = 2;
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ConfigVoiceprintMode {
+    #[default]
+    Off,
+    Gate,
+    CausalTse,
+}
+
+impl From<ConfigVoiceprintMode> for VoiceprintMode {
+    fn from(m: ConfigVoiceprintMode) -> Self {
+        match m {
+            ConfigVoiceprintMode::Off => VoiceprintMode::Off,
+            ConfigVoiceprintMode::Gate => VoiceprintMode::Gate,
+            ConfigVoiceprintMode::CausalTse => VoiceprintMode::CausalTse,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ConfigTseDevice {
+    #[default]
+    Auto,
+    CpuInt8,
+    DirectMlFp16,
+}
+
+impl From<ConfigTseDevice> for TseDevicePreference {
+    fn from(d: ConfigTseDevice) -> Self {
+        match d {
+            ConfigTseDevice::Auto => TseDevicePreference::Auto,
+            ConfigTseDevice::CpuInt8 => TseDevicePreference::CpuInt8,
+            ConfigTseDevice::DirectMlFp16 => TseDevicePreference::DirectMlFp16,
+        }
+    }
+}
+
+fn default_tse_chunk_frames() -> u8 {
+    TSE_DEFAULT_CHUNK_FRAMES
+}
+
+#[inline]
+pub fn sanitize_tse_chunk_frames(v: u8) -> u8 {
+    match v {
+        3 => 3,
+        8 => 8,
+        _ => 5,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AudioSettings {
     /// None = Default device with Windows Automatic Stream Routing.
@@ -544,12 +596,22 @@ pub struct AudioSettings {
     pub vad_preroll_ms: u32,
     #[serde(default)]
     pub voiceprint_enabled: bool,
+    #[serde(default)]
+    pub voiceprint_mode: Option<ConfigVoiceprintMode>,
     #[serde(default = "default_voiceprint_threshold")]
     pub voiceprint_threshold: f32,
     #[serde(default)]
     pub voiceprint_calib_version: u8,
     #[serde(default)]
     pub speaker_profile: Option<ConfigSpeakerVoiceprint>,
+    #[serde(default)]
+    pub tse_device: ConfigTseDevice,
+    #[serde(default = "default_true")]
+    pub tse_campp_guard: bool,
+    #[serde(default = "default_tse_chunk_frames")]
+    pub tse_chunk_frames: u8,
+    #[serde(default)]
+    pub tse_custom_mirror_url: String,
     #[serde(default = "default_bitrate")]
     pub opus_bitrate_bps: i32,
     #[serde(default)]
@@ -642,9 +704,14 @@ impl Default for AudioSettings {
             vad_hangover_ms: 420,
             vad_preroll_ms: DEFAULT_PREROLL_MS,
             voiceprint_enabled: false,
+            voiceprint_mode: None,
             voiceprint_threshold: default_voiceprint_threshold(),
             voiceprint_calib_version: VOICEPRINT_CALIB_VERSION,
             speaker_profile: None,
+            tse_device: ConfigTseDevice::Auto,
+            tse_campp_guard: true,
+            tse_chunk_frames: default_tse_chunk_frames(),
+            tse_custom_mirror_url: String::new(),
             opus_bitrate_bps: 40_000,
             tx_redundancy_mode: ConfigTxRedundancyMode::AutoAdaptive,
             neteq_time_scale_enabled: true,
@@ -723,6 +790,22 @@ impl AudioSettings {
         self.voiceprint_threshold = self
             .voiceprint_threshold
             .clamp(VOICEPRINT_MIN_THRESHOLD, VOICEPRINT_MAX_THRESHOLD);
+        self.tse_chunk_frames = sanitize_tse_chunk_frames(self.tse_chunk_frames);
+    }
+
+    #[inline]
+    pub fn effective_voiceprint_mode(&self) -> ConfigVoiceprintMode {
+        match self.voiceprint_mode {
+            Some(mode) => mode,
+            None if self.voiceprint_enabled => ConfigVoiceprintMode::Gate,
+            None => ConfigVoiceprintMode::Off,
+        }
+    }
+
+    #[inline]
+    pub fn set_voiceprint_mode(&mut self, mode: ConfigVoiceprintMode) {
+        self.voiceprint_mode = Some(mode);
+        self.voiceprint_enabled = mode != ConfigVoiceprintMode::Off;
     }
 
     pub fn to_tx_config(&self) -> TxConfig {
@@ -735,6 +818,7 @@ impl AudioSettings {
             .speaker_profile
             .as_ref()
             .and_then(ConfigSpeakerVoiceprint::to_dsp_profile);
+        let eff_mode = self.effective_voiceprint_mode();
         TxConfig {
             enable_hpf: self.enable_hpf,
             enable_aec3: self.enable_aec3 && self.loopback_aec_enabled,
@@ -749,12 +833,45 @@ impl AudioSettings {
             bitrate_bps: self.opus_bitrate_bps,
             mic_gain_db: self.mic_gain_db.clamp(-12.0, 24.0),
             redundancy_mode: self.tx_redundancy_mode.into(),
-            voiceprint_enabled: self.voiceprint_enabled && dsp_profile.is_some(),
+            voiceprint_enabled: eff_mode != ConfigVoiceprintMode::Off && dsp_profile.is_some(),
+            voiceprint_mode: eff_mode.into(),
             voiceprint_threshold: self
                 .voiceprint_threshold
                 .clamp(VOICEPRINT_MIN_THRESHOLD, VOICEPRINT_MAX_THRESHOLD),
             speaker_profile: dsp_profile,
+            tse_campp_guard: self.tse_campp_guard,
+            tse_has_ref: false,
+            tse_config: None,
         }
+    }
+
+    pub fn to_tx_config_with_dir(
+        &self,
+        config_dir: &Path,
+        cached_ref_pcm: Option<Arc<Vec<f32>>>,
+    ) -> TxConfig {
+        let mut cfg = self.to_tx_config();
+        let has_ref = cached_ref_pcm
+            .as_ref()
+            .is_some_and(|p| p.len() >= TSE_SAMPLE_RATE as usize);
+        cfg.tse_has_ref = has_ref;
+        if self.effective_voiceprint_mode() == ConfigVoiceprintMode::CausalTse
+            && let Some(ref_pcm) = cached_ref_pcm
+            && ref_pcm.len() >= TSE_SAMPLE_RATE as usize
+        {
+            let runtime_lib_path = tse_runtime_lib_path(config_dir);
+            let model_dir = tse_voxlock_model_dir(config_dir);
+            if runtime_lib_path.is_file() && has_voxlock_model_pair(&model_dir, self.tse_device) {
+                cfg.tse_config = Some(TsePipelineConfig {
+                    runtime_lib_path,
+                    model_dir,
+                    device: self.tse_device.into(),
+                    chunk_frames: sanitize_tse_chunk_frames(self.tse_chunk_frames),
+                    ref_pcm_16k: ref_pcm,
+                });
+            }
+        }
+        cfg
     }
 
     pub fn to_auto_level_config(&self) -> AutoLevelConfig {
@@ -1246,6 +1363,129 @@ fn default_split() -> f32 {
     0.42
 }
 
+pub fn tse_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join("tse")
+}
+
+pub fn tse_runtime_dir(config_dir: &Path) -> PathBuf {
+    tse_dir(config_dir).join("runtime")
+}
+
+pub fn tse_runtime_lib_path(config_dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        tse_runtime_dir(config_dir).join("onnxruntime.dll")
+    }
+    #[cfg(not(windows))]
+    {
+        tse_runtime_dir(config_dir).join("libonnxruntime.so")
+    }
+}
+
+pub fn tse_voxlock_model_dir(config_dir: &Path) -> PathBuf {
+    tse_dir(config_dir).join("models").join("voxlock-v2")
+}
+
+pub fn has_voxlock_model_pair(model_dir: &Path, device: ConfigTseDevice) -> bool {
+    let has_int8 = model_dir.join("enroll.onnx").is_file() && model_dir.join("chunk_int8.onnx").is_file();
+    let has_fp16 =
+        model_dir.join("enroll_fp16.onnx").is_file() && model_dir.join("chunk_fp16.onnx").is_file();
+    match device {
+        ConfigTseDevice::Auto => has_int8 || has_fp16,
+        ConfigTseDevice::CpuInt8 => has_int8,
+        ConfigTseDevice::DirectMlFp16 => has_fp16,
+    }
+}
+
+pub fn voiceprint_ref_wav_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("voiceprint_ref.wav")
+}
+
+/// Atomically writes a 16 kHz mono 16-bit PCM WAV reference clip used by Causal TSE.
+pub fn save_voiceprint_ref_wav(config_dir: &Path, pcm_16k: &[f32]) -> Result<(), String> {
+    if pcm_16k.len() < TSE_SAMPLE_RATE as usize {
+        return Err("reference voiceprint clip must be at least 1 second".to_owned());
+    }
+    fs::create_dir_all(config_dir)
+        .map_err(|e| format!("failed to create config dir: {e}"))?;
+    let data_bytes = (pcm_16k.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36u32.saturating_add(data_bytes)).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format = 1
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&TSE_SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(TSE_SAMPLE_RATE * 2).to_le_bytes()); // byte rate
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for &raw in pcm_16k {
+        let s = if raw.is_finite() {
+            raw.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let q = (s * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+        wav.extend_from_slice(&q.to_le_bytes());
+    }
+    let target = voiceprint_ref_wav_path(config_dir);
+    let tmp = config_dir.join("voiceprint_ref.wav.tmp");
+    fs::write(&tmp, &wav).map_err(|e| format!("failed to write ref WAV temp file: {e}"))?;
+    fs::rename(&tmp, &target).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("failed to commit ref WAV: {e}")
+    })
+}
+
+/// Loads a saved 16 kHz mono 16-bit PCM WAV reference clip normalized to `[-1.0, 1.0]`.
+pub fn load_voiceprint_ref_wav(config_dir: &Path) -> Option<Vec<f32>> {
+    let bytes = fs::read(voiceprint_ref_wav_path(config_dir)).ok()?;
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut fmt_ok = false;
+    let mut data_slice: Option<&[u8]> = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let sz = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let body_start = pos + 8;
+        let body_end = body_start.checked_add(sz)?.min(bytes.len());
+        let body = &bytes[body_start..body_end];
+        if id == b"fmt " && body.len() >= 16 {
+            let audio_fmt = u16::from_le_bytes([body[0], body[1]]);
+            let channels = u16::from_le_bytes([body[2], body[3]]);
+            let sample_rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+            let bits = u16::from_le_bytes([body[14], body[15]]);
+            fmt_ok = audio_fmt == 1 && channels == 1 && sample_rate == TSE_SAMPLE_RATE && bits == 16;
+            if !fmt_ok {
+                return None;
+            }
+        } else if id == b"data" {
+            data_slice = Some(body);
+            break;
+        }
+        pos = body_start + sz + (sz & 1);
+    }
+    if !fmt_ok {
+        return None;
+    }
+    let data = data_slice?;
+    let samples: Vec<f32> = data
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32767.0)
+        .collect();
+    (samples.len() >= TSE_SAMPLE_RATE as usize).then_some(samples)
+}
+
+pub fn clear_voiceprint_ref_wav(config_dir: &Path) {
+    let _ = fs::remove_file(voiceprint_ref_wav_path(config_dir));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1664,6 +1904,66 @@ sample_frames = 220
         assert_eq!(cfg_cur.audio.voiceprint_calib_version, VOICEPRINT_CALIB_VERSION);
         assert!((cfg_cur.audio.voiceprint_threshold - 0.55).abs() < 1e-4);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_voiceprint_enabled_migrates_to_gate_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustle-vp-mode-mig-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let legacy_toml = r#"
+[audio]
+voiceprint_enabled = true
+tse_chunk_frames = 99
+"#;
+        fs::write(dir.join("config.toml"), legacy_toml).unwrap();
+        let loaded = AppConfig::load_from_dir(&dir);
+        assert_eq!(loaded.audio.effective_voiceprint_mode(), ConfigVoiceprintMode::Gate);
+        assert_eq!(loaded.audio.to_tx_config().voiceprint_mode, VoiceprintMode::Gate);
+        assert_eq!(loaded.audio.tse_chunk_frames, 5);
+
+        let mut switched = loaded.audio.clone();
+        switched.set_voiceprint_mode(ConfigVoiceprintMode::CausalTse);
+        assert_eq!(switched.effective_voiceprint_mode(), ConfigVoiceprintMode::CausalTse);
+        assert!(switched.voiceprint_enabled);
+        switched.set_voiceprint_mode(ConfigVoiceprintMode::Off);
+        assert_eq!(switched.effective_voiceprint_mode(), ConfigVoiceprintMode::Off);
+        assert!(!switched.voiceprint_enabled);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voiceprint_ref_wav_roundtrip_preserves_48000_samples() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustle-vp-wav-rt-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let pcm: Vec<f32> = (0..48_000)
+            .map(|i| (std::f32::consts::TAU * 220.0 * i as f32 / 16_000.0).sin() * 0.4)
+            .collect();
+        save_voiceprint_ref_wav(&dir, &pcm).expect("save WAV");
+        let loaded = load_voiceprint_ref_wav(&dir).expect("load WAV");
+        assert_eq!(loaded.len(), 48_000);
+        let max_err = pcm
+            .iter()
+            .zip(&loaded)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-4, "expected quantization error < 1e-4, got {max_err}");
+
+        clear_voiceprint_ref_wav(&dir);
+        assert!(load_voiceprint_ref_wav(&dir).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }
