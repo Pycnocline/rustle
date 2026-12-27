@@ -942,6 +942,7 @@ fn build_rich_snapshot() -> UiSnapshot {
             voiceprint_score: -1.0,
             voiceprint_enrolling: false,
             voiceprint_enroll_progress: 0,
+            ..Default::default()
         },
         pending_tofu: None,
         audio_settings: AudioSettings {

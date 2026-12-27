@@ -187,6 +187,76 @@ pub fn save_image_file(title: &str, default_name: &str, _ext: &str) -> Option<Pa
     None
 }
 
+/// Opens a native OS file picker dialog for offline Causal TSE asset files (`.onnx`, `.nupkg`, `.zip`, `.dll`).
+#[cfg(windows)]
+pub fn pick_tse_asset_file(title: &str) -> Option<PathBuf> {
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    use windows::core::PWSTR;
+
+    let mut title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let filter_w: Vec<u16> =
+        "ONNX / Runtime (*.onnx;*.nupkg;*.zip;*.dll)\0*.onnx;*.nupkg;*.zip;*.dll\0All Files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+    let mut file_buf = vec![0u16; 1024];
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: windows::core::PCWSTR(filter_w.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: windows::core::PCWSTR(title_w.as_mut_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+
+    let accepted = unsafe { GetOpenFileNameW(&mut ofn) }.as_bool();
+    let _ = (&mut title_w, &filter_w);
+    if !accepted {
+        return None;
+    }
+    let nul_pos = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    if nul_pos == 0 {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..nul_pos])))
+}
+
+#[cfg(not(windows))]
+pub fn pick_tse_asset_file(title: &str) -> Option<PathBuf> {
+    if let Ok(out) = std::process::Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--title",
+            title,
+            "--file-filter=ONNX / Runtime | *.onnx *.nupkg *.zip *.dll *.so",
+        ])
+        .output()
+        && out.status.success()
+    {
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    None
+}
+
+/// Ensures `dir` exists and opens it in the OS file manager.
+pub fn open_directory_in_explorer(dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(dir);
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
 /// Extracted multimedia payload from OS clipboard paste (never intercepts ordinary plain text).
 #[derive(Debug, Clone, Default)]
 pub struct ClipboardMedia {

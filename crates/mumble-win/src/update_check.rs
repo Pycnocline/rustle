@@ -419,21 +419,23 @@ pub fn parse_release_response(current_version: &str, body: &str) -> UpdateCheckO
 }
 
 #[cfg(windows)]
-fn download_https_bytes(
+pub(crate) fn download_https_bytes_cancellable(
     url: &str,
     accept: &str,
     expected_size: u64,
     max_bytes: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<Vec<u8>, String> {
     use std::ffi::c_void;
+    use std::sync::atomic::Ordering;
     use windows::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
-        WINHTTP_OPTION_REDIRECT_POLICY,
-        WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_CONTENT_LENGTH,
-        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
-        WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData,
-        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+        WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+        WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
     };
     use windows::core::PCWSTR;
 
@@ -448,150 +450,225 @@ fn download_https_bytes(
         }
     }
 
-    let (host_str, port, path_str) = parse_https_url(url)?;
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
     let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
     let ua = to_wide(&format!("Rustle/{}", env!("CARGO_PKG_VERSION")));
-    let host = to_wide(&host_str);
     let verb = to_wide("GET");
-    let path = to_wide(&path_str);
     let accept_hdr = to_wide(&format!("Accept: {accept}\r\n"));
 
     unsafe {
-        let session_raw = WinHttpOpen(
+        let mut session_raw = WinHttpOpen(
             PCWSTR(ua.as_ptr()),
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
             0,
         );
         if session_raw.is_null() {
+            session_raw = WinHttpOpen(
+                PCWSTR(ua.as_ptr()),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            );
+        }
+        if session_raw.is_null() {
             return Err("WinHttpOpen failed".to_owned());
         }
         let session = WinHttpHandle(session_raw);
-        let _ = WinHttpSetTimeouts(session.0, 15_000, 15_000, 15_000, 30_000);
+        let _ = WinHttpSetTimeouts(session.0, 15_000, 15_000, 15_000, 60_000);
 
-        let conn_raw = WinHttpConnect(session.0, PCWSTR(host.as_ptr()), port, 0);
-        if conn_raw.is_null() {
-            return Err("WinHttpConnect failed".to_owned());
-        }
-        let conn = WinHttpHandle(conn_raw);
-
-        let req_raw = WinHttpOpenRequest(
-            conn.0,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(path.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        );
-        if req_raw.is_null() {
-            return Err("WinHttpOpenRequest failed".to_owned());
-        }
-        let req = WinHttpHandle(req_raw);
-
-        let policy_bytes = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP.to_ne_bytes();
-        let _ = WinHttpSetOption(
-            Some(req.0 as *const c_void),
-            WINHTTP_OPTION_REDIRECT_POLICY,
-            Some(&policy_bytes),
-        );
-
-        if WinHttpSendRequest(
-            req.0,
-            Some(&accept_hdr[..accept_hdr.len() - 1]),
-            None,
-            0,
-            0,
-            0,
-        )
-        .is_err()
-        {
-            return Err("WinHttpSendRequest failed".to_owned());
-        }
-        if WinHttpReceiveResponse(req.0, std::ptr::null_mut()).is_err() {
-            return Err("WinHttpReceiveResponse failed".to_owned());
-        }
-
-        let mut status_code: u32 = 0;
-        let mut status_size = std::mem::size_of::<u32>() as u32;
-        if WinHttpQueryHeaders(
-            req.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some((&mut status_code as *mut u32).cast::<c_void>()),
-            &mut status_size,
-            std::ptr::null_mut(),
-        )
-        .is_err()
-        {
-            return Err("WinHttpQueryHeaders failed".to_owned());
-        }
-        if status_code != 200 {
-            return Err(format!("HTTP {status_code}"));
-        }
-
-        let mut content_len: u32 = 0;
-        let mut cl_size = std::mem::size_of::<u32>() as u32;
-        let total = if WinHttpQueryHeaders(
-            req.0,
-            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some((&mut content_len as *mut u32).cast::<c_void>()),
-            &mut cl_size,
-            std::ptr::null_mut(),
-        )
-        .is_ok()
-            && content_len > 0
-        {
-            u64::from(content_len)
-        } else {
-            expected_size
-        };
-
-        if total > max_bytes as u64 {
-            return Err(format!("download exceeds size limit ({total} > {max_bytes})"));
-        }
-
-        let mut body = Vec::with_capacity((total as usize).min(max_bytes).min(4 * 1024 * 1024));
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut current_url = url.to_owned();
+        let mut redirects = 0u8;
         loop {
-            let mut read: u32 = 0;
-            let remaining = max_bytes.saturating_sub(body.len());
-            if remaining == 0 {
-                return Err("download exceeds maximum allowed size".to_owned());
+            if is_cancelled() {
+                return Err("cancelled".to_owned());
             }
-            let want = buf.len().min(remaining) as u32;
-            if WinHttpReadData(
+            let (host_str, port, path_str) = parse_https_url(&current_url)?;
+            let host = to_wide(&host_str);
+            let path = to_wide(&path_str);
+
+            let conn_raw = WinHttpConnect(session.0, PCWSTR(host.as_ptr()), port, 0);
+            if conn_raw.is_null() {
+                return Err("WinHttpConnect failed".to_owned());
+            }
+            let conn = WinHttpHandle(conn_raw);
+
+            let req_raw = WinHttpOpenRequest(
+                conn.0,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(path.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            );
+            if req_raw.is_null() {
+                return Err("WinHttpOpenRequest failed".to_owned());
+            }
+            let req = WinHttpHandle(req_raw);
+
+            let policy_bytes = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
+            let _ = WinHttpSetOption(
+                Some(req.0 as *const c_void),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(&policy_bytes),
+            );
+
+            if WinHttpSendRequest(
                 req.0,
-                buf.as_mut_ptr().cast::<c_void>(),
-                want,
-                &mut read,
+                Some(&accept_hdr[..accept_hdr.len() - 1]),
+                None,
+                0,
+                0,
+                0,
             )
             .is_err()
             {
-                return Err("WinHttpReadData failed".to_owned());
+                return Err("WinHttpSendRequest failed".to_owned());
             }
-            if read == 0 {
-                break;
+            if WinHttpReceiveResponse(req.0, std::ptr::null_mut()).is_err() {
+                return Err("WinHttpReceiveResponse failed".to_owned());
             }
-            body.extend_from_slice(&buf[..read as usize]);
-            on_progress(body.len() as u64, total.max(body.len() as u64));
+
+            let mut status_code: u32 = 0;
+            let mut status_size = std::mem::size_of::<u32>() as u32;
+            if WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some((&mut status_code as *mut u32).cast::<c_void>()),
+                &mut status_size,
+                std::ptr::null_mut(),
+            )
+            .is_err()
+            {
+                return Err("WinHttpQueryHeaders failed".to_owned());
+            }
+
+            if matches!(status_code, 301 | 302 | 307 | 308) {
+                redirects += 1;
+                if redirects > 6 {
+                    return Err("too many HTTP redirects".to_owned());
+                }
+                let mut needed_bytes: u32 = 0;
+                let _ = WinHttpQueryHeaders(
+                    req.0,
+                    WINHTTP_QUERY_LOCATION,
+                    PCWSTR::null(),
+                    None,
+                    &mut needed_bytes,
+                    std::ptr::null_mut(),
+                );
+                if needed_bytes == 0 || needed_bytes > 16_384 {
+                    return Err(format!("HTTP {status_code} redirect missing Location"));
+                }
+                let mut loc_buf = vec![0u16; (needed_bytes as usize).div_ceil(2)];
+                if WinHttpQueryHeaders(
+                    req.0,
+                    WINHTTP_QUERY_LOCATION,
+                    PCWSTR::null(),
+                    Some(loc_buf.as_mut_ptr().cast::<c_void>()),
+                    &mut needed_bytes,
+                    std::ptr::null_mut(),
+                )
+                .is_err()
+                {
+                    return Err(format!("HTTP {status_code} failed to read Location"));
+                }
+                let nul_pos = loc_buf
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(loc_buf.len());
+                let loc = String::from_utf16_lossy(&loc_buf[..nul_pos]);
+                let loc_trimmed = loc.trim();
+                current_url = if loc_trimmed.starts_with('/') {
+                    let port_suffix = if port == 443 {
+                        String::new()
+                    } else {
+                        format!(":{port}")
+                    };
+                    format!("https://{host_str}{port_suffix}{loc_trimmed}")
+                } else {
+                    loc_trimmed.to_owned()
+                };
+                // Refuse non-HTTPS redirect downgrades.
+                let _ = parse_https_url(&current_url)?;
+                continue;
+            }
+
+            if status_code != 200 {
+                return Err(format!("HTTP {status_code}"));
+            }
+
+            let mut content_len: u32 = 0;
+            let mut cl_size = std::mem::size_of::<u32>() as u32;
+            let total = if WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some((&mut content_len as *mut u32).cast::<c_void>()),
+                &mut cl_size,
+                std::ptr::null_mut(),
+            )
+            .is_ok()
+                && content_len > 0
+            {
+                u64::from(content_len)
+            } else {
+                expected_size
+            };
+
+            if total > max_bytes as u64 {
+                return Err(format!("download exceeds size limit ({total} > {max_bytes})"));
+            }
+
+            let mut body = Vec::with_capacity((total as usize).min(max_bytes).min(4 * 1024 * 1024));
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                if is_cancelled() {
+                    return Err("cancelled".to_owned());
+                }
+                let mut read: u32 = 0;
+                let remaining = max_bytes.saturating_sub(body.len());
+                if remaining == 0 {
+                    return Err("download exceeds maximum allowed size".to_owned());
+                }
+                let want = buf.len().min(remaining) as u32;
+                if WinHttpReadData(
+                    req.0,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    want,
+                    &mut read,
+                )
+                .is_err()
+                {
+                    return Err("WinHttpReadData failed".to_owned());
+                }
+                if read == 0 {
+                    break;
+                }
+                body.extend_from_slice(&buf[..read as usize]);
+                on_progress(body.len() as u64, total.max(body.len() as u64));
+            }
+            return Ok(body);
         }
-        Ok(body)
     }
 }
 
 #[cfg(not(windows))]
-fn download_https_bytes(
+pub(crate) fn download_https_bytes_cancellable(
     url: &str,
     accept: &str,
     expected_size: u64,
     max_bytes: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<Vec<u8>, String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
+    use std::sync::atomic::Ordering;
 
     let _ = parse_https_url(url)?;
     let ua_header = format!("User-Agent: Rustle/{}", env!("CARGO_PKG_VERSION"));
@@ -602,11 +679,11 @@ fn download_https_bytes(
             "--proto",
             "=https",
             "--max-redirs",
-            "5",
+            "6",
             "--connect-timeout",
             "15",
             "--max-time",
-            "180",
+            "300",
             "-H",
             &accept_header,
             "-H",
@@ -622,6 +699,11 @@ fn download_https_bytes(
     let mut body = Vec::with_capacity((expected_size as usize).min(max_bytes).min(4 * 1024 * 1024));
     let mut buf = vec![0u8; 64 * 1024];
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("cancelled".to_owned());
+        }
         let n = stdout
             .read(&mut buf)
             .map_err(|e| format!("curl read failed: {e}"))?;
@@ -644,6 +726,16 @@ fn download_https_bytes(
         return Err(format!("HTTP/curl exit {:?}", status.code()));
     }
     Ok(body)
+}
+
+fn download_https_bytes(
+    url: &str,
+    accept: &str,
+    expected_size: u64,
+    max_bytes: usize,
+    on_progress: impl FnMut(u64, u64),
+) -> Result<Vec<u8>, String> {
+    download_https_bytes_cancellable(url, accept, expected_size, max_bytes, None, on_progress)
 }
 
 #[cfg(windows)]
