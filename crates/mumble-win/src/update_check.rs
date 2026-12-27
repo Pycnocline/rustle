@@ -728,6 +728,245 @@ pub(crate) fn download_https_bytes_cancellable(
     Ok(body)
 }
 
+#[cfg(windows)]
+pub(crate) fn probe_https_url_latency(
+    url: &str,
+    timeout_ms: u32,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<std::time::Duration, String> {
+    use std::ffi::c_void;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+    use windows::Win32::Networking::WinHttp::{
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+    };
+    use windows::core::PCWSTR;
+
+    struct WinHttpHandle(*mut c_void);
+    impl Drop for WinHttpHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let ua = to_wide(&format!("Rustle/{}", env!("CARGO_PKG_VERSION")));
+    let verb = to_wide("HEAD");
+    let t = timeout_ms.clamp(500, 15_000) as i32;
+    let start = Instant::now();
+
+    unsafe {
+        let mut session_raw = WinHttpOpen(
+            PCWSTR(ua.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if session_raw.is_null() {
+            session_raw = WinHttpOpen(
+                PCWSTR(ua.as_ptr()),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            );
+        }
+        if session_raw.is_null() {
+            return Err("WinHttpOpen failed".to_owned());
+        }
+        let session = WinHttpHandle(session_raw);
+        let _ = WinHttpSetTimeouts(session.0, t, t, t, t);
+
+        let mut current_url = url.to_owned();
+        let mut redirects = 0u8;
+        loop {
+            if is_cancelled() {
+                return Err("cancelled".to_owned());
+            }
+            let (host_str, port, path_str) = parse_https_url(&current_url)?;
+            let host = to_wide(&host_str);
+            let path = to_wide(&path_str);
+
+            let conn_raw = WinHttpConnect(session.0, PCWSTR(host.as_ptr()), port, 0);
+            if conn_raw.is_null() {
+                return Err("WinHttpConnect failed".to_owned());
+            }
+            let conn = WinHttpHandle(conn_raw);
+
+            let req_raw = WinHttpOpenRequest(
+                conn.0,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(path.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            );
+            if req_raw.is_null() {
+                return Err("WinHttpOpenRequest failed".to_owned());
+            }
+            let req = WinHttpHandle(req_raw);
+
+            let policy_bytes = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
+            let _ = WinHttpSetOption(
+                Some(req.0 as *const c_void),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(&policy_bytes),
+            );
+
+            if WinHttpSendRequest(req.0, None, None, 0, 0, 0).is_err() {
+                return Err("WinHttpSendRequest failed".to_owned());
+            }
+            if WinHttpReceiveResponse(req.0, std::ptr::null_mut()).is_err() {
+                return Err("WinHttpReceiveResponse failed".to_owned());
+            }
+
+            let mut status_code: u32 = 0;
+            let mut status_size = std::mem::size_of::<u32>() as u32;
+            if WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some((&mut status_code as *mut u32).cast::<c_void>()),
+                &mut status_size,
+                std::ptr::null_mut(),
+            )
+            .is_err()
+            {
+                return Err("WinHttpQueryHeaders failed".to_owned());
+            }
+
+            if matches!(status_code, 301 | 302 | 307 | 308) {
+                redirects += 1;
+                if redirects > 6 {
+                    return Err("too many HTTP redirects".to_owned());
+                }
+                let mut needed_bytes: u32 = 0;
+                let _ = WinHttpQueryHeaders(
+                    req.0,
+                    WINHTTP_QUERY_LOCATION,
+                    PCWSTR::null(),
+                    None,
+                    &mut needed_bytes,
+                    std::ptr::null_mut(),
+                );
+                if needed_bytes == 0 || needed_bytes > 16_384 {
+                    return Err(format!("HTTP {status_code} redirect missing Location"));
+                }
+                let mut loc_buf = vec![0u16; (needed_bytes as usize).div_ceil(2)];
+                if WinHttpQueryHeaders(
+                    req.0,
+                    WINHTTP_QUERY_LOCATION,
+                    PCWSTR::null(),
+                    Some(loc_buf.as_mut_ptr().cast::<c_void>()),
+                    &mut needed_bytes,
+                    std::ptr::null_mut(),
+                )
+                .is_err()
+                {
+                    return Err(format!("HTTP {status_code} failed to read Location"));
+                }
+                let nul_pos = loc_buf
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(loc_buf.len());
+                let loc = String::from_utf16_lossy(&loc_buf[..nul_pos]);
+                let loc_trimmed = loc.trim();
+                current_url = if loc_trimmed.starts_with('/') {
+                    let port_suffix = if port == 443 {
+                        String::new()
+                    } else {
+                        format!(":{port}")
+                    };
+                    format!("https://{host_str}{port_suffix}{loc_trimmed}")
+                } else {
+                    loc_trimmed.to_owned()
+                };
+                // Refuse non-HTTPS redirect downgrades.
+                let _ = parse_https_url(&current_url)?;
+                continue;
+            }
+
+            return if matches!(status_code, 200 | 206) {
+                Ok(start.elapsed())
+            } else {
+                Err(format!("HTTP {status_code}"))
+            };
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn probe_https_url_latency(
+    url: &str,
+    timeout_ms: u32,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<std::time::Duration, String> {
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let _ = parse_https_url(url)?;
+    let secs = timeout_ms.clamp(500, 15_000).div_ceil(1000).to_string();
+    let ua_header = format!("User-Agent: Rustle/{}", env!("CARGO_PKG_VERSION"));
+    let start = Instant::now();
+    let mut child = Command::new("curl")
+        .args([
+            "-fsSL",
+            "-I",
+            "--proto",
+            "=https",
+            "--max-redirs",
+            "6",
+            "--connect-timeout",
+            &secs,
+            "--max-time",
+            &secs,
+            "-H",
+            &ua_header,
+            "-o",
+            "/dev/null",
+            url,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("curl spawn failed: {e}"))?;
+
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("cancelled".to_owned());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    Ok(start.elapsed())
+                } else {
+                    Err(format!("HTTP/curl exit {:?}", status.code()))
+                };
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("curl wait failed: {e}"));
+            }
+        }
+    }
+}
+
 fn download_https_bytes(
     url: &str,
     accept: &str,

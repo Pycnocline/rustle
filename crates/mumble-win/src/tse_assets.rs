@@ -1,14 +1,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use mumble_core::{
     ConfigTseDevice, extract_zip_entry, has_voxlock_model_pair, sha256_hex, tse_runtime_dir,
     tse_runtime_lib_path, tse_voxlock_model_dir, voiceprint_ref_wav_path,
 };
 
-use crate::update_check::{download_https_bytes_cancellable, parse_https_url};
+use crate::update_check::{
+    download_https_bytes_cancellable, parse_https_url, probe_https_url_latency,
+};
 
 pub const VOXLOCK_REVISION: &str = "2413b292bc2c337bfc19a9802aaf3e011e68e9c4";
 pub const ORT_DML_VERSION: &str = "1.24.4";
@@ -19,6 +22,11 @@ pub const ORT_DML_NUPKG_SHA256: &str =
 
 const MAX_IMPORT_BYTES: usize = 96 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES: usize = 96 * 1024 * 1024;
+const PROBE_TIMEOUT_MS: u32 = 3_000;
+const DIRECT_FAST_PATH_MS: u64 = 800;
+const DIRECT_GRACE_MIN_MS: u64 = 1_200;
+const DIRECT_GRACE_MAX_MS: u64 = 2_500;
+const DIRECT_RATIO_MARGIN_MS: u64 = 250;
 
 #[derive(Debug, Clone, Copy)]
 struct PinnedAsset {
@@ -124,17 +132,33 @@ fn normalized_mirror_base(custom_mirror: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+fn model_direct_url(filename: &str) -> String {
+    format!("https://huggingface.co/arbazsiddiqui/voxlock/resolve/{VOXLOCK_REVISION}/onnx/v2/{filename}")
+}
+
+fn model_mirror_url(filename: &str) -> String {
+    format!("https://hf-mirror.com/arbazsiddiqui/voxlock/resolve/{VOXLOCK_REVISION}/onnx/v2/{filename}")
+}
+
+fn runtime_direct_url() -> String {
+    format!(
+        "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/{ORT_DML_VERSION}/{ORT_DML_NUPKG_NAME}"
+    )
+}
+
+fn runtime_mirror_url() -> String {
+    format!(
+        "https://mirrors.huaweicloud.com/artifactory/api/nuget/v3/nuget-remote/microsoft.ml.onnxruntime.directml/{ORT_DML_VERSION}/{ORT_DML_NUPKG_NAME}"
+    )
+}
+
 pub fn build_model_candidate_urls(filename: &str, custom_mirror: &str) -> Vec<String> {
     let mut urls = Vec::with_capacity(3);
     if let Some(base) = normalized_mirror_base(custom_mirror) {
         urls.push(format!("{base}/{filename}"));
     }
-    urls.push(format!(
-        "https://hf-mirror.com/arbazsiddiqui/voxlock/resolve/{VOXLOCK_REVISION}/onnx/v2/{filename}"
-    ));
-    urls.push(format!(
-        "https://huggingface.co/arbazsiddiqui/voxlock/resolve/{VOXLOCK_REVISION}/onnx/v2/{filename}"
-    ));
+    urls.push(model_direct_url(filename));
+    urls.push(model_mirror_url(filename));
     urls
 }
 
@@ -143,12 +167,8 @@ pub fn build_runtime_candidate_urls(custom_mirror: &str) -> Vec<String> {
     if let Some(base) = normalized_mirror_base(custom_mirror) {
         urls.push(format!("{base}/{ORT_DML_NUPKG_NAME}"));
     }
-    urls.push(format!(
-        "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/{ORT_DML_VERSION}/{ORT_DML_NUPKG_NAME}"
-    ));
-    urls.push(format!(
-        "https://mirrors.huaweicloud.com/repository/nuget/v3-flatcontainer/microsoft.ml.onnxruntime.directml/{ORT_DML_VERSION}/{ORT_DML_NUPKG_NAME}"
-    ));
+    urls.push(runtime_direct_url());
+    urls.push(runtime_mirror_url());
     urls
 }
 
@@ -226,6 +246,9 @@ pub fn inspect_tse_inventory(config_dir: &Path) -> TseAssetInventory {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TseDownloadProgress {
+    Probing {
+        item_label: String,
+    },
     Starting {
         item_label: String,
         mirror_host: String,
@@ -243,6 +266,140 @@ pub enum TseDownloadProgress {
     Extracting {
         item_label: String,
     },
+}
+
+fn select_candidate_order_with_prober<F>(
+    direct_url: String,
+    mirror_url: String,
+    cancel: &AtomicBool,
+    prober: Arc<F>,
+) -> Result<Vec<String>, String>
+where
+    F: Fn(&str, &AtomicBool) -> Option<Duration> + Send + Sync + 'static,
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".to_owned());
+    }
+    let probe_cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel::<(bool, Option<Duration>)>();
+
+    for (is_direct, url) in [(true, direct_url.clone()), (false, mirror_url.clone())] {
+        let tx = tx.clone();
+        let prober = Arc::clone(&prober);
+        let pc = Arc::clone(&probe_cancel);
+        let _ = std::thread::Builder::new()
+            .name(if is_direct {
+                "rustle-probe-direct".to_owned()
+            } else {
+                "rustle-probe-mirror".to_owned()
+            })
+            .spawn(move || {
+                let res = prober(&url, &pc);
+                let _ = tx.send((is_direct, res));
+            });
+    }
+    drop(tx);
+
+    let start = Instant::now();
+    let fast_direct = Duration::from_millis(DIRECT_FAST_PATH_MS);
+    let mut direct_res: Option<Option<Duration>> = None;
+    let mut mirror_res: Option<Option<Duration>> = None;
+    let mut direct_grace_deadline: Option<Instant> = None;
+
+    let finish = |order: Vec<String>| -> Result<Vec<String>, String> {
+        probe_cancel.store(true, Ordering::Relaxed);
+        Ok(order)
+    };
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            probe_cancel.store(true, Ordering::Relaxed);
+            return Err("cancelled".to_owned());
+        }
+        if let Some(deadline) = direct_grace_deadline
+            && direct_res.is_none()
+            && Instant::now() >= deadline
+        {
+            return finish(vec![mirror_url, direct_url]);
+        }
+
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok((is_direct, res)) => {
+                if is_direct {
+                    direct_res = Some(res);
+                    if let Some(d_d) = res
+                        && d_d <= fast_direct
+                    {
+                        return finish(vec![direct_url, mirror_url]);
+                    }
+                } else {
+                    mirror_res = Some(res);
+                    if let Some(d_m) = res
+                        && direct_res.is_none()
+                    {
+                        let grace_ms = d_m
+                            .as_millis()
+                            .saturating_mul(2)
+                            .saturating_add(u128::from(DIRECT_RATIO_MARGIN_MS))
+                            .clamp(
+                                u128::from(DIRECT_GRACE_MIN_MS),
+                                u128::from(DIRECT_GRACE_MAX_MS),
+                            ) as u64;
+                        direct_grace_deadline = Some(start + Duration::from_millis(grace_ms));
+                    }
+                }
+
+                if let (Some(d_opt), Some(m_opt)) = (direct_res, mirror_res) {
+                    let prefer_direct = match (d_opt, m_opt) {
+                        (Some(_), None) => true,
+                        (None, Some(_)) => false,
+                        (Some(d_d), Some(d_m)) => {
+                            d_d <= Duration::from_millis(DIRECT_GRACE_MIN_MS)
+                                || d_d <= d_m.saturating_mul(2)
+                                    + Duration::from_millis(DIRECT_RATIO_MARGIN_MS)
+                        }
+                        (None, None) => true,
+                    };
+                    return finish(if prefer_direct {
+                        vec![direct_url, mirror_url]
+                    } else {
+                        vec![mirror_url, direct_url]
+                    });
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let prefer_direct = match (direct_res.flatten(), mirror_res.flatten()) {
+                    (None, Some(_)) => false,
+                    (Some(d_d), Some(d_m)) => {
+                        d_d <= Duration::from_millis(DIRECT_GRACE_MIN_MS)
+                            || d_d <= d_m.saturating_mul(2)
+                                + Duration::from_millis(DIRECT_RATIO_MARGIN_MS)
+                    }
+                    _ => true,
+                };
+                return finish(if prefer_direct {
+                    vec![direct_url, mirror_url]
+                } else {
+                    vec![mirror_url, direct_url]
+                });
+            }
+        }
+    }
+}
+
+fn select_auto_candidate_urls(
+    direct_url: String,
+    mirror_url: String,
+    cancel: &AtomicBool,
+) -> Result<Vec<String>, String> {
+    let prober = Arc::new(|url: &str, pc: &AtomicBool| {
+        if pc.load(Ordering::Relaxed) {
+            return None;
+        }
+        probe_https_url_latency(url, PROBE_TIMEOUT_MS, Some(pc)).ok()
+    });
+    select_candidate_order_with_prober(direct_url, mirror_url, cancel, prober)
 }
 
 struct MirrorDownloadSpec<'a> {
@@ -346,9 +503,17 @@ pub fn download_missing_tse_assets(
     let total_plan_bytes = (if need_runtime { ORT_DML_NUPKG_SIZE } else { 0 })
         + missing_models.iter().map(|m| m.size).sum::<u64>();
     let mut base_bytes = 0u64;
+    let has_custom = normalized_mirror_base(custom_mirror).is_some();
 
     if need_runtime {
-        let urls = build_runtime_candidate_urls(custom_mirror);
+        let urls = if has_custom {
+            build_runtime_candidate_urls(custom_mirror)
+        } else {
+            on_progress(TseDownloadProgress::Probing {
+                item_label: "ONNX Runtime DirectML".to_owned(),
+            });
+            select_auto_candidate_urls(runtime_direct_url(), runtime_mirror_url(), cancel)?
+        };
         let spec = MirrorDownloadSpec {
             item_label: "ONNX Runtime DirectML",
             expected_size: ORT_DML_NUPKG_SIZE,
@@ -364,8 +529,37 @@ pub fn download_missing_tse_assets(
         base_bytes = base_bytes.saturating_add(ORT_DML_NUPKG_SIZE);
     }
 
+    let prefer_direct_models = if !has_custom && !missing_models.is_empty() {
+        let first = missing_models[0].filename;
+        on_progress(TseDownloadProgress::Probing {
+            item_label: first.to_owned(),
+        });
+        let ordered = select_auto_candidate_urls(
+            model_direct_url(first),
+            model_mirror_url(first),
+            cancel,
+        )?;
+        ordered
+            .first()
+            .is_some_and(|u| u.starts_with("https://huggingface.co/"))
+    } else {
+        true
+    };
+
     for model in missing_models {
-        let urls = build_model_candidate_urls(model.filename, custom_mirror);
+        let urls = if has_custom {
+            build_model_candidate_urls(model.filename, custom_mirror)
+        } else if prefer_direct_models {
+            vec![
+                model_direct_url(model.filename),
+                model_mirror_url(model.filename),
+            ]
+        } else {
+            vec![
+                model_mirror_url(model.filename),
+                model_direct_url(model.filename),
+            ]
+        };
         let spec = MirrorDownloadSpec {
             item_label: model.filename,
             expected_size: model.size,
@@ -435,17 +629,134 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_model_candidate_urls_orders_custom_then_hf_mirror_then_hf() {
+    fn build_model_candidate_urls_orders_custom_then_hf_then_hf_mirror() {
         let urls = build_model_candidate_urls("enroll.onnx", "https://mirror.example.cn/voxlock/");
         assert_eq!(urls.len(), 3);
         assert_eq!(urls[0], "https://mirror.example.cn/voxlock/enroll.onnx");
-        assert!(urls[1].starts_with("https://hf-mirror.com/"));
-        assert!(urls[2].starts_with("https://huggingface.co/"));
+        assert!(urls[1].starts_with("https://huggingface.co/"));
+        assert!(urls[2].starts_with("https://hf-mirror.com/"));
 
         // Invalid or non-HTTPS custom mirrors are ignored safely.
         let no_http = build_model_candidate_urls("enroll.onnx", "http://insecure.example.com");
         assert_eq!(no_http.len(), 2);
-        assert!(no_http[0].starts_with("https://hf-mirror.com/"));
+        assert!(no_http[0].starts_with("https://huggingface.co/"));
+        assert!(no_http[1].starts_with("https://hf-mirror.com/"));
+    }
+
+    #[test]
+    fn build_runtime_candidate_urls_uses_nuget_and_huawei_artifactory() {
+        let urls = build_runtime_candidate_urls("");
+        assert_eq!(urls.len(), 2);
+        assert!(urls[0].starts_with("https://api.nuget.org/v3-flatcontainer/"));
+        assert!(
+            urls[1].starts_with("https://mirrors.huaweicloud.com/artifactory/api/nuget/v3/nuget-remote/")
+        );
+    }
+
+    #[test]
+    fn auto_mirror_prefers_direct_when_overseas_even_if_mirror_slow_or_slightly_faster() {
+        let cancel = AtomicBool::new(false);
+        let direct = "https://huggingface.co/direct".to_owned();
+        let mirror = "https://hf-mirror.com/mirror".to_owned();
+
+        // Direct finishes fast (120 ms) while mirror is slow (900 ms) -> pick direct.
+        let order1 = select_candidate_order_with_prober(
+            direct.clone(),
+            mirror.clone(),
+            &cancel,
+            Arc::new(|url: &str, _: &AtomicBool| {
+                if url.contains("huggingface.co") {
+                    Some(Duration::from_millis(120))
+                } else {
+                    std::thread::sleep(Duration::from_millis(150));
+                    Some(Duration::from_millis(900))
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(order1, vec![direct.clone(), mirror.clone()]);
+
+        // Mirror finishes slightly faster (120 ms) while direct arrives shortly after (260 ms <= 1200 ms grace).
+        let order2 = select_candidate_order_with_prober(
+            direct.clone(),
+            mirror.clone(),
+            &cancel,
+            Arc::new(|url: &str, _: &AtomicBool| {
+                if url.contains("hf-mirror.com") {
+                    Some(Duration::from_millis(120))
+                } else {
+                    std::thread::sleep(Duration::from_millis(60));
+                    Some(Duration::from_millis(260))
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(order2, vec![direct, mirror]);
+    }
+
+    #[test]
+    fn auto_mirror_switches_to_mirror_when_direct_blocked_or_very_slow() {
+        let cancel = AtomicBool::new(false);
+        let direct = "https://huggingface.co/direct".to_owned();
+        let mirror = "https://hf-mirror.com/mirror".to_owned();
+
+        // Direct fails (blocked) while mirror succeeds -> pick mirror.
+        let order1 = select_candidate_order_with_prober(
+            direct.clone(),
+            mirror.clone(),
+            &cancel,
+            Arc::new(|url: &str, _: &AtomicBool| {
+                if url.contains("huggingface.co") {
+                    None
+                } else {
+                    Some(Duration::from_millis(180))
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(order1, vec![mirror.clone(), direct.clone()]);
+
+        // Both report latency, but direct is far slower than 2x mirror + 250ms and > 1200ms -> pick mirror.
+        let order2 = select_candidate_order_with_prober(
+            direct.clone(),
+            mirror.clone(),
+            &cancel,
+            Arc::new(|url: &str, _: &AtomicBool| {
+                if url.contains("huggingface.co") {
+                    Some(Duration::from_millis(2_400))
+                } else {
+                    Some(Duration::from_millis(180))
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(order2, vec![mirror, direct]);
+    }
+
+    #[test]
+    fn auto_mirror_falls_back_to_direct_first_when_both_probes_fail_and_honors_cancel() {
+        let cancel = AtomicBool::new(false);
+        let direct = "https://huggingface.co/direct".to_owned();
+        let mirror = "https://hf-mirror.com/mirror".to_owned();
+
+        let order = select_candidate_order_with_prober(
+            direct.clone(),
+            mirror.clone(),
+            &cancel,
+            Arc::new(|_: &str, _: &AtomicBool| None),
+        )
+        .unwrap();
+        assert_eq!(order, vec![direct.clone(), mirror.clone()]);
+
+        let cancelled = AtomicBool::new(true);
+        let err = select_candidate_order_with_prober(
+            direct,
+            mirror,
+            &cancelled,
+            Arc::new(|_: &str, _: &AtomicBool| Some(Duration::from_millis(50))),
+        )
+        .unwrap_err();
+        assert_eq!(err, "cancelled");
     }
 
     #[test]
