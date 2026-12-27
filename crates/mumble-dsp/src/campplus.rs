@@ -1419,8 +1419,8 @@ impl CamPlusRunner {
                 stats[c] += row[c];
             }
         }
-        for c in 0..512 {
-            stats[c] *= inv_t_half;
+        for s in &mut stats[..512] {
+            *s *= inv_t_half;
         }
         for t in 0..t_half {
             let row = &self.dense_a[t * DENSE_CAP..t * DENSE_CAP + 512];

@@ -2605,32 +2605,30 @@ pub fn html_to_rich_markdown(html: &str) -> String {
                         link_text.clear();
                     }
                 }
-                "img" => {
-                    if !is_close {
-                        let body_lower = body.to_ascii_lowercase();
-                        if let Some(src_raw) = extract_tag_attr(body, &body_lower, "src") {
-                            let src = unescape_basic_html_entities(src_raw.trim());
-                            let src_trim = src.trim();
-                            if is_supported_image_src(src_trim) {
-                                let alt = extract_tag_attr(body, &body_lower, "alt")
-                                    .map(|a| sanitize_md_alt(&unescape_basic_html_entities(a.trim())))
-                                    .unwrap_or_default();
-                                let md_img = format!("![{alt}]({src_trim})");
-                                if link_href.is_some() {
-                                    if !link_text.is_empty() && !link_text.ends_with(' ') {
-                                        link_text.push(' ');
-                                    }
-                                    link_text.push_str(&md_img);
-                                } else {
-                                    ensure_quote_prefix(
-                                        &mut out,
-                                        &mut line_start,
-                                        in_quote,
-                                        in_pre,
-                                    );
-                                    out.push_str(&md_img);
-                                    line_start = false;
+                "img" if !is_close => {
+                    let body_lower = body.to_ascii_lowercase();
+                    if let Some(src_raw) = extract_tag_attr(body, &body_lower, "src") {
+                        let src = unescape_basic_html_entities(src_raw.trim());
+                        let src_trim = src.trim();
+                        if is_supported_image_src(src_trim) {
+                            let alt = extract_tag_attr(body, &body_lower, "alt")
+                                .map(|a| sanitize_md_alt(&unescape_basic_html_entities(a.trim())))
+                                .unwrap_or_default();
+                            let md_img = format!("![{alt}]({src_trim})");
+                            if link_href.is_some() {
+                                if !link_text.is_empty() && !link_text.ends_with(' ') {
+                                    link_text.push(' ');
                                 }
+                                link_text.push_str(&md_img);
+                            } else {
+                                ensure_quote_prefix(
+                                    &mut out,
+                                    &mut line_start,
+                                    in_quote,
+                                    in_pre,
+                                );
+                                out.push_str(&md_img);
+                                line_start = false;
                             }
                         }
                     }

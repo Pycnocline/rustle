@@ -1292,9 +1292,7 @@ pub fn ptt_key_label(bind: PttKeyBind) -> String {
     {
         return (*lbl).to_owned();
     }
-    match bind {
-        other => other.label(),
-    }
+    bind.label()
 }
 
 pub fn apply_captured_ptt_bind(

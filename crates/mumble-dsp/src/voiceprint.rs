@@ -220,7 +220,7 @@ fn trim_quiet_edges(pcm: &[f32]) -> &[f32] {
     }
     let mut max_rms = 0.0f32;
     let mut sum_rms = 0.0f32;
-    for chunk in pcm.chunks_exact(160) {
+    for chunk in pcm.as_chunks::<160>().0 {
         let mut sq = 0.0f32;
         for &raw in chunk {
             let s = if raw.is_finite() { raw } else { 0.0 };
@@ -237,7 +237,7 @@ fn trim_quiet_edges(pcm: &[f32]) -> &[f32] {
 
     let mut first = None;
     let mut last = 0usize;
-    for (idx, chunk) in pcm.chunks_exact(160).enumerate() {
+    for (idx, chunk) in pcm.as_chunks::<160>().0.iter().enumerate() {
         let mut sq = 0.0f32;
         for &raw in chunk {
             let s = if raw.is_finite() { raw } else { 0.0 };

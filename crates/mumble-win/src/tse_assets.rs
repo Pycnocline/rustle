@@ -245,40 +245,43 @@ pub enum TseDownloadProgress {
     },
 }
 
-fn download_with_mirrors(
-    item_label: &str,
-    urls: &[String],
+struct MirrorDownloadSpec<'a> {
+    item_label: &'a str,
     expected_size: u64,
-    expected_sha256: &str,
-    cancel: &AtomicBool,
+    expected_sha256: &'a str,
     base_bytes: u64,
     total_plan_bytes: u64,
+}
+
+fn download_with_mirrors(
+    spec: &MirrorDownloadSpec<'_>,
+    urls: &[String],
+    cancel: &AtomicBool,
     on_progress: &mut impl FnMut(TseDownloadProgress),
 ) -> Result<Vec<u8>, String> {
     let mut last_err = String::new();
     for url in urls {
         let host = mirror_host_of(url);
         on_progress(TseDownloadProgress::Starting {
-            item_label: item_label.to_owned(),
+            item_label: spec.item_label.to_owned(),
             mirror_host: host.clone(),
         });
         let res = download_https_bytes_cancellable(
             url,
             "application/octet-stream",
-            expected_size,
+            spec.expected_size,
             MAX_DOWNLOAD_BYTES,
             Some(cancel),
             |downloaded, total| {
-                let done_all = base_bytes.saturating_add(downloaded);
-                let pct = if total_plan_bytes > 0 {
-                    ((done_all.saturating_mul(100)) / total_plan_bytes).min(99) as u8
-                } else if total > 0 {
-                    ((downloaded.saturating_mul(100)) / total).min(99) as u8
-                } else {
-                    0
-                };
+                let done_all = spec.base_bytes.saturating_add(downloaded);
+                let pct = done_all
+                    .saturating_mul(100)
+                    .checked_div(spec.total_plan_bytes)
+                    .or_else(|| downloaded.saturating_mul(100).checked_div(total))
+                    .unwrap_or(0)
+                    .min(99) as u8;
                 on_progress(TseDownloadProgress::Downloading {
-                    item_label: item_label.to_owned(),
+                    item_label: spec.item_label.to_owned(),
                     mirror_host: host.clone(),
                     downloaded,
                     total,
@@ -289,13 +292,13 @@ fn download_with_mirrors(
         match res {
             Ok(bytes) => {
                 on_progress(TseDownloadProgress::Verifying {
-                    item_label: item_label.to_owned(),
+                    item_label: spec.item_label.to_owned(),
                 });
                 let actual = sha256_hex(&bytes);
-                if actual == expected_sha256 {
+                if actual == spec.expected_sha256 {
                     return Ok(bytes);
                 }
-                last_err = format!("{item_label} SHA-256 mismatch from {host}");
+                last_err = format!("{} SHA-256 mismatch from {host}", spec.item_label);
             }
             Err(err) if err == "cancelled" => return Err(err),
             Err(err) => {
@@ -303,7 +306,7 @@ fn download_with_mirrors(
             }
         }
     }
-    Err(format!("failed to download {item_label} ({last_err})"))
+    Err(format!("failed to download {} ({last_err})", spec.item_label))
 }
 
 fn extract_and_install_ort_nupkg(config_dir: &Path, nupkg_bytes: &[u8]) -> Result<Vec<String>, String> {
@@ -346,16 +349,14 @@ pub fn download_missing_tse_assets(
 
     if need_runtime {
         let urls = build_runtime_candidate_urls(custom_mirror);
-        let nupkg = download_with_mirrors(
-            "ONNX Runtime DirectML",
-            &urls,
-            ORT_DML_NUPKG_SIZE,
-            ORT_DML_NUPKG_SHA256,
-            cancel,
+        let spec = MirrorDownloadSpec {
+            item_label: "ONNX Runtime DirectML",
+            expected_size: ORT_DML_NUPKG_SIZE,
+            expected_sha256: ORT_DML_NUPKG_SHA256,
             base_bytes,
             total_plan_bytes,
-            &mut on_progress,
-        )?;
+        };
+        let nupkg = download_with_mirrors(&spec, &urls, cancel, &mut on_progress)?;
         on_progress(TseDownloadProgress::Extracting {
             item_label: "ONNX Runtime DirectML".to_owned(),
         });
@@ -365,16 +366,14 @@ pub fn download_missing_tse_assets(
 
     for model in missing_models {
         let urls = build_model_candidate_urls(model.filename, custom_mirror);
-        let bytes = download_with_mirrors(
-            model.filename,
-            &urls,
-            model.size,
-            model.sha256,
-            cancel,
+        let spec = MirrorDownloadSpec {
+            item_label: model.filename,
+            expected_size: model.size,
+            expected_sha256: model.sha256,
             base_bytes,
             total_plan_bytes,
-            &mut on_progress,
-        )?;
+        };
+        let bytes = download_with_mirrors(&spec, &urls, cancel, &mut on_progress)?;
         write_file_atomic(&target_path_for(config_dir, model), &bytes)?;
         base_bytes = base_bytes.saturating_add(model.size);
     }

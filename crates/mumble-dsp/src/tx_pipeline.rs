@@ -3008,8 +3008,10 @@ mod tests {
                 if &b[pos..pos + 4] == b"data" {
                     let body = &b[pos + 8..(pos + 8 + sz).min(b.len())];
                     return body
-                        .chunks_exact(2)
-                        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| i16::from_le_bytes(*c) as f32 / 32768.0)
                         .collect();
                 }
                 pos += 8 + sz + (sz & 1);
@@ -3038,8 +3040,8 @@ mod tests {
         let mut profile = None;
         let mut ref_pcm = None;
         for rep in 0..4 {
-            for frame in fj_en_48k.chunks_exact(FRAME_SAMPLES_10MS) {
-                let arr: [f32; FRAME_SAMPLES_10MS] = frame.try_into().unwrap();
+            for frame in fj_en_48k.as_chunks::<FRAME_SAMPLES_10MS>().0 {
+                let arr: [f32; FRAME_SAMPLES_10MS] = *frame;
                 let _ = enroll_tx.process_capture_10ms(&arr, false, false, None);
                 if let Some(p) = enroll_tx.take_completed_voiceprint() {
                     profile = Some(p);
@@ -3083,8 +3085,8 @@ mod tests {
         tx_a.set_tse_sync_mode(true).unwrap();
         tx_a.set_vad_prob_override(Some(0.95));
         let mut bystander_pkts = 0usize;
-        for frame in lj_48k.chunks_exact(FRAME_SAMPLES_10MS) {
-            let arr: [f32; FRAME_SAMPLES_10MS] = frame.try_into().unwrap();
+        for frame in lj_48k.as_chunks::<FRAME_SAMPLES_10MS>().0 {
+            let arr: [f32; FRAME_SAMPLES_10MS] = *frame;
             if tx_a.process_capture_10ms(&arr, false, false, None).is_some() {
                 bystander_pkts += 1;
             }
@@ -3128,8 +3130,8 @@ mod tests {
         let diag_b = AtomicAudioDiagnostics::new();
         let mut overlap_pkts = 0usize;
         let mut extracted_48k = Vec::with_capacity(mix_48k.len());
-        for frame in mix_48k.chunks_exact(FRAME_SAMPLES_10MS) {
-            let arr: [f32; FRAME_SAMPLES_10MS] = frame.try_into().unwrap();
+        for frame in mix_48k.as_chunks::<FRAME_SAMPLES_10MS>().0 {
+            let arr: [f32; FRAME_SAMPLES_10MS] = *frame;
             if tx_b.process_capture_10ms(&arr, false, false, Some(&diag_b)).is_some() {
                 overlap_pkts += 1;
             }
@@ -3162,8 +3164,8 @@ mod tests {
         tx_c.set_tse_sync_mode(true).unwrap();
         let mut burst_pkts = 0usize;
         let mut burst_out = Vec::new();
-        for frame in burst_48k.chunks_exact(FRAME_SAMPLES_10MS) {
-            let arr: [f32; FRAME_SAMPLES_10MS] = frame.try_into().unwrap();
+        for frame in burst_48k.as_chunks::<FRAME_SAMPLES_10MS>().0 {
+            let arr: [f32; FRAME_SAMPLES_10MS] = *frame;
             if tx_c.process_capture_10ms(&arr, true, false, None).is_some() {
                 burst_pkts += 1;
             }

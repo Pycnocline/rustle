@@ -178,12 +178,14 @@ pub struct MeterCache {
     pub zone: i32,
     pub silent_alert: bool,
     pub db_int: Option<i32>,
-    pub diag_line_key: Option<(bool, bool, bool, u32, u32, i32, usize, u64, u64)>,
+    pub diag_line_key: Option<DiagLineKey>,
     pub diag_tip_key: Option<DiagTipKey>,
     pub db_text: String,
     pub diag_text: String,
     pub diag_tooltip: String,
 }
+
+pub type DiagLineKey = (bool, bool, bool, u32, u32, i32, usize, u64, u64);
 
 pub struct UiHostHooks {
     pub tray_available: bool,
@@ -8773,10 +8775,8 @@ pub fn bind_app_window(
         let c = core.borrow();
         c.send(CoreCommand::SendBanList(bans));
         c.send(CoreCommand::QueryBanList);
-        if close_after {
-            if let Some(app) = app {
-                app.set_active_modal("".into());
-            }
+        if close_after && let Some(app) = app {
+            app.set_active_modal("".into());
         }
     }
     {

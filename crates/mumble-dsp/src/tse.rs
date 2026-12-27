@@ -428,7 +428,7 @@ impl VoxLockStream {
         let start_out_len = out.len();
 
         let len = self.in_buf.len();
-        if len >= TSE_PAD + 1 {
+        if len > TSE_PAD {
             let mut tail = Vec::with_capacity(TSE_PAD);
             for idx in (len - TSE_PAD - 1..len - 1).rev() {
                 tail.push(self.in_buf[idx]);
@@ -526,6 +526,8 @@ impl AtomicTseMetrics {
     }
 }
 
+// Keep the 10 ms frame inline to avoid heap allocations on the real-time TX audio thread.
+#[allow(clippy::large_enum_variant)]
 enum TseWorkerCmd {
     Frame([f32; TSE_FRAME_10MS]),
     Reset,
@@ -1042,8 +1044,10 @@ y.astype(np.float32).tofile(f"{d}/py_out.f32")
         assert!(status.success(), "python parity script failed");
         let py_bytes = fs::read(tmp_dir.join("py_out.f32")).unwrap();
         let py_out: Vec<f32> = py_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         let corr = pearson_corr(&rust_out, &py_out);
         eprintln!("VoxLock Rust vs Python parity correlation: {corr:.6}");

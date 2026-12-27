@@ -383,6 +383,7 @@ enum TxThreadMsg {
     CancelEnroll,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum EngineCmd {
     Public(CoreCommand),
     SyncSelfVoice {
@@ -1268,13 +1269,8 @@ fn tx_dsp_thread_main(
                     skip_encode,
                     Some(&diagnostics),
                 ) {
-                    let send_pkt = if loop_now {
-                        true
-                    } else if !suppress_net_tx {
-                        true
-                    } else {
-                        pkt.is_last && allow_exit_term
-                    };
+                    let send_pkt =
+                        loop_now || !suppress_net_tx || (pkt.is_last && allow_exit_term);
                     if send_pkt {
                         let _ = opus_tx.try_send(pkt);
                     }
@@ -2729,10 +2725,10 @@ async fn network_control_loop(
                         }
                         enroll_active = false;
                         wake_gate.enroll_active.store(false, Ordering::Release);
-                        if let Some(pcm) = ref_pcm_16k {
-                            if crate::config::save_voiceprint_ref_wav(&config_dir, &pcm).is_ok() {
-                                cached_vp_ref_pcm = Some(Arc::new(pcm));
-                            }
+                        if let Some(pcm) = ref_pcm_16k
+                            && crate::config::save_voiceprint_ref_wav(&config_dir, &pcm).is_ok()
+                        {
+                            cached_vp_ref_pcm = Some(Arc::new(pcm));
                         }
                         let next_mode = if applied_audio.effective_voiceprint_mode()
                             == crate::config::ConfigVoiceprintMode::CausalTse
@@ -4176,7 +4172,7 @@ async fn network_control_loop(
                         if (applied_audio.cue_volume - new_audio.cue_volume).abs() > 1e-4 {
                             let _ = mixer_tx.send(MixerMessage::SetCueVolume(new_audio.cue_volume));
                         }
-                        for (k, _) in &applied_audio.custom_cue_paths {
+                        for k in applied_audio.custom_cue_paths.keys() {
                             if !new_audio.custom_cue_paths.contains_key(k)
                                 && let Some(kind) = mumble_dsp::CueKind::from_config_key(k)
                             {
@@ -5936,7 +5932,7 @@ fn handle_protocol_event(
                 server_max_bw.store(bw, Ordering::Release);
                 let _ = tx_cfg_tx.send(TxThreadMsg::UpdateConfig(
                     Box::new(effective_tx_config_with_dir(
-                        &audio_cfg,
+                        audio_cfg,
                         config_dir,
                         cached_vp_ref_pcm.cloned(),
                         (bw > 0).then_some(bw),
@@ -6093,7 +6089,7 @@ fn handle_protocol_event(
                 server_rx_deaf,
                 server_max_bw,
                 tx_loss_hint,
-                &audio_cfg,
+                audio_cfg,
                 mixer_tx,
                 snapshot,
                 tx_wake,

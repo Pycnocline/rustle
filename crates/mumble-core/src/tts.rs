@@ -175,14 +175,7 @@ fn tts_worker_main(rx: crossbeam_channel::Receiver<TtsCommand>) {
 #[cfg(not(windows))]
 fn tts_worker_main(rx: crossbeam_channel::Receiver<TtsCommand>) {
     use std::time::Duration;
-    loop {
-        match rx.recv_timeout(Duration::from_secs(60)) {
-            Ok(TtsCommand::Speak { .. }) => {}
-            Ok(TtsCommand::Shutdown)
-            | Err(crossbeam_channel::RecvTimeoutError::Timeout)
-            | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-        }
-    }
+    while let Ok(TtsCommand::Speak { .. }) = rx.recv_timeout(Duration::from_secs(60)) {}
 }
 
 const MAX_TTS_CHARS: usize = 120;

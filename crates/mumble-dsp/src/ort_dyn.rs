@@ -615,12 +615,14 @@ impl Drop for OrtSession {
     }
 }
 
+pub type OrtTensorOutput = (Vec<i64>, Vec<f32>);
+
 impl OrtSession {
     pub fn run_f32(
         &mut self,
         inputs: &[(&str, &[i64], &[f32])],
         output_names: &[&str],
-    ) -> Result<Vec<(Vec<i64>, Vec<f32>)>, String> {
+    ) -> Result<Vec<OrtTensorOutput>, String> {
         let api = self.runtime.api;
         let create_tensor: FnCreateTensorWithData =
             unsafe { api_slot(api, IDX_CREATE_TENSOR_WITH_DATA) };
