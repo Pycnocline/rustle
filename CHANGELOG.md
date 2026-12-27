@@ -2,7 +2,7 @@
 
 本项目的主要变更按版本号记录。
 
-## [Unreleased]
+## [v1.4.1]
 - **声纹模式推荐纯 VoxLock**：基于实测体验，将「VoxLock 因果声纹提取」调整为推荐选项，`tse_campp_guard` 默认改为 `false`；当已安装 VoxLock 组件且存在 3s 参考干声时，声纹录入完成后自动切换至 VoxLock。
 - **自动直连 / 镜像选源与镜像地址修复**：下载 VoxLock 模型与 ONNX Runtime 组件时并发测速直连（`huggingface.co` / `api.nuget.org`）与镜像（`hf-mirror.com` / 华为云 NuGet），海外或直连可达时优先直连不走镜像，受限时自动切换镜像；修复华为云 NuGet 镜像地址为有效的 `artifactory/api/nuget/v3/nuget-remote/...` 端点。
 - **CI 稳定性修复**：将 `mumble-dsp` 异步声纹短句测试及 `mumble-core` 头像异步测试中的固定 `sleep` 等待替换为基于原子完成计数与状态轮询的条件等待，消除高负载 CI 竞态失败。
