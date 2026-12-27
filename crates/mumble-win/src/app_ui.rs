@@ -3297,7 +3297,8 @@ impl UiRuntime {
             }
             sync_settings_device_models(app, &snap.devices, cfg, true);
             sync_settings_server_limits(app, cfg, snap, zh, true);
-            sync_tse_inventory_ui(app, cfg_dir, tse_device_from_idx(app.get_set_tse_device_idx()), zh);
+            let tse_device = tse_device_from_idx(app.get_set_tse_device_idx());
+            let tse_inv = sync_tse_inventory_ui(app, cfg_dir, tse_device, zh);
             let prev_has = app.get_set_vp_has_profile();
             let has_vp = cfg
                 .audio
@@ -3329,7 +3330,12 @@ impl UiRuntime {
             };
             if (!prev_has || vp_just_finished) && has_vp {
                 if app.get_set_vp_mode_idx() == 0 {
-                    app.set_set_vp_mode_idx(1);
+                    if tse_inv.is_ready_for_device(tse_device) && tse_inv.ref_wav_installed {
+                        app.set_set_vp_mode_idx(2);
+                        app.set_set_tse_campp_guard(false);
+                    } else {
+                        app.set_set_vp_mode_idx(1);
+                    }
                     let choices = self.state.borrow().settings_choices.clone();
                     sync_settings_choice_labels(app, &choices, zh);
                 }
@@ -3672,21 +3678,24 @@ impl UiRuntime {
                             prev && !diag.voiceprint_enrolling
                         };
                         if finished && let Some((frames, thresh)) = frames_opt {
+                            let tse_device = tse_device_from_idx(app.get_set_tse_device_idx());
+                            let tse_inv = sync_tse_inventory_ui(&app, &cfg_dir, tse_device, zh);
                             app.set_set_vp_has_profile(true);
                             app.set_set_vp_legacy(false);
                             app.set_set_vp_frames(frames);
                             if app.get_set_vp_mode_idx() == 0 {
-                                app.set_set_vp_mode_idx(1);
+                                if tse_inv.is_ready_for_device(tse_device)
+                                    && tse_inv.ref_wav_installed
+                                {
+                                    app.set_set_vp_mode_idx(2);
+                                    app.set_set_tse_campp_guard(false);
+                                } else {
+                                    app.set_set_vp_mode_idx(1);
+                                }
                                 let choices = state_tick.borrow().settings_choices.clone();
                                 sync_settings_choice_labels(&app, &choices, zh);
                             }
                             app.set_set_vp_enabled(app.get_set_vp_mode_idx() != 0);
-                            sync_tse_inventory_ui(
-                                &app,
-                                &cfg_dir,
-                                tse_device_from_idx(app.get_set_tse_device_idx()),
-                                zh,
-                            );
                             app.set_set_vp_thresh_pct(
                                 (thresh.clamp(
                                     mumble_core::VOICEPRINT_MIN_THRESHOLD,
@@ -6747,6 +6756,14 @@ pub fn bind_app_window(
                         &cancel,
                         |prog| {
                             let (pct_opt, zh_msg, en_msg) = match prog {
+                                crate::tse_assets::TseDownloadProgress::Probing { item_label } => {
+                                    last_pct.set(-1);
+                                    (
+                                        None,
+                                        format!("正在测速选择最佳下载源 ({item_label})…"),
+                                        format!("Selecting fastest download source ({item_label})…"),
+                                    )
+                                }
                                 crate::tse_assets::TseDownloadProgress::Starting {
                                     item_label,
                                     mirror_host,

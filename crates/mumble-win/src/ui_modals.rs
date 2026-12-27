@@ -56,14 +56,14 @@ const TX_MODE_ZH: &[&str] = &["按键说话", "自由麦", "连续发送"];
 pub const VP_MODE_LABELS: &[&str] = &[
     "Off",
     "CAM++ Voiceprint Gate",
-    "VoxLock Causal TSE",
-    "VoxLock + CAM++ Hybrid (Recommended)",
+    "VoxLock Causal TSE (Recommended)",
+    "VoxLock + CAM++ Hybrid",
 ];
 const VP_MODE_ZH: &[&str] = &[
     "关闭",
     "CAM++ 声纹门控",
-    "VoxLock 因果声纹提取",
-    "VoxLock + CAM++ 联合模式（推荐）",
+    "VoxLock 因果声纹提取（推荐）",
+    "VoxLock + CAM++ 联合模式",
 ];
 
 pub const TSE_DEVICE_CHOICES: &[(ConfigTseDevice, &str)] = &[

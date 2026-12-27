@@ -606,7 +606,7 @@ pub struct AudioSettings {
     pub speaker_profile: Option<ConfigSpeakerVoiceprint>,
     #[serde(default)]
     pub tse_device: ConfigTseDevice,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub tse_campp_guard: bool,
     #[serde(default = "default_tse_chunk_frames")]
     pub tse_chunk_frames: u8,
@@ -709,7 +709,7 @@ impl Default for AudioSettings {
             voiceprint_calib_version: VOICEPRINT_CALIB_VERSION,
             speaker_profile: None,
             tse_device: ConfigTseDevice::Auto,
-            tse_campp_guard: true,
+            tse_campp_guard: false,
             tse_chunk_frames: default_tse_chunk_frames(),
             tse_custom_mirror_url: String::new(),
             opus_bitrate_bps: 40_000,

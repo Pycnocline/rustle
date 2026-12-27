@@ -271,7 +271,7 @@ export component SettingsModal inherits Rectangle {
     in-out property <float> set-vad-preroll-ms: 120.0;
     in-out property <float> set-aec-delay-ms: 40.0;
     in-out property <bool> set-vp-enabled: false;
-    in property <[string]> set-vp-mode-options: ["Off", "CAM++ Voiceprint Gate", "VoxLock Causal TSE", "VoxLock + CAM++ Hybrid (Recommended)"];
+    in property <[string]> set-vp-mode-options: ["Off", "CAM++ Voiceprint Gate", "VoxLock Causal TSE (Recommended)", "VoxLock + CAM++ Hybrid"];
     in-out property <int> set-vp-mode-idx: 0;
     in-out property <string> set-vp-mode-val: "Off";
     in property <bool> set-vp-has-profile: false;
@@ -281,7 +281,7 @@ export component SettingsModal inherits Rectangle {
     in-out property <float> set-vp-thresh-pct: 46.0;
     in property <bool> set-vp-enrolling: false;
     in property <float> set-vp-enroll-pct: 0.0;
-    in-out property <bool> set-tse-campp-guard: true;
+    in-out property <bool> set-tse-campp-guard: false;
     in property <[string]> set-tse-device-options: ["Auto (DirectML / CPU)", "CPU (INT8)", "GPU DirectML (FP16)"];
     in-out property <int> set-tse-device-idx: 0;
     in-out property <string> set-tse-device-val: "Auto (DirectML / CPU)";
@@ -1233,12 +1233,12 @@ export component SettingsModal inherits Rectangle {
                                                         : "Note: CAM++ Gate applies in Voice Activity mode only. Use a VoxLock mode for PTT or Continuous overlap separation."))
                                                 : (root.set-vp-mode-idx == 2
                                                     ? (I18n.zh
-                                                        ? "纯 VoxLock 低延迟流式分离，接管降噪；此模式不计算 CAM++ 匹配度。自由麦防旁人误触发建议改用“联合模式”。"
-                                                        : "Pure low-latency VoxLock extraction (replaces denoise) without CAM++ similarity scoring. Use Hybrid in Voice Activity to block solo bystanders.")
+                                                        ? "推荐：低延迟因果流式分离目标说话人并自动接管降噪，按键/自由麦均适用；此模式不计算 CAM++ 匹配度。"
+                                                        : "Recommended: low-latency causal target speaker extraction (replaces denoise) for PTT & VAD; does not compute CAM++ similarity.")
                                                     : (root.set-tx-idx == 1
                                                         ? (I18n.zh
-                                                            ? "推荐：先由 VoxLock 分离人声并接管降噪，再经 CAM++ 校验匹配度，兼顾重叠人声分离与阻断独处旁人。"
-                                                            : "Recommended: VoxLock separates speech and replaces denoise, then CAM++ verifies identity to block solo bystanders.")
+                                                            ? "先由 VoxLock 分离人声并接管降噪，再经 CAM++ 校验匹配度，进一步在自由麦下阻断独处旁人。"
+                                                            : "VoxLock separates speech and replaces denoise, then CAM++ verifies identity in Voice Activity mode to block solo bystanders.")
                                                         : (I18n.zh
                                                             ? "当前为非自由麦模式：VoxLock 正常分离并接管降噪，CAM++ 校验与匹配度仅在“自由麦”下生效。"
                                                             : "Non-VAD mode: VoxLock separates speech and replaces denoise; CAM++ verification applies in Voice Activity mode only."))));
@@ -1434,7 +1434,7 @@ export component SettingsModal inherits Rectangle {
                                             preferred-width: 0px;
                                             clearable: true;
                                             text <=> root.set-tse-mirror-url;
-                                            placeholder-text: I18n.zh ? "可选 HTTPS 前缀（留空默认国内镜像）" : "Optional HTTPS mirror prefix";
+                                            placeholder-text: I18n.zh ? "可选 HTTPS 前缀（留空自动测速选源）" : "Optional HTTPS prefix (blank = auto-select)";
                                         }
                                     }
 
@@ -1538,8 +1538,8 @@ export component SettingsModal inherits Rectangle {
 
                                             SettingsHintText {
                                                 text: I18n.zh
-                                                    ? "默认优先国内镜像（hf-mirror.com / 华为云 NuGet）并校验 SHA-256，支持离线导入 .onnx / .dll / .nupkg / .zip。"
-                                                    : "Uses hf-mirror.com & Huawei Cloud NuGet mirrors with SHA-256 checks. Supports offline .onnx / .dll / .nupkg / .zip import.";
+                                                    ? "自动检测直连与镜像连通性（可直连时优先官方源，否则自动切换 hf-mirror.com / 华为云镜像）并校验 SHA-256，支持离线导入 .onnx / .dll / .nupkg / .zip。"
+                                                    : "Auto-selects direct sources (huggingface.co / nuget.org) or mirrors (hf-mirror.com / Huawei Cloud) with SHA-256 checks. Supports offline .onnx / .dll / .nupkg / .zip import.";
                                             }
                                         }
                                     }

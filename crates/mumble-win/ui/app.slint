@@ -635,7 +635,7 @@ export component AppWindow inherits Window {
     in-out property <float> set-vad-preroll-ms: 120.0;
     in-out property <float> set-aec-delay-ms: 40.0;
     in-out property <bool> set-vp-enabled: false;
-    in property <[string]> set-vp-mode-options: ["Off", "CAM++ Voiceprint Gate", "VoxLock Causal TSE", "VoxLock + CAM++ Hybrid (Recommended)"];
+    in property <[string]> set-vp-mode-options: ["Off", "CAM++ Voiceprint Gate", "VoxLock Causal TSE (Recommended)", "VoxLock + CAM++ Hybrid"];
     in-out property <int> set-vp-mode-idx: 0;
     in-out property <string> set-vp-mode-val: "Off";
     in property <bool> set-vp-has-profile: false;
@@ -645,7 +645,7 @@ export component AppWindow inherits Window {
     in-out property <float> set-vp-thresh-pct: 46.0;
     in property <bool> set-vp-enrolling: false;
     in property <float> set-vp-enroll-pct: 0.0;
-    in-out property <bool> set-tse-campp-guard: true;
+    in-out property <bool> set-tse-campp-guard: false;
     in property <[string]> set-tse-device-options: ["Auto (DirectML / CPU)", "CPU (INT8)", "GPU DirectML (FP16)"];
     in-out property <int> set-tse-device-idx: 0;
     in-out property <string> set-tse-device-val: "Auto (DirectML / CPU)";
