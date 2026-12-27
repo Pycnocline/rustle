@@ -2,6 +2,12 @@
 
 本项目的主要变更按版本号记录。
 
+## [Unreleased]
+- **声纹模式推荐纯 VoxLock**：基于实测体验，将「VoxLock 因果声纹提取」调整为推荐选项，`tse_campp_guard` 默认改为 `false`；当已安装 VoxLock 组件且存在 3s 参考干声时，声纹录入完成后自动切换至 VoxLock。
+- **自动直连 / 镜像选源与镜像地址修复**：下载 VoxLock 模型与 ONNX Runtime 组件时并发测速直连（`huggingface.co` / `api.nuget.org`）与镜像（`hf-mirror.com` / 华为云 NuGet），海外或直连可达时优先直连不走镜像，受限时自动切换镜像；修复华为云 NuGet 镜像地址为有效的 `artifactory/api/nuget/v3/nuget-remote/...` 端点。
+- **CI 稳定性修复**：将 `mumble-dsp` 异步声纹短句测试及 `mumble-core` 头像异步测试中的固定 `sleep` 等待替换为基于原子完成计数与状态轮询的条件等待，消除高负载 CI 竞态失败。
+- **文档更新**：同步更新 `README.md` 与 `README_EN.md`，补全 CAM++ / VoxLock v2 声纹提取、自动镜像选源、多状态托盘、富文本编辑器、频道拖放、自动更新及致谢许可说明。
+
 ## [v1.4.0]
 - 新增可选 **VoxLock v2 因果目标说话人提取（Causal TSE）** 模式：动态加载 ONNX Runtime（CPU INT8 与可选 DirectML FP16 GPU 加速），支持国内镜像优先下载（`hf-mirror.com` / 华为云 NuGet、WinHTTP 重定向、SHA-256 校验）、自定义镜像前缀与离线导入（`.onnx` / `.dll` / `.nupkg` / `.zip`），并在实时监控栏展示运行后端、RTF 与延迟遥测。
 - 重构偏好设置「声纹识别」为独立分区与 4 选 1 清晰模式（关闭 / CAM++ 声纹门控 / VoxLock 因果声纹提取 / VoxLock + CAM++ 联合模式（推荐）），移除容易误解的独立防漏盾勾选框与重复提示框，明确标注模式生效条件与 VoxLock 接管降噪行为；统一设置页文案换行容器与滑块数值列宽，修复排版忽宽忽窄问题。
