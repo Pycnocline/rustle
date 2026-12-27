@@ -2391,6 +2391,14 @@ mod tests {
     {
         use std::time::Duration;
 
+        // Unoptimized debug builds run CAM++ ~10x slower without SIMD/opt-level=3; scale wall-clock
+        // frame pacing in debug so async worker jobs still finish within the 80-frame tail on CI.
+        let frame_sleep = if cfg!(debug_assertions) {
+            Duration::from_millis(40)
+        } else {
+            Duration::from_millis(10)
+        };
+
         let base_cfg = TxConfig {
             transmit_mode: TransmitMode::Vad,
             denoise_strength: DeepFilterStrength::Balanced18dB,
@@ -2502,7 +2510,7 @@ mod tests {
                 max_score = max_score.max(snap.voiceprint_score);
                 max_prob = max_prob.max(snap.vad_probability);
                 last_reason = snap.vad_gate_reason;
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(frame_sleep);
             };
             for (seg_idx, seg) in segments.iter().enumerate() {
                 if seg_idx > 0 {
@@ -2636,7 +2644,7 @@ mod tests {
             let snap = real_diag.snapshot();
             real_max_vad = real_max_vad.max(snap.vad_probability);
             real_max_score = real_max_score.max(snap.voiceprint_score);
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(frame_sleep);
         }
         let silence = [0.0f32; FRAME_SAMPLES_10MS];
         for _ in 0..60 {
@@ -2652,7 +2660,7 @@ mod tests {
             let snap = real_diag.snapshot();
             real_max_vad = real_max_vad.max(snap.vad_probability);
             real_max_score = real_max_score.max(snap.voiceprint_score);
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(frame_sleep);
         }
         println!(
             "real_vad_smoke: emitted={real_emitted}, max_vad={real_max_vad:.3}, max_score={real_max_score:.3}"

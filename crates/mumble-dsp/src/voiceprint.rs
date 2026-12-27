@@ -37,10 +37,11 @@ const SHORT_FLUSH_MIN_SAMPLES: usize = VOICEPRINT_SHORT_FLUSH_MIN_FRAMES * 160; 
 const ONSET_MAX_WINDOW_SAMPLES: usize = 25_600; // 1.60 s @ 16 kHz
 const ONSET_RETRY_INTERVAL_FRAMES: u32 = 4; // 40 ms (< 0.80 s)
 const ONSET_RETRY_INTERVAL_LONG_FRAMES: u32 = 6; // 60 ms (>= 0.80 s)
-const PRE_VOICED_CAP_FRAMES: usize = 3; // 30 ms
-const TAKEOVER_MIN_RING_SAMPLES: usize = 110 * 160; // 1.10 s
-const TAKEOVER_SHORT_SAMPLES: usize = 60 * 160; // 0.60 s
+const PRE_VOICED_CAP_FRAMES: usize = 6; // 60 ms
+const TAKEOVER_MIN_RING_SAMPLES: usize = 120 * 160; // 1.20 s
+const TAKEOVER_SHORT_SAMPLES: usize = 80 * 160; // 0.80 s
 const TAKEOVER_RETRY_STRIDE: u32 = 3;
+const SHORT_END_NON_VOICED_FRAMES: u32 = 5; // 50 ms
 const RECENT_OWNER_TTL_FRAMES: u32 = 1_500; // 15.0 s
 const HOLD_INTERVAL_FRAMES: u32 = 30; // 300 ms
 const HOLD_MIN_RING_SAMPLES: usize = 48 * 160; // 0.48 s
@@ -48,51 +49,58 @@ const HOLD_WINDOW_SAMPLES: usize = 28_800; // 1.80 s
 const HOLD_SHORT_WINDOW_SAMPLES: usize = 12_800; // 0.80 s
 const MIN_ENROLL_PCM_FALLBACK: usize = 16_000; // 1.0 s
 const MULTIVIEW_MIN_PCM: usize = 48_000; // 3.0 s
+const SHORT_TILE_MIN_SAMPLES: usize = 14_400; // 0.90 s @ 16 kHz
+const SHORT_TILE_MAX_SAMPLES: usize = 22_400; // 1.40 s @ 16 kHz
+const SHORT_TILE_XFADE_SAMPLES: usize = 160; // 10 ms @ 16 kHz
 
 const AUTOCORR_WIN: usize = 320; // 20 ms @ 16 kHz
 const AUTOCORR_MIN_LAG: usize = 40; // ~400 Hz
 const AUTOCORR_MAX_LAG: usize = 228; // ~70 Hz
 
-/// Computes the duration-aware onset verification threshold.
-/// Short `0.40 s` onset slices have lower cosine similarity than full `>=1.50 s` windows,
-/// so the threshold smoothly ramps down by up to `0.06` below `1.50 s` without letting short
-/// impostor syllables slip through. Below `0.40 s`, early `0.24 s..0.40 s` probes tighten back
-/// up toward `threshold - 0.01` (never stricter than the full threshold).
+/// Computes the duration-aware live onset verification threshold while speech is ongoing.
+/// Because live onset retries every 40–60 ms across ongoing speech, it stays near full `t`
+/// (`0.95 * t` at `0.40 s` ramping to full `t` at `>= 0.90 s`, and tightening to `0.99 * t`
+/// for early `0.24 s` probes) so sequential peeking cannot false-accept similar-timbre
+/// impostors. Completed short phrases use `effective_ended_threshold`.
 #[inline]
 pub fn effective_onset_threshold(base_threshold: f32, active_samples: usize) -> f32 {
     let t = base_threshold.clamp(VOICEPRINT_MIN_THRESHOLD, VOICEPRINT_MAX_THRESHOLD);
-    let dur_s = active_samples as f32 / 16_000.0;
-    if dur_s < 0.40 {
-        if t <= VOICEPRINT_MIN_THRESHOLD {
-            return VOICEPRINT_MIN_THRESHOLD;
-        }
-        let early_frac = ((0.40 - dur_s) / (0.40 - 0.24)).clamp(0.0, 1.0);
-        return ((t - 0.06) + 0.05 * early_frac)
-            .clamp(VOICEPRINT_MIN_THRESHOLD, VOICEPRINT_MAX_THRESHOLD);
-    }
-    let short_frac = ((1.50 - dur_s) / (1.50 - 0.40)).clamp(0.0, 1.0);
-    (t - 0.06 * short_frac).max(VOICEPRINT_MIN_THRESHOLD)
-}
-
-/// Computes the end-of-utterance verification threshold for completed short phrases.
-/// `0.24 s..0.40 s` phrases use the `t - 0.06` short-phrase threshold once speech has ended;
-/// ultra-short `0.12 s..0.24 s` utterances ramp back up to `t - 0.02` to guard against false accepts.
-#[inline]
-pub fn effective_ended_threshold(base_threshold: f32, active_samples: usize) -> f32 {
-    let t = base_threshold.clamp(VOICEPRINT_MIN_THRESHOLD, VOICEPRINT_MAX_THRESHOLD);
-    let dur_s = active_samples as f32 / 16_000.0;
-    if dur_s >= 0.40 {
-        return effective_onset_threshold(t, active_samples);
-    }
-    if dur_s >= 0.24 {
-        return (t - 0.06).max(VOICEPRINT_MIN_THRESHOLD);
-    }
     if t <= VOICEPRINT_MIN_THRESHOLD {
         return VOICEPRINT_MIN_THRESHOLD;
     }
-    let ultra_short_frac = ((0.24 - dur_s) / (0.24 - 0.12)).clamp(0.0, 1.0);
-    ((t - 0.06) + 0.04 * ultra_short_frac)
-        .clamp(VOICEPRINT_MIN_THRESHOLD, VOICEPRINT_MAX_THRESHOLD)
+    let dur_s = active_samples as f32 / 16_000.0;
+    let scale = if dur_s < 0.40 {
+        let early_frac = ((0.40 - dur_s) / (0.40 - 0.24)).clamp(0.0, 1.0);
+        0.95 + 0.04 * early_frac
+    } else {
+        let short_frac = ((0.90 - dur_s) / (0.90 - 0.40)).clamp(0.0, 1.0);
+        1.0 - 0.05 * short_frac
+    };
+    (t * scale).clamp(VOICEPRINT_MIN_THRESHOLD, VOICEPRINT_MAX_THRESHOLD)
+}
+
+/// Computes the end-of-utterance verification threshold for completed short phrases.
+/// Evaluated once after speech ends (no sequential peeking), calibrated on real human
+/// speech: scales from `0.70 * t` at `0.40 s` to full `t` at `>= 0.90 s`, with
+/// `0.28 s..0.40 s` at `0.66 * t..0.70 * t` and `0.12 s..0.28 s` tightening to `0.78 * t`.
+#[inline]
+pub fn effective_ended_threshold(base_threshold: f32, active_samples: usize) -> f32 {
+    let t = base_threshold.clamp(VOICEPRINT_MIN_THRESHOLD, VOICEPRINT_MAX_THRESHOLD);
+    if t <= VOICEPRINT_MIN_THRESHOLD {
+        return VOICEPRINT_MIN_THRESHOLD;
+    }
+    let dur_s = active_samples as f32 / 16_000.0;
+    let scale = if dur_s >= 0.40 {
+        let short_frac = ((0.90 - dur_s) / (0.90 - 0.40)).clamp(0.0, 1.0);
+        1.0 - 0.30 * short_frac
+    } else if dur_s >= 0.28 {
+        let frac = ((dur_s - 0.28) / (0.40 - 0.28)).clamp(0.0, 1.0);
+        0.66 + 0.04 * frac
+    } else {
+        let ultra_short_frac = ((0.28 - dur_s) / (0.28 - 0.12)).clamp(0.0, 1.0);
+        0.66 + 0.12 * ultra_short_frac
+    };
+    (t * scale).clamp(VOICEPRINT_MIN_THRESHOLD, VOICEPRINT_MAX_THRESHOLD)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -264,6 +272,31 @@ fn trim_quiet_edges(pcm: &[f32]) -> &[f32] {
     &pcm[start..end]
 }
 
+/// Pads short (`< 0.71 s`) utterances by tiling whole crossfaded copies into `0.90–1.40 s`
+/// so CAM++'s 52-layer dilated Conv1d receptive field (~92 frames / 1.84 s) does not collapse
+/// into zero-padded border regions. Slices `>= 0.71 s` stay untouched (zero partial-tail bias).
+fn tile_short_pcm_for_cam(pcm: &[f32]) -> std::borrow::Cow<'_, [f32]> {
+    if pcm.len() < 320 || pcm.len() >= SHORT_TILE_MIN_SAMPLES {
+        return std::borrow::Cow::Borrowed(pcm);
+    }
+    let fade = SHORT_TILE_XFADE_SAMPLES.min(pcm.len() / 4);
+    let step = pcm.len() - fade;
+    if pcm.len() + step > SHORT_TILE_MAX_SAMPLES {
+        return std::borrow::Cow::Borrowed(pcm);
+    }
+    let mut out = Vec::with_capacity(SHORT_TILE_MAX_SAMPLES.min(pcm.len() * 4));
+    out.extend_from_slice(pcm);
+    while out.len() < SHORT_TILE_MIN_SAMPLES && out.len() + step <= SHORT_TILE_MAX_SAMPLES {
+        let start = out.len() - fade;
+        for i in 0..fade {
+            let alpha = i as f32 / fade as f32;
+            out[start + i] = out[start + i] * (1.0 - alpha) + pcm[i] * alpha;
+        }
+        out.extend_from_slice(&pcm[fade..]);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn compute_enroll_profile(
     runner: &mut CamPlusRunner,
     pcm: &[f32],
@@ -321,8 +354,9 @@ fn run_verify_job(
         cancel.is_some_and(|(gen_atom, expected)| gen_atom.load(Ordering::Acquire) != expected)
     };
     if let Some(slice) = short_pcm_16k {
+        let tiled_short = tile_short_pcm_for_cam(slice);
         let short_sim = runner
-            .embed_16k_cancellable(slice, cancel)
+            .embed_16k_cancellable(tiled_short.as_ref(), cancel)
             .map(|emb| profile.cosine_similarity(&emb));
         if (!is_hold && short_sim.is_some_and(|s| s >= short_thresh))
             || (is_hold && short_sim.is_some_and(|s| s < short_thresh))
@@ -332,13 +366,15 @@ fn run_verify_job(
         if is_stale() {
             return (None, None);
         }
+        let tiled_full = tile_short_pcm_for_cam(pcm_16k);
         let full_sim = runner
-            .embed_16k_cancellable(pcm_16k, cancel)
+            .embed_16k_cancellable(tiled_full.as_ref(), cancel)
             .map(|emb| profile.cosine_similarity(&emb));
         (full_sim, short_sim)
     } else {
+        let tiled_full = tile_short_pcm_for_cam(pcm_16k);
         let full_sim = runner
-            .embed_16k_cancellable(pcm_16k, cancel)
+            .embed_16k_cancellable(tiled_full.as_ref(), cancel)
             .map(|emb| profile.cosine_similarity(&emb));
         (full_sim, None)
     }
@@ -921,6 +957,10 @@ impl VoiceprintEngine {
             let sample_rms = frame_rms.min(0.05);
             if self.noise_rms_floor <= 0.0 {
                 self.noise_rms_floor = sample_rms;
+            } else if sample_rms >= self.noise_rms_floor * 3.0 {
+                // Slow upward slew on sudden bursts so speech onset during Silero warmup never
+                // drags burst_floor above speech, while sustained new fan noise still adapts.
+                self.noise_rms_floor = self.noise_rms_floor * 0.995 + sample_rms * 0.005;
             } else {
                 self.noise_rms_floor = self.noise_rms_floor * 0.95 + sample_rms * 0.05;
             }
@@ -980,10 +1020,11 @@ impl VoiceprintEngine {
             } else {
                 effective_onset_threshold(t, samples)
             };
-            if has_recent_owner {
+            if ended && has_recent_owner {
                 let dur_s = samples as f32 / 16_000.0;
-                let bonus = 0.03 * ((1.50 - dur_s) / (1.50 - 0.24)).clamp(0.0, 1.0);
-                (base_eff - bonus).max(VOICEPRINT_MIN_THRESHOLD)
+                let bonus = 0.03 * ((0.85 - dur_s) / (0.85 - 0.24)).clamp(0.0, 1.0);
+                let floor = base_eff.min(0.27f32.max(VOICEPRINT_MIN_THRESHOLD));
+                (base_eff - bonus).max(floor)
             } else {
                 base_eff
             }
@@ -1016,8 +1057,7 @@ impl VoiceprintEngine {
                     } else {
                         None
                     };
-                    let short_thresh =
-                        (effective_onset_threshold(t, TAKEOVER_SHORT_SAMPLES) + 0.03).min(0.85);
+                    let short_thresh = (t + 0.02).min(0.85);
                     self.frames_since_dispatch = 0;
                     self.last_dispatched_samples = ring_len;
                     if self.sync_mode {
@@ -1109,7 +1149,7 @@ impl VoiceprintEngine {
             }
         } else if !gate_currently_open
             && !is_voiced
-            && self.non_voiced_frames >= 2
+            && self.non_voiced_frames >= SHORT_END_NON_VOICED_FRAMES
             && self.speech_ring.len() >= SHORT_FLUSH_MIN_SAMPLES
         {
             let ring_len = self.speech_ring.len();
@@ -1182,6 +1222,7 @@ impl VoiceprintEngine {
         let eff_onset = eff_for(eff_samples, self.utterance_ended);
         let eff_hold =
             (effective_onset_threshold(t, self.verified_samples.max(HOLD_MIN_RING_SAMPLES)) - 0.08)
+                .min(base_eff - 0.04)
                 .max(0.22);
         let onset_ok = self.has_utterance_score && self.verified_score >= eff_onset;
         let hold_ok =
@@ -1197,7 +1238,8 @@ impl VoiceprintEngine {
             && self.has_utterance_score
             && !onset_ok
             && self.verified_samples >= 6_400
-            && self.verified_score < (t - 0.14).max(0.22)
+            && self.verified_score
+                < (effective_ended_threshold(t, self.verified_samples) - 0.08).max(0.22)
         {
             self.recent_owner_ttl_frames = 0;
         }
@@ -1296,10 +1338,11 @@ mod tests {
     #[test]
     fn effective_onset_threshold_monotonic_and_bounded() {
         let short = effective_onset_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 6_400); // 0.40 s
-        let mid = effective_onset_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 15_200); // 0.95 s
-        let full = effective_onset_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 24_000); // 1.50 s
+        let mid = effective_onset_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 10_400); // 0.65 s
+        let full = effective_onset_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 14_400); // 0.90 s
         let longer = effective_onset_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 40_000); // 2.50 s
-        assert!((short - (DEFAULT_VOICEPRINT_THRESHOLD - 0.06)).abs() < 1e-5);
+        assert!((short - (DEFAULT_VOICEPRINT_THRESHOLD * 0.95)).abs() < 1e-5);
+        assert!((mid - (DEFAULT_VOICEPRINT_THRESHOLD * 0.975)).abs() < 1e-5);
         assert!(short < mid && mid < full);
         assert!((full - DEFAULT_VOICEPRINT_THRESHOLD).abs() < 1e-5);
         assert!((longer - DEFAULT_VOICEPRINT_THRESHOLD).abs() < 1e-5);
@@ -1397,14 +1440,18 @@ mod tests {
         let early = effective_onset_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 3_840); // 0.24 s
         let mid_early = effective_onset_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 5_120); // 0.32 s
         let at_400ms = effective_onset_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 6_400); // 0.40 s
-        let full = effective_onset_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 24_000); // 1.50 s
+        let full = effective_onset_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 14_400); // 0.90 s
         assert!(
-            (early - (DEFAULT_VOICEPRINT_THRESHOLD - 0.01)).abs() < 1e-5,
-            "expected 0.24s threshold ~0.45, got {early}"
+            (early - (DEFAULT_VOICEPRINT_THRESHOLD * 0.99)).abs() < 1e-5,
+            "expected 0.24s threshold ~0.4554, got {early}"
         );
         assert!(
-            (at_400ms - (DEFAULT_VOICEPRINT_THRESHOLD - 0.06)).abs() < 1e-5,
-            "expected 0.40s threshold ~0.40, got {at_400ms}"
+            (mid_early - (DEFAULT_VOICEPRINT_THRESHOLD * 0.97)).abs() < 1e-5,
+            "expected 0.32s threshold ~0.4462, got {mid_early}"
+        );
+        assert!(
+            (at_400ms - (DEFAULT_VOICEPRINT_THRESHOLD * 0.95)).abs() < 1e-5,
+            "expected 0.40s threshold ~0.4370, got {at_400ms}"
         );
         assert!(
             early > mid_early && mid_early > at_400ms && early < full,
@@ -1430,15 +1477,15 @@ mod tests {
         for (i, s) in energetic.iter_mut().enumerate() {
             *s = 0.08 * (std::f32::consts::TAU * 180.0 * i as f32 / 16_000.0).sin();
         }
-        // Simulate 4 ramping onset frames (vad_prob >= 0.15) arriving before VAD crosses 0.30; capped at 3.
-        for _ in 0..4 {
+        // Simulate 8 ramping onset frames (vad_prob >= 0.15) arriving before VAD crosses 0.30; capped at PRE_VOICED_CAP_FRAMES (6).
+        for _ in 0..8 {
             let _ = eng.evaluate_16k(&energetic, 0.18, -25.0, DEFAULT_VOICEPRINT_THRESHOLD, false);
         }
         let _ = eng.evaluate_16k(&energetic, 0.90, -25.0, DEFAULT_VOICEPRINT_THRESHOLD, false);
         assert_eq!(
             eng.speech_ring.len(),
-            4 * 160,
-            "expected 3 capped pre-voiced frames + 1 voiced frame (640 samples)"
+            (PRE_VOICED_CAP_FRAMES + 1) * 160,
+            "expected 6 capped pre-voiced frames + 1 voiced frame (1120 samples)"
         );
 
         // Silence before voiced frame must clear pre_voiced buffer
@@ -1482,20 +1529,20 @@ mod tests {
             *s = 0.08 * (std::f32::consts::TAU * 180.0 * i as f32 / 16_000.0).sin();
         }
         // Energetic speech onset (> 3x ambient noise floor) during Silero 32 ms chunk warmup
-        // is captured up to PRE_VOICED_CAP_FRAMES (3 frames).
-        for _ in 0..4 {
+        // is captured up to PRE_VOICED_CAP_FRAMES (6 frames).
+        for _ in 0..8 {
             let _ = eng.evaluate_16k(&voiced, 0.02, -25.0, DEFAULT_VOICEPRINT_THRESHOLD, false);
         }
         assert_eq!(
             eng.pre_voiced.len(),
             PRE_VOICED_CAP_FRAMES,
-            "energetic onset burst during VAD warmup should fill up to 3 pre_voiced frames"
+            "energetic onset burst during VAD warmup should fill up to 6 pre_voiced frames"
         );
         let _ = eng.evaluate_16k(&voiced, 0.90, -25.0, DEFAULT_VOICEPRINT_THRESHOLD, false);
         assert_eq!(
             eng.speech_ring.len(),
             (PRE_VOICED_CAP_FRAMES + 1) * 160,
-            "expected 3 burst pre_voiced frames + 1 voiced frame"
+            "expected 6 burst pre_voiced frames + 1 voiced frame"
         );
     }
 
@@ -1669,17 +1716,33 @@ mod tests {
         let _ = eng.evaluate_16k(&[0.0; 160], 0.05, -80.0, DEFAULT_VOICEPRINT_THRESHOLD, false);
         assert!(eng.recent_owner_ttl_frames > 0);
 
-        // Short 0.40s follow-up: base_eff = 0.40, continuity bonus ~0.026 -> 0.38 passes.
+        // Short 0.40s ended follow-up: ended base_eff = 0.322, continuity bonus ~0.022 -> 0.31 passes on 5th quiet frame.
         eng.speech_ring = vec![0.1; 6_400];
         eng.last_dispatched_samples = 6_400;
         eng.has_utterance_score = true;
-        eng.verified_score = 0.38;
+        eng.verified_score = 0.31;
         eng.verified_samples = 6_400;
-        let r_short = eng.evaluate_16k(&[0.0; 160], 0.05, -80.0, DEFAULT_VOICEPRINT_THRESHOLD, false);
-        let r_short_end = eng.evaluate_16k(&[0.0; 160], 0.05, -80.0, DEFAULT_VOICEPRINT_THRESHOLD, false);
-        assert!(r_short_end.onset_ok || r_short.onset_ok, "expected continuity bonus to pass 0.38 short follow-up");
+        let mut r_short_end =
+            eng.evaluate_16k(&[0.0; 160], 0.05, -80.0, DEFAULT_VOICEPRINT_THRESHOLD, false);
+        assert!(!r_short_end.onset_ok, "live 0.40s at 0.31 must wait until end-flush confirms pause");
+        for _ in 1..SHORT_END_NON_VOICED_FRAMES {
+            r_short_end =
+                eng.evaluate_16k(&[0.0; 160], 0.05, -80.0, DEFAULT_VOICEPRINT_THRESHOLD, false);
+        }
+        assert!(r_short_end.onset_ok, "expected continuity bonus to pass 0.31 ended short follow-up");
 
-        // Low-scoring impostor (>= 0.40s, score < t - 0.14 = 0.32) immediately clears TTL.
+        // 0.90s live follow-up receives zero continuity bonus (base_eff = 0.460 -> 0.44 stays gated).
+        eng.reset_utterance();
+        eng.speech_ring = vec![0.1; 14_400];
+        eng.last_dispatched_samples = 14_400;
+        eng.has_utterance_score = true;
+        eng.verified_score = 0.44;
+        eng.verified_samples = 14_400;
+        let r_long = eng.evaluate_16k(&frame, 0.90, -20.0, DEFAULT_VOICEPRINT_THRESHOLD, false);
+        assert!(!r_long.onset_ok, "0.90s follow-up must not receive continuity bonus");
+        assert!(eng.recent_owner_ttl_frames > 0, "borderline 0.44 >= 0.380 should not clear TTL");
+
+        // Low-scoring impostor (>= 0.40s, score < (effective_ended_threshold - 0.08).max(0.22) = 0.242) immediately clears TTL.
         eng.reset_utterance();
         eng.speech_ring = vec![0.1; 6_400];
         eng.last_dispatched_samples = 6_400;
@@ -1710,28 +1773,37 @@ mod tests {
             let r = eng.evaluate_16k(&frame, 0.90, -20.0, DEFAULT_VOICEPRINT_THRESHOLD, false);
             assert!(r.score < 0.0, "frame {i} should not dispatch before speech ends");
         }
-        // 2 trailing quiet frames flush end-of-utterance verification immediately
-        let _ = eng.evaluate_16k(&[0.0; 160], 0.05, -80.0, DEFAULT_VOICEPRINT_THRESHOLD, false);
-        let r2 = eng.evaluate_16k(&[0.0; 160], 0.05, -80.0, DEFAULT_VOICEPRINT_THRESHOLD, false);
+        // First 4 trailing quiet frames wait for SHORT_END_NON_VOICED_FRAMES (50 ms)
+        for i in 1..SHORT_END_NON_VOICED_FRAMES {
+            let r = eng.evaluate_16k(&[0.0; 160], 0.05, -80.0, DEFAULT_VOICEPRINT_THRESHOLD, false);
+            assert!(r.score < 0.0, "quiet frame {i} should not flush before 50ms pause");
+        }
+        let r_flush = eng.evaluate_16k(&[0.0; 160], 0.05, -80.0, DEFAULT_VOICEPRINT_THRESHOLD, false);
         assert!(
-            r2.score >= 0.0,
-            "expected short 160ms utterance to flush verification after 2 quiet frames, got {}",
-            r2.score
+            r_flush.score >= 0.0,
+            "expected short 160ms utterance to flush verification after 5 quiet frames, got {}",
+            r_flush.score
         );
     }
 
     #[test]
     fn effective_ended_threshold_covers_short_phrases_safely() {
-        let e_120 = effective_ended_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 1_920);
-        let e_180 = effective_ended_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 2_880);
-        let e_240 = effective_ended_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 3_840);
-        let e_400 = effective_ended_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 6_400);
-        let e_1500 = effective_ended_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 24_000);
-        assert!((e_120 - (DEFAULT_VOICEPRINT_THRESHOLD - 0.02)).abs() < 1e-5);
-        assert!((e_180 - (DEFAULT_VOICEPRINT_THRESHOLD - 0.04)).abs() < 1e-5);
-        assert!((e_240 - (DEFAULT_VOICEPRINT_THRESHOLD - 0.06)).abs() < 1e-5);
-        assert!((e_400 - (DEFAULT_VOICEPRINT_THRESHOLD - 0.06)).abs() < 1e-5);
-        assert!((e_1500 - DEFAULT_VOICEPRINT_THRESHOLD).abs() < 1e-5);
+        let e_120 = effective_ended_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 1_920); // 0.12 s
+        let e_200 = effective_ended_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 3_200); // 0.20 s
+        let e_280 = effective_ended_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 4_480); // 0.28 s
+        let e_400 = effective_ended_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 6_400); // 0.40 s
+        let e_650 = effective_ended_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 10_400); // 0.65 s
+        let e_900 = effective_ended_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 14_400); // 0.90 s
+        assert!((e_120 - (DEFAULT_VOICEPRINT_THRESHOLD * 0.78)).abs() < 1e-5);
+        assert!((e_200 - (DEFAULT_VOICEPRINT_THRESHOLD * 0.72)).abs() < 1e-5);
+        assert!((e_280 - (DEFAULT_VOICEPRINT_THRESHOLD * 0.66)).abs() < 1e-5);
+        assert!((e_400 - (DEFAULT_VOICEPRINT_THRESHOLD * 0.70)).abs() < 1e-5);
+        assert!((e_650 - (DEFAULT_VOICEPRINT_THRESHOLD * 0.85)).abs() < 1e-5);
+        assert!((e_900 - DEFAULT_VOICEPRINT_THRESHOLD).abs() < 1e-5);
+        assert!(
+            e_400 < effective_onset_threshold(DEFAULT_VOICEPRINT_THRESHOLD, 6_400),
+            "ended 0.40s threshold must stay looser than live sequential-peeking onset threshold"
+        );
         assert_eq!(
             effective_ended_threshold(VOICEPRINT_MIN_THRESHOLD, 1_920),
             VOICEPRINT_MIN_THRESHOLD
@@ -1750,7 +1822,7 @@ mod tests {
         eng.set_profile(Some(profile));
         eng.speech_ring = vec![0.1; 3_840];
         eng.has_utterance_score = true;
-        eng.verified_score = 0.42;
+        eng.verified_score = 0.34;
         eng.verified_samples = 3_840;
         eng.last_dispatched_samples = 3_840;
 
@@ -1758,21 +1830,61 @@ mod tests {
         for (i, s) in voiced.iter_mut().enumerate() {
             *s = 0.15 * (std::f32::consts::TAU * 160.0 * i as f32 / 16_000.0).sin();
         }
-        // While ongoing speech continues, 0.24s requires 0.45 -> 0.42 stays gated
+        // While ongoing speech continues, live 0.24s requires 0.4416 -> 0.34 stays gated
         let r_live = eng.evaluate_16k(&voiced, 0.90, -20.0, DEFAULT_VOICEPRINT_THRESHOLD, false);
         assert!(!r_live.onset_ok);
         // Set exact length back to match last_dispatched_samples (no new audio to re-infer)
         eng.speech_ring.truncate(3_840);
         eng.last_dispatched_samples = 3_840;
-        eng.verified_score = 0.42;
+        eng.verified_score = 0.34;
         eng.verified_samples = 3_840;
 
-        let _ = eng.evaluate_16k(&[0.0; 160], 0.05, -80.0, DEFAULT_VOICEPRINT_THRESHOLD, false);
-        let r_end = eng.evaluate_16k(&[0.0; 160], 0.05, -80.0, DEFAULT_VOICEPRINT_THRESHOLD, false);
+        // Ended 0.24s requires 0.3174 -> 0.34 opens on the 5th quiet frame (SHORT_END_NON_VOICED_FRAMES)
+        let mut r_end = r_live;
+        for _ in 0..SHORT_END_NON_VOICED_FRAMES {
+            r_end = eng.evaluate_16k(&[0.0; 160], 0.05, -80.0, DEFAULT_VOICEPRINT_THRESHOLD, false);
+        }
         assert!(
             r_end.onset_ok,
-            "once 0.24s utterance ends, 0.42 >= 0.40 ended threshold must open gate"
+            "once 0.24s utterance ends, 0.34 >= 0.3174 ended threshold must open gate"
         );
+    }
+
+    #[test]
+    fn tile_short_pcm_for_cam_tiles_only_sub_710ms_whole_copies() {
+        use std::borrow::Cow;
+
+        let tiny = vec![0.5f32; 319];
+        assert!(matches!(tile_short_pcm_for_cam(&tiny), Cow::Borrowed(_)));
+
+        let s_240 = vec![1.0f32; 3_840];
+        let t_240 = tile_short_pcm_for_cam(&s_240);
+        assert!(matches!(t_240, Cow::Owned(_)));
+        assert_eq!(t_240.len(), 14_880); // 4x whole copies with 3x160 crossfade overlap
+        assert!(t_240.iter().all(|&v| (v - 1.0).abs() < 1e-5));
+
+        let s_400 = vec![1.0f32; 6_400];
+        let t_400 = tile_short_pcm_for_cam(&s_400);
+        assert!(matches!(t_400, Cow::Owned(_)));
+        assert_eq!(t_400.len(), 18_880); // 3x whole copies with 2x160 overlap
+
+        let s_600 = vec![1.0f32; 9_600];
+        let t_600 = tile_short_pcm_for_cam(&s_600);
+        assert!(matches!(t_600, Cow::Owned(_)));
+        assert_eq!(t_600.len(), 19_040); // 2x whole copies with 1x160 overlap
+
+        let s_700 = vec![1.0f32; 11_200];
+        let t_700 = tile_short_pcm_for_cam(&s_700);
+        assert!(matches!(t_700, Cow::Owned(_)));
+        assert_eq!(t_700.len(), 22_240); // 2x whole copies <= 22_400
+
+        for untouched_len in [11_360usize, 12_000, 16_000] {
+            let s = vec![0.25f32; untouched_len];
+            assert!(
+                matches!(tile_short_pcm_for_cam(&s), Cow::Borrowed(_)),
+                "len {untouched_len} must stay borrowed untouched"
+            );
+        }
     }
 
     #[cfg(test)]
