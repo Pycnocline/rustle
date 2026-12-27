@@ -2209,6 +2209,86 @@ fn slint_ui_interactive_and_visual_screenshots() {
         read_settings_from_ui(&app, &legacy_cfg, &snap.devices, &snap, &legacy_choices);
     assert!(!legacy_audio.voiceprint_enabled);
 
+    // Causal TSE settings round-trip and live runtime status formatting
+    {
+        let mut tse_cfg = cfg.clone();
+        tse_cfg
+            .audio
+            .set_voiceprint_mode(mumble_core::ConfigVoiceprintMode::CausalTse);
+        tse_cfg.audio.tse_device = mumble_core::ConfigTseDevice::Auto;
+        tse_cfg.audio.tse_campp_guard = true;
+        tse_cfg.audio.tse_chunk_frames = 5;
+        tse_cfg.audio.tse_custom_mirror_url = String::new();
+        let tse_choices =
+            open_settings_modal(&app, &tse_cfg, &snap.devices, &snap, &cert_tmp_dir);
+        assert_eq!(app.get_set_vp_mode_idx(), 2);
+        assert!(app.get_set_vp_enabled());
+        assert!(app.get_set_tse_campp_guard());
+        assert_eq!(app.get_set_tse_device_idx(), 0);
+        assert_eq!(app.get_set_tse_chunk_idx(), 1);
+        assert!(!app.get_set_tse_assets_ready());
+        assert!(!app.get_set_vp_has_ref_wav());
+
+        app.set_set_tse_device_idx(2); // DirectMlFp16
+        app.set_set_tse_chunk_idx(0); // 24 ms / 3 frames
+        app.set_set_tse_campp_guard(false);
+        app.set_set_tse_mirror_url("  https://mirror.example.cn/voxlock  ".into());
+        let (saved_tse, ..) =
+            read_settings_from_ui(&app, &tse_cfg, &snap.devices, &snap, &tse_choices);
+        assert_eq!(
+            saved_tse.effective_voiceprint_mode(),
+            mumble_core::ConfigVoiceprintMode::CausalTse
+        );
+        assert_eq!(saved_tse.tse_device, mumble_core::ConfigTseDevice::DirectMlFp16);
+        assert_eq!(saved_tse.tse_chunk_frames, 3);
+        assert!(!saved_tse.tse_campp_guard);
+        assert_eq!(
+            saved_tse.tse_custom_mirror_url,
+            "https://mirror.example.cn/voxlock"
+        );
+        let preview_tse = mumble_win::app_ui::read_audio_preview_from_ui(&app, &tse_cfg.audio);
+        assert_eq!(
+            preview_tse.effective_voiceprint_mode(),
+            mumble_core::ConfigVoiceprintMode::CausalTse
+        );
+        assert_eq!(
+            preview_tse.tse_device,
+            mumble_core::ConfigTseDevice::DirectMlFp16
+        );
+        assert_eq!(preview_tse.tse_chunk_frames, 3);
+        assert!(!preview_tse.tse_campp_guard);
+        assert_eq!(
+            preview_tse.tse_custom_mirror_url,
+            "https://mirror.example.cn/voxlock"
+        );
+
+        let mut tse_diag = mumble_core::AudioDiagnosticsSnapshot {
+            tse_status: mumble_core::TseBackendStatus::ActiveCpu as u8,
+            tse_rtf_x1000: 420,
+            tse_latency_ms: 40,
+            tse_overruns: 0,
+            ..Default::default()
+        };
+        app.invoke_apply_language(true);
+        sync_mic_monitor(&app, &tse_diag, true);
+        let cpu_txt = app.get_set_tse_runtime_status();
+        assert!(cpu_txt.contains("CPU (INT8)"), "got: {cpu_txt}");
+        assert!(cpu_txt.contains("0.42x"), "got: {cpu_txt}");
+        assert!(cpu_txt.contains("40 ms"), "got: {cpu_txt}");
+
+        tse_diag.tse_status = mumble_core::TseBackendStatus::ActiveDirectMl as u8;
+        tse_diag.tse_rtf_x1000 = 180;
+        tse_diag.tse_latency_ms = 24;
+        tse_diag.tse_overruns = 2;
+        app.invoke_apply_language(false);
+        sync_mic_monitor(&app, &tse_diag, true);
+        let dml_txt = app.get_set_tse_runtime_status();
+        assert!(dml_txt.contains("GPU DirectML (FP16)"), "got: {dml_txt}");
+        assert!(dml_txt.contains("0.18x"), "got: {dml_txt}");
+        assert!(dml_txt.contains("overruns 2"), "got: {dml_txt}");
+        app.invoke_apply_language(true);
+    }
+
     // 5. User modal: screenshot 9 (Light ZH, avatar, 0..200% slider, Comfort Window, Ignore)
     app.invoke_apply_theme(false);
     app.invoke_apply_language(true);

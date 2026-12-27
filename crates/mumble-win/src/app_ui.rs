@@ -2,16 +2,18 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mumble_core::cert::regenerate_client_identity;
 use mumble_core::{
     AclView, AppConfig, AudioDiagnosticsSnapshot, AudioSettings, BanView, ChannelView, ChatEntry,
-    ChatImage, ChatMessageTarget, ChatTargetMode, ConfigTransmitMode, ContextActionScope,
-    CoreCommand, CoreEngine, CueKind, DecodedAvatar, PttKeyBind, SavedServer, ShortcutsConfig,
-    TofuDecision, UiLanguage, UiSnapshot, UiTheme, UserRxNsOverride, UserRxPrefs,
-    UserSpatialSeatOverride, UserView, WhisperTargetMode, build_mumble_url, decode_chat_image,
-    decode_chat_image_full_rgba, encode_embedded_image_data_uri, expand_rich_editor_images,
-    ExtractedRichImage, parse_mumble_url, prepare_upload_avatar_png, strip_rich_editor_image_refs,
+    ChatImage, ChatMessageTarget, ChatTargetMode, ConfigTransmitMode, ConfigVoiceprintMode,
+    ContextActionScope, CoreCommand, CoreEngine, CueKind, DecodedAvatar, ExtractedRichImage,
+    PttKeyBind, SavedServer, ShortcutsConfig, TofuDecision, UiLanguage, UiSnapshot, UiTheme,
+    UserRxNsOverride, UserRxPrefs, UserSpatialSeatOverride, UserView, WhisperTargetMode,
+    build_mumble_url, decode_chat_image, decode_chat_image_full_rgba,
+    encode_embedded_image_data_uri, expand_rich_editor_images, parse_mumble_url,
+    prepare_upload_avatar_png, strip_rich_editor_image_refs, tse_dir,
 };
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{
@@ -20,8 +22,9 @@ use slint::{
 };
 
 use crate::file_dialog::{
-    MAX_CLIP_IMAGES, is_supported_image_ext, parse_dropped_shortcut_url, pick_audio_file,
-    pick_image_file, read_clipboard_media, save_image_file, write_clipboard_text,
+    MAX_CLIP_IMAGES, is_supported_image_ext, open_directory_in_explorer,
+    parse_dropped_shortcut_url, pick_audio_file, pick_image_file, pick_tse_asset_file,
+    read_clipboard_media, save_image_file, write_clipboard_text,
 };
 use crate::i18n::{
     format_connection_status, format_connection_tooltip, format_diag_line, format_diag_tooltip,
@@ -62,11 +65,12 @@ pub fn sync_model_rc<T: Clone + PartialEq + 'static>(
 pub use crate::ui_modals::{
     COMFORT_CHOICES, DEESSER_CHOICES, LUFS_SPEED_CHOICES, MicMonitorCache, RX_EQ_CHOICES,
     RX_NS_CHOICES, SHORTCUT_KEY_CHOICES, SPATIAL_COOLDOWN_CHOICES, SPATIAL_MODE_CHOICES,
-    SPATIAL_STRENGTH_CHOICES, TX_MODE_LABELS, TX_NS_CHOICES, TX_REDUNDANCY_CHOICES,
-    USER_NS_LABELS, USER_SPATIAL_SEAT_CHOICES, USER_VOL_CHOICES, apply_audio_preset_to_ui,
-    apply_captured_shortcut_bind, apply_desc_format_snippet, bind_from_hotkey_idx,
-    build_rich_block_models, chat_image_to_slint, child_channel_ids, decoded_avatar_to_slint,
-    fill_connect_fields_from_bookmark, format_acl_rule_model, format_ban_duration,
+    SPATIAL_STRENGTH_CHOICES, TSE_CHUNK_CHOICES, TSE_DEVICE_CHOICES, TX_MODE_LABELS, TX_NS_CHOICES,
+    TX_REDUNDANCY_CHOICES, USER_NS_LABELS, USER_SPATIAL_SEAT_CHOICES, USER_VOL_CHOICES,
+    VP_MODE_LABELS, apply_audio_preset_to_ui, apply_captured_shortcut_bind,
+    apply_desc_format_snippet, bind_from_hotkey_idx, build_rich_block_models, chat_image_to_slint,
+    child_channel_ids, decoded_avatar_to_slint, fill_connect_fields_from_bookmark,
+    format_acl_rule_model, format_ban_duration, format_tse_runtime_status,
     format_user_badges_summary, format_user_badges_summary_i18n, format_user_stats,
     format_user_telemetry, format_user_telemetry_i18n, hotkey_idx_from_bind,
     is_channel_descendant, localize_server_list_error, name_initial, open_channel_modal,
@@ -80,8 +84,9 @@ pub use crate::ui_modals::{
     sync_channel_modal_parent_list, sync_cue_rows, sync_detail_modal, sync_known_certs_model,
     sync_mic_monitor, sync_mic_monitor_cached, sync_own_comment_preview, sync_server_hub_models,
     sync_settings_channel_list, sync_settings_choice_labels, sync_settings_device_models,
-    sync_settings_server_limits, sync_troubleshooting_summary, sync_user_modal_channel_list,
-    sync_user_modal_live, sync_user_stats_text,
+    sync_settings_server_limits, sync_troubleshooting_summary, sync_tse_inventory_ui,
+    sync_user_modal_channel_list, sync_user_modal_live, sync_user_stats_text, tse_chunk_from_idx,
+    tse_chunk_to_idx, tse_device_from_idx, tse_device_to_idx,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,6 +244,7 @@ pub struct UiState {
     pub last_preview_audio: Option<AudioSettings>,
     pub mic_monitor_cache: MicMonitorCache,
     pub vp_enroll_seen_active: bool,
+    pub tse_download_cancel: Option<Arc<AtomicBool>>,
     pub last_um_telemetry: String,
     pub last_um_in_comfort: bool,
     pub last_settings_devices: (Vec<String>, Vec<String>),
@@ -298,6 +304,7 @@ impl Default for UiState {
             last_preview_audio: None,
             mic_monitor_cache: MicMonitorCache::default(),
             vp_enroll_seen_active: false,
+            tse_download_cancel: None,
             last_um_telemetry: String::new(),
             last_um_in_comfort: false,
             last_settings_devices: (Vec::new(), Vec::new()),
@@ -3269,7 +3276,6 @@ impl UiRuntime {
             let sel_bm = self.state.borrow().selected_bookmark;
             sync_bookmarks_model(app, cfg, snap, sel_bm);
         } else if modal == "settings" {
-            let _ = cfg_dir;
             let in_ids: Vec<String> = snap.devices.inputs.iter().map(|d| d.id.clone()).collect();
             let out_ids: Vec<String> = snap.devices.outputs.iter().map(|d| d.id.clone()).collect();
             let devs_changed = {
@@ -3289,6 +3295,7 @@ impl UiRuntime {
             }
             sync_settings_device_models(app, &snap.devices, cfg, true);
             sync_settings_server_limits(app, cfg, snap, zh, true);
+            sync_tse_inventory_ui(app, cfg_dir, tse_device_from_idx(app.get_set_tse_device_idx()), zh);
             let prev_has = app.get_set_vp_has_profile();
             let has_vp = cfg
                 .audio
@@ -3319,9 +3326,17 @@ impl UiRuntime {
                 finished
             };
             if (!prev_has || vp_just_finished) && has_vp {
-                app.set_set_vp_enabled(true);
-            } else if !has_vp && app.get_set_vp_enabled() {
+                if app.get_set_vp_mode_idx() == 0 {
+                    app.set_set_vp_mode_idx(1);
+                    let choices = self.state.borrow().settings_choices.clone();
+                    sync_settings_choice_labels(app, &choices, zh);
+                }
+                app.set_set_vp_enabled(app.get_set_vp_mode_idx() != 0);
+            } else if !has_vp && app.get_set_vp_mode_idx() == 1 {
+                app.set_set_vp_mode_idx(0);
                 app.set_set_vp_enabled(false);
+                let choices = self.state.borrow().settings_choices.clone();
+                sync_settings_choice_labels(app, &choices, zh);
             }
             if vp_just_finished && has_vp {
                 app.set_set_vp_thresh_pct(
@@ -3630,19 +3645,24 @@ impl UiRuntime {
                             });
                         }
                         let vp_profile = if in_settings {
-                            Some(c.with_config(|cfg| {
-                                cfg.audio
-                                    .speaker_profile
-                                    .as_ref()
-                                    .filter(|p| p.is_valid())
-                                    .map(|p| (p.sample_frames as i32, cfg.audio.voiceprint_threshold))
-                            }))
+                            Some((
+                                c.config_dir().to_path_buf(),
+                                c.with_config(|cfg| {
+                                    cfg.audio
+                                        .speaker_profile
+                                        .as_ref()
+                                        .filter(|p| p.is_valid())
+                                        .map(|p| {
+                                            (p.sample_frames as i32, cfg.audio.voiceprint_threshold)
+                                        })
+                                }),
+                            ))
                         } else {
                             None
                         };
                         (active, diag, user_tele, vp_profile)
                     };
-                    if let Some(frames_opt) = vp_profile {
+                    if let Some((cfg_dir, frames_opt)) = vp_profile {
                         let finished = {
                             let mut st = state_tick.borrow_mut();
                             let prev = st.vp_enroll_seen_active;
@@ -3653,7 +3673,18 @@ impl UiRuntime {
                             app.set_set_vp_has_profile(true);
                             app.set_set_vp_legacy(false);
                             app.set_set_vp_frames(frames);
-                            app.set_set_vp_enabled(true);
+                            if app.get_set_vp_mode_idx() == 0 {
+                                app.set_set_vp_mode_idx(1);
+                                let choices = state_tick.borrow().settings_choices.clone();
+                                sync_settings_choice_labels(&app, &choices, zh);
+                            }
+                            app.set_set_vp_enabled(app.get_set_vp_mode_idx() != 0);
+                            sync_tse_inventory_ui(
+                                &app,
+                                &cfg_dir,
+                                tse_device_from_idx(app.get_set_tse_device_idx()),
+                                zh,
+                            );
                             app.set_set_vp_thresh_pct(
                                 (thresh.clamp(
                                     mumble_core::VOICEPRINT_MIN_THRESHOLD,
@@ -3778,16 +3809,19 @@ impl UiRuntime {
             if profile_changed {
                 revert_audio.voiceprint_threshold = cur_cfg.audio.voiceprint_threshold;
             }
-            revert_audio.voiceprint_enabled = if cur_cfg
+            let eff_mode = cur_cfg.audio.effective_voiceprint_mode();
+            if cur_cfg
                 .audio
                 .speaker_profile
                 .as_ref()
                 .is_some_and(mumble_core::ConfigSpeakerVoiceprint::is_valid)
             {
-                cur_cfg.audio.voiceprint_enabled
+                revert_audio.set_voiceprint_mode(eff_mode);
+            } else if eff_mode == ConfigVoiceprintMode::CausalTse {
+                revert_audio.set_voiceprint_mode(ConfigVoiceprintMode::CausalTse);
             } else {
-                false
-            };
+                revert_audio.set_voiceprint_mode(ConfigVoiceprintMode::Off);
+            }
             let orig_vol = revert_audio.master_volume;
             c.send(CoreCommand::PreviewAudioSettings(revert_audio));
             let orig_pct = (orig_vol * 100.0).round();
@@ -3808,6 +3842,9 @@ impl UiRuntime {
 
     pub fn stop_timers_and_preview(&self) {
         self.diag_timer.stop();
+        if let Some(flag) = self.state.borrow().tse_download_cancel.as_ref() {
+            flag.store(true, Ordering::Relaxed);
+        }
         let app_opt = self.app_weak.upgrade();
         self.cleanup_settings_modal_on_dismiss(app_opt.as_ref());
     }
@@ -4132,6 +4169,12 @@ pub fn bind_app_window(
                     let diag = c.diagnostics_snapshot();
                     let active = c.is_audio_active();
                     sync_settings_choice_labels(&app, &choices, zh);
+                    sync_tse_inventory_ui(
+                        &app,
+                        c.config_dir(),
+                        tse_device_from_idx(app.get_set_tse_device_idx()),
+                        zh,
+                    );
                     c.with_snapshot(|snap| {
                         sync_settings_device_models(&app, &snap.devices, &cfg, true);
                         sync_settings_server_limits(&app, &cfg, snap, zh, true);
@@ -6471,6 +6514,15 @@ pub fn bind_app_window(
         app.on_preview_audio_changed(move || {
             let Some(app) = app_w.upgrade() else { return };
             let c = core.borrow();
+            if app.get_active_modal().as_str() == "settings" {
+                let zh = app.global::<crate::I18n>().get_zh();
+                sync_tse_inventory_ui(
+                    &app,
+                    c.config_dir(),
+                    tse_device_from_idx(app.get_set_tse_device_idx()),
+                    zh,
+                );
+            }
             if !(app.get_set_mic_preview()
                 || app.get_set_loopback_test()
                 || app.get_set_vp_enrolling()
@@ -6552,12 +6604,267 @@ pub fn bind_app_window(
         let app_w = app.as_weak();
         app.on_clear_voiceprint(move || {
             let Some(app) = app_w.upgrade() else { return };
-            rt.state.borrow_mut().last_preview_audio = None;
-            core.borrow().send(CoreCommand::ClearVoiceprint);
+            let choices = {
+                let mut st = rt.state.borrow_mut();
+                st.last_preview_audio = None;
+                st.settings_choices.clone()
+            };
+            let zh = app.global::<crate::I18n>().get_zh();
+            let c = core.borrow();
+            c.send(CoreCommand::ClearVoiceprint);
             app.set_set_vp_has_profile(false);
+            app.set_set_vp_has_ref_wav(false);
             app.set_set_vp_legacy(false);
             app.set_set_vp_frames(0);
+            app.set_set_vp_mode_idx(0);
             app.set_set_vp_enabled(false);
+            sync_settings_choice_labels(&app, &choices, zh);
+            sync_tse_inventory_ui(
+                &app,
+                c.config_dir(),
+                tse_device_from_idx(app.get_set_tse_device_idx()),
+                zh,
+            );
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_refresh_tse_assets(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            if !app.get_set_tse_downloading() {
+                rt.state.borrow_mut().tse_download_cancel = None;
+            }
+            let zh = app.global::<crate::I18n>().get_zh();
+            let c = core.borrow();
+            sync_tse_inventory_ui(
+                &app,
+                c.config_dir(),
+                tse_device_from_idx(app.get_set_tse_device_idx()),
+                zh,
+            );
+            c.send(CoreCommand::ReloadTseAssets);
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        app.on_open_tse_dir(move || {
+            open_directory_in_explorer(&tse_dir(core.borrow().config_dir()));
+        });
+    }
+
+    {
+        let rt = Rc::clone(&runtime);
+        app.on_cancel_tse_download(move || {
+            if let Some(flag) = rt.state.borrow().tse_download_cancel.as_ref() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let app_w = app.as_weak();
+        app.on_import_tse_asset(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            if app.get_set_tse_downloading() {
+                return;
+            }
+            let zh = app.global::<crate::I18n>().get_zh();
+            let title = tr(
+                zh,
+                "选择因果声纹模型或运行库文件",
+                "Select Causal TSE Model or Runtime File",
+            );
+            let Some(path) = pick_tse_asset_file(title) else {
+                return;
+            };
+            let cfg_dir = core.borrow().config_dir().to_path_buf();
+            match crate::tse_assets::import_local_tse_asset(&cfg_dir, &path) {
+                Ok(files) => {
+                    let list = files.join(", ");
+                    app.set_set_tse_download_error("".into());
+                    app.set_set_tse_download_status(
+                        if zh {
+                            format!("已校验并导入：{list}")
+                        } else {
+                            format!("Verified and imported: {list}")
+                        }
+                        .into(),
+                    );
+                    app.invoke_refresh_tse_assets();
+                }
+                Err(err) => {
+                    app.set_set_tse_download_status("".into());
+                    app.set_set_tse_download_error(
+                        if zh {
+                            format!("导入失败：{err}")
+                        } else {
+                            format!("Import failed: {err}")
+                        }
+                        .into(),
+                    );
+                }
+            }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        app.on_download_tse_assets(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            if app.get_set_tse_downloading() {
+                return;
+            }
+            let zh = app.global::<crate::I18n>().get_zh();
+            let cfg_dir = core.borrow().config_dir().to_path_buf();
+            let device = tse_device_from_idx(app.get_set_tse_device_idx());
+            let custom_mirror = app.get_set_tse_mirror_url().trim().to_owned();
+            let cancel = Arc::new(AtomicBool::new(false));
+            rt.state.borrow_mut().tse_download_cancel = Some(Arc::clone(&cancel));
+            app.set_set_tse_downloading(true);
+            app.set_set_tse_download_pct(0.0);
+            app.set_set_tse_download_error("".into());
+            app.set_set_tse_download_status(tr(zh, "准备下载组件…", "Preparing download…").into());
+
+            let app_w_bg = app.as_weak();
+            let _ = std::thread::Builder::new()
+                .name("rustle-tse-dl".to_owned())
+                .spawn(move || {
+                    let last_pct = std::cell::Cell::new(-1i32);
+                    let app_w_prog = app_w_bg.clone();
+                    let result = crate::tse_assets::download_missing_tse_assets(
+                        &cfg_dir,
+                        device,
+                        &custom_mirror,
+                        &cancel,
+                        |prog| {
+                            let (pct_opt, zh_msg, en_msg) = match prog {
+                                crate::tse_assets::TseDownloadProgress::Starting {
+                                    item_label,
+                                    mirror_host,
+                                } => {
+                                    last_pct.set(-1);
+                                    (
+                                        None,
+                                        format!("正在连接 {mirror_host} 下载 {item_label}…"),
+                                        format!("Connecting to {mirror_host} for {item_label}…"),
+                                    )
+                                }
+                                crate::tse_assets::TseDownloadProgress::Downloading {
+                                    item_label,
+                                    mirror_host,
+                                    downloaded,
+                                    total,
+                                    overall_pct,
+                                } => {
+                                    let p_int = i32::from(overall_pct);
+                                    if p_int == last_pct.get() && (total == 0 || downloaded < total)
+                                    {
+                                        return;
+                                    }
+                                    last_pct.set(p_int);
+                                    let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+                                    let tot_mb = total as f64 / (1024.0 * 1024.0);
+                                    let (zm, em) = if total > 0 {
+                                        (
+                                            format!(
+                                                "正在下载 {item_label} ({mirror_host})… {dl_mb:.1} / {tot_mb:.1} MB"
+                                            ),
+                                            format!(
+                                                "Downloading {item_label} ({mirror_host})… {dl_mb:.1} / {tot_mb:.1} MB"
+                                            ),
+                                        )
+                                    } else {
+                                        (
+                                            format!(
+                                                "正在下载 {item_label} ({mirror_host})… {dl_mb:.1} MB"
+                                            ),
+                                            format!(
+                                                "Downloading {item_label} ({mirror_host})… {dl_mb:.1} MB"
+                                            ),
+                                        )
+                                    };
+                                    (Some(f32::from(overall_pct)), zm, em)
+                                }
+                                crate::tse_assets::TseDownloadProgress::Verifying { item_label } => {
+                                    last_pct.set(-1);
+                                    (
+                                        None,
+                                        format!("正在校验 {item_label} SHA-256…"),
+                                        format!("Verifying {item_label} SHA-256…"),
+                                    )
+                                }
+                                crate::tse_assets::TseDownloadProgress::Extracting { item_label } => {
+                                    last_pct.set(-1);
+                                    (
+                                        None,
+                                        format!("正在解压 {item_label}…"),
+                                        format!("Extracting {item_label}…"),
+                                    )
+                                }
+                            };
+                            let app_w_u = app_w_prog.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(app) = app_w_u.upgrade() {
+                                    let zh = app.global::<crate::I18n>().get_zh();
+                                    if let Some(p) = pct_opt {
+                                        app.set_set_tse_download_pct(p);
+                                    }
+                                    app.set_set_tse_download_status(
+                                        if zh { zh_msg } else { en_msg }.into(),
+                                    );
+                                }
+                            });
+                        },
+                    );
+
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = app_w_bg.upgrade() {
+                            let zh = app.global::<crate::I18n>().get_zh();
+                            app.set_set_tse_downloading(false);
+                            match result {
+                                Ok(_) => {
+                                    app.set_set_tse_download_pct(100.0);
+                                    app.set_set_tse_download_error("".into());
+                                    app.set_set_tse_download_status(
+                                        tr(
+                                            zh,
+                                            "组件下载并校验完成",
+                                            "Assets downloaded and verified",
+                                        )
+                                        .into(),
+                                    );
+                                }
+                                Err(err) if err == "cancelled" => {
+                                    app.set_set_tse_download_pct(0.0);
+                                    app.set_set_tse_download_error("".into());
+                                    app.set_set_tse_download_status(
+                                        tr(zh, "已取消下载", "Download cancelled").into(),
+                                    );
+                                }
+                                Err(err) => {
+                                    app.set_set_tse_download_pct(0.0);
+                                    app.set_set_tse_download_status("".into());
+                                    app.set_set_tse_download_error(
+                                        if zh {
+                                            format!("下载失败：{err}")
+                                        } else {
+                                            format!("Download failed: {err}")
+                                        }
+                                        .into(),
+                                    );
+                                }
+                            }
+                            app.invoke_refresh_tse_assets();
+                        }
+                    });
+                });
         });
     }
 

@@ -635,12 +635,31 @@ export component AppWindow inherits Window {
     in-out property <float> set-vad-preroll-ms: 120.0;
     in-out property <float> set-aec-delay-ms: 40.0;
     in-out property <bool> set-vp-enabled: false;
+    in property <[string]> set-vp-mode-options: ["Off", "Voiceprint Gate (CAM++)", "Causal TSE (VoxLock)"];
+    in-out property <int> set-vp-mode-idx: 0;
+    in-out property <string> set-vp-mode-val: "Off";
     in property <bool> set-vp-has-profile: false;
+    in property <bool> set-vp-has-ref-wav: false;
     in property <bool> set-vp-legacy: false;
     in property <int> set-vp-frames: 0;
     in-out property <float> set-vp-thresh-pct: 46.0;
     in property <bool> set-vp-enrolling: false;
     in property <float> set-vp-enroll-pct: 0.0;
+    in-out property <bool> set-tse-campp-guard: true;
+    in property <[string]> set-tse-device-options: ["Auto (DirectML / CPU)", "CPU (INT8)", "GPU DirectML (FP16)"];
+    in-out property <int> set-tse-device-idx: 0;
+    in-out property <string> set-tse-device-val: "Auto (DirectML / CPU)";
+    in property <[string]> set-tse-chunk-options: ["24 ms (Low Latency)", "40 ms (Balanced)", "64 ms (Stable)"];
+    in-out property <int> set-tse-chunk-idx: 1;
+    in-out property <string> set-tse-chunk-val: "40 ms (Balanced)";
+    in-out property <string> set-tse-mirror-url: "";
+    in property <bool> set-tse-assets-ready: false;
+    in property <string> set-tse-assets-summary: "";
+    in property <string> set-tse-runtime-status: "";
+    in property <bool> set-tse-downloading: false;
+    in property <float> set-tse-download-pct: 0.0;
+    in property <string> set-tse-download-status: "";
+    in property <string> set-tse-download-error: "";
     in property <float> set-live-rms-norm: 0.0;
     in property <string> set-live-rms-text: "-∞ dB";
     in property <float> set-live-vad-prob: 0.0;
@@ -935,6 +954,11 @@ export component AppWindow inherits Window {
     callback start-voiceprint-enroll();
     callback cancel-voiceprint-enroll();
     callback clear-voiceprint();
+    callback download-tse-assets();
+    callback cancel-tse-download();
+    callback import-tse-asset();
+    callback open-tse-dir();
+    callback refresh-tse-assets();
     callback test-cue-clicked();
     callback preview-cue-clicked(int);
     callback pick-custom-cue(int);
@@ -3437,12 +3461,31 @@ export component AppWindow inherits Window {
         set-vad-preroll-ms <=> root.set-vad-preroll-ms;
         set-aec-delay-ms <=> root.set-aec-delay-ms;
         set-vp-enabled <=> root.set-vp-enabled;
+        set-vp-mode-options: root.set-vp-mode-options;
+        set-vp-mode-idx <=> root.set-vp-mode-idx;
+        set-vp-mode-val <=> root.set-vp-mode-val;
         set-vp-has-profile: root.set-vp-has-profile;
+        set-vp-has-ref-wav: root.set-vp-has-ref-wav;
         set-vp-legacy: root.set-vp-legacy;
         set-vp-frames: root.set-vp-frames;
         set-vp-thresh-pct <=> root.set-vp-thresh-pct;
         set-vp-enrolling: root.set-vp-enrolling;
         set-vp-enroll-pct: root.set-vp-enroll-pct;
+        set-tse-campp-guard <=> root.set-tse-campp-guard;
+        set-tse-device-options: root.set-tse-device-options;
+        set-tse-device-idx <=> root.set-tse-device-idx;
+        set-tse-device-val <=> root.set-tse-device-val;
+        set-tse-chunk-options: root.set-tse-chunk-options;
+        set-tse-chunk-idx <=> root.set-tse-chunk-idx;
+        set-tse-chunk-val <=> root.set-tse-chunk-val;
+        set-tse-mirror-url <=> root.set-tse-mirror-url;
+        set-tse-assets-ready: root.set-tse-assets-ready;
+        set-tse-assets-summary: root.set-tse-assets-summary;
+        set-tse-runtime-status: root.set-tse-runtime-status;
+        set-tse-downloading: root.set-tse-downloading;
+        set-tse-download-pct: root.set-tse-download-pct;
+        set-tse-download-status: root.set-tse-download-status;
+        set-tse-download-error: root.set-tse-download-error;
         set-live-rms-norm: root.set-live-rms-norm;
         set-live-rms-text: root.set-live-rms-text;
         set-live-vad-prob: root.set-live-vad-prob;
@@ -3579,6 +3622,11 @@ export component AppWindow inherits Window {
         start-voiceprint-enroll => { root.start-voiceprint-enroll(); }
         cancel-voiceprint-enroll => { root.cancel-voiceprint-enroll(); }
         clear-voiceprint => { root.clear-voiceprint(); }
+        download-tse-assets => { root.download-tse-assets(); }
+        cancel-tse-download => { root.cancel-tse-download(); }
+        import-tse-asset => { root.import-tse-asset(); }
+        open-tse-dir => { root.open-tse-dir(); }
+        refresh-tse-assets => { root.refresh-tse-assets(); }
         test-cue-clicked => { root.test-cue-clicked(); }
         preview-cue-clicked(idx) => { root.preview-cue-clicked(idx); }
         pick-custom-cue(idx) => { root.pick-custom-cue(idx); }

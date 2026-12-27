@@ -7,14 +7,15 @@ use mumble_core::{
     AclRuleView, AclView, AppConfig, AudioDeviceList, AudioDiagnosticsSnapshot, AudioSettings,
     BanView, ChannelView, ChatImage, ConfigComfortAmbience, ConfigDeEsserMode,
     ConfigDeepFilterStrength, ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigSpatialSeatMode,
-    ConfigSpatialStrength, ConfigTransmitMode, ConfigTxRedundancyMode, ConnectionStatus, CueKind,
-    DecodedAvatar, ExtractedRichImage, NetworkSettings, PttKeyBind, RichBlockKind, RichLink,
-    SavedServer, ShortcutsConfig, TofuPrompt, TofuReason, TransportKind, TtsSettings, UiLanguage,
-    UiSettings, UiSnapshot, UiTheme, UserRxNsOverride, UserSpatialSeatOverride, UserStatsView,
-    UserView, WhisperConfig, WhisperTargetMode, expand_rich_editor_images,
-    extract_inline_chat_images, extract_rich_editor_images, html_has_complex_markup_for_editor,
-    html_to_rich_markdown, normalize_acl_group_target, parse_mumble_url,
-    parse_rich_markdown_blocks, rich_markdown_to_mumble_html, strip_html_basic,
+    ConfigSpatialStrength, ConfigTransmitMode, ConfigTseDevice, ConfigTxRedundancyMode,
+    ConfigVoiceprintMode, ConnectionStatus, CueKind, DecodedAvatar, ExtractedRichImage,
+    NetworkSettings, PttKeyBind, RichBlockKind, RichLink, SavedServer, ShortcutsConfig,
+    TofuPrompt, TofuReason, TransportKind, TseBackendStatus, TtsSettings, UiLanguage, UiSettings,
+    UiSnapshot, UiTheme, UserRxNsOverride, UserSpatialSeatOverride, UserStatsView, UserView,
+    WhisperConfig, WhisperTargetMode, expand_rich_editor_images, extract_inline_chat_images,
+    extract_rich_editor_images, html_has_complex_markup_for_editor, html_to_rich_markdown,
+    normalize_acl_group_target, parse_mumble_url, parse_rich_markdown_blocks,
+    rich_markdown_to_mumble_html, sanitize_tse_chunk_frames, strip_html_basic,
 };
 use slint::{ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
@@ -51,6 +52,52 @@ pub const RX_NS_CHOICES: &[(ConfigDeepFilterStrength, &str)] = TX_NS_CHOICES;
 
 pub const TX_MODE_LABELS: &[&str] = &["Push-to-Talk", "Voice Activity", "Continuous"];
 const TX_MODE_ZH: &[&str] = &["按键说话", "自由麦", "连续发送"];
+
+pub const VP_MODE_LABELS: &[&str] = &["Off", "Voiceprint Gate (CAM++)", "Causal TSE (VoxLock)"];
+const VP_MODE_ZH: &[&str] = &["关闭", "声纹门控 (CAM++)", "因果声纹提取 (VoxLock)"];
+
+pub const TSE_DEVICE_CHOICES: &[(ConfigTseDevice, &str)] = &[
+    (ConfigTseDevice::Auto, "Auto (DirectML / CPU)"),
+    (ConfigTseDevice::CpuInt8, "CPU (INT8)"),
+    (ConfigTseDevice::DirectMlFp16, "GPU DirectML (FP16)"),
+];
+const TSE_DEVICE_ZH: &[&str] = &[
+    "自动（优先 DirectML GPU，回退 CPU）",
+    "仅 CPU（INT8 量化）",
+    "GPU DirectML（FP16 加速）",
+];
+
+pub const TSE_CHUNK_CHOICES: &[(u8, &str)] = &[
+    (3, "24 ms (Low Latency)"),
+    (5, "40 ms (Balanced)"),
+    (8, "64 ms (Stable)"),
+];
+const TSE_CHUNK_ZH: &[&str] = &["24 ms（低延迟）", "40 ms（均衡推荐）", "64 ms（稳健抗抖动）"];
+
+pub fn tse_device_from_idx(idx: i32) -> ConfigTseDevice {
+    let i = idx.clamp(0, (TSE_DEVICE_CHOICES.len() - 1) as i32) as usize;
+    TSE_DEVICE_CHOICES[i].0
+}
+
+pub fn tse_device_to_idx(d: ConfigTseDevice) -> i32 {
+    TSE_DEVICE_CHOICES
+        .iter()
+        .position(|(v, _)| *v == d)
+        .unwrap_or(0) as i32
+}
+
+pub fn tse_chunk_from_idx(idx: i32) -> u8 {
+    let i = idx.clamp(0, (TSE_CHUNK_CHOICES.len() - 1) as i32) as usize;
+    TSE_CHUNK_CHOICES[i].0
+}
+
+pub fn tse_chunk_to_idx(frames: u8) -> i32 {
+    let s = sanitize_tse_chunk_frames(frames);
+    TSE_CHUNK_CHOICES
+        .iter()
+        .position(|(v, _)| *v == s)
+        .unwrap_or(1) as i32
+}
 
 pub const PTT_KEY_CHOICES: &[(PttKeyBind, &str)] = &[
     (PttKeyBind::RightCtrl, "Right Ctrl"),
@@ -341,6 +388,33 @@ pub fn sync_settings_choice_labels(
         TX_MODE_ZH,
         zh,
     );
+    sync_label_pair(
+        &app.get_set_vp_mode_options(),
+        |m| app.set_set_vp_mode_options(m),
+        |v| app.set_set_vp_mode_val(v),
+        app.get_set_vp_mode_idx(),
+        VP_MODE_LABELS,
+        VP_MODE_ZH,
+        zh,
+    );
+    sync_choice_pair(
+        &app.get_set_tse_device_options(),
+        |m| app.set_set_tse_device_options(m),
+        |v| app.set_set_tse_device_val(v),
+        app.get_set_tse_device_idx(),
+        TSE_DEVICE_CHOICES,
+        TSE_DEVICE_ZH,
+        zh,
+    );
+    sync_choice_pair(
+        &app.get_set_tse_chunk_options(),
+        |m| app.set_set_tse_chunk_options(m),
+        |v| app.set_set_tse_chunk_val(v),
+        app.get_set_tse_chunk_idx(),
+        TSE_CHUNK_CHOICES,
+        TSE_CHUNK_ZH,
+        zh,
+    );
     sync_choice_pair(
         &app.get_set_tx_redundancy_options(),
         |m| app.set_set_tx_redundancy_options(m),
@@ -580,6 +654,136 @@ pub fn sync_troubleshooting_summary(
     }
 }
 
+pub fn sync_tse_inventory_ui(
+    app: &AppWindow,
+    cfg_dir: &std::path::Path,
+    device: ConfigTseDevice,
+    zh: bool,
+) -> crate::tse_assets::TseAssetInventory {
+    let inv = crate::tse_assets::inspect_tse_inventory(cfg_dir);
+    app.set_set_vp_has_ref_wav(inv.ref_wav_installed);
+    app.set_set_tse_assets_ready(inv.is_ready_for_device(device));
+
+    let rt_str = if inv.runtime_installed {
+        tr(zh, "运行库已就绪", "Runtime ready")
+    } else {
+        tr(zh, "缺少运行库 (~12 MB)", "Runtime missing (~12 MB)")
+    };
+    let models_str = match (inv.int8_installed, inv.fp16_installed) {
+        (true, true) => tr(zh, "模型：INT8 + FP16 均已就绪", "Models: INT8 + FP16 ready"),
+        (true, false) => tr(zh, "模型：已安装 CPU INT8", "Models: CPU INT8 ready"),
+        (false, true) => tr(zh, "模型：已安装 GPU FP16", "Models: GPU FP16 ready"),
+        (false, false) => {
+            if inv.recommended_pack_is_fp16(device) {
+                tr(
+                    zh,
+                    "缺少模型（推荐 FP16 约 48 MB）",
+                    "Models missing (FP16 ~48 MB recommended)",
+                )
+            } else {
+                tr(
+                    zh,
+                    "缺少模型（推荐 INT8 约 74 MB）",
+                    "Models missing (INT8 ~74 MB recommended)",
+                )
+            }
+        }
+    };
+    let dml_str = if inv.directml_supported {
+        tr(zh, "DirectML GPU 可用", "DirectML GPU available")
+    } else {
+        tr(zh, "未检测到 DirectML（使用 CPU）", "DirectML unavailable (CPU)")
+    };
+    let need_hint = if !inv.is_ready_for_device(device) {
+        if inv.recommended_pack_is_fp16(device) {
+            if zh {
+                "；当前配置建议补全 FP16 包（约 60 MB）"
+            } else {
+                "; download FP16 pack (~60 MB)"
+            }
+        } else if zh {
+            "；当前配置建议补全 INT8 包（约 86 MB）"
+        } else {
+            "; download INT8 pack (~86 MB)"
+        }
+    } else {
+        ""
+    };
+    let summary = format!("{rt_str} · {models_str} · {dml_str}{need_hint}");
+    app.set_set_tse_assets_summary(summary.into());
+    inv
+}
+
+pub fn format_tse_runtime_status(
+    diag: &AudioDiagnosticsSnapshot,
+    audio_active: bool,
+    zh: bool,
+) -> String {
+    if !audio_active {
+        return tr(
+            zh,
+            "运行状态：待机（通话或开启麦克风测试时加载）",
+            "Runtime: idle (loads during call or mic test)",
+        )
+        .to_owned();
+    }
+    match TseBackendStatus::from_u8(diag.tse_status) {
+        TseBackendStatus::Off => tr(zh, "运行状态：未启用", "Runtime: off").to_owned(),
+        TseBackendStatus::MissingAssets => tr(
+            zh,
+            "运行状态：缺少运行库或模型（已自动回退到常规降噪）",
+            "Runtime: missing assets (fallback to DeepFilterNet)",
+        )
+        .to_owned(),
+        TseBackendStatus::MissingReference => tr(
+            zh,
+            "运行状态：缺少 3s 参考音频（请重新录制声纹）",
+            "Runtime: missing 3 s reference clip (re-enroll voice)",
+        )
+        .to_owned(),
+        TseBackendStatus::Loading => tr(
+            zh,
+            "运行状态：正在后台加载 VoxLock 模型…",
+            "Runtime: loading VoxLock model…",
+        )
+        .to_owned(),
+        TseBackendStatus::ActiveCpu | TseBackendStatus::ActiveDirectMl => {
+            let backend = if TseBackendStatus::from_u8(diag.tse_status)
+                == TseBackendStatus::ActiveDirectMl
+            {
+                "GPU DirectML (FP16)"
+            } else {
+                "CPU (INT8)"
+            };
+            let rtf = diag.tse_rtf_x1000 as f32 / 1000.0;
+            let lat = diag.tse_latency_ms;
+            if diag.tse_overruns > 0 {
+                if zh {
+                    format!(
+                        "运行状态：{backend} · RTF {rtf:.2}x · 延迟 {lat} ms · 过载 {}",
+                        diag.tse_overruns
+                    )
+                } else {
+                    format!(
+                        "Runtime: {backend} · RTF {rtf:.2}x · {lat} ms · overruns {}",
+                        diag.tse_overruns
+                    )
+                }
+            } else if zh {
+                format!("运行状态：{backend} · RTF {rtf:.2}x · 延迟 {lat} ms")
+            } else {
+                format!("Runtime: {backend} · RTF {rtf:.2}x · {lat} ms")
+            }
+        }
+        TseBackendStatus::Failed => tr(
+            zh,
+            "运行状态：加载失败（已自动回退到常规降噪）",
+            "Runtime: load failed (fallback to DeepFilterNet)",
+        )
+        .to_owned(),
+    }
+}
+
 pub struct MicMonitorCache {
     pub audio_active: Option<bool>,
     pub rms_norm: f32,
@@ -589,6 +793,7 @@ pub struct MicMonitorCache {
     pub vp_score: f32,
     pub enrolling: Option<bool>,
     pub enroll_pct: f32,
+    pub tse_key: Option<(bool, u8, u32, u16, u64, bool)>,
 }
 
 impl Default for MicMonitorCache {
@@ -602,6 +807,7 @@ impl Default for MicMonitorCache {
             vp_score: -2.0,
             enrolling: None,
             enroll_pct: -1.0,
+            tse_key: None,
         }
     }
 }
@@ -691,6 +897,19 @@ pub fn sync_mic_monitor_cached(
     if (cache.enroll_pct - enroll_pct).abs() >= 0.5 {
         cache.enroll_pct = enroll_pct;
         app.set_set_vp_enroll_pct(enroll_pct);
+    }
+    let zh = app.global::<crate::I18n>().get_zh();
+    let tse_key = (
+        audio_active,
+        diag.tse_status,
+        diag.tse_rtf_x1000,
+        diag.tse_latency_ms,
+        diag.tse_overruns,
+        zh,
+    );
+    if cache.tse_key != Some(tse_key) {
+        cache.tse_key = Some(tse_key);
+        app.set_set_tse_runtime_status(format_tse_runtime_status(diag, audio_active, zh).into());
     }
 }
 
@@ -1625,7 +1844,13 @@ pub fn open_settings_modal(
     } else {
         0
     });
-    app.set_set_vp_enabled(has_vp && cfg.audio.voiceprint_enabled);
+    let vp_mode_idx = match cfg.audio.effective_voiceprint_mode() {
+        ConfigVoiceprintMode::CausalTse => 2,
+        ConfigVoiceprintMode::Gate if has_vp => 1,
+        _ => 0,
+    };
+    app.set_set_vp_mode_idx(vp_mode_idx);
+    app.set_set_vp_enabled(vp_mode_idx != 0);
     app.set_set_vp_thresh_pct(
         (cfg.audio.voiceprint_threshold.clamp(
             mumble_core::VOICEPRINT_MIN_THRESHOLD,
@@ -1633,6 +1858,16 @@ pub fn open_settings_modal(
         ) * 100.0)
             .round(),
     );
+    app.set_set_tse_campp_guard(cfg.audio.tse_campp_guard);
+    app.set_set_tse_device_idx(tse_device_to_idx(cfg.audio.tse_device));
+    app.set_set_tse_chunk_idx(tse_chunk_to_idx(cfg.audio.tse_chunk_frames));
+    app.set_set_tse_mirror_url(cfg.audio.tse_custom_mirror_url.clone().into());
+    if !app.get_set_tse_downloading() {
+        app.set_set_tse_download_pct(0.0);
+        app.set_set_tse_download_status("".into());
+        app.set_set_tse_download_error("".into());
+    }
+    sync_tse_inventory_ui(app, cfg_dir, cfg.audio.tse_device, zh);
 
     app.set_set_bitrate_edited(false);
     sync_settings_server_limits(app, cfg, snap, zh, false);
@@ -1891,15 +2126,24 @@ pub fn read_settings_from_ui(
     audio.vad_hangover_ms = app.get_set_vad_hangover_ms().round().clamp(100.0, 1500.0) as u32;
     audio.vad_preroll_ms = app.get_set_vad_preroll_ms().round().clamp(0.0, 150.0) as u32;
     audio.aec_initial_delay_ms = app.get_set_aec_delay_ms().round().clamp(0.0, 200.0) as i32;
-    audio.voiceprint_enabled = audio
+    let has_valid_vp = audio
         .speaker_profile
         .as_ref()
-        .is_some_and(mumble_core::ConfigSpeakerVoiceprint::is_valid)
-        && app.get_set_vp_enabled();
+        .is_some_and(mumble_core::ConfigSpeakerVoiceprint::is_valid);
+    let vp_mode = match app.get_set_vp_mode_idx() {
+        1 if has_valid_vp => ConfigVoiceprintMode::Gate,
+        2 => ConfigVoiceprintMode::CausalTse,
+        _ => ConfigVoiceprintMode::Off,
+    };
+    audio.set_voiceprint_mode(vp_mode);
     audio.voiceprint_threshold = (app.get_set_vp_thresh_pct() / 100.0).clamp(
         mumble_core::VOICEPRINT_MIN_THRESHOLD,
         mumble_core::VOICEPRINT_MAX_THRESHOLD,
     );
+    audio.tse_device = tse_device_from_idx(app.get_set_tse_device_idx());
+    audio.tse_campp_guard = app.get_set_tse_campp_guard();
+    audio.tse_chunk_frames = sanitize_tse_chunk_frames(tse_chunk_from_idx(app.get_set_tse_chunk_idx()));
+    audio.tse_custom_mirror_url = app.get_set_tse_mirror_url().trim().to_owned();
 
     if app.get_set_bitrate_edited() {
         let raw_bps = (app.get_set_bitrate_kbps().round() as i32) * 1000;
@@ -2096,15 +2340,24 @@ pub fn read_audio_preview_from_ui(app: &AppWindow, base_audio: &AudioSettings) -
     audio.vad_hangover_ms = app.get_set_vad_hangover_ms().round().clamp(100.0, 1500.0) as u32;
     audio.vad_preroll_ms = app.get_set_vad_preroll_ms().round().clamp(0.0, 150.0) as u32;
     audio.aec_initial_delay_ms = app.get_set_aec_delay_ms().round().clamp(0.0, 200.0) as i32;
-    audio.voiceprint_enabled = audio
+    let has_valid_vp = audio
         .speaker_profile
         .as_ref()
-        .is_some_and(mumble_core::ConfigSpeakerVoiceprint::is_valid)
-        && app.get_set_vp_enabled();
+        .is_some_and(mumble_core::ConfigSpeakerVoiceprint::is_valid);
+    let vp_mode = match app.get_set_vp_mode_idx() {
+        1 if has_valid_vp => ConfigVoiceprintMode::Gate,
+        2 => ConfigVoiceprintMode::CausalTse,
+        _ => ConfigVoiceprintMode::Off,
+    };
+    audio.set_voiceprint_mode(vp_mode);
     audio.voiceprint_threshold = (app.get_set_vp_thresh_pct() / 100.0).clamp(
         mumble_core::VOICEPRINT_MIN_THRESHOLD,
         mumble_core::VOICEPRINT_MAX_THRESHOLD,
     );
+    audio.tse_device = tse_device_from_idx(app.get_set_tse_device_idx());
+    audio.tse_campp_guard = app.get_set_tse_campp_guard();
+    audio.tse_chunk_frames = sanitize_tse_chunk_frames(tse_chunk_from_idx(app.get_set_tse_chunk_idx()));
+    audio.tse_custom_mirror_url = app.get_set_tse_mirror_url().trim().to_owned();
     if app.get_set_bitrate_edited() {
         let raw_bps = (app.get_set_bitrate_kbps().round() as i32) * 1000;
         audio.opus_bitrate_bps = raw_bps.clamp(
