@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -385,12 +385,14 @@ fn worker_loop(
     req_rx: Receiver<WorkerReq>,
     res_tx: Sender<WorkerRes>,
     latest_verify_gen: Arc<AtomicU64>,
+    worker_pending: Arc<AtomicUsize>,
 ) {
     let mut runner: Option<CamPlusRunner> = None;
     while let Ok(req) = req_rx.recv() {
         match req {
             WorkerReq::Warmup => {
                 let _ = runner.get_or_insert_with(CamPlusRunner::new);
+                worker_pending.fetch_sub(1, Ordering::Release);
             }
             WorkerReq::Enroll {
                 generation,
@@ -402,14 +404,15 @@ fn worker_loop(
                 let ref_pcm_16k = profile
                     .as_ref()
                     .map(|_| crate::tse::prepare_enroll_clip_16k(&pcm_16k));
-                if res_tx
+                let send_ok = res_tx
                     .send(WorkerRes::EnrollDone {
                         generation,
                         profile,
                         ref_pcm_16k,
                     })
-                    .is_err()
-                {
+                    .is_ok();
+                worker_pending.fetch_sub(1, Ordering::Release);
+                if !send_ok {
                     break;
                 }
             }
@@ -437,7 +440,7 @@ fn worker_loop(
                             Some((&latest_verify_gen, generation)),
                         )
                     };
-                if res_tx
+                let send_ok = res_tx
                     .send(WorkerRes::VerifyDone {
                         generation,
                         full_sim,
@@ -446,8 +449,9 @@ fn worker_loop(
                         short_thresh,
                         is_hold,
                     })
-                    .is_err()
-                {
+                    .is_ok();
+                worker_pending.fetch_sub(1, Ordering::Release);
+                if !send_ok {
                     break;
                 }
             }
@@ -518,6 +522,7 @@ pub struct VoiceprintEngine {
     enroll_gen: u64,
     verify_gen: u64,
     latest_verify_gen: Arc<AtomicU64>,
+    worker_pending: Arc<AtomicUsize>,
     prev_gate_open: bool,
     in_flight_verify: usize,
     in_flight_gen: Option<u64>,
@@ -572,9 +577,11 @@ impl VoiceprintEngine {
         let (res_tx, res_rx) = mpsc::channel();
         let latest_verify_gen = Arc::new(AtomicU64::new(0));
         let worker_verify_gen = Arc::clone(&latest_verify_gen);
+        let worker_pending = Arc::new(AtomicUsize::new(0));
+        let worker_pending_bg = Arc::clone(&worker_pending);
         let worker = thread::Builder::new()
             .name("rustle-vp".to_owned())
-            .spawn(move || worker_loop(req_rx, res_tx, worker_verify_gen))
+            .spawn(move || worker_loop(req_rx, res_tx, worker_verify_gen, worker_pending_bg))
             .ok();
         let (req_tx, res_rx) = if worker.is_some() {
             (Some(req_tx), Some(res_rx))
@@ -591,6 +598,7 @@ impl VoiceprintEngine {
             enroll_gen: 0,
             verify_gen: 0,
             latest_verify_gen,
+            worker_pending,
             prev_gate_open: false,
             in_flight_verify: 0,
             in_flight_gen: None,
@@ -629,6 +637,23 @@ impl VoiceprintEngine {
     }
 
     #[cfg(test)]
+    pub fn has_in_flight_verify(&self) -> bool {
+        self.in_flight_verify > 0
+    }
+
+    #[cfg(test)]
+    pub fn wait_worker_idle(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while self.worker_pending.load(Ordering::Acquire) > 0 {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
+        true
+    }
+
+    #[cfg(test)]
     pub fn set_sync_mode(&mut self, sync: bool) {
         self.sync_mode = sync;
         if sync && self.sync_runner.is_none() {
@@ -645,9 +670,13 @@ impl VoiceprintEngine {
             && !self.sync_mode
             && !self.warmed_up
             && let Some(tx) = &self.req_tx
-            && tx.send(WorkerReq::Warmup).is_ok()
         {
-            self.warmed_up = true;
+            self.worker_pending.fetch_add(1, Ordering::Release);
+            if tx.send(WorkerReq::Warmup).is_ok() {
+                self.warmed_up = true;
+            } else {
+                self.worker_pending.fetch_sub(1, Ordering::Release);
+            }
         }
     }
 
@@ -912,6 +941,7 @@ impl VoiceprintEngine {
             }
             if let Some(tx) = &self.req_tx {
                 self.enroll_computing = true;
+                self.worker_pending.fetch_add(1, Ordering::Release);
                 if tx
                     .send(WorkerReq::Enroll {
                         generation,
@@ -920,6 +950,7 @@ impl VoiceprintEngine {
                     })
                     .is_err()
                 {
+                    self.worker_pending.fetch_sub(1, Ordering::Release);
                     self.enroll_computing = false;
                     self.enroll_count = 0;
                 }
@@ -1098,6 +1129,7 @@ impl VoiceprintEngine {
                             false,
                         );
                     } else if let Some(tx) = &self.req_tx {
+                        self.worker_pending.fetch_add(1, Ordering::Release);
                         let sent = tx
                             .send(WorkerReq::Verify {
                                 generation: self.verify_gen,
@@ -1112,6 +1144,8 @@ impl VoiceprintEngine {
                         if sent {
                             self.in_flight_verify = self.in_flight_verify.saturating_add(1);
                             self.in_flight_gen = Some(self.verify_gen);
+                        } else {
+                            self.worker_pending.fetch_sub(1, Ordering::Release);
                         }
                     }
                 }
@@ -1149,6 +1183,7 @@ impl VoiceprintEngine {
                         true,
                     );
                 } else if let Some(tx) = &self.req_tx {
+                    self.worker_pending.fetch_add(1, Ordering::Release);
                     let sent = tx
                         .send(WorkerReq::Verify {
                             generation: self.verify_gen,
@@ -1163,6 +1198,8 @@ impl VoiceprintEngine {
                     if sent {
                         self.in_flight_verify = self.in_flight_verify.saturating_add(1);
                         self.in_flight_gen = Some(self.verify_gen);
+                    } else {
+                        self.worker_pending.fetch_sub(1, Ordering::Release);
                     }
                 }
             }
@@ -1209,6 +1246,7 @@ impl VoiceprintEngine {
                     );
                     self.apply_verify_result(full_sim, win_samples, short_sim, t, false);
                 } else if let Some(tx) = &self.req_tx {
+                    self.worker_pending.fetch_add(1, Ordering::Release);
                     let sent = tx
                         .send(WorkerReq::Verify {
                             generation: self.verify_gen,
@@ -1223,6 +1261,8 @@ impl VoiceprintEngine {
                     if sent {
                         self.in_flight_verify = self.in_flight_verify.saturating_add(1);
                         self.in_flight_gen = Some(self.verify_gen);
+                    } else {
+                        self.worker_pending.fetch_sub(1, Ordering::Release);
                     }
                 }
             }

@@ -107,7 +107,7 @@ impl Default for TxConfig {
             voiceprint_mode: VoiceprintMode::Off,
             voiceprint_threshold: DEFAULT_VOICEPRINT_THRESHOLD,
             speaker_profile: None,
-            tse_campp_guard: true,
+            tse_campp_guard: false,
             tse_has_ref: false,
             tse_config: None,
         }
@@ -609,6 +609,20 @@ impl TxPipeline {
     #[inline]
     pub fn take_completed_voiceprint_ref_pcm(&mut self) -> Option<Vec<f32>> {
         self.completed_voiceprint_ref_pcm.take()
+    }
+
+    #[cfg(test)]
+    pub fn voiceprint_has_in_flight_verify(&self) -> bool {
+        self.voiceprint
+            .as_deref()
+            .is_some_and(VoiceprintEngine::has_in_flight_verify)
+    }
+
+    #[cfg(test)]
+    pub fn wait_voiceprint_worker_idle(&self, timeout: std::time::Duration) -> bool {
+        self.voiceprint
+            .as_deref()
+            .is_none_or(|vp| vp.wait_worker_idle(timeout))
     }
 
     #[cfg(test)]
@@ -2589,13 +2603,7 @@ mod tests {
     {
         use std::time::Duration;
 
-        // Unoptimized debug builds run CAM++ ~10x slower without SIMD/opt-level=3; scale wall-clock
-        // frame pacing in debug so async worker jobs still finish within the 80-frame tail on CI.
-        let frame_sleep = if cfg!(debug_assertions) {
-            Duration::from_millis(40)
-        } else {
-            Duration::from_millis(10)
-        };
+        const WORKER_TIMEOUT: Duration = Duration::from_secs(30);
 
         let base_cfg = TxConfig {
             transmit_mode: TransmitMode::Vad,
@@ -2660,8 +2668,12 @@ mod tests {
             }
         }
         if profile.is_none() {
+            assert!(
+                enroll_tx.wait_voiceprint_worker_idle(WORKER_TIMEOUT),
+                "async enrollment worker timed out"
+            );
             let dummy = make_noise_frame(&mut noise_seed);
-            for _ in 0..300 {
+            for _ in 0..4 {
                 if let Some(p) = enroll_tx.take_completed_voiceprint() {
                     profile = Some(p);
                     break;
@@ -2671,7 +2683,6 @@ mod tests {
                         .process_capture_10ms(&dummy, false, false, Some(&enroll_diag))
                         .is_none()
                 );
-                std::thread::sleep(Duration::from_millis(10));
             }
         }
         let last_enroll_pct = enroll_diag.snapshot().voiceprint_enroll_progress;
@@ -2696,6 +2707,7 @@ mod tests {
             let mut max_score = -1.0f32;
             let mut max_prob = 0.0f32;
             let mut last_reason = 0u8;
+            let mut in_flight_frames = 0usize;
             let mut pump = |frame: &[f32; FRAME_SAMPLES_10MS], vad_prob: f32| {
                 tx.set_vad_prob_override(Some(vad_prob));
                 if tx.process_capture_10ms(frame, false, false, Some(diag)).is_some() {
@@ -2708,7 +2720,18 @@ mod tests {
                 max_score = max_score.max(snap.voiceprint_score);
                 max_prob = max_prob.max(snap.vad_probability);
                 last_reason = snap.vad_gate_reason;
-                std::thread::sleep(frame_sleep);
+                if tx.voiceprint_has_in_flight_verify() {
+                    in_flight_frames += 1;
+                    if in_flight_frames >= 3 {
+                        assert!(
+                            tx.wait_voiceprint_worker_idle(WORKER_TIMEOUT),
+                            "async voiceprint verify timed out"
+                        );
+                        in_flight_frames = 0;
+                    }
+                } else {
+                    in_flight_frames = 0;
+                }
             };
             for (seg_idx, seg) in segments.iter().enumerate() {
                 if seg_idx > 0 {
@@ -2739,8 +2762,12 @@ mod tests {
             ..base_cfg.clone()
         })
         .unwrap();
+        assert!(
+            owner_tx.wait_voiceprint_worker_idle(WORKER_TIMEOUT),
+            "owner voiceprint warmup timed out"
+        );
         let owner_diag = AtomicAudioDiagnostics::new();
-        // Warm up DF3, Silero VAD, adaptive noise floor, and CAM++ async worker thread.
+        // Warm up DF3, Silero VAD, and adaptive noise floor.
         owner_tx.set_vad_prob_override(Some(0.02));
         for _ in 0..40 {
             let nf = make_noise_frame(&mut noise_seed);
@@ -2749,7 +2776,6 @@ mod tests {
                     .process_capture_10ms(&nf, false, false, Some(&owner_diag))
                     .is_none()
             );
-            std::thread::sleep(Duration::from_millis(10));
         }
 
         let cases: [(&str, Vec<&[f32]>, usize); 5] = [
@@ -2795,6 +2821,10 @@ mod tests {
             ..base_cfg.clone()
         })
         .unwrap();
+        assert!(
+            imp_tx.wait_voiceprint_worker_idle(WORKER_TIMEOUT),
+            "impostor voiceprint warmup timed out"
+        );
         let imp_diag = AtomicAudioDiagnostics::new();
         imp_tx.set_vad_prob_override(Some(0.02));
         for _ in 0..40 {
@@ -2804,7 +2834,6 @@ mod tests {
                     .process_capture_10ms(&nf, false, false, Some(&imp_diag))
                     .is_none()
             );
-            std::thread::sleep(Duration::from_millis(10));
         }
         for (label, frames) in [("0.40s", 40usize), ("1.00s", 100), ("1.40s", 140)] {
             let seg = [&impostor_noisy[..frames * FRAME_SAMPLES_10MS]];
@@ -2825,40 +2854,47 @@ mod tests {
             ..base_cfg.clone()
         })
         .unwrap();
+        assert!(
+            real_vad_tx.wait_voiceprint_worker_idle(WORKER_TIMEOUT),
+            "real VAD voiceprint warmup timed out"
+        );
         let real_diag = AtomicAudioDiagnostics::new();
         let mut real_max_vad = 0.0f32;
         let mut real_max_score = -1.0f32;
         let mut real_emitted = 0usize;
-        for arr in owner_pcm[..150 * FRAME_SAMPLES_10MS].as_chunks::<FRAME_SAMPLES_10MS>().0 {
-            if real_vad_tx
-                .process_capture_10ms(arr, false, false, Some(&real_diag))
+        let mut real_in_flight = 0usize;
+        let mut step_real = |tx: &mut TxPipeline, frame: &[f32; FRAME_SAMPLES_10MS]| {
+            if tx
+                .process_capture_10ms(frame, false, false, Some(&real_diag))
                 .is_some()
             {
                 real_emitted += 1;
-                while real_vad_tx.take_pending_packet().is_some() {
+                while tx.take_pending_packet().is_some() {
                     real_emitted += 1;
                 }
             }
             let snap = real_diag.snapshot();
             real_max_vad = real_max_vad.max(snap.vad_probability);
             real_max_score = real_max_score.max(snap.voiceprint_score);
-            std::thread::sleep(frame_sleep);
+            if tx.voiceprint_has_in_flight_verify() {
+                real_in_flight += 1;
+                if real_in_flight >= 3 {
+                    assert!(
+                        tx.wait_voiceprint_worker_idle(WORKER_TIMEOUT),
+                        "real VAD voiceprint verify timed out"
+                    );
+                    real_in_flight = 0;
+                }
+            } else {
+                real_in_flight = 0;
+            }
+        };
+        for arr in owner_pcm[..150 * FRAME_SAMPLES_10MS].as_chunks::<FRAME_SAMPLES_10MS>().0 {
+            step_real(&mut real_vad_tx, arr);
         }
         let silence = [0.0f32; FRAME_SAMPLES_10MS];
         for _ in 0..60 {
-            if real_vad_tx
-                .process_capture_10ms(&silence, false, false, Some(&real_diag))
-                .is_some()
-            {
-                real_emitted += 1;
-                while real_vad_tx.take_pending_packet().is_some() {
-                    real_emitted += 1;
-                }
-            }
-            let snap = real_diag.snapshot();
-            real_max_vad = real_max_vad.max(snap.vad_probability);
-            real_max_score = real_max_score.max(snap.voiceprint_score);
-            std::thread::sleep(frame_sleep);
+            step_real(&mut real_vad_tx, &silence);
         }
         println!(
             "real_vad_smoke: emitted={real_emitted}, max_vad={real_max_vad:.3}, max_score={real_max_score:.3}"

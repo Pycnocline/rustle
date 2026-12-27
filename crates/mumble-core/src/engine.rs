@@ -7348,9 +7348,20 @@ mod tests {
         let expected_len = png.len();
         let expected_sha1 = cert_hash(&png);
 
+        let wait_for_snap = |eng: &CoreEngine, pred: fn(&UiSnapshot) -> bool, what: &str| -> UiSnapshot {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let s = eng.snapshot();
+                if pred(&s) {
+                    return s;
+                }
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+
         engine.send(CoreCommand::SetOwnAvatar(Some(png)));
-        thread::sleep(Duration::from_millis(80));
-        let snap = engine.snapshot();
+        let snap = wait_for_snap(&engine, |s| s.own_avatar.is_some(), "own_avatar decoded");
         let own_av = snap.own_avatar.as_ref().expect("own_avatar decoded");
         assert_eq!((own_av.width, own_av.height), (128, 32));
         assert_eq!(snap.own_avatar_bytes_len, expected_len);
@@ -7365,8 +7376,8 @@ mod tests {
         assert!(!snap.chat_log.is_empty());
 
         engine.send(CoreCommand::ClearChatLog);
-        thread::sleep(Duration::from_millis(60));
-        assert!(engine.snapshot().chat_log.is_empty());
+        let cleared = wait_for_snap(&engine, |s| s.chat_log.is_empty(), "chat_log cleared");
+        assert!(cleared.chat_log.is_empty());
 
         engine.shutdown();
 
