@@ -18,6 +18,7 @@ pub mod rx_track;
 mod silero_v6;
 pub mod spatial;
 pub mod time_scale;
+pub mod tse;
 pub mod tx_pipeline;
 pub mod vad;
 pub mod voiceprint;
@@ -61,6 +62,11 @@ pub use spatial::{
     SpeakerExternalizer, UserSpatialSeatOverride,
 };
 pub use time_scale::{TimeScaleAction, WsolaTimeScaler};
+pub use tse::{
+    AsyncTseProcessor, TSE_DEFAULT_CHUNK_FRAMES, TSE_ENROLL_SAMPLES, TSE_FRAME_10MS,
+    TSE_SAMPLE_RATE, TseBackendStatus, TseDevicePreference, TseMetricsSnapshot, TsePipelineConfig,
+    VoiceprintMode, VoxLockStream, prepare_enroll_clip_16k, resolve_voxlock_model_pair,
+};
 pub use tx_pipeline::{TransmitMode, TxConfig, TxEncodedPacket, TxNsLevel, TxPipeline};
 pub use vad::{DEFAULT_PREROLL_MS, MAX_PREROLL_FRAMES, SileroVadGate, VadDecision, VadGateReason};
 pub use voiceprint::{
