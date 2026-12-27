@@ -11,6 +11,7 @@ pub mod gated_lufs;
 pub mod jitter;
 pub mod limiter;
 pub mod mixer;
+pub mod ort_dyn;
 pub mod recorder;
 pub mod resampler;
 pub mod rx_track;
