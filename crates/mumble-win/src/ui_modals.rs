@@ -53,8 +53,18 @@ pub const RX_NS_CHOICES: &[(ConfigDeepFilterStrength, &str)] = TX_NS_CHOICES;
 pub const TX_MODE_LABELS: &[&str] = &["Push-to-Talk", "Voice Activity", "Continuous"];
 const TX_MODE_ZH: &[&str] = &["按键说话", "自由麦", "连续发送"];
 
-pub const VP_MODE_LABELS: &[&str] = &["Off", "Voiceprint Gate (CAM++)", "Causal TSE (VoxLock)"];
-const VP_MODE_ZH: &[&str] = &["关闭", "声纹门控 (CAM++)", "因果声纹提取 (VoxLock)"];
+pub const VP_MODE_LABELS: &[&str] = &[
+    "Off",
+    "CAM++ Voiceprint Gate",
+    "VoxLock Causal TSE",
+    "VoxLock + CAM++ Hybrid (Recommended)",
+];
+const VP_MODE_ZH: &[&str] = &[
+    "关闭",
+    "CAM++ 声纹门控",
+    "VoxLock 因果声纹提取",
+    "VoxLock + CAM++ 联合模式（推荐）",
+];
 
 pub const TSE_DEVICE_CHOICES: &[(ConfigTseDevice, &str)] = &[
     (ConfigTseDevice::Auto, "Auto (DirectML / CPU)"),
@@ -722,29 +732,29 @@ pub fn format_tse_runtime_status(
     if !audio_active {
         return tr(
             zh,
-            "运行状态：待机（通话或开启麦克风测试时加载）",
-            "Runtime: idle (loads during call or mic test)",
+            "待机（通话或试麦时加载）",
+            "Idle (loads during call or mic test)",
         )
         .to_owned();
     }
     match TseBackendStatus::from_u8(diag.tse_status) {
-        TseBackendStatus::Off => tr(zh, "运行状态：未启用", "Runtime: off").to_owned(),
+        TseBackendStatus::Off => tr(zh, "未启用", "Off").to_owned(),
         TseBackendStatus::MissingAssets => tr(
             zh,
-            "运行状态：缺少运行库或模型（已自动回退到常规降噪）",
-            "Runtime: missing assets (fallback to DeepFilterNet)",
+            "缺少运行库或模型（已回退常规降噪）",
+            "Missing assets (using DeepFilterNet)",
         )
         .to_owned(),
         TseBackendStatus::MissingReference => tr(
             zh,
-            "运行状态：缺少 3s 参考音频（请重新录制声纹）",
-            "Runtime: missing 3 s reference clip (re-enroll voice)",
+            "缺少 3s 参考干声（请重新录制声纹）",
+            "Missing 3 s reference clip (re-enroll)",
         )
         .to_owned(),
         TseBackendStatus::Loading => tr(
             zh,
-            "运行状态：正在后台加载 VoxLock 模型…",
-            "Runtime: loading VoxLock model…",
+            "正在后台加载 VoxLock 模型…",
+            "Loading VoxLock model…",
         )
         .to_owned(),
         TseBackendStatus::ActiveCpu | TseBackendStatus::ActiveDirectMl => {
@@ -760,25 +770,25 @@ pub fn format_tse_runtime_status(
             if diag.tse_overruns > 0 {
                 if zh {
                     format!(
-                        "运行状态：{backend} · RTF {rtf:.2}x · 延迟 {lat} ms · 过载 {}",
+                        "{backend} · RTF {rtf:.2}x · 延迟 {lat} ms · 过载 {}",
                         diag.tse_overruns
                     )
                 } else {
                     format!(
-                        "Runtime: {backend} · RTF {rtf:.2}x · {lat} ms · overruns {}",
+                        "{backend} · RTF {rtf:.2}x · {lat} ms · overruns {}",
                         diag.tse_overruns
                     )
                 }
             } else if zh {
-                format!("运行状态：{backend} · RTF {rtf:.2}x · 延迟 {lat} ms")
+                format!("{backend} · RTF {rtf:.2}x · 延迟 {lat} ms")
             } else {
-                format!("Runtime: {backend} · RTF {rtf:.2}x · {lat} ms")
+                format!("{backend} · RTF {rtf:.2}x · {lat} ms")
             }
         }
         TseBackendStatus::Failed => tr(
             zh,
-            "运行状态：加载失败（已自动回退到常规降噪）",
-            "Runtime: load failed (fallback to DeepFilterNet)",
+            "加载失败（已回退常规降噪）",
+            "Load failed (using DeepFilterNet)",
         )
         .to_owned(),
     }
@@ -1843,6 +1853,7 @@ pub fn open_settings_modal(
         0
     });
     let vp_mode_idx = match cfg.audio.effective_voiceprint_mode() {
+        ConfigVoiceprintMode::CausalTse if cfg.audio.tse_campp_guard => 3,
         ConfigVoiceprintMode::CausalTse => 2,
         ConfigVoiceprintMode::Gate if has_vp => 1,
         _ => 0,
@@ -2128,10 +2139,11 @@ pub fn read_settings_from_ui(
         .speaker_profile
         .as_ref()
         .is_some_and(mumble_core::ConfigSpeakerVoiceprint::is_valid);
-    let vp_mode = match app.get_set_vp_mode_idx() {
-        1 if has_valid_vp => ConfigVoiceprintMode::Gate,
-        2 => ConfigVoiceprintMode::CausalTse,
-        _ => ConfigVoiceprintMode::Off,
+    let (vp_mode, campp_guard) = match app.get_set_vp_mode_idx() {
+        1 if has_valid_vp => (ConfigVoiceprintMode::Gate, false),
+        2 => (ConfigVoiceprintMode::CausalTse, false),
+        3 => (ConfigVoiceprintMode::CausalTse, true),
+        _ => (ConfigVoiceprintMode::Off, audio.tse_campp_guard),
     };
     audio.set_voiceprint_mode(vp_mode);
     audio.voiceprint_threshold = (app.get_set_vp_thresh_pct() / 100.0).clamp(
@@ -2139,7 +2151,7 @@ pub fn read_settings_from_ui(
         mumble_core::VOICEPRINT_MAX_THRESHOLD,
     );
     audio.tse_device = tse_device_from_idx(app.get_set_tse_device_idx());
-    audio.tse_campp_guard = app.get_set_tse_campp_guard();
+    audio.tse_campp_guard = campp_guard;
     audio.tse_chunk_frames = sanitize_tse_chunk_frames(tse_chunk_from_idx(app.get_set_tse_chunk_idx()));
     audio.tse_custom_mirror_url = app.get_set_tse_mirror_url().trim().to_owned();
 
@@ -2342,10 +2354,11 @@ pub fn read_audio_preview_from_ui(app: &AppWindow, base_audio: &AudioSettings) -
         .speaker_profile
         .as_ref()
         .is_some_and(mumble_core::ConfigSpeakerVoiceprint::is_valid);
-    let vp_mode = match app.get_set_vp_mode_idx() {
-        1 if has_valid_vp => ConfigVoiceprintMode::Gate,
-        2 => ConfigVoiceprintMode::CausalTse,
-        _ => ConfigVoiceprintMode::Off,
+    let (vp_mode, campp_guard) = match app.get_set_vp_mode_idx() {
+        1 if has_valid_vp => (ConfigVoiceprintMode::Gate, false),
+        2 => (ConfigVoiceprintMode::CausalTse, false),
+        3 => (ConfigVoiceprintMode::CausalTse, true),
+        _ => (ConfigVoiceprintMode::Off, audio.tse_campp_guard),
     };
     audio.set_voiceprint_mode(vp_mode);
     audio.voiceprint_threshold = (app.get_set_vp_thresh_pct() / 100.0).clamp(
@@ -2353,7 +2366,7 @@ pub fn read_audio_preview_from_ui(app: &AppWindow, base_audio: &AudioSettings) -
         mumble_core::VOICEPRINT_MAX_THRESHOLD,
     );
     audio.tse_device = tse_device_from_idx(app.get_set_tse_device_idx());
-    audio.tse_campp_guard = app.get_set_tse_campp_guard();
+    audio.tse_campp_guard = campp_guard;
     audio.tse_chunk_frames = sanitize_tse_chunk_frames(tse_chunk_from_idx(app.get_set_tse_chunk_idx()));
     audio.tse_custom_mirror_url = app.get_set_tse_mirror_url().trim().to_owned();
     if app.get_set_bitrate_edited() {

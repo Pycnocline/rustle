@@ -121,11 +121,6 @@ export component CommentModal inherits Rectangle {
                 RichTextEditor {
                     vertical-stretch: 1;
                     min-editor-height: 110px;
-                    header-title: root.oc-preview
-                        ? (I18n.zh ? "签名预览" : "Comment Preview")
-                        : (root.oc-html-mode
-                            ? (I18n.zh ? "签名内容（HTML 源码）" : "Personal Comment (HTML)")
-                            : (I18n.zh ? "签名内容（支持 Markdown 与图片）" : "Personal Comment (Markdown & images)"));
                     text <=> root.oc-text;
                     html-mode <=> root.oc-html-mode;
                     preview <=> root.oc-preview;

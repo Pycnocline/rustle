@@ -643,11 +643,7 @@ export component ChannelModal inherits Rectangle {
                 RichTextEditor {
                     vertical-stretch: 1;
                     min-editor-height: 100px;
-                    header-title: root.cm-edit-desc-preview
-                        ? (I18n.zh ? "描述预览" : "Description Preview")
-                        : (root.cm-edit-desc-html-mode
-                            ? (I18n.zh ? "描述（HTML 源码）" : "Description (HTML)")
-                            : (I18n.zh ? "描述（支持 Markdown 与图片）" : "Description (Markdown & images)"));
+                    header-title: I18n.zh ? "频道描述" : "Description";
                     text <=> root.cm-edit-desc;
                     html-mode <=> root.cm-edit-desc-html-mode;
                     preview <=> root.cm-edit-desc-preview;

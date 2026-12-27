@@ -20,6 +20,28 @@ import {
 } from "common.slint";
 import { VectorIcon } from "icons.slint";
 
+component SettingsHintText inherits HorizontalLayout {
+    in property <string> text;
+    in property <color> text-color: Theme.text-muted;
+    in property <string> font-family: "";
+    in property <length> font-size: Theme.fs-label-sm;
+    in property <TextWrap> wrap-mode: word-wrap;
+
+    min-width: 0px;
+    padding: 0px;
+
+    Text {
+        horizontal-stretch: 1;
+        min-width: 0px;
+        preferred-width: 0px;
+        text: root.text;
+        font-family: root.font-family;
+        font-size: root.font-size;
+        color: root.text-color;
+        wrap: root.wrap-mode;
+    }
+}
+
 component NavRailItem inherits Rectangle {
     in property <string> icon-name;
     in property <string> label;
@@ -110,12 +132,8 @@ component PresetCard inherits Rectangle {
             }
         }
 
-        Text {
-            width: 100%;
+        SettingsHintText {
             text: root.subtitle;
-            font-size: Theme.fs-label-sm;
-            color: Theme.text-muted;
-            wrap: word-wrap;
         }
     }
 
@@ -253,7 +271,7 @@ export component SettingsModal inherits Rectangle {
     in-out property <float> set-vad-preroll-ms: 120.0;
     in-out property <float> set-aec-delay-ms: 40.0;
     in-out property <bool> set-vp-enabled: false;
-    in property <[string]> set-vp-mode-options: ["Off", "Voiceprint Gate (CAM++)", "Causal TSE (VoxLock)"];
+    in property <[string]> set-vp-mode-options: ["Off", "CAM++ Voiceprint Gate", "VoxLock Causal TSE", "VoxLock + CAM++ Hybrid (Recommended)"];
     in-out property <int> set-vp-mode-idx: 0;
     in-out property <string> set-vp-mode-val: "Off";
     in property <bool> set-vp-has-profile: false;
@@ -755,13 +773,9 @@ export component SettingsModal inherits Rectangle {
                                     }
                                 }
 
-                                if root.set-preset-notice != "" : Text {
-                                    width: 100%;
+                                if root.set-preset-notice != "" : SettingsHintText {
                                     text: root.set-preset-notice;
-                                    font-size: Theme.fs-label-sm;
-                                    font-weight: 500;
-                                    color: Theme.ok;
-                                    wrap: word-wrap;
+                                    text-color: Theme.ok;
                                 }
                             }
                         }
@@ -874,7 +888,7 @@ export component SettingsModal inherits Rectangle {
                                     // Input level meter (-60..0 dBFS) with near-field gate marker
                                     HorizontalLayout {
                                         spacing: 8px;
-                                        Text { width: 62px; text: I18n.zh ? "输入电平" : "Level"; font-size: Theme.fs-label-sm; color: Theme.text-muted; vertical-alignment: center; }
+                                        Text { width: 72px; text: I18n.zh ? "输入电平" : "Level"; font-size: Theme.fs-label-sm; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
                                         VerticalLayout {
                                             horizontal-stretch: 1;
                                             min-width: 0px;
@@ -910,7 +924,7 @@ export component SettingsModal inherits Rectangle {
                                             }
                                         }
                                         Text {
-                                            width: (root.set-tx-idx == 1 && root.set-vp-has-profile && (root.set-vp-mode-idx == 1 || (root.set-vp-mode-idx == 2 && root.set-tse-campp-guard))) ? 74px : 56px;
+                                            width: 74px;
                                             text: root.set-live-rms-text;
                                             font-family: Theme.font-mono;
                                             font-size: Theme.fs-mono-sm;
@@ -923,7 +937,7 @@ export component SettingsModal inherits Rectangle {
                                     // Speech probability meter (0..100%) with VAD threshold marker
                                     if root.set-tx-idx == 1 : HorizontalLayout {
                                         spacing: 8px;
-                                        Text { width: 62px; text: I18n.zh ? "人声概率" : "Speech"; font-size: Theme.fs-label-sm; color: Theme.text-muted; vertical-alignment: center; }
+                                        Text { width: 72px; text: I18n.zh ? "人声概率" : "Speech"; font-size: Theme.fs-label-sm; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
                                         VerticalLayout {
                                             horizontal-stretch: 1;
                                             min-width: 0px;
@@ -955,7 +969,7 @@ export component SettingsModal inherits Rectangle {
                                             }
                                         }
                                         Text {
-                                            width: (root.set-tx-idx == 1 && root.set-vp-has-profile && (root.set-vp-mode-idx == 1 || (root.set-vp-mode-idx == 2 && root.set-tse-campp-guard))) ? 74px : 56px;
+                                            width: 74px;
                                             text: Math.round(clamp(root.set-live-vad-prob, 0.0, 1.0) * 100.0) + "%";
                                             font-family: Theme.font-mono;
                                             font-size: Theme.fs-mono-sm;
@@ -966,9 +980,9 @@ export component SettingsModal inherits Rectangle {
                                     }
 
                                     // Dedicated speaker voiceprint similarity meter (0..100%) with strictness marker
-                                    if root.set-tx-idx == 1 && root.set-vp-has-profile && (root.set-vp-mode-idx == 1 || (root.set-vp-mode-idx == 2 && root.set-tse-campp-guard)) : HorizontalLayout {
+                                    if root.set-tx-idx == 1 && root.set-vp-has-profile && (root.set-vp-mode-idx == 1 || root.set-vp-mode-idx == 3) : HorizontalLayout {
                                         spacing: 8px;
-                                        Text { width: 62px; text: I18n.zh ? "声纹匹配" : "Voiceprint"; font-size: Theme.fs-label-sm; color: Theme.text-muted; vertical-alignment: center; }
+                                        Text { width: 72px; text: I18n.zh ? "声纹匹配" : "Voiceprint"; font-size: Theme.fs-label-sm; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
                                         VerticalLayout {
                                             horizontal-stretch: 1;
                                             min-width: 0px;
@@ -1022,6 +1036,25 @@ export component SettingsModal inherits Rectangle {
                                             vertical-alignment: center;
                                         }
                                     }
+
+                                    // Causal TSE live runtime status row
+                                    if root.set-vp-mode-idx == 2 || root.set-vp-mode-idx == 3 : HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { width: 72px; text: I18n.zh ? "因果提取" : "Causal TSE"; font-size: Theme.fs-label-sm; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            preferred-width: 0px;
+                                            text: root.set-tse-runtime-status != ""
+                                                ? root.set-tse-runtime-status
+                                                : (I18n.zh ? "待机" : "Idle");
+                                            font-family: Theme.font-mono;
+                                            font-size: Theme.fs-mono-sm;
+                                            color: Theme.text-muted;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
                                 }
                             }
 
@@ -1066,7 +1099,7 @@ export component SettingsModal inherits Rectangle {
                                         }
                                     }
                                     Text {
-                                        width: 60px;
+                                        width: 68px;
                                         text: (Math.round(root.set-mic-gain-db) > 0 ? "+" : "") + Math.round(root.set-mic-gain-db) + " dB";
                                         font-family: Theme.font-mono;
                                         font-size: Theme.fs-mono-sm;
@@ -1116,57 +1149,54 @@ export component SettingsModal inherits Rectangle {
                                 }
 
                                 if root.set-tx-idx == 1 : VerticalLayout {
-                                    spacing: 8px;
-
-                                    VerticalLayout {
-                                        spacing: 3px;
-                                        HorizontalLayout {
-                                            spacing: 12px;
-                                            Text { width: 96px; text: I18n.zh ? "近场音量门槛" : "Min Level"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
-                                            VerticalLayout {
-                                                horizontal-stretch: 1;
-                                                min-width: 0px;
-                                                alignment: center;
-                                                AppSlider {
-                                                    minimum: -60.0;
-                                                    maximum: -15.0;
-                                                    step: 1.0;
-                                                    value <=> root.set-vad-min-db;
-                                                    changed(_v) => { root.preview-audio-changed(); }
-                                                }
-                                            }
-                                            Text {
-                                                width: 60px;
-                                                text: root.set-vad-min-db <= -59.5
-                                                    ? (I18n.zh ? "关闭" : "Off")
-                                                    : (Math.round(root.set-vad-min-db) + " dB");
-                                                font-family: Theme.font-mono;
-                                                font-size: Theme.fs-mono-sm;
-                                                color: Theme.text;
-                                                horizontal-alignment: right;
-                                                vertical-alignment: center;
+                                    spacing: 3px;
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        Text { width: 96px; text: I18n.zh ? "近场音量门槛" : "Min Level"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            alignment: center;
+                                            AppSlider {
+                                                minimum: -60.0;
+                                                maximum: -15.0;
+                                                step: 1.0;
+                                                value <=> root.set-vad-min-db;
+                                                changed(_v) => { root.preview-audio-changed(); }
                                             }
                                         }
                                         Text {
-                                            width: 100%;
-                                            text: I18n.zh
-                                                ? "低于此电平时不触发发言，可有效过滤远处轻声交谈。"
-                                                : "Prevents distant faint voices below this level from opening the mic.";
-                                            font-size: Theme.fs-label-sm;
-                                            color: Theme.text-muted;
-                                            wrap: word-wrap;
+                                            width: 68px;
+                                            text: root.set-vad-min-db <= -59.5
+                                                ? (I18n.zh ? "关闭" : "Off")
+                                                : (Math.round(root.set-vad-min-db) + " dB");
+                                            font-family: Theme.font-mono;
+                                            font-size: Theme.fs-mono-sm;
+                                            color: Theme.text;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
                                         }
                                     }
-
+                                    SettingsHintText {
+                                        text: I18n.zh
+                                            ? "低于此电平时不触发发言，可有效过滤远处轻声交谈。"
+                                            : "Prevents distant faint voices below this level from opening the mic.";
+                                    }
                                 }
+                            }
 
-                                // Speaker Voiceprint & Causal TSE Extraction (available across PTT / VAD / Continuous)
+                            Rectangle { height: 1px; background: Theme.border; }
+
+                            // Standalone Speaker Voiceprint & Causal TSE section
+                            VerticalLayout {
+                                spacing: 10px;
+                                SectionLabel { text: I18n.zh ? "声纹识别" : "Speaker Voiceprint"; }
+
                                 VerticalLayout {
-                                    spacing: 8px;
-
+                                    spacing: 6px;
                                     HorizontalLayout {
                                         spacing: 12px;
-                                        Text { width: 96px; text: I18n.zh ? "声纹识别模式" : "Voiceprint"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        Text { width: 96px; text: I18n.zh ? "声纹模式" : "Mode"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
                                         AppComboBox {
                                             combo-id: "set-vp-mode";
                                             horizontal-stretch: 1;
@@ -1177,315 +1207,86 @@ export component SettingsModal inherits Rectangle {
                                             current-value <=> root.set-vp-mode-val;
                                             selected(_v) => {
                                                 root.set-vp-enabled = root.set-vp-mode-idx != 0;
+                                                if (root.set-vp-mode-idx >= 2) {
+                                                    root.set-tse-campp-guard = (root.set-vp-mode-idx == 3);
+                                                }
                                                 root.preview-audio-changed();
                                             }
                                         }
                                     }
 
-                                    if !root.set-vp-enrolling : HorizontalLayout {
-                                        spacing: 8px;
-                                        Text {
-                                            horizontal-stretch: 1;
-                                            min-width: 0px;
-                                            text: root.set-vp-has-profile
-                                                ? (I18n.zh
-                                                    ? ("已录入 CAM++ 神经声纹（" + root.set-vp-frames + " 帧）" + (root.set-vp-has-ref-wav ? "，已保存 3s 参考音频。" : "，未保存参考音频。"))
-                                                    : ("CAM++ voiceprint saved (" + root.set-vp-frames + " frames)" + (root.set-vp-has-ref-wav ? " with 3 s reference clip." : "; no reference clip.")))
-                                                : (root.set-vp-legacy
+                                    SettingsHintText {
+                                        text-color: (root.set-vp-mode-idx == 1 && root.set-tx-idx != 1)
+                                            ? Theme.warn-text
+                                            : Theme.text-muted;
+                                        text: root.set-vp-mode-idx == 0
+                                            ? (I18n.zh
+                                                ? "关闭声纹过滤与目标人声提取，使用常规触发与环境降噪。"
+                                                : "Voiceprint filtering and target speaker extraction are off.")
+                                            : (root.set-vp-mode-idx == 1
+                                                ? (root.set-tx-idx == 1
                                                     ? (I18n.zh
-                                                        ? "检测到旧版声纹模型（精度较低），已自动停用；请点击“录制声纹”重新朗读约 5 秒以升级。"
-                                                        : "Legacy voiceprint detected and disabled. Click Enroll Voice and speak naturally for ~5 s.")
+                                                        ? "自由麦下通过 CAM++ 校验说话人声纹，阻断旁人语音误触发。"
+                                                        : "Verifies speaker identity with CAM++ in Voice Activity mode to block bystanders.")
                                                     : (I18n.zh
-                                                        ? "未录入声纹，点击“录制声纹”正常朗读约 5 秒即可启用。"
-                                                        : "No voiceprint saved. Click Enroll Voice and speak naturally for ~5 s."));
-                                            font-size: Theme.fs-label-sm;
-                                            color: root.set-vp-has-profile
-                                                ? Theme.ok-text
-                                                : (root.set-vp-legacy ? Theme.warn-text : Theme.text-muted);
-                                            vertical-alignment: center;
-                                            wrap: word-wrap;
-                                        }
-                                        AppButton {
-                                            btn-height: 28px;
-                                            disabled: root.set-vp-enrolling;
-                                            text: root.set-vp-has-profile
-                                                ? (I18n.zh ? "重新录制" : "Re-enroll")
-                                                : (I18n.zh ? "录制声纹" : "Enroll Voice");
-                                            clicked => { root.start-voiceprint-enroll(); }
-                                        }
-                                        if (root.set-vp-has-profile || root.set-vp-legacy) && !root.set-vp-enrolling : AppButton {
-                                            btn-height: 28px;
-                                            ghost: true;
-                                            danger: true;
-                                            text: I18n.zh ? "清除" : "Clear";
-                                            clicked => { root.clear-voiceprint(); }
-                                        }
+                                                        ? "提示：CAM++ 声纹门控仅在“自由麦”下生效；按键说话 / 连续发送如需分离重叠人声，请改用 VoxLock 模式。"
+                                                        : "Note: CAM++ Gate applies in Voice Activity mode only. Use a VoxLock mode for PTT or Continuous overlap separation."))
+                                                : (root.set-vp-mode-idx == 2
+                                                    ? (I18n.zh
+                                                        ? "纯 VoxLock 低延迟流式分离，接管降噪；此模式不计算 CAM++ 匹配度。自由麦防旁人误触发建议改用“联合模式”。"
+                                                        : "Pure low-latency VoxLock extraction (replaces denoise) without CAM++ similarity scoring. Use Hybrid in Voice Activity to block solo bystanders.")
+                                                    : (root.set-tx-idx == 1
+                                                        ? (I18n.zh
+                                                            ? "推荐：先由 VoxLock 分离人声并接管降噪，再经 CAM++ 校验匹配度，兼顾重叠人声分离与阻断独处旁人。"
+                                                            : "Recommended: VoxLock separates speech and replaces denoise, then CAM++ verifies identity to block solo bystanders.")
+                                                        : (I18n.zh
+                                                            ? "当前为非自由麦模式：VoxLock 正常分离并接管降噪，CAM++ 校验与匹配度仅在“自由麦”下生效。"
+                                                            : "Non-VAD mode: VoxLock separates speech and replaces denoise; CAM++ verification applies in Voice Activity mode only."))));
                                     }
+                                }
 
-                                    if root.set-vp-mode-idx == 1 && root.set-tx-idx != 1 && !root.set-vp-enrolling : Text {
-                                        width: 100%;
-                                        text: I18n.zh
-                                            ? "提示：声纹门控（CAM++）仅在“自由麦”模式下生效；按键说话 / 连续发送如需分离重叠人声，请选择“因果声纹提取（VoxLock）”。"
-                                            : "Note: CAM++ Voiceprint Gate applies in Voice Activity mode. For Push-to-Talk or Continuous overlap separation, use Causal TSE (VoxLock).";
+                                if !root.set-vp-enrolling : HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        preferred-width: 0px;
+                                        text: root.set-vp-has-profile
+                                            ? ((root.set-vp-mode-idx >= 2 && !root.set-vp-has-ref-wav)
+                                                ? (I18n.zh
+                                                    ? ("已录入 CAM++ 声纹（" + root.set-vp-frames + " 帧），但缺少 3s 参考干声（voiceprint_ref.wav），请重新录制以启用 VoxLock。")
+                                                    : ("CAM++ saved (" + root.set-vp-frames + " frames), but missing 3 s reference clip (voiceprint_ref.wav). Re-enroll for VoxLock."))
+                                                : (I18n.zh
+                                                    ? ("已录入 CAM++ 声纹（" + root.set-vp-frames + " 帧）" + (root.set-vp-has-ref-wav ? "，已保存 3s 参考干声。" : "。"))
+                                                    : ("CAM++ voiceprint saved (" + root.set-vp-frames + " frames)" + (root.set-vp-has-ref-wav ? " with 3 s reference clip." : "."))))
+                                            : (root.set-vp-legacy
+                                                ? (I18n.zh
+                                                    ? "检测到旧版声纹模型（已自动停用），请点击“录制声纹”正常朗读约 5 秒以升级。"
+                                                    : "Legacy voiceprint disabled. Click Enroll Voice and speak naturally for ~5 s to upgrade.")
+                                                : (I18n.zh
+                                                    ? "未录入声纹，点击“录制声纹”正常朗读约 5 秒即可启用。"
+                                                    : "No voiceprint saved. Click Enroll Voice and speak naturally for ~5 s."));
                                         font-size: Theme.fs-label-sm;
-                                        color: Theme.text-muted;
+                                        color: root.set-vp-has-profile
+                                            ? ((root.set-vp-mode-idx >= 2 && !root.set-vp-has-ref-wav) ? Theme.warn-text : Theme.ok-text)
+                                            : (root.set-vp-legacy ? Theme.warn-text : Theme.text-muted);
+                                        vertical-alignment: center;
                                         wrap: word-wrap;
                                     }
-
-                                    if root.set-vp-mode-idx == 2 : VerticalLayout {
-                                        spacing: 8px;
-
-                                        if !root.set-vp-has-ref-wav && !root.set-vp-enrolling : Rectangle {
-                                            border-radius: Theme.radius-sm;
-                                            border-width: 1px;
-                                            border-color: Theme.warn-border;
-                                            background: Theme.warn-soft;
-                                            HorizontalLayout {
-                                                padding: 8px;
-                                                Text {
-                                                    horizontal-stretch: 1;
-                                                    min-width: 0px;
-                                                    text: I18n.zh
-                                                        ? "因果声纹提取需要 3 秒参考干声（voiceprint_ref.wav）。请点击上方“重新录制 / 录制声纹”生成参考音频。"
-                                                        : "Causal TSE requires a 3 s reference clip (voiceprint_ref.wav). Click Re-enroll / Enroll Voice above to record one.";
-                                                    font-size: Theme.fs-label-sm;
-                                                    color: Theme.warn-text;
-                                                    wrap: word-wrap;
-                                                }
-                                            }
-                                        }
-
-                                        HorizontalLayout {
-                                            spacing: 12px;
-                                            Text { width: 96px; text: I18n.zh ? "推理与精度" : "Accel / Precision"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
-                                            AppComboBox {
-                                                combo-id: "set-tse-device";
-                                                horizontal-stretch: 1;
-                                                min-width: 0px;
-                                                preferred-width: 0px;
-                                                model: root.set-tse-device-options;
-                                                current-index <=> root.set-tse-device-idx;
-                                                current-value <=> root.set-tse-device-val;
-                                                selected(_v) => { root.preview-audio-changed(); }
-                                            }
-                                        }
-
-                                        HorizontalLayout {
-                                            spacing: 12px;
-                                            Text { width: 96px; text: I18n.zh ? "流式分块延迟" : "Chunk Latency"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
-                                            AppComboBox {
-                                                combo-id: "set-tse-chunk";
-                                                horizontal-stretch: 1;
-                                                min-width: 0px;
-                                                preferred-width: 0px;
-                                                model: root.set-tse-chunk-options;
-                                                current-index <=> root.set-tse-chunk-idx;
-                                                current-value <=> root.set-tse-chunk-val;
-                                                selected(_v) => { root.preview-audio-changed(); }
-                                            }
-                                        }
-
-                                        VerticalLayout {
-                                            spacing: 3px;
-                                            AppCheckBox {
-                                                text: I18n.zh
-                                                    ? "启用 CAM++ 防漏盾（推荐，自由麦下阻断独处旁人）"
-                                                    : "Enable CAM++ anti-leak guard (recommended for VAD)";
-                                                checked <=> root.set-tse-campp-guard;
-                                                toggled(_v) => { root.preview-audio-changed(); }
-                                            }
-                                            Text {
-                                                width: 100%;
-                                                text: I18n.zh
-                                                    ? "自由麦下默认先分离再经 CAM++ 校验；关闭或使用按键说话时为纯低延迟因果分离。启用时自动接管环境降噪。"
-                                                    : "In VAD mode, separates speech then verifies with CAM++. Disable (or use PTT) for pure low-latency TSE. Replaces DeepFilterNet while active.";
-                                                font-size: Theme.fs-label-sm;
-                                                color: Theme.text-muted;
-                                                wrap: word-wrap;
-                                            }
-                                        }
-
-                                        HorizontalLayout {
-                                            spacing: 12px;
-                                            Text { width: 96px; text: I18n.zh ? "自定义镜像" : "Custom Mirror"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
-                                            AppLineEdit {
-                                                horizontal-stretch: 1;
-                                                min-width: 0px;
-                                                preferred-width: 0px;
-                                                text <=> root.set-tse-mirror-url;
-                                                placeholder-text: I18n.zh ? "可选 HTTPS 前缀（留空默认 hf-mirror / 华为云）" : "Optional HTTPS mirror prefix";
-                                            }
-                                        }
-
-                                        Rectangle {
-                                            border-radius: Theme.radius-sm;
-                                            border-width: 1px;
-                                            border-color: Theme.border;
-                                            background: Theme.surface-alt;
-                                            VerticalLayout {
-                                                padding: 10px;
-                                                spacing: 6px;
-
-                                                Text {
-                                                    width: 100%;
-                                                    text: root.set-tse-assets-summary;
-                                                    font-size: Theme.fs-label-sm;
-                                                    color: root.set-tse-assets-ready ? Theme.ok-text : Theme.text;
-                                                    wrap: word-wrap;
-                                                }
-
-                                                if root.set-tse-runtime-status != "" : Text {
-                                                    width: 100%;
-                                                    text: root.set-tse-runtime-status;
-                                                    font-family: Theme.font-mono;
-                                                    font-size: Theme.fs-mono-sm;
-                                                    color: Theme.text-muted;
-                                                    wrap: word-wrap;
-                                                }
-
-                                                if root.set-tse-downloading : VerticalLayout {
-                                                    spacing: 4px;
-                                                    HorizontalLayout {
-                                                        spacing: 8px;
-                                                        VerticalLayout {
-                                                            horizontal-stretch: 1;
-                                                            min-width: 0px;
-                                                            alignment: center;
-                                                            Rectangle {
-                                                                height: 6px;
-                                                                border-radius: 3px;
-                                                                background: Theme.slider-track;
-                                                                clip: true;
-                                                                Rectangle {
-                                                                    x: 0px;
-                                                                    y: 0px;
-                                                                    width: parent.width * clamp(root.set-tse-download-pct / 100.0, 0.0, 1.0);
-                                                                    height: parent.height;
-                                                                    border-radius: 3px;
-                                                                    background: Theme.accent;
-                                                                }
-                                                            }
-                                                        }
-                                                        Text {
-                                                            width: 40px;
-                                                            text: Math.round(root.set-tse-download-pct) + "%";
-                                                            font-family: Theme.font-mono;
-                                                            font-size: Theme.fs-mono-sm;
-                                                            color: Theme.text;
-                                                            horizontal-alignment: right;
-                                                            vertical-alignment: center;
-                                                        }
-                                                    }
-                                                    if root.set-tse-download-status != "" : Text {
-                                                        width: 100%;
-                                                        text: root.set-tse-download-status;
-                                                        font-size: Theme.fs-label-sm;
-                                                        color: Theme.text-muted;
-                                                        wrap: word-wrap;
-                                                    }
-                                                }
-
-                                                if !root.set-tse-downloading && root.set-tse-download-status != "" : Text {
-                                                    width: 100%;
-                                                    text: root.set-tse-download-status;
-                                                    font-size: Theme.fs-label-sm;
-                                                    color: Theme.ok-text;
-                                                    wrap: word-wrap;
-                                                }
-
-                                                if root.set-tse-download-error != "" : Text {
-                                                    width: 100%;
-                                                    text: root.set-tse-download-error;
-                                                    font-size: Theme.fs-label-sm;
-                                                    color: Theme.danger;
-                                                    wrap: word-wrap;
-                                                }
-
-                                                HorizontalLayout {
-                                                    spacing: 6px;
-                                                    if !root.set-tse-downloading : AppButton {
-                                                        btn-height: 28px;
-                                                        primary: !root.set-tse-assets-ready;
-                                                        text: root.set-tse-assets-ready
-                                                            ? (I18n.zh ? "检查/补全组件" : "Check / Complete")
-                                                            : (I18n.zh ? "一键下载组件" : "Download Assets");
-                                                        clicked => { root.download-tse-assets(); }
-                                                    }
-                                                    if root.set-tse-downloading : AppButton {
-                                                        btn-height: 28px;
-                                                        danger: true;
-                                                        text: I18n.zh ? "取消下载" : "Cancel";
-                                                        clicked => { root.cancel-tse-download(); }
-                                                    }
-                                                    AppButton {
-                                                        btn-height: 28px;
-                                                        disabled: root.set-tse-downloading;
-                                                        text: I18n.zh ? "本地导入" : "Import File";
-                                                        clicked => { root.import-tse-asset(); }
-                                                    }
-                                                    AppButton {
-                                                        btn-height: 28px;
-                                                        text: I18n.zh ? "打开目录" : "Open Folder";
-                                                        clicked => { root.open-tse-dir(); }
-                                                    }
-                                                    AppButton {
-                                                        btn-height: 28px;
-                                                        ghost: true;
-                                                        text: I18n.zh ? "重新检测" : "Refresh";
-                                                        clicked => { root.refresh-tse-assets(); }
-                                                    }
-                                                    Rectangle { horizontal-stretch: 1; }
-                                                }
-
-                                                Text {
-                                                    width: 100%;
-                                                    text: I18n.zh
-                                                        ? "默认优先使用国内镜像（hf-mirror.com / 华为云 NuGet），自动校验 SHA-256。也可手动导入 .onnx / .dll / .nupkg / .zip 文件。"
-                                                        : "Uses hf-mirror.com & Huawei Cloud NuGet mirrors with SHA-256 verification. Offline .onnx / .dll / .nupkg / .zip import supported.";
-                                                    font-size: Theme.fs-label-sm;
-                                                    color: Theme.text-muted;
-                                                    wrap: word-wrap;
-                                                }
-                                            }
-                                        }
+                                    AppButton {
+                                        btn-height: 28px;
+                                        disabled: root.set-vp-enrolling;
+                                        text: root.set-vp-has-profile
+                                            ? (I18n.zh ? "重新录制" : "Re-enroll")
+                                            : (I18n.zh ? "录制声纹" : "Enroll Voice");
+                                        clicked => { root.start-voiceprint-enroll(); }
                                     }
-
-                                    if root.set-vp-has-profile && !root.set-vp-enrolling && (root.set-vp-mode-idx == 1 || (root.set-vp-mode-idx == 2 && root.set-tse-campp-guard)) : VerticalLayout {
-                                        spacing: 3px;
-                                        HorizontalLayout {
-                                            spacing: 12px;
-                                            Text { width: 96px; text: I18n.zh ? "声纹匹配严格度" : "Strictness"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
-                                            VerticalLayout {
-                                                horizontal-stretch: 1;
-                                                min-width: 0px;
-                                                alignment: center;
-                                                AppSlider {
-                                                    minimum: 25.0;
-                                                    maximum: 80.0;
-                                                    step: 1.0;
-                                                    value <=> root.set-vp-thresh-pct;
-                                                    changed(_v) => { root.preview-audio-changed(); }
-                                                }
-                                            }
-                                            Text {
-                                                width: 60px;
-                                                text: Math.round(root.set-vp-thresh-pct) + "%";
-                                                font-family: Theme.font-mono;
-                                                font-size: Theme.fs-mono-sm;
-                                                color: Theme.text;
-                                                horizontal-alignment: right;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                        Text {
-                                            width: 100%;
-                                            text: I18n.zh
-                                                ? "默认 46%；本人说话容易被拦请适当调低，旁人声音误触发请适当调高。"
-                                                : "Default 46%. Lower if your own voice is blocked; raise if bystanders trigger.";
-                                            font-size: Theme.fs-label-sm;
-                                            color: Theme.text-muted;
-                                            wrap: word-wrap;
-                                        }
+                                    if (root.set-vp-has-profile || root.set-vp-legacy) && !root.set-vp-enrolling : AppButton {
+                                        btn-height: 28px;
+                                        ghost: true;
+                                        danger: true;
+                                        text: I18n.zh ? "清除" : "Clear";
+                                        clicked => { root.clear-voiceprint(); }
                                     }
                                 }
 
@@ -1502,6 +1303,7 @@ export component SettingsModal inherits Rectangle {
                                             Text {
                                                 horizontal-stretch: 1;
                                                 min-width: 0px;
+                                                preferred-width: 0px;
                                                 text: root.set-vp-enroll-pct >= 99
                                                     ? (I18n.zh
                                                         ? "正在提取神经声纹特征…"
@@ -1555,6 +1357,193 @@ export component SettingsModal inherits Rectangle {
                                         }
                                     }
                                 }
+
+                                if root.set-vp-has-profile && !root.set-vp-enrolling && root.set-tx-idx == 1 && (root.set-vp-mode-idx == 1 || root.set-vp-mode-idx == 3) : VerticalLayout {
+                                    spacing: 3px;
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        Text { width: 96px; text: I18n.zh ? "声纹匹配严格度" : "Strictness"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            alignment: center;
+                                            AppSlider {
+                                                minimum: 25.0;
+                                                maximum: 80.0;
+                                                step: 1.0;
+                                                value <=> root.set-vp-thresh-pct;
+                                                changed(_v) => { root.preview-audio-changed(); }
+                                            }
+                                        }
+                                        Text {
+                                            width: 68px;
+                                            text: Math.round(root.set-vp-thresh-pct) + "%";
+                                            font-family: Theme.font-mono;
+                                            font-size: Theme.fs-mono-sm;
+                                            color: Theme.text;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    SettingsHintText {
+                                        text: I18n.zh
+                                            ? "默认 46%；本人说话容易被拦请适当调低，旁人声音误触发请适当调高。"
+                                            : "Default 46%. Lower if your own voice is blocked; raise if bystanders trigger.";
+                                    }
+                                }
+
+                                if root.set-vp-mode-idx == 2 || root.set-vp-mode-idx == 3 : VerticalLayout {
+                                    spacing: 8px;
+
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        Text { width: 96px; text: I18n.zh ? "推理与精度" : "Backend"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        AppComboBox {
+                                            combo-id: "set-tse-device";
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            preferred-width: 0px;
+                                            model: root.set-tse-device-options;
+                                            current-index <=> root.set-tse-device-idx;
+                                            current-value <=> root.set-tse-device-val;
+                                            selected(_v) => { root.preview-audio-changed(); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        Text { width: 96px; text: I18n.zh ? "分块延迟" : "Chunk Latency"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        AppComboBox {
+                                            combo-id: "set-tse-chunk";
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            preferred-width: 0px;
+                                            model: root.set-tse-chunk-options;
+                                            current-index <=> root.set-tse-chunk-idx;
+                                            current-value <=> root.set-tse-chunk-val;
+                                            selected(_v) => { root.preview-audio-changed(); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        Text { width: 96px; text: I18n.zh ? "自定义镜像" : "Custom Mirror"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        AppLineEdit {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            preferred-width: 0px;
+                                            clearable: true;
+                                            text <=> root.set-tse-mirror-url;
+                                            placeholder-text: I18n.zh ? "可选 HTTPS 前缀（留空默认国内镜像）" : "Optional HTTPS mirror prefix";
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        border-radius: Theme.radius-sm;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        background: Theme.surface-alt;
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 6px;
+
+                                            SettingsHintText {
+                                                text: root.set-tse-assets-summary;
+                                                text-color: root.set-tse-assets-ready ? Theme.ok-text : Theme.text;
+                                            }
+
+                                            if root.set-tse-downloading : VerticalLayout {
+                                                spacing: 4px;
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    VerticalLayout {
+                                                        horizontal-stretch: 1;
+                                                        min-width: 0px;
+                                                        alignment: center;
+                                                        Rectangle {
+                                                            height: 6px;
+                                                            border-radius: 3px;
+                                                            background: Theme.slider-track;
+                                                            clip: true;
+                                                            Rectangle {
+                                                                x: 0px;
+                                                                y: 0px;
+                                                                width: parent.width * clamp(root.set-tse-download-pct / 100.0, 0.0, 1.0);
+                                                                height: parent.height;
+                                                                border-radius: 3px;
+                                                                background: Theme.accent;
+                                                            }
+                                                        }
+                                                    }
+                                                    Text {
+                                                        width: 40px;
+                                                        text: Math.round(root.set-tse-download-pct) + "%";
+                                                        font-family: Theme.font-mono;
+                                                        font-size: Theme.fs-mono-sm;
+                                                        color: Theme.text;
+                                                        horizontal-alignment: right;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                                if root.set-tse-download-status != "" : SettingsHintText {
+                                                    text: root.set-tse-download-status;
+                                                }
+                                            }
+
+                                            if !root.set-tse-downloading && root.set-tse-download-status != "" : SettingsHintText {
+                                                text: root.set-tse-download-status;
+                                                text-color: Theme.ok-text;
+                                            }
+
+                                            if root.set-tse-download-error != "" : SettingsHintText {
+                                                text: root.set-tse-download-error;
+                                                text-color: Theme.danger;
+                                            }
+
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                if !root.set-tse-downloading : AppButton {
+                                                    btn-height: 28px;
+                                                    primary: !root.set-tse-assets-ready;
+                                                    text: root.set-tse-assets-ready
+                                                        ? (I18n.zh ? "检查补全" : "Check")
+                                                        : (I18n.zh ? "一键下载" : "Download");
+                                                    clicked => { root.download-tse-assets(); }
+                                                }
+                                                if root.set-tse-downloading : AppButton {
+                                                    btn-height: 28px;
+                                                    danger: true;
+                                                    text: I18n.zh ? "取消下载" : "Cancel";
+                                                    clicked => { root.cancel-tse-download(); }
+                                                }
+                                                AppButton {
+                                                    btn-height: 28px;
+                                                    disabled: root.set-tse-downloading;
+                                                    text: I18n.zh ? "本地导入" : "Import";
+                                                    clicked => { root.import-tse-asset(); }
+                                                }
+                                                AppButton {
+                                                    btn-height: 28px;
+                                                    text: I18n.zh ? "打开目录" : "Folder";
+                                                    clicked => { root.open-tse-dir(); }
+                                                }
+                                                AppButton {
+                                                    btn-height: 28px;
+                                                    ghost: true;
+                                                    text: I18n.zh ? "重新检测" : "Refresh";
+                                                    clicked => { root.refresh-tse-assets(); }
+                                                }
+                                                Rectangle { horizontal-stretch: 1; min-width: 0px; }
+                                            }
+
+                                            SettingsHintText {
+                                                text: I18n.zh
+                                                    ? "默认优先国内镜像（hf-mirror.com / 华为云 NuGet）并校验 SHA-256，支持离线导入 .onnx / .dll / .nupkg / .zip。"
+                                                    : "Uses hf-mirror.com & Huawei Cloud NuGet mirrors with SHA-256 checks. Supports offline .onnx / .dll / .nupkg / .zip import.";
+                                            }
+                                        }
+                                    }
+                                }
                             }
 
                             Rectangle { height: 1px; background: Theme.border; }
@@ -1563,18 +1552,26 @@ export component SettingsModal inherits Rectangle {
                                 spacing: 10px;
                                 SectionLabel { text: I18n.zh ? "降噪与音质" : "Noise & Quality"; }
 
-                                HorizontalLayout {
-                                    spacing: 12px;
-                                    Text { width: 96px; text: I18n.zh ? "环境降噪" : "Denoise"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
-                                    AppComboBox {
-                                        combo-id: "set-tx-ns";
-                                        horizontal-stretch: 1;
-                                        min-width: 0px;
-                                        preferred-width: 0px;
-                                        model: root.set-tx-ns-options;
-                                        current-index <=> root.set-tx-ns-idx;
-                                        current-value <=> root.set-tx-ns-val;
-                                        selected(_v) => { root.preview-audio-changed(); }
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        Text { width: 96px; text: I18n.zh ? "环境降噪" : "Denoise"; font-size: Theme.fs-label-md; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        AppComboBox {
+                                            combo-id: "set-tx-ns";
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            preferred-width: 0px;
+                                            model: root.set-tx-ns-options;
+                                            current-index <=> root.set-tx-ns-idx;
+                                            current-value <=> root.set-tx-ns-val;
+                                            selected(_v) => { root.preview-audio-changed(); }
+                                        }
+                                    }
+                                    if root.set-vp-mode-idx >= 2 : SettingsHintText {
+                                        text: I18n.zh
+                                            ? "VoxLock 生效时将自动接管环境降噪；此选项仅在缺少参考干声/模型或加载失败回退时生效。"
+                                            : "VoxLock replaces denoising while active; this setting applies only on fallback.";
                                     }
                                 }
 
@@ -1608,12 +1605,8 @@ export component SettingsModal inherits Rectangle {
                                             vertical-alignment: center;
                                         }
                                     }
-                                    if root.set-bitrate-hint != "" : Text {
-                                        width: 100%;
+                                    if root.set-bitrate-hint != "" : SettingsHintText {
                                         text: root.set-bitrate-hint;
-                                        font-size: Theme.fs-label-sm;
-                                        color: Theme.text-muted;
-                                        wrap: word-wrap;
                                     }
                                 }
 
@@ -1668,13 +1661,10 @@ export component SettingsModal inherits Rectangle {
                                                     changed(_v) => { root.preview-audio-changed(); }
                                                 }
                                             }
-                                            Text { width: 64px; text: Math.round(root.set-vad-thresh-pct) + "%"; font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
+                                            Text { width: 68px; text: Math.round(root.set-vad-thresh-pct) + "%"; font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
                                         }
-                                        Text {
-                                            width: 100%;
+                                        SettingsHintText {
                                             text: I18n.zh ? "越低越灵敏，越高越严格。" : "Lower = more sensitive, higher = stricter.";
-                                            font-size: Theme.fs-label-sm;
-                                            color: Theme.text-muted;
                                         }
                                     }
 
@@ -1691,7 +1681,7 @@ export component SettingsModal inherits Rectangle {
                                                 changed(_v) => { root.preview-audio-changed(); }
                                             }
                                         }
-                                        Text { width: 64px; text: Math.round(root.set-vad-hangover-ms) + " ms"; font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
+                                        Text { width: 68px; text: Math.round(root.set-vad-hangover-ms) + " ms"; font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
                                     }
 
                                     HorizontalLayout {
@@ -1708,7 +1698,7 @@ export component SettingsModal inherits Rectangle {
                                             }
                                         }
                                         Text {
-                                            width: 64px;
+                                            width: 68px;
                                             text: root.set-vad-preroll-ms < 5.0
                                                 ? (I18n.zh ? "关闭" : "Off")
                                                 : (Math.round(root.set-vad-preroll-ms) + " ms");
@@ -1746,7 +1736,7 @@ export component SettingsModal inherits Rectangle {
                                                 changed(_v) => { root.preview-audio-changed(); }
                                             }
                                         }
-                                        Text { width: 64px; text: Math.round(root.set-aec-delay-ms) + " ms"; font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
+                                        Text { width: 68px; text: Math.round(root.set-aec-delay-ms) + " ms"; font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
                                     }
 
                                     HorizontalLayout {
@@ -1861,7 +1851,7 @@ export component SettingsModal inherits Rectangle {
                                                 changed(_v) => { root.preview-audio-changed(); }
                                             }
                                         }
-                                        Text { width: 64px; text: "±" + Math.round(root.set-spatial-width-deg) + "°"; font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
+                                        Text { width: 76px; text: "±" + Math.round(root.set-spatial-width-deg) + "°"; font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
                                     }
 
                                     GridLayout {
@@ -1923,7 +1913,7 @@ export component SettingsModal inherits Rectangle {
                                             horizontal-stretch: 1; min-width: 0px; alignment: center;
                                             AppSlider { minimum: 0.0; maximum: 18.0; step: 1.0; value <=> root.set-tx-duck-db; changed(_v) => { root.preview-audio-changed(); } }
                                         }
-                                        Text { width: 64px; text: root.set-tx-duck-db < 0.5 ? (I18n.zh ? "关闭" : "Off") : ("-" + Math.round(root.set-tx-duck-db) + " dB"); font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
+                                        Text { width: 76px; text: root.set-tx-duck-db < 0.5 ? (I18n.zh ? "关闭" : "Off") : ("-" + Math.round(root.set-tx-duck-db) + " dB"); font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
                                     }
 
                                     HorizontalLayout {
@@ -1933,7 +1923,7 @@ export component SettingsModal inherits Rectangle {
                                             horizontal-stretch: 1; min-width: 0px; alignment: center;
                                             AppSlider { minimum: 0.0; maximum: 18.0; step: 1.0; value <=> root.set-priority-duck-db; changed(_v) => { root.preview-audio-changed(); } }
                                         }
-                                        Text { width: 64px; text: root.set-priority-duck-db < 0.5 ? (I18n.zh ? "关闭" : "Off") : ("-" + Math.round(root.set-priority-duck-db) + " dB"); font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
+                                        Text { width: 76px; text: root.set-priority-duck-db < 0.5 ? (I18n.zh ? "关闭" : "Off") : ("-" + Math.round(root.set-priority-duck-db) + " dB"); font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
                                     }
                                 }
 
@@ -2104,12 +2094,9 @@ export component SettingsModal inherits Rectangle {
                                     expanded <=> root.set-cues-custom-expanded;
                                 }
 
-                                if root.set-cue-error != "" : Text {
-                                    width: 100%;
+                                if root.set-cue-error != "" : SettingsHintText {
                                     text: root.set-cue-error;
-                                    font-size: Theme.fs-label-sm;
-                                    color: Theme.danger;
-                                    wrap: word-wrap;
+                                    text-color: Theme.danger;
                                 }
 
                                 if root.set-cues-custom-expanded : VerticalLayout {
@@ -2493,14 +2480,10 @@ export component SettingsModal inherits Rectangle {
                                     }
                                 }
 
-                                Text {
-                                    width: 100%;
+                                SettingsHintText {
                                     text: I18n.zh
                                         ? "可直接下拉选择，或点击“按键绑定”录入任意键盘键 / 鼠标中键或侧键（Esc 取消）。"
                                         : "Pick from the list or click Record Key to bind any keyboard key or Mouse 3/4/5 (Esc cancels).";
-                                    font-size: Theme.fs-label-sm;
-                                    color: Theme.text-muted;
-                                    wrap: word-wrap;
                                 }
                             }
 
@@ -2744,16 +2727,12 @@ export component SettingsModal inherits Rectangle {
                                     VerticalLayout {
                                         padding: 10px;
                                         spacing: 4px;
-                                        Text { width: 100%; text: (I18n.zh ? "路径：" : "Path: ") + root.cert-path; font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; color: Theme.text-muted; wrap: char-wrap; }
-                                        Text { width: 100%; text: "SHA-1: " + root.cert-sha1; font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; color: Theme.text; wrap: char-wrap; }
-                                        Text { width: 100%; text: "SHA-256: " + root.cert-sha256; font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; color: Theme.text; wrap: char-wrap; }
-                                        if root.cert-status != "" : Text {
-                                            width: 100%;
+                                        SettingsHintText { text: (I18n.zh ? "路径：" : "Path: ") + root.cert-path; font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; text-color: Theme.text-muted; wrap-mode: char-wrap; }
+                                        SettingsHintText { text: "SHA-1: " + root.cert-sha1; font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; text-color: Theme.text; wrap-mode: char-wrap; }
+                                        SettingsHintText { text: "SHA-256: " + root.cert-sha256; font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; text-color: Theme.text; wrap-mode: char-wrap; }
+                                        if root.cert-status != "" : SettingsHintText {
                                             text: root.cert-status;
-                                            font-size: Theme.fs-label-sm;
-                                            font-weight: 500;
-                                            color: Theme.ok;
-                                            wrap: word-wrap;
+                                            text-color: Theme.ok;
                                         }
                                     }
                                 }
@@ -2875,21 +2854,24 @@ export component SettingsModal inherits Rectangle {
                                     VerticalLayout {
                                         padding: 12px;
                                         spacing: 4px;
-                                        Text {
-                                            width: 100%;
-                                            text: root.set-diag-line-1;
-                                            font-size: Theme.fs-body-sm;
-                                            font-weight: 600;
-                                            color: root.set-diag-warn ? Theme.warn-text : Theme.text;
-                                            wrap: word-wrap;
+                                        HorizontalLayout {
+                                            min-width: 0px;
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                preferred-width: 0px;
+                                                text: root.set-diag-line-1;
+                                                font-size: Theme.fs-body-sm;
+                                                font-weight: 600;
+                                                color: root.set-diag-warn ? Theme.warn-text : Theme.text;
+                                                wrap: word-wrap;
+                                            }
                                         }
-                                        if root.set-diag-line-2 != "" : Text {
-                                            width: 100%;
+                                        if root.set-diag-line-2 != "" : SettingsHintText {
                                             text: root.set-diag-line-2;
                                             font-family: Theme.font-mono;
                                             font-size: Theme.fs-mono-sm;
-                                            color: root.set-diag-warn ? Theme.warn-text : Theme.text-muted;
-                                            wrap: word-wrap;
+                                            text-color: root.set-diag-warn ? Theme.warn-text : Theme.text-muted;
                                         }
                                     }
                                 }

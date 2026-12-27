@@ -246,24 +246,6 @@ fn sd_v_capsule(px: f32, py: f32, cx: f32, y0: f32, y1: f32, rad: f32) -> f32 {
     (dx * dx + dy * dy).sqrt() - rad
 }
 
-/// Distance from point `(px, py)` to line segment `(x0, y0) -> (x1, y1)`.
-#[inline]
-fn sd_segment(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
-    let vx = x1 - x0;
-    let vy = y1 - y0;
-    let wx = px - x0;
-    let wy = py - y0;
-    let len_sq = vx * vx + vy * vy;
-    let t = if len_sq > 1e-6 {
-        ((wx * vx + wy * vy) / len_sq).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let dx = wx - vx * t;
-    let dy = wy - vy * t;
-    (dx * dx + dy * dy).sqrt()
-}
-
 #[inline]
 fn blend(dst: &mut [f32; 4], sr: f32, sg: f32, sb: f32, sa: f32) {
     let inv = 1.0 - sa;
@@ -291,16 +273,16 @@ fn sample_tray_icon(state: TrayIconState, size: usize) -> Vec<[u8; 4]> {
         TrayBaseState::Disconnected => (
             [0x5C as f32, 0x63 as f32, 0x70 as f32],
             [0x3A as f32, 0x3F as f32, 0x47 as f32],
-            [0xE2 as f32, 0xE8 as f32, 0xF0 as f32],
-            0.55f32,
-            3.8f32,
+            [0xCB as f32, 0xD5 as f32, 0xE1 as f32],
+            0.42f32,
+            3.5f32,
             None,
         ),
         TrayBaseState::Connecting => (
-            [0x35 as f32, 0x42 as f32, 0x52 as f32],
-            [0x18 as f32, 0x20 as f32, 0x29 as f32],
-            [0xF5 as f32, 0xF7 as f32, 0xFA as f32],
-            0.95f32,
+            [0x28 as f32, 0x3A as f32, 0x4E as f32],
+            [0x14 as f32, 0x1F as f32, 0x2B as f32],
+            [0x60 as f32, 0xA5 as f32, 0xFA as f32],
+            0.90f32,
             3.8f32,
             None,
         ),
@@ -308,7 +290,7 @@ fn sample_tray_icon(state: TrayIconState, size: usize) -> Vec<[u8; 4]> {
             [0x5C as f32, 0x1D as f32, 0x24 as f32],
             [0x2E as f32, 0x0F as f32, 0x14 as f32],
             [0xFA as f32, 0xE8 as f32, 0xEA as f32],
-            0.55f32,
+            0.35f32,
             3.8f32,
             Some([0xB9 as f32, 0x1C as f32, 0x1C as f32]),
         ),
@@ -321,42 +303,42 @@ fn sample_tray_icon(state: TrayIconState, size: usize) -> Vec<[u8; 4]> {
             None,
         ),
         TrayBaseState::MicSpeaking => (
-            [0x22 as f32, 0xC5 as f32, 0x5E as f32],
-            [0x15 as f32, 0x80 as f32, 0x3D as f32],
-            [0xFF as f32, 0xFF as f32, 0xFF as f32],
+            [0x23 as f32, 0x33 as f32, 0x2B as f32],
+            [0x12 as f32, 0x1C as f32, 0x17 as f32],
+            [0x4A as f32, 0xDE as f32, 0x80 as f32],
             1.0f32,
-            4.2f32,
-            Some([0x4A as f32, 0xDE as f32, 0x80 as f32]),
+            4.3f32,
+            Some([0x22 as f32, 0xC5 as f32, 0x5E as f32]),
         ),
         TrayBaseState::MicWhispering => (
-            [0xF5 as f32, 0x9E as f32, 0x0B as f32],
-            [0xB4 as f32, 0x53 as f32, 0x09 as f32],
-            [0xFF as f32, 0xFF as f32, 0xFF as f32],
+            [0x1E as f32, 0x33 as f32, 0x42 as f32],
+            [0x10 as f32, 0x1C as f32, 0x26 as f32],
+            [0x38 as f32, 0xBD as f32, 0xF8 as f32],
             1.0f32,
-            4.2f32,
-            Some([0xFC as f32, 0xD3 as f32, 0x4D as f32]),
+            4.3f32,
+            Some([0x38 as f32, 0xBD as f32, 0xF8 as f32]),
         ),
         TrayBaseState::MicMuted => (
             [0x2D as f32, 0x34 as f32, 0x40 as f32],
             [0x18 as f32, 0x1C as f32, 0x23 as f32],
-            [0xE2 as f32, 0xE8 as f32, 0xF0 as f32],
-            0.40f32,
-            3.8f32,
+            [0xFA as f32, 0xCC as f32, 0x15 as f32],
+            1.0f32,
+            3.9f32,
             None,
         ),
         TrayBaseState::Deafened => (
-            [0x88 as f32, 0x1B as f32, 0x22 as f32],
-            [0x4A as f32, 0x0D as f32, 0x12 as f32],
-            [0xFF as f32, 0xE4 as f32, 0xE6 as f32],
-            0.28f32,
-            3.8f32,
-            Some([0xEF as f32, 0x44 as f32, 0x44 as f32]),
+            [0x33 as f32, 0x21 as f32, 0x25 as f32],
+            [0x1A as f32, 0x11 as f32, 0x14 as f32],
+            [0xEF as f32, 0x44 as f32, 0x44 as f32],
+            1.0f32,
+            3.9f32,
+            Some([0xDC as f32, 0x26 as f32, 0x26 as f32]),
         ),
         TrayBaseState::SilentAlert => (
             [0x35 as f32, 0x42 as f32, 0x52 as f32],
             [0x18 as f32, 0x20 as f32, 0x29 as f32],
-            [0xFC as f32, 0xD3 as f32, 0x4D as f32],
-            0.55f32,
+            [0xFD as f32, 0xE6 as f32, 0x8A as f32],
+            0.45f32,
             3.8f32,
             None,
         ),
@@ -380,20 +362,20 @@ fn sample_tray_icon(state: TrayIconState, size: usize) -> Vec<[u8; 4]> {
                         let bb = top_rgb[2] + (bot_rgb[2] - top_rgb[2]) * t;
                         col = [br, bg, bb, 1.0];
 
-                        // Subtle inner rim for active speaking / whisper / deafened states
+                        // Subtle inner rim for active speaking / whisper / deafened / error states
                         if let Some(rim) = rim_rgb
                             && sq >= -2.4
                         {
-                            blend(&mut col, rim[0], rim[1], rim[2], 0.55);
+                            blend(&mut col, rim[0], rim[1], rim[2], 0.60);
                         }
 
-                        // Subtle top highlight for vibrant speaking/whispering squircle
+                        // Subtle top highlight for active speaking/whispering squircle
                         if matches!(
                             state.base,
                             TrayBaseState::MicSpeaking | TrayBaseState::MicWhispering
                         ) && vy < 24.0
                         {
-                            let h = ((24.0 - vy) / 22.0).clamp(0.0, 1.0) * 0.16;
+                            let h = ((24.0 - vy) / 22.0).clamp(0.0, 1.0) * 0.12;
                             blend(&mut col, 255.0, 255.0, 255.0, h);
                         }
 
@@ -404,11 +386,11 @@ fn sample_tray_icon(state: TrayIconState, size: usize) -> Vec<[u8; 4]> {
                         let gy = 32.0 - dx * sin_t + dy * cos_t;
 
                         let glyph_a = if sd_v_capsule(gx, gy, 18.0, 27.0, 37.0, bar_hw) <= 0.0 {
-                            0.84
+                            0.92
                         } else if sd_v_capsule(gx, gy, 32.0, 15.0, 49.0, bar_hw) <= 0.0 {
                             1.0
                         } else if sd_v_capsule(gx, gy, 46.0, 23.0, 41.0, bar_hw) <= 0.0 {
-                            0.92
+                            0.96
                         } else {
                             0.0
                         };
@@ -421,60 +403,13 @@ fn sample_tray_icon(state: TrayIconState, size: usize) -> Vec<[u8; 4]> {
                                 glyph_a * bar_alpha_scale,
                             );
                         }
-
-                        // Center slash (\) for MicMuted or double cross (×) for Deafened
-                        match state.base {
-                            TrayBaseState::MicMuted => {
-                                let d = sd_segment(vx, vy, 13.0, 13.0, 51.0, 51.0);
-                                if d <= 5.6 {
-                                    if d <= 3.3 {
-                                        blend(&mut col, 0xF5 as f32, 0x9E as f32, 0x0B as f32, 1.0);
-                                    } else {
-                                        blend(&mut col, 0x12 as f32, 0x16 as f32, 0x1C as f32, 1.0);
-                                    }
-                                }
-                            }
-                            TrayBaseState::Deafened => {
-                                let d1 = sd_segment(vx, vy, 15.0, 15.0, 49.0, 49.0);
-                                let d2 = sd_segment(vx, vy, 49.0, 15.0, 15.0, 49.0);
-                                let d = d1.min(d2);
-                                if d <= 5.6 {
-                                    if d <= 3.2 {
-                                        blend(&mut col, 0xFF as f32, 0xF1 as f32, 0xF2 as f32, 1.0);
-                                    } else {
-                                        blend(&mut col, 0x3B as f32, 0x0A as f32, 0x0E as f32, 1.0);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
                     }
 
-                    // Bottom-right status indicator badge (reserved for non-recording state cues)
+                    // Top-right status indicator badge (keeps bottom-right reserved solely for recording dot)
                     match state.base {
-                        TrayBaseState::MicIdle => {
-                            let dist = ((vx - 50.0).powi(2) + (vy - 50.0).powi(2)).sqrt();
-                            if dist <= 13.4 {
-                                if dist <= 9.8 {
-                                    blend(&mut col, 0x22 as f32, 0xC5 as f32, 0x5E as f32, 1.0);
-                                } else {
-                                    blend(&mut col, 0x10 as f32, 0x14 as f32, 0x18 as f32, 1.0);
-                                }
-                            }
-                        }
                         TrayBaseState::Connecting => {
-                            let dist = ((vx - 50.0).powi(2) + (vy - 50.0).powi(2)).sqrt();
-                            if dist <= 13.4 {
-                                if dist <= 9.8 {
-                                    blend(&mut col, 0xF5 as f32, 0x9E as f32, 0x0B as f32, 1.0);
-                                } else {
-                                    blend(&mut col, 0x10 as f32, 0x14 as f32, 0x18 as f32, 1.0);
-                                }
-                            }
-                        }
-                        TrayBaseState::MicMuted => {
-                            let dist = ((vx - 50.0).powi(2) + (vy - 50.0).powi(2)).sqrt();
-                            if dist <= 12.6 {
+                            let dist = ((vx - 50.0).powi(2) + (vy - 14.0).powi(2)).sqrt();
+                            if dist <= 12.4 {
                                 if dist <= 9.0 {
                                     blend(&mut col, 0xF5 as f32, 0x9E as f32, 0x0B as f32, 1.0);
                                 } else {
@@ -484,13 +419,13 @@ fn sample_tray_icon(state: TrayIconState, size: usize) -> Vec<[u8; 4]> {
                         }
                         TrayBaseState::SilentAlert | TrayBaseState::ConnectionError => {
                             let cx = 47.0;
-                            let cy = 47.0;
+                            let cy = 17.0;
                             let dist = ((vx - cx).powi(2) + (vy - cy).powi(2)).sqrt();
                             if dist <= 16.0 {
                                 if dist <= 13.0 {
                                     blend(&mut col, 0xEF as f32, 0x44 as f32, 0x44 as f32, 1.0);
-                                    let stem = sd_v_capsule(vx, vy, cx, 39.2, 46.8, 2.15);
-                                    let dot = ((vx - cx).powi(2) + (vy - 52.8).powi(2)).sqrt() - 2.25;
+                                    let stem = sd_v_capsule(vx, vy, cx, 9.2, 16.8, 2.15);
+                                    let dot = ((vx - cx).powi(2) + (vy - 22.8).powi(2)).sqrt() - 2.25;
                                     if stem <= 0.0 || dot <= 0.0 {
                                         blend(&mut col, 255.0, 255.0, 255.0, 1.0);
                                     }
@@ -502,13 +437,13 @@ fn sample_tray_icon(state: TrayIconState, size: usize) -> Vec<[u8; 4]> {
                         _ => {}
                     }
 
-                    // Orthogonal TOP-RIGHT recording overlay (vivid red dot with white + dark cutout rings)
+                    // Orthogonal BOTTOM-RIGHT recording overlay (vivid red dot with white + dark cutout rings)
                     if state.recording {
-                        let dist = ((vx - 50.0).powi(2) + (vy - 14.0).powi(2)).sqrt();
-                        if dist <= 13.8 {
-                            if dist <= 8.4 {
+                        let dist = ((vx - 50.0).powi(2) + (vy - 50.0).powi(2)).sqrt();
+                        if dist <= 14.0 {
+                            if dist <= 8.6 {
                                 blend(&mut col, 0xFF as f32, 0x24 as f32, 0x24 as f32, 1.0);
-                            } else if dist <= 11.2 {
+                            } else if dist <= 11.4 {
                                 blend(&mut col, 255.0, 255.0, 255.0, 1.0);
                             } else {
                                 blend(&mut col, 0x10 as f32, 0x14 as f32, 0x18 as f32, 1.0);
@@ -843,7 +778,7 @@ mod tests {
     }
 
     #[test]
-    fn recording_overlay_modifies_top_right_quadrant_without_erasing_other_quadrants() {
+    fn recording_overlay_modifies_bottom_right_quadrant_without_erasing_other_quadrants() {
         let bases = [
             TrayBaseState::MicIdle,
             TrayBaseState::MicSpeaking,
@@ -856,30 +791,52 @@ mod tests {
         for base in bases {
             let off = render_tray_icon_rgba(TrayIconState { base, recording: false }, size);
             let on = render_tray_icon_rgba(TrayIconState { base, recording: true }, size);
-            let mut tr_diff = 0u64;
-            let mut bl_diff = 0u64;
+            let mut br_diff = 0u64;
+            let mut tl_diff = 0u64;
             for y in 0..size {
                 for x in 0..size {
                     let idx = (y * size + x) * 4;
                     let d = (0..4)
                         .map(|c| (off[idx + c] as i32 - on[idx + c] as i32).unsigned_abs() as u64)
                         .sum::<u64>();
-                    if x >= size / 2 && y < size / 2 {
-                        tr_diff += d;
-                    } else if x < size / 2 && y >= size / 2 {
-                        bl_diff += d;
+                    if x >= size / 2 && y >= size / 2 {
+                        br_diff += d;
+                    } else if x < size / 2 && y < size / 2 {
+                        tl_diff += d;
                     }
                 }
             }
             assert!(
-                tr_diff > 5_000,
-                "recording overlay missing in top-right quadrant for {base:?}: tr_diff={tr_diff}"
+                br_diff > 5_000,
+                "recording overlay missing in bottom-right quadrant for {base:?}: br_diff={br_diff}"
             );
             assert_eq!(
-                bl_diff, 0,
-                "recording overlay must not alter bottom-left quadrant for {base:?}: bl_diff={bl_diff}"
+                tl_diff, 0,
+                "recording overlay must not alter top-left quadrant for {base:?}: tl_diff={tl_diff}"
             );
         }
+    }
+
+    #[test]
+    fn tray_bar_colors_match_speaking_green_muted_yellow_deafened_red_idle_white() {
+        let size = 32usize;
+        let sample_center = |base| {
+            let rgba = render_tray_icon_rgba(TrayIconState { base, recording: false }, size);
+            let idx = ((size / 2) * size + (size / 2)) * 4;
+            (rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3])
+        };
+
+        let (sr, sg, sb, sa) = sample_center(TrayBaseState::MicSpeaking);
+        assert!(sa > 240 && sg > sr + 60 && sg > sb + 60, "speaking bar should be green, got ({sr},{sg},{sb},{sa})");
+
+        let (mr, mg, mb, ma) = sample_center(TrayBaseState::MicMuted);
+        assert!(ma > 240 && mr > 200 && mg > 160 && mb < 80, "muted bar should be yellow, got ({mr},{mg},{mb},{ma})");
+
+        let (dr, dg, db, da) = sample_center(TrayBaseState::Deafened);
+        assert!(da > 240 && dr > 200 && dg < 110 && db < 110, "deafened bar should be red, got ({dr},{dg},{db},{da})");
+
+        let (ir, ig, ib, ia) = sample_center(TrayBaseState::MicIdle);
+        assert!(ia > 240 && ir > 220 && ig > 220 && ib > 220, "idle bar should be white, got ({ir},{ig},{ib},{ia})");
     }
 
     #[test]

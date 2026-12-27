@@ -1946,38 +1946,12 @@ export component RichTextEditor inherits VerticalLayout {
 
     spacing: 6px;
 
-    HorizontalLayout {
-        spacing: 6px;
-        horizontal-stretch: 1;
+    if root.header-title != "" : SectionLabel {
         vertical-stretch: 0;
-
-        SectionLabel {
-            horizontal-stretch: 1;
-            min-width: 0px;
-            vertical-alignment: center;
-            text: root.header-title;
-        }
-        DescFmtBtn {
-            label: root.html-mode ? "HTML" : "Markdown";
-            active: root.html-mode;
-            tooltip: root.html-mode
-                ? (I18n.zh ? "切换回 Markdown 编辑模式" : "Switch to Markdown mode")
-                : (I18n.zh ? "切换到 HTML 源码模式" : "Switch to raw HTML mode");
-            clicked => { root.toggle-html(!root.html-mode); }
-        }
-        DescFmtBtn {
-            label: root.preview
-                ? (I18n.zh ? "编辑" : "Edit")
-                : (I18n.zh ? "预览" : "Preview");
-            active: root.preview;
-            tooltip: root.preview
-                ? (I18n.zh ? "返回编辑模式" : "Back to editor")
-                : (I18n.zh ? "预览富文本渲染效果" : "Preview rendered content");
-            clicked => { root.preview-toggled(!root.preview); }
-        }
+        text: root.header-title;
     }
 
-    if !root.preview : Rectangle {
+    Rectangle {
         height: 32px;
         vertical-stretch: 0;
         border-radius: Theme.radius-sm;
@@ -1987,92 +1961,126 @@ export component RichTextEditor inherits VerticalLayout {
 
         HorizontalLayout {
             padding-left: 4px;
-            padding-right: 8px;
+            padding-right: 4px;
             spacing: 2px;
-            alignment: start;
+
+            if !root.preview : HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: 2px;
+                alignment: start;
+
+                VerticalLayout {
+                    alignment: center;
+                    DescFmtBtn {
+                        label: "H";
+                        tooltip: I18n.zh ? "插入标题" : "Heading";
+                        clicked => { root.format-clicked("h3"); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    DescFmtBtn {
+                        label: "B";
+                        tooltip: I18n.zh ? "粗体" : "Bold";
+                        clicked => { root.format-clicked("bold"); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    DescFmtBtn {
+                        label: "I";
+                        tooltip: I18n.zh ? "斜体" : "Italic";
+                        clicked => { root.format-clicked("italic"); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    DescFmtBtn {
+                        label: "</>";
+                        tooltip: I18n.zh ? "代码块" : "Code block";
+                        clicked => { root.format-clicked("code"); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    DescFmtBtn {
+                        label: "❝";
+                        tooltip: I18n.zh ? "引用" : "Quote";
+                        clicked => { root.format-clicked("quote"); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    DescFmtBtn {
+                        label: "•";
+                        tooltip: I18n.zh ? "列表项" : "List item";
+                        clicked => { root.format-clicked("list"); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    DescFmtBtn {
+                        icon-name: "link";
+                        tooltip: I18n.zh ? "插入链接" : "Insert link";
+                        clicked => { root.format-clicked("link"); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    DescFmtBtn {
+                        icon-name: "image";
+                        tooltip: I18n.zh ? "插入图片（支持 Ctrl+V 粘贴）" : "Insert image (Ctrl+V paste supported)";
+                        clicked => { root.pick-image-clicked(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    DescFmtBtn {
+                        label: "—";
+                        tooltip: I18n.zh ? "分隔线" : "Divider";
+                        clicked => { root.format-clicked("hr"); }
+                    }
+                }
+            }
+
+            if root.preview : HorizontalLayout {
+                horizontal-stretch: 0;
+                padding-left: 6px;
+                Text {
+                    text: I18n.zh ? "预览" : "Preview";
+                    font-size: Theme.fs-label-sm;
+                    color: Theme.text-muted;
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle { horizontal-stretch: 1; min-width: 4px; }
 
             VerticalLayout {
                 alignment: center;
-                DescFmtBtn {
-                    label: "H";
-                    tooltip: I18n.zh ? "插入标题" : "Heading";
-                    clicked => { root.format-clicked("h3"); }
-                }
-            }
-            VerticalLayout {
-                alignment: center;
-                DescFmtBtn {
-                    label: "B";
-                    tooltip: I18n.zh ? "粗体" : "Bold";
-                    clicked => { root.format-clicked("bold"); }
-                }
-            }
-            VerticalLayout {
-                alignment: center;
-                DescFmtBtn {
-                    label: "I";
-                    tooltip: I18n.zh ? "斜体" : "Italic";
-                    clicked => { root.format-clicked("italic"); }
-                }
-            }
-            VerticalLayout {
-                alignment: center;
-                DescFmtBtn {
-                    label: "</>";
-                    tooltip: I18n.zh ? "代码块" : "Code block";
-                    clicked => { root.format-clicked("code"); }
-                }
-            }
-            VerticalLayout {
-                alignment: center;
-                DescFmtBtn {
-                    label: "❝";
-                    tooltip: I18n.zh ? "引用" : "Quote";
-                    clicked => { root.format-clicked("quote"); }
-                }
-            }
-            VerticalLayout {
-                alignment: center;
-                DescFmtBtn {
-                    label: "•";
-                    tooltip: I18n.zh ? "列表项" : "List item";
-                    clicked => { root.format-clicked("list"); }
-                }
-            }
-            VerticalLayout {
-                alignment: center;
-                DescFmtBtn {
-                    icon-name: "link";
-                    tooltip: I18n.zh ? "插入链接" : "Insert link";
-                    clicked => { root.format-clicked("link"); }
-                }
-            }
-            VerticalLayout {
-                alignment: center;
-                DescFmtBtn {
-                    icon-name: "image";
-                    tooltip: I18n.zh ? "插入图片（支持 Ctrl+V 粘贴）" : "Insert image (Ctrl+V paste supported)";
-                    clicked => { root.pick-image-clicked(); }
-                }
-            }
-            VerticalLayout {
-                alignment: center;
-                DescFmtBtn {
-                    label: "—";
-                    tooltip: I18n.zh ? "分隔线" : "Divider";
-                    clicked => { root.format-clicked("hr"); }
-                }
-            }
-            Rectangle { horizontal-stretch: 1; min-width: 4px; }
-            Text {
                 horizontal-stretch: 0;
-                text: root.html-mode
-                    ? "HTML"
-                    : (I18n.zh ? "支持图片与 Markdown" : "Markdown & images");
-                font-size: Theme.fs-label-sm;
-                color: Theme.text-muted;
-                vertical-alignment: center;
-                overflow: elide;
+                DescFmtBtn {
+                    label: root.html-mode ? "HTML" : "Markdown";
+                    active: root.html-mode;
+                    tooltip: root.html-mode
+                        ? (I18n.zh ? "切换回 Markdown 编辑模式" : "Switch to Markdown mode")
+                        : (I18n.zh ? "切换到 HTML 源码模式" : "Switch to raw HTML mode");
+                    clicked => { root.toggle-html(!root.html-mode); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                DescFmtBtn {
+                    label: root.preview
+                        ? (I18n.zh ? "编辑" : "Edit")
+                        : (I18n.zh ? "预览" : "Preview");
+                    active: root.preview;
+                    tooltip: root.preview
+                        ? (I18n.zh ? "返回编辑模式" : "Back to editor")
+                        : (I18n.zh ? "预览富文本渲染效果" : "Preview rendered content");
+                    clicked => { root.preview-toggled(!root.preview); }
+                }
             }
         }
     }
