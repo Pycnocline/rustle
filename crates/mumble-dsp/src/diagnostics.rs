@@ -33,6 +33,14 @@ pub struct AudioDiagnosticsSnapshot {
     pub voiceprint_score: f32,
     pub voiceprint_enrolling: bool,
     pub voiceprint_enroll_progress: u8,
+    /// `TseBackendStatus as u8` (`0=Off, 1=MissingAssets, 2=MissingReference, 3=Loading, 4=ActiveCpu, 5=ActiveDirectMl, 6=Failed`).
+    pub tse_status: u8,
+    /// Smoothed real-time factor × 1000 (`1000 = 1.0x`).
+    pub tse_rtf_x1000: u32,
+    /// Algorithmic TSE chunk latency in milliseconds.
+    pub tse_latency_ms: u16,
+    /// Count of TSE worker queue/output FIFO overruns or transient underruns.
+    pub tse_overruns: u64,
 }
 
 /// Lock-free, allocation-free diagnostics shared between WASAPI RT threads, DSP threads, and UI.
@@ -49,6 +57,10 @@ pub struct AtomicAudioDiagnostics {
     voiceprint_score_bits: AtomicU32,
     voiceprint_enrolling: AtomicBool,
     voiceprint_enroll_progress: AtomicU8,
+    tse_status: AtomicU8,
+    tse_rtf_x1000: AtomicU32,
+    tse_latency_ms: AtomicU32,
+    tse_overruns: AtomicU64,
     output_peak_db_bits: AtomicU32,
     vad_prob_bits: AtomicU32,
     vad_active: AtomicBool,
@@ -98,6 +110,10 @@ impl AtomicAudioDiagnostics {
             voiceprint_score_bits: AtomicU32::new((-1.0f32).to_bits()),
             voiceprint_enrolling: AtomicBool::new(false),
             voiceprint_enroll_progress: AtomicU8::new(0),
+            tse_status: AtomicU8::new(0),
+            tse_rtf_x1000: AtomicU32::new(0),
+            tse_latency_ms: AtomicU32::new(0),
+            tse_overruns: AtomicU64::new(0),
             output_peak_db_bits: AtomicU32::new(floor_bits),
             vad_prob_bits: AtomicU32::new(0.0f32.to_bits()),
             vad_active: AtomicBool::new(false),
@@ -281,6 +297,15 @@ impl AtomicAudioDiagnostics {
     }
 
     #[inline]
+    pub fn set_tse_metrics(&self, status: u8, rtf_x1000: u32, latency_ms: u16, overruns: u64) {
+        self.tse_status.store(status, Ordering::Release);
+        self.tse_rtf_x1000.store(rtf_x1000, Ordering::Relaxed);
+        self.tse_latency_ms
+            .store(u32::from(latency_ms), Ordering::Relaxed);
+        self.tse_overruns.store(overruns, Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn observe_output_stereo(&self, stereo_samples: &[f32]) {
         let mut peak = 0.0f32;
         for &s in stereo_samples {
@@ -385,6 +410,10 @@ impl AtomicAudioDiagnostics {
             voiceprint_score: f32::from_bits(self.voiceprint_score_bits.load(Ordering::Relaxed)),
             voiceprint_enrolling: self.voiceprint_enrolling.load(Ordering::Relaxed),
             voiceprint_enroll_progress: self.voiceprint_enroll_progress.load(Ordering::Relaxed),
+            tse_status: self.tse_status.load(Ordering::Acquire),
+            tse_rtf_x1000: self.tse_rtf_x1000.load(Ordering::Relaxed),
+            tse_latency_ms: self.tse_latency_ms.load(Ordering::Relaxed).min(u16::MAX as u32) as u16,
+            tse_overruns: self.tse_overruns.load(Ordering::Relaxed),
         }
     }
 }

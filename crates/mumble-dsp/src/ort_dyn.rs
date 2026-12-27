@@ -32,7 +32,6 @@ const IDX_RELEASE_TENSOR_TYPE_AND_SHAPE_INFO: usize = 99;
 const IDX_RELEASE_SESSION_OPTIONS: usize = 100;
 const IDX_GET_AVAILABLE_PROVIDERS: usize = 125;
 const IDX_RELEASE_AVAILABLE_PROVIDERS: usize = 126;
-#[allow(dead_code)]
 const IDX_ADD_SESSION_CONFIG_ENTRY: usize = 130;
 const IDX_GET_EXECUTION_PROVIDER_API: usize = 195;
 
@@ -94,6 +93,8 @@ type FnGetAvailableProviders =
     unsafe extern "system" fn(*mut *mut *mut c_char, *mut c_int) -> *mut c_void;
 type FnReleaseAvailableProviders =
     unsafe extern "system" fn(*mut *mut c_char, c_int) -> *mut c_void;
+type FnAddSessionConfigEntry =
+    unsafe extern "system" fn(*mut c_void, *const c_char, *const c_char) -> *mut c_void;
 type FnGetExecutionProviderApi =
     unsafe extern "system" fn(*const c_char, u32, *mut *const c_void) -> *mut c_void;
 type FnDmlAppendEp = unsafe extern "system" fn(*mut c_void, c_int) -> *mut c_void;
@@ -558,6 +559,8 @@ impl OrtRuntime {
 
         let opts = SessionOptionsGuard::new(self.api)?;
         let threads = intra_threads.clamp(1, 16) as c_int;
+        let add_cfg: FnAddSessionConfigEntry =
+            unsafe { api_slot(self.api, IDX_ADD_SESSION_CONFIG_ENTRY) };
         unsafe {
             check_status(
                 self.api,
@@ -571,6 +574,17 @@ impl OrtRuntime {
             )?;
             check_status(self.api, set_intra(opts.ptr, threads), "SetIntraOpNumThreads")?;
             check_status(self.api, set_inter(opts.ptr, 1), "SetInterOpNumThreads")?;
+            if threads > 1 {
+                check_status(
+                    self.api,
+                    add_cfg(
+                        opts.ptr,
+                        c"session.intra_op.allow_spinning".as_ptr(),
+                        c"0".as_ptr(),
+                    ),
+                    "AddSessionConfigEntry(allow_spinning)",
+                )?;
+            }
         }
         let sess = self.create_session_raw(&encoded, opts.ptr)?;
         Ok((

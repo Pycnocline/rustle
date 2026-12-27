@@ -15,13 +15,16 @@ use bytes::Bytes;
 use crate::codec::{TxRedundancyMode, VoiceEncoder};
 use crate::denoise::{DeepFilterEngine, DeepFilterStrength};
 use crate::diagnostics::{AtomicAudioDiagnostics, linear_to_dbfs};
-use crate::resampler::Decimator3to1;
+use crate::resampler::{Decimator3to1, StreamingResampler};
+use crate::tse::{
+    AsyncTseProcessor, TSE_FRAME_10MS, TseBackendStatus, TsePipelineConfig, VoiceprintMode,
+};
 use crate::vad::{DEFAULT_PREROLL_MS, MAX_PREROLL_FRAMES, SileroVadGate, VadGateReason};
 use crate::voiceprint::{
     DEFAULT_VOICEPRINT_THRESHOLD, SpeakerVoiceprint, VOICEPRINT_PREROLL_FLOOR_FRAMES,
     VoiceprintEngine,
 };
-use crate::{FRAME_SAMPLES_10MS, FRAME_SAMPLES_20MS, INTERNAL_SAMPLE_RATE};
+use crate::{FRAME_SAMPLES_10MS, FRAME_SAMPLES_20MS, INTERNAL_SAMPLE_RATE, VAD_SAMPLE_RATE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransmitMode {
@@ -33,7 +36,7 @@ pub enum TransmitMode {
 /// Backward-compatible alias during migration to DeepFilterNet3 levels.
 pub type TxNsLevel = DeepFilterStrength;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TxConfig {
     pub enable_hpf: bool,
     pub enable_aec3: bool,
@@ -51,8 +54,37 @@ pub struct TxConfig {
     pub mic_gain_db: f32,
     pub redundancy_mode: TxRedundancyMode,
     pub voiceprint_enabled: bool,
+    pub voiceprint_mode: VoiceprintMode,
     pub voiceprint_threshold: f32,
     pub speaker_profile: Option<SpeakerVoiceprint>,
+    /// When `voiceprint_mode == CausalTse` and `transmit_mode == Vad`, also run CAM++ on the
+    /// extracted 16 kHz audio to block close-mic lone bystanders.
+    pub tse_campp_guard: bool,
+    /// Distinguishes `MissingReference` from `MissingAssets` when `tse_config` is `None`.
+    pub tse_has_ref: bool,
+    pub tse_config: Option<TsePipelineConfig>,
+}
+
+impl TxConfig {
+    #[inline]
+    pub fn effective_voiceprint_mode(&self) -> VoiceprintMode {
+        if self.voiceprint_mode != VoiceprintMode::Off {
+            self.voiceprint_mode
+        } else if self.voiceprint_enabled {
+            VoiceprintMode::Gate
+        } else {
+            VoiceprintMode::Off
+        }
+    }
+
+    #[inline]
+    pub fn campp_gate_active(&self) -> bool {
+        match self.effective_voiceprint_mode() {
+            VoiceprintMode::Off => false,
+            VoiceprintMode::Gate => self.speaker_profile.is_some(),
+            VoiceprintMode::CausalTse => self.tse_campp_guard && self.speaker_profile.is_some(),
+        }
+    }
 }
 
 impl Default for TxConfig {
@@ -72,8 +104,12 @@ impl Default for TxConfig {
             mic_gain_db: 0.0,
             redundancy_mode: TxRedundancyMode::AutoAdaptive,
             voiceprint_enabled: false,
+            voiceprint_mode: VoiceprintMode::Off,
             voiceprint_threshold: DEFAULT_VOICEPRINT_THRESHOLD,
             speaker_profile: None,
+            tse_campp_guard: true,
+            tse_has_ref: false,
+            tse_config: None,
         }
     }
 }
@@ -257,6 +293,13 @@ pub struct TxPipeline {
     vp_pre_delay_pos: usize,
     vp_pre_delay_filled: usize,
     completed_voiceprint: Option<SpeakerVoiceprint>,
+    completed_voiceprint_ref_pcm: Option<Vec<f32>>,
+    tse: Option<Box<AsyncTseProcessor>>,
+    tse_decimator: Decimator3to1,
+    tse_decim_scratch: [f32; TSE_FRAME_10MS],
+    tse_upsampler: StreamingResampler,
+    tse_last_config: Option<TsePipelineConfig>,
+    tse_missing_status: TseBackendStatus,
     encoder: VoiceEncoder,
     hpf_10ms: [f32; FRAME_SAMPLES_10MS],
     gained_10ms: [f32; FRAME_SAMPLES_10MS],
@@ -275,6 +318,8 @@ pub struct TxPipeline {
     frame_counter: u64,
     #[cfg(test)]
     test_vp_sync: bool,
+    #[cfg(test)]
+    test_tse_sync: bool,
 }
 
 impl TxPipeline {
@@ -294,11 +339,30 @@ impl TxPipeline {
 
     #[inline]
     fn voiceprint_preroll_floor(config: &TxConfig) -> usize {
-        if config.voiceprint_enabled && config.speaker_profile.is_some() {
+        if config.campp_gate_active() {
             VOICEPRINT_PREROLL_FLOOR_FRAMES
         } else {
             0
         }
+    }
+
+    #[inline]
+    fn desired_tse_state(config: &TxConfig) -> (Option<&TsePipelineConfig>, TseBackendStatus) {
+        if config.effective_voiceprint_mode() != VoiceprintMode::CausalTse {
+            (None, TseBackendStatus::Off)
+        } else if let Some(ref tse_cfg) = config.tse_config {
+            (Some(tse_cfg), TseBackendStatus::Off)
+        } else if !config.tse_has_ref {
+            (None, TseBackendStatus::MissingReference)
+        } else {
+            (None, TseBackendStatus::MissingAssets)
+        }
+    }
+
+    #[inline]
+    fn prime_tse_upsampler(up: &mut StreamingResampler) {
+        up.reset();
+        up.push_interleaved(&[0.0f32; 8]);
     }
 
     pub fn new(config: TxConfig) -> Result<Self, String> {
@@ -323,13 +387,26 @@ impl TxPipeline {
             g.set_voiceprint_preroll_floor(Self::voiceprint_preroll_floor(&config));
             g
         });
-        let voiceprint = if config.voiceprint_enabled && config.speaker_profile.is_some() {
+        let voiceprint = if config.campp_gate_active() {
             let mut vp = Box::new(VoiceprintEngine::new());
             vp.set_profile(config.speaker_profile);
             Some(vp)
         } else {
             None
         };
+        let (desired_tse, tse_missing_status) = Self::desired_tse_state(&config);
+        let (tse, tse_last_config) = if let Some(tse_cfg) = desired_tse {
+            (
+                Some(Box::new(AsyncTseProcessor::new(tse_cfg.clone()))),
+                Some(tse_cfg.clone()),
+            )
+        } else {
+            (None, None)
+        };
+        let mut tse_upsampler =
+            StreamingResampler::new(VAD_SAMPLE_RATE, INTERNAL_SAMPLE_RATE, 1, 1024);
+        Self::prime_tse_upsampler(&mut tse_upsampler);
+
         let encoder = VoiceEncoder::new(config.bitrate_bps).map_err(|e| e.to_string())?;
         let mic_gain_lin = Self::calc_mic_gain_lin(config.mic_gain_db);
 
@@ -348,6 +425,13 @@ impl TxPipeline {
             vp_pre_delay_pos: 0,
             vp_pre_delay_filled: 0,
             completed_voiceprint: None,
+            completed_voiceprint_ref_pcm: None,
+            tse,
+            tse_decimator: Decimator3to1::new(),
+            tse_decim_scratch: [0.0; TSE_FRAME_10MS],
+            tse_upsampler,
+            tse_last_config,
+            tse_missing_status,
             encoder,
             hpf_10ms: [0.0; FRAME_SAMPLES_10MS],
             gained_10ms: [0.0; FRAME_SAMPLES_10MS],
@@ -366,6 +450,8 @@ impl TxPipeline {
             frame_counter: 0,
             #[cfg(test)]
             test_vp_sync: false,
+            #[cfg(test)]
+            test_tse_sync: false,
         };
         pipe.apply_redundancy();
         Ok(pipe)
@@ -413,6 +499,24 @@ impl TxPipeline {
         }
     }
 
+    #[cfg(test)]
+    pub fn set_tse_sync_mode(&mut self, sync: bool) -> Result<(), String> {
+        self.test_tse_sync = sync;
+        if sync && let Some(cfg) = self.tse_last_config.clone() {
+            self.tse = Some(Box::new(AsyncTseProcessor::new_sync(&cfg)?));
+        }
+        Ok(())
+    }
+
+    fn reset_tse_frontend(&mut self) {
+        self.tse_decimator.reset();
+        self.tse_decim_scratch.fill(0.0);
+        Self::prime_tse_upsampler(&mut self.tse_upsampler);
+        if let Some(tse) = self.tse.as_mut() {
+            tse.reset();
+        }
+    }
+
     fn reset_vp_frontend(&mut self) {
         self.vp_decimator.reset();
         self.vp_decim_scratch.fill(0.0);
@@ -450,7 +554,9 @@ impl TxPipeline {
 
     pub fn start_voiceprint_enroll(&mut self) {
         self.completed_voiceprint = None;
+        self.completed_voiceprint_ref_pcm = None;
         self.reset_vp_frontend();
+        self.reset_tse_frontend();
         if self.voiceprint.is_none() {
             self.voiceprint = Some(self.make_voiceprint_engine());
         }
@@ -470,11 +576,13 @@ impl TxPipeline {
     }
 
     pub fn cancel_voiceprint_enroll(&mut self) {
+        self.completed_voiceprint_ref_pcm = None;
         self.reset_vp_frontend();
+        self.reset_tse_frontend();
         if let Some(vp) = self.voiceprint.as_mut() {
             vp.cancel_enroll();
         }
-        if !(self.config.voiceprint_enabled && self.config.speaker_profile.is_some()) {
+        if !self.config.campp_gate_active() {
             self.voiceprint = None;
         }
         if let Some(vad) = self.vad.as_mut() {
@@ -496,6 +604,11 @@ impl TxPipeline {
     #[inline]
     pub fn take_completed_voiceprint(&mut self) -> Option<SpeakerVoiceprint> {
         self.completed_voiceprint.take()
+    }
+
+    #[inline]
+    pub fn take_completed_voiceprint_ref_pcm(&mut self) -> Option<Vec<f32>> {
+        self.completed_voiceprint_ref_pcm.take()
     }
 
     #[cfg(test)]
@@ -536,26 +649,53 @@ impl TxPipeline {
         let profile_changed = self.config.speaker_profile != config.speaker_profile;
         let df_enabled_changed =
             self.config.denoise_strength.is_enabled() != config.denoise_strength.is_enabled();
+        let vp_mode_changed =
+            self.config.effective_voiceprint_mode() != config.effective_voiceprint_mode();
         self.config = config;
-        self.mic_gain_lin = Self::calc_mic_gain_lin(config.mic_gain_db);
+        self.mic_gain_lin = Self::calc_mic_gain_lin(self.config.mic_gain_db);
 
-        if mode_changed || df_enabled_changed || profile_changed {
+        if mode_changed || df_enabled_changed || profile_changed || vp_mode_changed {
             self.reset_vp_frontend();
         }
 
+        let (desired_tse, missing_status) = Self::desired_tse_state(&self.config);
+        self.tse_missing_status = missing_status;
+        if desired_tse != self.tse_last_config.as_ref() {
+            self.tse_decimator.reset();
+            self.tse_decim_scratch.fill(0.0);
+            Self::prime_tse_upsampler(&mut self.tse_upsampler);
+            if let Some(tse_cfg) = desired_tse {
+                #[cfg(test)]
+                let proc = if self.test_tse_sync {
+                    AsyncTseProcessor::new_sync(tse_cfg).ok()
+                } else {
+                    Some(AsyncTseProcessor::new(tse_cfg.clone()))
+                };
+                #[cfg(not(test))]
+                let proc = Some(AsyncTseProcessor::new(tse_cfg.clone()));
+                self.tse = proc.map(Box::new);
+                self.tse_last_config = Some(tse_cfg.clone());
+            } else {
+                self.tse = None;
+                self.tse_last_config = None;
+            }
+        } else if mode_changed || profile_changed {
+            self.reset_tse_frontend();
+        }
+
         let enrolling = self.is_voiceprint_enrolling();
-        if config.voiceprint_enabled && config.speaker_profile.is_some() {
+        if self.config.campp_gate_active() {
             if self.voiceprint.is_none() {
                 self.voiceprint = Some(self.make_voiceprint_engine());
             }
             let vp = self.voiceprint.as_mut().unwrap();
-            if profile_changed || vp.profile() != config.speaker_profile {
-                vp.set_profile(config.speaker_profile);
+            if profile_changed || vp.profile() != self.config.speaker_profile {
+                vp.set_profile(self.config.speaker_profile);
             }
         } else if !enrolling {
             self.voiceprint = None;
         } else if profile_changed && let Some(vp) = self.voiceprint.as_mut() {
-            vp.set_profile(config.speaker_profile);
+            vp.set_profile(self.config.speaker_profile);
         }
 
         let vp_floor = if enrolling {
@@ -563,7 +703,7 @@ impl TxPipeline {
         } else {
             Self::voiceprint_preroll_floor(&self.config)
         };
-        if config.transmit_mode == TransmitMode::Vad || enrolling {
+        if self.config.transmit_mode == TransmitMode::Vad || enrolling {
             if let Some(vad) = self.vad.as_mut() {
                 if mode_changed {
                     vad.reset();
@@ -571,13 +711,17 @@ impl TxPipeline {
                         vp.reset_utterance();
                     }
                 }
-                vad.set_params(config.vad_threshold, config.vad_hangover_ms, config.vad_preroll_ms);
+                vad.set_params(
+                    self.config.vad_threshold,
+                    self.config.vad_hangover_ms,
+                    self.config.vad_preroll_ms,
+                );
                 vad.set_voiceprint_preroll_floor(vp_floor);
             } else {
                 let mut g = SileroVadGate::new(
-                    config.vad_threshold,
-                    config.vad_hangover_ms,
-                    config.vad_preroll_ms,
+                    self.config.vad_threshold,
+                    self.config.vad_hangover_ms,
+                    self.config.vad_preroll_ms,
                 );
                 g.set_voiceprint_preroll_floor(vp_floor);
                 self.vad = Some(g);
@@ -592,22 +736,22 @@ impl TxPipeline {
             }
         }
 
-        if config.enable_aec3 {
+        if self.config.enable_aec3 {
             if self.aec_chain.is_none() || aec_changed {
-                if let Ok(chain) = build_linear_pipeline(&config) {
+                if let Ok(chain) = build_linear_pipeline(&self.config) {
                     self.aec_chain = Some(chain);
                 }
             } else if delay_changed && let Some(chain) = self.aec_chain.as_mut() {
-                let _ = chain.set_delay_ms(config.aec_initial_delay_ms);
+                let _ = chain.set_delay_ms(self.config.aec_initial_delay_ms);
             }
         } else {
             self.aec_chain = None;
         }
 
-        if config.denoise_strength.is_enabled() {
+        if self.config.denoise_strength.is_enabled() {
             if let Some(df) = self.df_engine.as_mut() {
-                df.set_strength(config.denoise_strength);
-            } else if let Ok(df) = DeepFilterEngine::new(config.denoise_strength, false) {
+                df.set_strength(self.config.denoise_strength);
+            } else if let Ok(df) = DeepFilterEngine::new(self.config.denoise_strength, false) {
                 self.df_engine = Some(Box::new(df));
             }
         } else {
@@ -615,7 +759,7 @@ impl TxPipeline {
             self.smoothed_ns_reduction_db = 0.0;
         }
 
-        if config.enable_agc2 {
+        if self.config.enable_agc2 {
             if self.direct_agc.is_none() {
                 self.direct_agc = Some(Box::new(DirectAgc2::new()));
             }
@@ -623,7 +767,7 @@ impl TxPipeline {
             self.direct_agc = None;
         }
         if bitrate_changed {
-            self.encoder.set_bitrate(config.bitrate_bps);
+            self.encoder.set_bitrate(self.config.bitrate_bps);
         }
         if bitrate_changed || red_changed {
             self.apply_redundancy();
@@ -781,6 +925,7 @@ impl TxPipeline {
                 vp.reset_utterance();
             }
             self.reset_vp_frontend();
+            self.reset_tse_frontend();
             self.processed_10ms.fill(0.0);
             if let Some(vad) = self.vad.as_mut() {
                 vad.reset();
@@ -788,6 +933,14 @@ impl TxPipeline {
             if let Some(diag) = diagnostics {
                 diag.set_tx_state(0.0, false, ptt_active, false);
                 diag.clear_tx_processed();
+                if let Some(tse) = self.tse.as_ref() {
+                    let m = tse.metrics();
+                    diag.set_tse_metrics(m.status as u8, m.rtf_x1000, m.latency_ms, m.overruns);
+                } else if self.config.effective_voiceprint_mode() == VoiceprintMode::CausalTse {
+                    diag.set_tse_metrics(self.tse_missing_status as u8, 0, 0, 0);
+                } else {
+                    diag.set_tse_metrics(TseBackendStatus::Off as u8, 0, 0, 0);
+                }
             }
             if self.was_transmitting {
                 self.was_transmitting = false;
@@ -844,28 +997,75 @@ impl TxPipeline {
             self.processed_10ms.copy_from_slice(&self.gained_10ms);
         }
 
+        // Stage 3b (Optional): Causal Target Speaker Extraction (VoxLock v2).
+        // When active, bypasses DeepFilterNet3 to avoid double-denoise artifacts and feeds the
+        // extracted 16 kHz audio straight to the optional CAM++ anti-leak guard.
+        let campp_active = self.config.campp_gate_active();
+        let want_tse =
+            !enrolling && self.config.effective_voiceprint_mode() == VoiceprintMode::CausalTse;
+        let pre_df_48k = self.processed_10ms;
+        let mut tse_used = false;
+        let mut tse_vp_16k = [0.0f32; TSE_FRAME_10MS];
+        if want_tse {
+            if let Some(tse) = self.tse.as_mut() {
+                let n = self
+                    .tse_decimator
+                    .process_48k_to_16k(&pre_df_48k, &mut self.tse_decim_scratch);
+                let mut tse_in = [0.0f32; TSE_FRAME_10MS];
+                let copy_n = n.min(TSE_FRAME_10MS);
+                tse_in[..copy_n].copy_from_slice(&self.tse_decim_scratch[..copy_n]);
+                if let Some(tse_out) = tse.step_10ms(&tse_in) {
+                    let pre_rms = frame_rms(&self.processed_10ms);
+                    self.tse_upsampler.push_interleaved(&tse_out);
+                    if !self.tse_upsampler.pop_exact(&mut self.processed_10ms) {
+                        let got = self.tse_upsampler.pop_available(&mut self.processed_10ms);
+                        if got < FRAME_SAMPLES_10MS {
+                            self.processed_10ms[got..].fill(0.0);
+                        }
+                    }
+                    let post_rms = frame_rms(&self.processed_10ms);
+                    if pre_rms > 1e-5 && post_rms > 1e-9 && post_rms < pre_rms {
+                        let inst_db = (20.0 * (pre_rms / post_rms).log10()).clamp(0.0, 40.0);
+                        self.smoothed_ns_reduction_db =
+                            self.smoothed_ns_reduction_db * 0.90 + inst_db * 0.10;
+                    }
+                    tse_vp_16k = tse_out;
+                    tse_used = true;
+                }
+                if let Some(diag) = diagnostics {
+                    let m = tse.metrics();
+                    diag.set_tse_metrics(m.status as u8, m.rtf_x1000, m.latency_ms, m.overruns);
+                }
+            } else if let Some(diag) = diagnostics {
+                diag.set_tse_metrics(self.tse_missing_status as u8, 0, 0, 0);
+            }
+        } else if let Some(diag) = diagnostics {
+            diag.set_tse_metrics(TseBackendStatus::Off as u8, 0, 0, 0);
+        }
+
         // Tap post-HPF/Gain/AEC3, pre-DF3 16 kHz audio (delay-aligned to DF3 lookahead)
-        // so DeepFilterNet3 spectral suppression never distorts speaker embeddings.
-        let need_vp_audio = enrolling
-            || (self.config.transmit_mode == TransmitMode::Vad
-                && self.config.voiceprint_enabled
-                && self.config.speaker_profile.is_some());
-        let vp_pcm_16k = if need_vp_audio {
+        // when enrolling or falling back to CAM++ gate without active TSE.
+        let need_pre_df_vp =
+            !tse_used && (enrolling || (self.config.transmit_mode == TransmitMode::Vad && campp_active));
+        let vp_pcm_16k = if tse_used {
+            tse_vp_16k
+        } else if need_pre_df_vp {
             let delay_frames = if self.df_engine.is_some() {
                 Self::VP_PRE_DELAY_DF3_FRAMES
             } else {
                 Self::VP_PRE_DELAY_NODF_FRAMES
             };
-            let pre_df_48k = self.processed_10ms;
             self.feed_vp_pre_df_10ms(&pre_df_48k, delay_frames)
         } else {
             [0.0; 160]
         };
 
-        // Stage 3b: Continuous DeepFilterNet3 AI Denoise + Dereverb so room noise floor
-        // stays tracked and Silero VAD / TX speech always evaluate clean audio.
-        let mut inst_ns_reduction_db = 0.0f32;
-        let inst_rms = if let Some(df) = self.df_engine.as_mut() {
+        // Stage 3b (Standard): Continuous DeepFilterNet3 AI Denoise + Dereverb so room noise
+        // floor stays tracked and Silero VAD / TX speech always evaluate clean audio.
+        let inst_rms = if tse_used {
+            frame_rms(&self.processed_10ms)
+        } else if let Some(df) = self.df_engine.as_mut() {
+            let mut inst_ns_reduction_db = 0.0f32;
             let pre_rms = frame_rms(&self.processed_10ms);
             let _lsnr = df.process_10ms(&mut self.processed_10ms);
             let post_rms = frame_rms(&self.processed_10ms);
@@ -880,7 +1080,7 @@ impl TxPipeline {
             frame_rms(&self.processed_10ms)
         };
 
-        // Stage 3c: Post-DF3, pre-AGC RMS envelope (fast attack, ~80 ms decay) for near-field gate
+        // Stage 3c: Post-DF3/TSE, pre-AGC RMS envelope (fast attack, ~80 ms decay) for near-field gate
         self.gate_env_rms = if inst_rms >= self.gate_env_rms {
             inst_rms
         } else {
@@ -901,6 +1101,7 @@ impl TxPipeline {
             let (still_enrolling, enroll_pct) = if let Some(vp) = self.voiceprint.as_mut() {
                 if let Some(done) = vp.push_enroll_frame(&vp_pcm_16k, vad_prob, gate_rms_db) {
                     self.completed_voiceprint = Some(done);
+                    self.completed_voiceprint_ref_pcm = vp.take_completed_ref_pcm();
                     vp.set_profile(Some(done));
                     vad.reset();
                     self.reset_vp_frontend();
@@ -964,10 +1165,7 @@ impl TxPipeline {
                             )
                         };
                         let (spk_onset_ok, spk_hold_ok, vp_score, spk_pending) =
-                            if self.config.voiceprint_enabled
-                                && self.config.speaker_profile.is_some()
-                                && let Some(vp_eng) = self.voiceprint.as_mut()
-                            {
+                            if campp_active && let Some(vp_eng) = self.voiceprint.as_mut() {
                                 let vp = vp_eng.evaluate_16k(
                                     &vp_pcm_16k,
                                     vad_prob,
@@ -1309,7 +1507,7 @@ mod tests {
             enable_agc2: false,
             ..TxConfig::default()
         };
-        let mut tx = TxPipeline::new(hpf_only_cfg).unwrap();
+        let mut tx = TxPipeline::new(hpf_only_cfg.clone()).unwrap();
         assert!(!tx.has_linear_pipeline());
         assert!(!tx.has_deep_filter());
         assert!(!tx.has_agc2());
@@ -1317,7 +1515,7 @@ mod tests {
         tx.update_config(TxConfig {
             denoise_strength: DeepFilterStrength::Balanced18dB,
             enable_agc2: true,
-            ..hpf_only_cfg
+            ..hpf_only_cfg.clone()
         });
         assert!(!tx.has_linear_pipeline());
         assert!(tx.has_deep_filter());
@@ -1326,7 +1524,7 @@ mod tests {
         tx.update_config(TxConfig {
             enable_aec3: true,
             denoise_strength: DeepFilterStrength::Strong30dB,
-            ..hpf_only_cfg
+            ..hpf_only_cfg.clone()
         });
         assert!(tx.has_linear_pipeline());
         assert!(tx.has_deep_filter());
@@ -1345,7 +1543,7 @@ mod tests {
             redundancy_mode: TxRedundancyMode::AutoAdaptive,
             ..TxConfig::default()
         };
-        let mut tx = TxPipeline::new(cfg).unwrap();
+        let mut tx = TxPipeline::new(cfg.clone()).unwrap();
         assert_eq!(tx.dred_duration_frames(), 0);
         tx.set_packet_loss_hint(2);
         assert_eq!(tx.dred_duration_frames(), 4);
@@ -1356,7 +1554,7 @@ mod tests {
 
         tx.update_config(TxConfig {
             redundancy_mode: TxRedundancyMode::Off,
-            ..cfg
+            ..cfg.clone()
         });
         assert_eq!(tx.dred_duration_frames(), 0);
 
@@ -1466,7 +1664,7 @@ mod tests {
             bitrate_bps: 32_000,
             ..TxConfig::default()
         };
-        let mut tx = TxPipeline::new(cfg).unwrap();
+        let mut tx = TxPipeline::new(cfg.clone()).unwrap();
         assert_eq!(tx.dred_duration_frames(), 8);
         tx.set_packet_loss_hint(15);
         assert_eq!(tx.dred_duration_frames(), 12);
@@ -1778,7 +1976,7 @@ mod tests {
             voiceprint_threshold: DEFAULT_VOICEPRINT_THRESHOLD,
             ..TxConfig::default()
         };
-        let mut tx = TxPipeline::new(cfg).unwrap();
+        let mut tx = TxPipeline::new(cfg.clone()).unwrap();
         tx.set_voiceprint_sync_mode(true);
         let diag = AtomicAudioDiagnostics::new();
         tx.set_vad_prob_override(Some(0.92));
@@ -1808,7 +2006,7 @@ mod tests {
         }
         tx.update_config(TxConfig {
             speaker_profile: Some(mismatched_profile),
-            ..cfg
+            ..cfg.clone()
         });
         assert_eq!(
             tx.vad.as_ref().unwrap().preroll_frames(),
@@ -1837,7 +2035,7 @@ mod tests {
         // Switch to enrolled owner profile, flush silence (>300 ms), and verify owner transmits.
         tx.update_config(TxConfig {
             speaker_profile: Some(profile),
-            ..cfg
+            ..cfg.clone()
         });
         let silence = [0.0f32; FRAME_SAMPLES_10MS];
         tx.set_vad_prob_override(Some(0.02));
@@ -2065,7 +2263,7 @@ mod tests {
             speaker_profile: None,
             ..TxConfig::default()
         };
-        let mut tx = TxPipeline::new(base_cfg).unwrap();
+        let mut tx = TxPipeline::new(base_cfg.clone()).unwrap();
         tx.set_voiceprint_sync_mode(true);
         let diag = AtomicAudioDiagnostics::new();
         tx.set_vad_prob_override(Some(0.92));
@@ -2091,7 +2289,7 @@ mod tests {
             let mut eval_tx = TxPipeline::new(TxConfig {
                 denoise_strength: strength,
                 speaker_profile: Some(profile),
-                ..base_cfg
+                ..base_cfg.clone()
             })
             .unwrap();
             eval_tx.set_voiceprint_sync_mode(true);
@@ -2196,7 +2394,7 @@ mod tests {
             speaker_profile: None,
             ..TxConfig::default()
         };
-        let mut enroll_tx = TxPipeline::new(base_cfg).unwrap();
+        let mut enroll_tx = TxPipeline::new(base_cfg.clone()).unwrap();
         enroll_tx.set_voiceprint_sync_mode(true);
         let diag = AtomicAudioDiagnostics::new();
         enroll_tx.set_vad_prob_override(Some(0.92));
@@ -2216,7 +2414,7 @@ mod tests {
         // Owner onset after 30 frames of silence: should open well before legacy 40-frame floor
         let mut owner_tx = TxPipeline::new(TxConfig {
             speaker_profile: Some(profile),
-            ..base_cfg
+            ..base_cfg.clone()
         })
         .unwrap();
         owner_tx.set_voiceprint_sync_mode(true);
@@ -2250,7 +2448,7 @@ mod tests {
         let impostor_pcm = synth_distinct_speaker_48k(2.0, 0.10);
         let mut imp_tx = TxPipeline::new(TxConfig {
             speaker_profile: Some(mismatched_profile),
-            ..base_cfg
+            ..base_cfg.clone()
         })
         .unwrap();
         imp_tx.set_voiceprint_sync_mode(true);
@@ -2282,7 +2480,7 @@ mod tests {
             speaker_profile: None,
             ..TxConfig::default()
         };
-        let mut enroll_tx = TxPipeline::new(base_cfg).unwrap();
+        let mut enroll_tx = TxPipeline::new(base_cfg.clone()).unwrap();
         enroll_tx.set_voiceprint_sync_mode(true);
         enroll_tx.set_vad_prob_override(Some(0.92));
 
@@ -2301,7 +2499,7 @@ mod tests {
         let silence = [0.0f32; FRAME_SAMPLES_10MS];
         let mut owner_tx = TxPipeline::new(TxConfig {
             speaker_profile: Some(profile),
-            ..base_cfg
+            ..base_cfg.clone()
         })
         .unwrap();
         owner_tx.set_voiceprint_sync_mode(true);
@@ -2360,7 +2558,7 @@ mod tests {
         let imp_pcm = synth_distinct_speaker_48k(0.25, 0.10);
         let mut imp_tx = TxPipeline::new(TxConfig {
             speaker_profile: Some(mismatched_profile),
-            ..base_cfg
+            ..base_cfg.clone()
         })
         .unwrap();
         imp_tx.set_voiceprint_sync_mode(true);
@@ -2438,7 +2636,7 @@ mod tests {
         let owner_noisy = mix_with_noise(&owner_pcm, &mut noise_seed);
 
         // Enroll asynchronously under real Silero VAD + DF3 Balanced18dB + -46 dBFS ambient noise.
-        let mut enroll_tx = TxPipeline::new(base_cfg).unwrap();
+        let mut enroll_tx = TxPipeline::new(base_cfg.clone()).unwrap();
         let enroll_diag = AtomicAudioDiagnostics::new();
         enroll_tx.set_vad_prob_override(Some(0.92));
         enroll_tx.start_voiceprint_enroll();
@@ -2538,7 +2736,7 @@ mod tests {
         // Owner evaluation: async worker + realistic Silero VAD lag + DF3 Balanced18dB + -46 dBFS noise.
         let mut owner_tx = TxPipeline::new(TxConfig {
             speaker_profile: Some(profile),
-            ..base_cfg
+            ..base_cfg.clone()
         })
         .unwrap();
         let owner_diag = AtomicAudioDiagnostics::new();
@@ -2594,7 +2792,7 @@ mod tests {
         let impostor_noisy = mix_with_noise(&impostor_pcm, &mut noise_seed);
         let mut imp_tx = TxPipeline::new(TxConfig {
             speaker_profile: Some(mismatched_profile),
-            ..base_cfg
+            ..base_cfg.clone()
         })
         .unwrap();
         let imp_diag = AtomicAudioDiagnostics::new();
@@ -2624,7 +2822,7 @@ mod tests {
         // Real Silero VAD v6.2 (NO override!) + DF3 Balanced18dB + async worker smoke check.
         let mut real_vad_tx = TxPipeline::new(TxConfig {
             speaker_profile: Some(profile),
-            ..base_cfg
+            ..base_cfg.clone()
         })
         .unwrap();
         let real_diag = AtomicAudioDiagnostics::new();
@@ -2673,5 +2871,312 @@ mod tests {
             real_max_score >= 0.0,
             "expected async CAM++ verification to produce a score on real VAD speech"
         );
+    }
+
+    #[test]
+    fn tse_upsampler_primed_16k_to_48k_always_yields_480_samples() {
+        let mut up = StreamingResampler::new(VAD_SAMPLE_RATE, INTERNAL_SAMPLE_RATE, 1, 1024);
+        TxPipeline::prime_tse_upsampler(&mut up);
+        let mut out = [0.0f32; FRAME_SAMPLES_10MS];
+        for frame_idx in 0..500usize {
+            let input: [f32; TSE_FRAME_10MS] = std::array::from_fn(|i| {
+                let t = (frame_idx * TSE_FRAME_10MS + i) as f32 / VAD_SAMPLE_RATE as f32;
+                (TAU * 440.0 * t).sin() * 0.25
+            });
+            up.push_interleaved(&input);
+            assert!(
+                up.pop_exact(&mut out),
+                "expected exact 480 samples at frame {frame_idx}, available={}",
+                up.available_samples()
+            );
+            assert!(out.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn enrollment_produces_both_campp_profile_and_3s_ref_pcm() {
+        let mut tx = TxPipeline::new(TxConfig {
+            enable_hpf: false,
+            enable_aec3: false,
+            denoise_strength: DeepFilterStrength::Off,
+            enable_agc2: false,
+            transmit_mode: TransmitMode::Vad,
+            ..Default::default()
+        })
+        .unwrap();
+        tx.set_voiceprint_sync_mode(true);
+        tx.set_vad_prob_override(Some(0.95));
+        tx.start_voiceprint_enroll();
+        let mut done_prof = None;
+        let mut done_ref = None;
+        for f in 0..600usize {
+            let frame: [f32; FRAME_SAMPLES_10MS] = std::array::from_fn(|i| {
+                let t = (f * FRAME_SAMPLES_10MS + i) as f32 / INTERNAL_SAMPLE_RATE as f32;
+                (TAU * 160.0 * t).sin() * 0.2 + (TAU * 320.0 * t).sin() * 0.1
+            });
+            let _ = tx.process_capture_10ms(&frame, false, false, None);
+            if let Some(p) = tx.take_completed_voiceprint() {
+                done_prof = Some(p);
+                done_ref = tx.take_completed_voiceprint_ref_pcm();
+                break;
+            }
+        }
+        assert!(done_prof.is_some(), "expected CAM++ profile to complete");
+        let ref_pcm = done_ref.expect("expected 3.0s ref PCM alongside profile");
+        assert_eq!(ref_pcm.len(), crate::tse::TSE_ENROLL_SAMPLES);
+        assert!(ref_pcm.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn causal_tse_without_assets_gracefully_falls_back_to_df3_and_reports_status() {
+        let diag = AtomicAudioDiagnostics::new();
+        let mut tx = TxPipeline::new(TxConfig {
+            enable_hpf: false,
+            enable_aec3: false,
+            denoise_strength: DeepFilterStrength::Off,
+            enable_agc2: false,
+            transmit_mode: TransmitMode::PushToTalk,
+            voiceprint_mode: VoiceprintMode::CausalTse,
+            tse_has_ref: false,
+            tse_config: None,
+            ..Default::default()
+        })
+        .unwrap();
+        let frame: [f32; FRAME_SAMPLES_10MS] = std::array::from_fn(|i| (TAU * 300.0 * i as f32 / 48_000.0).sin() * 0.2);
+        let mut pkts = 0usize;
+        for _ in 0..6 {
+            if tx.process_capture_10ms(&frame, true, false, Some(&diag)).is_some() {
+                pkts += 1;
+            }
+        }
+        assert!(pkts >= 1, "audio should still transmit via fallback");
+        assert_eq!(diag.snapshot().tse_status, TseBackendStatus::MissingReference as u8);
+
+        tx.update_config(TxConfig {
+            enable_hpf: false,
+            enable_aec3: false,
+            denoise_strength: DeepFilterStrength::Off,
+            enable_agc2: false,
+            transmit_mode: TransmitMode::PushToTalk,
+            voiceprint_mode: VoiceprintMode::CausalTse,
+            tse_has_ref: true,
+            tse_config: None,
+            ..Default::default()
+        });
+        let _ = tx.process_capture_10ms(&frame, true, false, Some(&diag));
+        assert_eq!(diag.snapshot().tse_status, TseBackendStatus::MissingAssets as u8);
+    }
+
+    fn upsample_16k_to_48k(src: &[f32]) -> Vec<f32> {
+        let mut up = StreamingResampler::new(16_000, 48_000, 1, 1024);
+        TxPipeline::prime_tse_upsampler(&mut up);
+        let mut out = Vec::with_capacity(src.len() * 3);
+        let mut tmp = [0.0f32; FRAME_SAMPLES_10MS];
+        for chunk in src.chunks(160) {
+            let mut pad = [0.0f32; 160];
+            pad[..chunk.len()].copy_from_slice(chunk);
+            up.push_interleaved(&pad);
+            if up.pop_exact(&mut tmp) {
+                out.extend_from_slice(&tmp);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn hybrid_causal_tse_plus_campp_guard_separates_overlap_and_blocks_lone_bystander() {
+        let ort_lib = std::path::PathBuf::from(
+            "/tmp/tse_spike/venv/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so.1.32.0",
+        );
+        let model_dir = std::path::PathBuf::from("/tmp/tse_spike/models/voxlock");
+        let fj_en_p = std::path::Path::new("/tmp/tse_spike/audio/clean/fangjun-sr-2.wav");
+        let fj_te_p = std::path::Path::new("/tmp/tse_spike/audio/clean/fangjun-test-sr-1.wav");
+        let lj_te_p = std::path::Path::new("/tmp/tse_spike/audio/clean/leijun-test-sr-1.wav");
+        if !(ort_lib.is_file()
+            && model_dir.join("chunk_int8.onnx").is_file()
+            && fj_en_p.is_file()
+            && fj_te_p.is_file()
+            && lj_te_p.is_file())
+        {
+            return;
+        }
+        let read_wav = |p: &std::path::Path| -> Vec<f32> {
+            let b = std::fs::read(p).unwrap();
+            let mut pos = 12usize;
+            while pos + 8 <= b.len() {
+                let sz = u32::from_le_bytes(b[pos + 4..pos + 8].try_into().unwrap()) as usize;
+                if &b[pos..pos + 4] == b"data" {
+                    let body = &b[pos + 8..(pos + 8 + sz).min(b.len())];
+                    return body
+                        .chunks_exact(2)
+                        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+                        .collect();
+                }
+                pos += 8 + sz + (sz & 1);
+            }
+            panic!("no data chunk in {}", p.display());
+        };
+
+        let fj_en_16k = read_wav(fj_en_p);
+        let fj_te_16k = read_wav(fj_te_p);
+        let lj_te_16k = read_wav(lj_te_p);
+        let fj_en_48k = upsample_16k_to_48k(&fj_en_16k);
+
+        // Enroll fangjun via TxPipeline (produces both CAM++ profile & 3.0s ref PCM)
+        let mut enroll_tx = TxPipeline::new(TxConfig {
+            enable_hpf: false,
+            enable_aec3: false,
+            denoise_strength: DeepFilterStrength::Off,
+            enable_agc2: false,
+            transmit_mode: TransmitMode::Vad,
+            ..Default::default()
+        })
+        .unwrap();
+        enroll_tx.set_voiceprint_sync_mode(true);
+        enroll_tx.set_vad_prob_override(Some(0.95));
+        enroll_tx.start_voiceprint_enroll();
+        let mut profile = None;
+        let mut ref_pcm = None;
+        for rep in 0..4 {
+            for frame in fj_en_48k.chunks_exact(FRAME_SAMPLES_10MS) {
+                let arr: [f32; FRAME_SAMPLES_10MS] = frame.try_into().unwrap();
+                let _ = enroll_tx.process_capture_10ms(&arr, false, false, None);
+                if let Some(p) = enroll_tx.take_completed_voiceprint() {
+                    profile = Some(p);
+                    ref_pcm = enroll_tx.take_completed_voiceprint_ref_pcm();
+                    break;
+                }
+            }
+            if profile.is_some() || rep == 3 {
+                break;
+            }
+        }
+        let profile = profile.expect("fangjun CAM++ enrollment failed");
+        let ref_pcm = std::sync::Arc::new(ref_pcm.expect("fangjun ref PCM missing"));
+        let tse_cfg = TsePipelineConfig {
+            runtime_lib_path: ort_lib,
+            model_dir,
+            device: crate::tse::TseDevicePreference::CpuInt8,
+            chunk_frames: 5,
+            ref_pcm_16k: ref_pcm,
+        };
+
+        // Case A: Lone close-mic Mandarin bystander (leijun, 4 s) -> Hybrid CAM++ guard blocks 100%
+        let n_byst = lj_te_16k.len().min(16_000 * 4);
+        let lj_48k = upsample_16k_to_48k(&lj_te_16k[..n_byst]);
+        let mut tx_a = TxPipeline::new(TxConfig {
+            enable_hpf: false,
+            enable_aec3: false,
+            denoise_strength: DeepFilterStrength::Off,
+            enable_agc2: false,
+            transmit_mode: TransmitMode::Vad,
+            voiceprint_mode: VoiceprintMode::CausalTse,
+            voiceprint_threshold: DEFAULT_VOICEPRINT_THRESHOLD,
+            speaker_profile: Some(profile),
+            tse_campp_guard: true,
+            tse_has_ref: true,
+            tse_config: Some(tse_cfg.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        tx_a.set_voiceprint_sync_mode(true);
+        tx_a.set_tse_sync_mode(true).unwrap();
+        tx_a.set_vad_prob_override(Some(0.95));
+        let mut bystander_pkts = 0usize;
+        for frame in lj_48k.chunks_exact(FRAME_SAMPLES_10MS) {
+            let arr: [f32; FRAME_SAMPLES_10MS] = frame.try_into().unwrap();
+            if tx_a.process_capture_10ms(&arr, false, false, None).is_some() {
+                bystander_pkts += 1;
+            }
+        }
+        for _ in 0..80 {
+            if tx_a.process_capture_10ms(&[0.0; FRAME_SAMPLES_10MS], false, false, None).is_some() {
+                bystander_pkts += 1;
+            }
+        }
+        eprintln!("Hybrid TSE+CAM++ lone bystander pkts: {bystander_pkts}");
+        assert_eq!(bystander_pkts, 0, "expected 0 leaked packets on lone Mandarin bystander");
+
+        // Case B: 0 dB overlapping Mandarin speech (fangjun + leijun, 4 s) -> transmits & extracts target
+        let n_ov = fj_te_16k.len().min(lj_te_16k.len()).min(16_000 * 4);
+        let rms = |xs: &[f32]| (xs.iter().map(|v| v * v).sum::<f32>() / xs.len() as f32).sqrt();
+        let sc = rms(&fj_te_16k[..n_ov]) / rms(&lj_te_16k[..n_ov]).max(1e-6);
+        let mix_16k: Vec<f32> = fj_te_16k[..n_ov]
+            .iter()
+            .zip(&lj_te_16k[..n_ov])
+            .map(|(&t, &i)| (t + i * sc).clamp(-0.99, 0.99))
+            .collect();
+        let mix_48k = upsample_16k_to_48k(&mix_16k);
+        let mut tx_b = TxPipeline::new(TxConfig {
+            enable_hpf: false,
+            enable_aec3: false,
+            denoise_strength: DeepFilterStrength::Off,
+            enable_agc2: false,
+            transmit_mode: TransmitMode::Vad,
+            voiceprint_mode: VoiceprintMode::CausalTse,
+            voiceprint_threshold: DEFAULT_VOICEPRINT_THRESHOLD,
+            speaker_profile: Some(profile),
+            tse_campp_guard: true,
+            tse_has_ref: true,
+            tse_config: Some(tse_cfg.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        tx_b.set_voiceprint_sync_mode(true);
+        tx_b.set_tse_sync_mode(true).unwrap();
+        tx_b.set_vad_prob_override(Some(0.95));
+        let diag_b = AtomicAudioDiagnostics::new();
+        let mut overlap_pkts = 0usize;
+        let mut extracted_48k = Vec::with_capacity(mix_48k.len());
+        for frame in mix_48k.chunks_exact(FRAME_SAMPLES_10MS) {
+            let arr: [f32; FRAME_SAMPLES_10MS] = frame.try_into().unwrap();
+            if tx_b.process_capture_10ms(&arr, false, false, Some(&diag_b)).is_some() {
+                overlap_pkts += 1;
+            }
+            extracted_48k.extend_from_slice(tx_b.last_processed_10ms());
+        }
+        eprintln!(
+            "Hybrid TSE+CAM++ overlap pkts={overlap_pkts}, status={}, vp_score={:.3}",
+            diag_b.snapshot().tse_status,
+            diag_b.snapshot().voiceprint_score
+        );
+        assert!(overlap_pkts > 0, "expected overlap target speech to open VAD and transmit");
+        assert_eq!(diag_b.snapshot().tse_status, TseBackendStatus::ActiveCpu as u8);
+        assert!(rms(&extracted_48k) > 0.01);
+
+        // Case C: Short 0.4 s fangjun burst with tse_campp_guard = false in PTT mode -> 0 swallowing
+        let burst_48k = upsample_16k_to_48k(&fj_te_16k[..16_000 * 4 / 10]);
+        let mut tx_c = TxPipeline::new(TxConfig {
+            enable_hpf: false,
+            enable_aec3: false,
+            denoise_strength: DeepFilterStrength::Off,
+            enable_agc2: false,
+            transmit_mode: TransmitMode::PushToTalk,
+            voiceprint_mode: VoiceprintMode::CausalTse,
+            tse_campp_guard: false,
+            tse_has_ref: true,
+            tse_config: Some(tse_cfg),
+            ..Default::default()
+        })
+        .unwrap();
+        tx_c.set_tse_sync_mode(true).unwrap();
+        let mut burst_pkts = 0usize;
+        let mut burst_out = Vec::new();
+        for frame in burst_48k.chunks_exact(FRAME_SAMPLES_10MS) {
+            let arr: [f32; FRAME_SAMPLES_10MS] = frame.try_into().unwrap();
+            if tx_c.process_capture_10ms(&arr, true, false, None).is_some() {
+                burst_pkts += 1;
+            }
+            burst_out.extend_from_slice(tx_c.last_processed_10ms());
+        }
+        for _ in 0..15 {
+            if tx_c.process_capture_10ms(&[0.0; FRAME_SAMPLES_10MS], true, false, None).is_some() {
+                burst_pkts += 1;
+            }
+            burst_out.extend_from_slice(tx_c.last_processed_10ms());
+        }
+        let burst_rms = rms(&burst_out);
+        eprintln!("Pure CausalTSE PTT 0.4s burst: pkts={burst_pkts}, rms={burst_rms:.4}");
+        assert!(burst_pkts >= 15 && burst_rms > 0.01, "expected short burst transmitted cleanly");
     }
 }

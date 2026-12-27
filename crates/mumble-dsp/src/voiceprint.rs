@@ -179,6 +179,7 @@ enum WorkerRes {
     EnrollDone {
         generation: u64,
         profile: Option<Box<SpeakerVoiceprint>>,
+        ref_pcm_16k: Option<Vec<f32>>,
     },
     VerifyDone {
         generation: u64,
@@ -398,10 +399,14 @@ fn worker_loop(
             } => {
                 let r = runner.get_or_insert_with(CamPlusRunner::new);
                 let profile = compute_enroll_profile(r, &pcm_16k, sample_frames).map(Box::new);
+                let ref_pcm_16k = profile
+                    .as_ref()
+                    .map(|_| crate::tse::prepare_enroll_clip_16k(&pcm_16k));
                 if res_tx
                     .send(WorkerRes::EnrollDone {
                         generation,
                         profile,
+                        ref_pcm_16k,
                     })
                     .is_err()
                 {
@@ -541,6 +546,7 @@ pub struct VoiceprintEngine {
     verified_score: f32,
     verified_samples: usize,
     hold_short_failed: bool,
+    completed_ref_pcm: Option<Vec<f32>>,
 }
 
 impl Default for VoiceprintEngine {
@@ -611,6 +617,7 @@ impl VoiceprintEngine {
             verified_score: -1.0,
             verified_samples: 0,
             hold_short_failed: false,
+            completed_ref_pcm: None,
         }
     }
 
@@ -654,6 +661,7 @@ impl VoiceprintEngine {
         self.enroll_computing = false;
         self.enroll_count = 0;
         self.enroll_pcm.clear();
+        self.completed_ref_pcm = None;
         self.tonality_buf.fill(0.0);
         self.noise_rms_floor = 0.0;
         self.recent_owner_ttl_frames = 0;
@@ -665,8 +673,14 @@ impl VoiceprintEngine {
         self.enroll_computing = false;
         self.enroll_count = 0;
         self.enroll_pcm.clear();
+        self.completed_ref_pcm = None;
         self.tonality_buf.fill(0.0);
         self.enroll_gen = self.enroll_gen.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn take_completed_ref_pcm(&mut self) -> Option<Vec<f32>> {
+        self.completed_ref_pcm.take()
     }
 
     #[inline]
@@ -809,6 +823,7 @@ impl VoiceprintEngine {
                 WorkerRes::EnrollDone {
                     generation,
                     profile,
+                    ref_pcm_16k,
                 } => {
                     if generation != self.enroll_gen || !self.enrolling {
                         continue;
@@ -817,12 +832,14 @@ impl VoiceprintEngine {
                         self.enrolling = false;
                         self.enroll_computing = false;
                         self.enroll_pcm.clear();
+                        self.completed_ref_pcm = ref_pcm_16k;
                         completed = Some(valid);
                     } else {
                         // Retry enrollment seamlessly if audio clip failed to yield a valid embedding.
                         self.enroll_computing = false;
                         self.enroll_count = 0;
                         self.enroll_pcm.clear();
+                        self.completed_ref_pcm = None;
                     }
                 }
                 WorkerRes::VerifyDone {
@@ -885,10 +902,12 @@ impl VoiceprintEngine {
                 if let Some(valid) = compute_enroll_profile(runner, &pcm_snapshot, sample_frames) {
                     self.enrolling = false;
                     self.enroll_computing = false;
+                    self.completed_ref_pcm = Some(crate::tse::prepare_enroll_clip_16k(&pcm_snapshot));
                     return Some(valid);
                 }
                 self.enroll_computing = false;
                 self.enroll_count = 0;
+                self.completed_ref_pcm = None;
                 return None;
             }
             if let Some(tx) = &self.req_tx {
