@@ -19,25 +19,33 @@ export component CommentModal inherits Rectangle {
     in-out property <string> oc-text: "";
     in property <bool> oc-loading: false;
     in-out property <bool> oc-html-mode: false;
+    in-out property <int> oc-view-mode: 0;
     in-out property <bool> oc-preview: false;
     in property <[RichBlockModel]> oc-preview-blocks: [];
     in property <[PendingChatImageModel]> oc-images: [];
     in-out property <string> oc-error: "";
     in-out property <string> oc-notice: "";
+    in property <string> oc-status-text: "";
     in property <bool> oc-has-saved: false;
     in-out property <length> oc-scroll-y: 0px;
+    in property <int> oc-sel-seq: 0;
+    in property <int> oc-sel-start: 0;
+    in property <int> oc-sel-end: 0;
 
     callback close-clicked();
     callback apply-clicked();
     callback save-clicked();
     callback clear-clicked();
     callback format-clicked(string);
+    callback format-at(string, int, int);
+    callback smart-enter(int, int) -> bool;
     callback pick-image-clicked();
     callback remove-image-clicked(int);
     callback open-embedded-image(int);
     callback open-preview-image(int);
     callback toggle-html(bool);
     callback preview-toggled(bool);
+    callback view-mode-changed(int);
     callback text-changed(string);
     callback open-url(string);
 
@@ -48,8 +56,8 @@ export component CommentModal inherits Rectangle {
     ModalBackdrop { }
 
     Rectangle {
-        width: min(640px, host-width - 32px);
-        height: min(540px, host-height - 32px);
+        width: min(760px, host-width - 32px);
+        height: min(560px, host-height - 32px);
         x: (host-width - self.width) / 2;
         y: (host-height - self.height) / 2;
         border-radius: Theme.radius-md;
@@ -120,17 +128,22 @@ export component CommentModal inherits Rectangle {
 
                 RichTextEditor {
                     vertical-stretch: 1;
-                    min-editor-height: 110px;
+                    min-editor-height: 120px;
                     text <=> root.oc-text;
                     html-mode <=> root.oc-html-mode;
+                    view-mode <=> root.oc-view-mode;
                     preview <=> root.oc-preview;
                     preview-blocks: root.oc-preview-blocks;
                     embedded-images: root.oc-images;
                     error-text: root.oc-error;
+                    status-text: root.oc-status-text;
                     scroll-y <=> root.oc-scroll-y;
+                    apply-sel-seq: root.oc-sel-seq;
+                    apply-sel-start: root.oc-sel-start;
+                    apply-sel-end: root.oc-sel-end;
                     placeholder-md: I18n.zh
-                        ? "输入个人签名（支持 Enter 换行、Ctrl+V 粘贴图片及 Markdown：# 标题、**粗体**、> 引用、- 列表、[链接](https://…)）…"
-                        : "Write multi-line Markdown (# heading, **bold**, > quote, - list, [link](https://…)) or paste images with Ctrl+V…";
+                        ? "输入个人签名（支持 Enter 智能续行、Ctrl+V 粘贴图片、Markdown：# 标题、**粗体**、~~删除线~~、- [ ] 待办、> 引用、[链接](https://…)）…"
+                        : "Write multi-line Markdown (# heading, **bold**, ~~strike~~, - [ ] task, > quote, [link](https://…)) or paste images with Ctrl+V…";
                     placeholder-html: I18n.zh
                         ? "输入 Mumble HTML 个人签名，支持多行与嵌入图片…"
                         : "Enter multi-line Mumble HTML comment…";
@@ -138,6 +151,14 @@ export component CommentModal inherits Rectangle {
                     format-clicked(op) => {
                         root.oc-notice = "";
                         root.format-clicked(op);
+                    }
+                    format-at(op, a, c) => {
+                        root.oc-notice = "";
+                        root.format-at(op, a, c);
+                    }
+                    smart-enter(a, c) => {
+                        root.oc-notice = "";
+                        return root.smart-enter(a, c);
                     }
                     pick-image-clicked => {
                         root.oc-notice = "";
@@ -154,6 +175,7 @@ export component CommentModal inherits Rectangle {
                         root.toggle-html(h);
                     }
                     preview-toggled(p) => { root.preview-toggled(p); }
+                    view-mode-changed(m) => { root.view-mode-changed(m); }
                     text-changed(txt) => {
                         root.oc-notice = "";
                         root.text-changed(txt);

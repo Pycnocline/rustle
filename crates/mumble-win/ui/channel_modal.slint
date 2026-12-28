@@ -16,6 +16,8 @@ import {
     RichLinkModel,
     RichTextEditor,
     SectionLabel,
+    SettingRow,
+    SettingToggleRow,
     TabChip,
     Theme,
     Tooltip,
@@ -49,12 +51,17 @@ export component ChannelModal inherits Rectangle {
     in-out property <string> cm-edit-desc: "";
     in-out property <bool> cm-edit-desc-dirty: false;
     in-out property <bool> cm-edit-desc-html-mode: false;
+    in-out property <int> cm-edit-desc-view-mode: 0;
     in-out property <bool> cm-edit-desc-preview: false;
     in property <[RichBlockModel]> cm-edit-desc-preview-blocks: [];
     in property <[PendingChatImageModel]> cm-edit-images: [];
     in-out property <string> cm-edit-error: "";
     in-out property <string> cm-edit-notice: "";
+    in property <string> cm-edit-desc-status-text: "";
     in-out property <length> cm-edit-desc-scroll-y: 0px;
+    in property <int> cm-edit-desc-sel-seq: 0;
+    in property <int> cm-edit-desc-sel-start: 0;
+    in property <int> cm-edit-desc-sel-end: 0;
     in-out property <string> cm-edit-pos: "0";
     in-out property <string> cm-edit-max-users: "0";
     in-out property <bool> cm-edit-temp: false;
@@ -98,12 +105,15 @@ export component ChannelModal inherits Rectangle {
     callback apply-channel-edit();
     callback submit-channel-edit();
     callback cm-desc-format(string);
+    callback cm-desc-format-at(string, int, int);
+    callback cm-desc-smart-enter(int, int) -> bool;
     callback cm-desc-pick-image();
     callback cm-desc-remove-image(int);
     callback cm-desc-open-embedded-image(int);
     callback cm-desc-open-preview-image(int);
     callback cm-desc-toggle-html(bool);
     callback cm-desc-preview-toggled(bool);
+    callback cm-desc-view-mode-changed(int);
     callback cm-desc-changed(string);
     callback refresh-acl(int);
     callback remove-acl-rule(int);
@@ -120,7 +130,7 @@ export component ChannelModal inherits Rectangle {
     ModalBackdrop { }
 
     Rectangle {
-        width: min(680px, host-width - 32px);
+        width: min(760px, host-width - 32px);
         height: min(580px, host-height - 32px);
         x: (host-width - self.width) / 2;
         y: (host-height - self.height) / 2;
@@ -273,16 +283,24 @@ export component ChannelModal inherits Rectangle {
                             color: Theme.accent;
                         }
 
-                        RichBlockList {
-                            blocks: root.cm-desc-blocks;
-                            empty-text: I18n.zh ? "暂无描述。" : "No description.";
-                            open-url(u) => { root.open-url(u); }
-                            open-image(idx) => { root.open-desc-image(idx); }
+                        Rectangle {
+                            border-radius: Theme.radius-sm;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: Theme.surface-rail;
+                            VerticalLayout {
+                                padding: 12px;
+                                RichBlockList {
+                                    blocks: root.cm-desc-blocks;
+                                    empty-text: I18n.zh ? "暂无描述。" : "No description.";
+                                    open-url(u) => { root.open-url(u); }
+                                    open-image(idx) => { root.open-desc-image(idx); }
+                                }
+                            }
                         }
 
                         HorizontalLayout {
                             spacing: 8px;
-                            alignment: start;
                             AppButton {
                                 text: I18n.zh ? "进入频道" : "Join";
                                 primary: true;
@@ -296,6 +314,7 @@ export component ChannelModal inherits Rectangle {
                                 text: I18n.zh ? "设为耳语目标" : "Whisper";
                                 clicked => { root.set-whisper-channel(root.cm-id); }
                             }
+                            Rectangle { horizontal-stretch: 1; min-width: 0px; }
                             if root.cm-id != 0 : AppButton {
                                 danger: true;
                                 ghost: true;
@@ -305,37 +324,35 @@ export component ChannelModal inherits Rectangle {
                         }
 
                         Rectangle { height: 1px; background: Theme.border; }
-                        SectionLabel { text: I18n.zh ? "频道旁听" : "Channel Listening"; }
-                        HorizontalLayout {
-                            spacing: 10px;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                min-width: 0px;
-                                alignment: center;
-                                AppCheckBox {
-                                    text: I18n.zh ? "同时旁听此频道" : "Listen to this channel";
-                                    checked <=> root.cm-listening;
-                                    toggled => { root.toggle-listen-channel(root.cm-id, self.checked); }
+                        VerticalLayout {
+                            spacing: 0px;
+                            SectionLabel { text: I18n.zh ? "频道旁听" : "Channel Listening"; }
+                            Rectangle { height: 4px; }
+                            SettingToggleRow {
+                                title: I18n.zh ? "同时旁听此频道" : "Listen to this channel";
+                                description: I18n.zh ? "无需离开当前频道即可收听此频道语音" : "Hear this channel without joining it";
+                                checked <=> root.cm-listening;
+                                toggled => { root.toggle-listen-channel(root.cm-id, self.checked); }
+                            }
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
+                            SettingRow {
+                                title: I18n.zh ? "旁听音量" : "Listener Volume";
+                                description: I18n.zh ? "仅在启用旁听时生效" : "Applies while listening is enabled";
+                                disabled: !root.cm-listening;
+                                AppComboBox {
+                                    combo-id: "cm-listen-vol";
+                                    width: 140px;
+                                    enabled: root.cm-listening;
+                                    model: ["50%", "75%", "100%", "125%", "150%", "200%"];
+                                    current-index <=> root.cm-listen-vol-idx;
+                                    current-value <=> root.cm-listen-vol-val;
+                                    selected => { root.set-listener-volume(root.cm-id, root.cm-listen-vol-idx); }
                                 }
-                            }
-                            Text {
-                                text: I18n.zh ? "音量" : "Vol";
-                                font-size: Theme.fs-label-md;
-                                color: Theme.text-muted;
-                                vertical-alignment: center;
-                            }
-                            AppComboBox {
-                                combo-id: "cm-listen-vol";
-                                width: 108px;
-                                model: ["50%", "75%", "100%", "125%", "150%", "200%"];
-                                current-index <=> root.cm-listen-vol-idx;
-                                current-value <=> root.cm-listen-vol-val;
-                                selected => { root.set-listener-volume(root.cm-id, root.cm-listen-vol-idx); }
                             }
                         }
 
                         if root.cm-other-channel-names.length > 0 : VerticalLayout {
-                            spacing: 8px;
+                            spacing: 6px;
                             Rectangle { height: 1px; background: Theme.border; }
                             HorizontalLayout {
                                 spacing: 8px;
@@ -353,23 +370,27 @@ export component ChannelModal inherits Rectangle {
                                     clicked => { root.unlink-all-channels(root.cm-id); }
                                 }
                             }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                AppComboBox {
-                                    combo-id: "cm-link-target";
-                                    horizontal-stretch: 1;
-                                    min-width: 0px;
-                                    model: root.cm-other-channel-names;
-                                    current-index <=> root.cm-link-target-idx;
-                                    current-value <=> root.cm-link-target-val;
-                                }
-                                AppButton {
-                                    text: I18n.zh ? "链接" : "Link";
-                                    clicked => { root.link-channel(root.cm-id, root.cm-link-target-idx, true); }
-                                }
-                                AppButton {
-                                    text: I18n.zh ? "断开" : "Unlink";
-                                    clicked => { root.link-channel(root.cm-id, root.cm-link-target-idx, false); }
+                            SettingRow {
+                                title: I18n.zh ? "目标频道" : "Target Channel";
+                                description: I18n.zh ? "建立或断开与目标频道的互通语音" : "Link or unlink voice with target channel";
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    AppComboBox {
+                                        combo-id: "cm-link-target";
+                                        width: 220px;
+                                        model: root.cm-other-channel-names;
+                                        current-index <=> root.cm-link-target-idx;
+                                        current-value <=> root.cm-link-target-val;
+                                    }
+                                    AppButton {
+                                        text: I18n.zh ? "链接" : "Link";
+                                        clicked => { root.link-channel(root.cm-id, root.cm-link-target-idx, true); }
+                                    }
+                                    AppButton {
+                                        ghost: true;
+                                        text: I18n.zh ? "断开" : "Unlink";
+                                        clicked => { root.link-channel(root.cm-id, root.cm-link-target-idx, false); }
+                                    }
                                 }
                             }
                         }
@@ -377,24 +398,31 @@ export component ChannelModal inherits Rectangle {
 
                     // ---- TAB 2: ACL EDITOR ----
                     if root.cm-tab == 2 : VerticalLayout {
-                        spacing: 6px;
+                        spacing: 8px;
 
-                        HorizontalLayout {
-                            spacing: 8px;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                min-width: 0px;
-                                alignment: center;
-                                AppCheckBox {
-                                    text: I18n.zh ? "继承上级权限规则" : "Inherit parent ACLs";
-                                    checked <=> root.cm-acl-inherit;
+                        VerticalLayout {
+                            spacing: 2px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                SectionLabel {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    text: I18n.zh ? "权限规则" : "ACL Rules";
+                                }
+                                AppButton {
+                                    btn-height: 28px;
+                                    icon-name: "refresh";
+                                    text: I18n.zh ? "刷新" : "Refresh";
+                                    clicked => { root.refresh-acl(root.cm-id); }
                                 }
                             }
-                            AppButton {
-                                btn-height: 28px;
-                                ghost: true;
-                                text: I18n.zh ? "刷新" : "Refresh";
-                                clicked => { root.refresh-acl(root.cm-id); }
+                            SettingToggleRow {
+                                row-padding-v: 4px;
+                                title: I18n.zh ? "继承上级权限规则" : "Inherit parent ACLs";
+                                description: I18n.zh ? "关闭后仅应用本频道显式配置的权限" : "Disable to use only explicit ACLs here";
+                                checked <=> root.cm-acl-inherit;
                             }
                         }
 
@@ -566,7 +594,7 @@ export component ChannelModal inherits Rectangle {
                     vertical-stretch: 0;
                     spacing: 10px;
                     Text {
-                        width: 68px;
+                        width: 56px;
                         text: I18n.zh ? "名称" : "Name";
                         font-size: Theme.fs-label-md;
                         color: Theme.text;
@@ -581,51 +609,47 @@ export component ChannelModal inherits Rectangle {
                     }
                 }
 
-                if !root.cm-create-mode && root.cm-id != 0 && root.cm-parent-names.length > 0 : HorizontalLayout {
-                    vertical-stretch: 0;
-                    spacing: 10px;
-                    Text {
-                        width: 68px;
-                        text: I18n.zh ? "上级频道" : "Parent";
-                        font-size: Theme.fs-label-md;
-                        color: Theme.text;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                    AppComboBox {
-                        combo-id: "cm-parent";
-                        horizontal-stretch: 1;
-                        min-width: 0px;
-                        model: root.cm-parent-names;
-                        current-index <=> root.cm-parent-idx;
-                        current-value <=> root.cm-parent-val;
-                    }
-                }
-
                 HorizontalLayout {
                     vertical-stretch: 0;
                     spacing: 10px;
+                    if !root.cm-create-mode && root.cm-id != 0 && root.cm-parent-names.length > 0 : HorizontalLayout {
+                        spacing: 10px;
+                        Text {
+                            width: 56px;
+                            text: I18n.zh ? "上级" : "Parent";
+                            font-size: Theme.fs-label-md;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        AppComboBox {
+                            combo-id: "cm-parent";
+                            width: 220px;
+                            model: root.cm-parent-names;
+                            current-index <=> root.cm-parent-idx;
+                            current-value <=> root.cm-parent-val;
+                        }
+                    }
                     Text {
-                        width: 68px;
-                        text: I18n.zh ? "排序权重" : "Position";
+                        text: I18n.zh ? "排序" : "Order";
                         font-size: Theme.fs-label-md;
                         color: Theme.text;
                         vertical-alignment: center;
                         overflow: elide;
                     }
                     AppLineEdit {
-                        width: 110px;
+                        width: 72px;
                         text <=> root.cm-edit-pos;
                     }
                     Text {
-                        text: I18n.zh ? "人数上限" : "Max Users";
+                        text: I18n.zh ? "人数上限" : "Max";
                         font-size: Theme.fs-label-md;
                         color: Theme.text;
                         vertical-alignment: center;
                         overflow: elide;
                     }
                     AppLineEdit {
-                        width: 84px;
+                        width: 72px;
                         text <=> root.cm-edit-max-users;
                         placeholder-text: "0";
                     }
@@ -642,18 +666,23 @@ export component ChannelModal inherits Rectangle {
 
                 RichTextEditor {
                     vertical-stretch: 1;
-                    min-editor-height: 100px;
+                    min-editor-height: 120px;
                     header-title: I18n.zh ? "频道描述" : "Description";
                     text <=> root.cm-edit-desc;
                     html-mode <=> root.cm-edit-desc-html-mode;
+                    view-mode <=> root.cm-edit-desc-view-mode;
                     preview <=> root.cm-edit-desc-preview;
                     preview-blocks: root.cm-edit-desc-preview-blocks;
                     embedded-images: root.cm-edit-images;
                     error-text: root.cm-edit-error;
+                    status-text: root.cm-edit-desc-status-text;
                     scroll-y <=> root.cm-edit-desc-scroll-y;
+                    apply-sel-seq: root.cm-edit-desc-sel-seq;
+                    apply-sel-start: root.cm-edit-desc-sel-start;
+                    apply-sel-end: root.cm-edit-desc-sel-end;
                     placeholder-md: I18n.zh
-                        ? "输入频道描述（支持 Enter 换行、Ctrl+V 粘贴图片及 Markdown：# 标题、**粗体**、> 引用、- 列表、[链接](https://…)）…"
-                        : "Write multi-line Markdown (# heading, **bold**, > quote, - list, [link](https://…)) or paste images with Ctrl+V…";
+                        ? "输入频道描述（支持 Enter 智能续行、Ctrl+V 粘贴图片、Markdown：# 标题、**粗体**、~~删除线~~、- [ ] 待办、> 引用、[链接](https://…)）…"
+                        : "Write multi-line Markdown (# heading, **bold**, ~~strike~~, - [ ] task, > quote, [link](https://…)) or paste images with Ctrl+V…";
                     placeholder-html: I18n.zh
                         ? "输入 Mumble HTML 描述，支持多行与嵌入图片…"
                         : "Enter multi-line Mumble HTML…";
@@ -661,6 +690,14 @@ export component ChannelModal inherits Rectangle {
                     format-clicked(op) => {
                         root.cm-edit-notice = "";
                         root.cm-desc-format(op);
+                    }
+                    format-at(op, a, c) => {
+                        root.cm-edit-notice = "";
+                        root.cm-desc-format-at(op, a, c);
+                    }
+                    smart-enter(a, c) => {
+                        root.cm-edit-notice = "";
+                        return root.cm-desc-smart-enter(a, c);
                     }
                     pick-image-clicked => {
                         root.cm-edit-notice = "";
@@ -677,6 +714,7 @@ export component ChannelModal inherits Rectangle {
                         root.cm-desc-toggle-html(h);
                     }
                     preview-toggled(p) => { root.cm-desc-preview-toggled(p); }
+                    view-mode-changed(m) => { root.cm-desc-view-mode-changed(m); }
                     text-changed(txt) => {
                         root.cm-edit-notice = "";
                         root.cm-edit-desc-dirty = true;

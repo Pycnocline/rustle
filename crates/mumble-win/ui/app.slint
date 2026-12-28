@@ -124,6 +124,9 @@ export component AppWindow inherits Window {
         if (self.active-modal != "") {
             root.clear-input-focus();
         }
+        if (self.active-modal != "settings") {
+            root.set-tse-manager-open = false;
+        }
     }
     public function dismiss-overlays() {
         root.ctx-menu-open = false;
@@ -532,12 +535,17 @@ export component AppWindow inherits Window {
     in-out property <string> cm-edit-desc: "";
     in-out property <bool> cm-edit-desc-dirty: false;
     in-out property <bool> cm-edit-desc-html-mode: false;
+    in-out property <int> cm-edit-desc-view-mode: 0;
     in-out property <bool> cm-edit-desc-preview: false;
     in property <[RichBlockModel]> cm-edit-desc-preview-blocks: [];
     in property <[PendingChatImageModel]> cm-edit-images: [];
     in-out property <string> cm-edit-error: "";
     in-out property <string> cm-edit-notice: "";
+    in property <string> cm-edit-desc-status-text: "";
     in-out property <length> cm-edit-desc-scroll-y: 0px;
+    in property <int> cm-edit-desc-sel-seq: 0;
+    in property <int> cm-edit-desc-sel-start: 0;
+    in property <int> cm-edit-desc-sel-end: 0;
     in-out property <string> cm-edit-pos: "0";
     in-out property <string> cm-edit-max-users: "0";
     in-out property <bool> cm-edit-temp: false;
@@ -578,13 +586,18 @@ export component AppWindow inherits Window {
     in-out property <string> oc-text: "";
     in property <bool> oc-loading: false;
     in-out property <bool> oc-html-mode: false;
+    in-out property <int> oc-view-mode: 0;
     in-out property <bool> oc-preview: false;
     in property <[RichBlockModel]> oc-preview-blocks: [];
     in property <[PendingChatImageModel]> oc-images: [];
     in-out property <string> oc-error: "";
     in-out property <string> oc-notice: "";
+    in property <string> oc-status-text: "";
     in property <bool> oc-has-saved: false;
     in-out property <length> oc-scroll-y: 0px;
+    in property <int> oc-sel-seq: 0;
+    in property <int> oc-sel-start: 0;
+    in property <int> oc-sel-end: 0;
     in-out property <string> sh-new-token: "";
     in property <[string]> access-tokens: [];
     in property <[BanEntryModel]> ban-entries: [];
@@ -635,7 +648,7 @@ export component AppWindow inherits Window {
     in-out property <float> set-vad-preroll-ms: 120.0;
     in-out property <float> set-aec-delay-ms: 40.0;
     in-out property <bool> set-vp-enabled: false;
-    in property <[string]> set-vp-mode-options: ["Off", "CAM++ Voiceprint Gate", "VoxLock Causal TSE (Recommended)", "VoxLock + CAM++ Hybrid"];
+    in property <[string]> set-vp-mode-options: ["Off", "CAM++ Voiceprint Gate", "VoxLock (Recommended)", "VoxLock + CAM++ Hybrid"];
     in-out property <int> set-vp-mode-idx: 0;
     in-out property <string> set-vp-mode-val: "Off";
     in property <bool> set-vp-has-profile: false;
@@ -655,6 +668,8 @@ export component AppWindow inherits Window {
     in-out property <string> set-tse-mirror-url: "";
     in property <bool> set-tse-assets-ready: false;
     in property <string> set-tse-assets-summary: "";
+    in property <string> set-tse-compact-summary: "";
+    in-out property <bool> set-tse-manager-open: false;
     in property <string> set-tse-runtime-status: "";
     in property <bool> set-tse-downloading: false;
     in property <float> set-tse-download-pct: 0.0;
@@ -894,6 +909,8 @@ export component AppWindow inherits Window {
     callback submit-channel-edit();
     callback apply-channel-edit();
     callback cm-desc-format(string);
+    callback cm-desc-format-at(string, int, int);
+    callback cm-desc-smart-enter(int, int) -> bool;
     callback cm-desc-pick-image();
     callback cm-desc-remove-image(int);
     callback cm-desc-open-embedded-image(int);
@@ -901,6 +918,7 @@ export component AppWindow inherits Window {
     callback try-paste-cm-desc-image() -> bool;
     callback cm-desc-toggle-html(bool);
     callback cm-desc-preview-toggled(bool);
+    callback cm-desc-view-mode-changed(int);
     callback cm-desc-changed(string);
     callback refresh-acl(int);
     callback remove-acl-rule(int);
@@ -915,6 +933,8 @@ export component AppWindow inherits Window {
     callback apply-own-comment-clicked();
     callback clear-own-comment-clicked();
     callback oc-format(string);
+    callback oc-format-at(string, int, int);
+    callback oc-smart-enter(int, int) -> bool;
     callback oc-pick-image();
     callback oc-remove-image(int);
     callback oc-open-embedded-image(int);
@@ -922,6 +942,7 @@ export component AppWindow inherits Window {
     callback try-paste-oc-image() -> bool;
     callback oc-toggle-html(bool);
     callback oc-preview-toggled(bool);
+    callback oc-view-mode-changed(int);
     callback oc-changed(string);
 
     // Server hub callbacks
@@ -992,10 +1013,10 @@ export component AppWindow inherits Window {
                 return accept;
             }
             if (event.modifiers.control && (event.text == "v" || event.text == "V")) {
-                if (root.active-modal == "channel-menu" && root.cm-tab == 1 && !root.cm-edit-desc-preview && root.try-paste-cm-desc-image()) {
+                if (root.active-modal == "channel-menu" && root.cm-tab == 1 && root.cm-edit-desc-view-mode != 2 && root.try-paste-cm-desc-image()) {
                     return accept;
                 }
-                if (root.active-modal == "own-comment" && !root.oc-preview && root.try-paste-oc-image()) {
+                if (root.active-modal == "own-comment" && root.oc-view-mode != 2 && root.try-paste-oc-image()) {
                     return accept;
                 }
                 if (root.active-modal == "" && !root.compact-mode && !tree-filter-input.has-focus && root.try-paste-chat-image()) {
@@ -1064,6 +1085,10 @@ export component AppWindow inherits Window {
                 if (root.ctx-menu-open) {
                     root.ctx-menu-open = false;
                     root.context-menu-closed();
+                    return accept;
+                }
+                if (root.active-modal == "settings" && root.set-tse-manager-open) {
+                    root.set-tse-manager-open = false;
                     return accept;
                 }
                 if (root.active-modal != "") {
@@ -1545,11 +1570,17 @@ export component AppWindow inherits Window {
                                     property <bool> is-drag-source: root.tree-drag-active && root.tree-drag-src-is-channel == row.is-channel && root.tree-drag-src-id == row.id;
                                     property <bool> is-drag-target: root.tree-drag-active && row.is-channel && root.tree-drag-target-channel-id == row.id;
                                     property <int> lvl: min(row.depth, 7);
+                                    property <bool> note-hovered: false;
+                                    property <bool> expand-hovered: false;
+                                    property <bool> row-hovered: row-ta.has-hover
+                                        || (row.has-comment && tr.note-hovered)
+                                        || (row.is-channel && row.has-children && !tr.is-root && tr.expand-hovered);
+                                    property <bool> show-comment-icon: row.has-comment && (row.comment-unread || tr.row-hovered);
                                     property <color> row-bg: tr.is-active-ch
                                         ? Theme.active-channel-bg
                                         : (row.selected
                                             ? Theme.surface-selected
-                                            : (row-ta.has-hover && !root.tree-drag-active && !(tr.is-root || row.is-group) ? Theme.surface-hover : transparent));
+                                            : (tr.row-hovered && !root.tree-drag-active && !(tr.is-root || row.is-group) ? Theme.surface-hover : transparent));
 
                                     height: tr.is-active-ch ? 40px : 38px;
                                     opacity: tr.is-drag-source ? 0.42 : 1.0;
@@ -1774,6 +1805,9 @@ export component AppWindow inherits Window {
                                                 // Disclosure click for expandable/collapsible non-root channels
                                                 if row.has-children && !tr.is-root : TouchArea {
                                                     mouse-cursor: pointer;
+                                                    changed has-hover => {
+                                                        tr.expand-hovered = self.has-hover;
+                                                    }
                                                     clicked => {
                                                         Tooltip.hide();
                                                         RichHover.hide();
@@ -1867,7 +1901,9 @@ export component AppWindow inherits Window {
                                                     width: 24px;
                                                     height: 24px;
                                                     border-radius: Theme.radius-sm;
+                                                    opacity: tr.show-comment-icon ? 1.0 : 0.0;
                                                     background: root-note-ta.has-hover ? Theme.surface-hover : transparent;
+                                                    animate opacity { duration: 120ms; }
                                                     VectorIcon {
                                                         x: (parent.width - self.width) / 2;
                                                         y: (parent.height - self.height) / 2;
@@ -1880,6 +1916,7 @@ export component AppWindow inherits Window {
                                                     root-note-ta := TouchArea {
                                                         mouse-cursor: pointer;
                                                         changed has-hover => {
+                                                            tr.note-hovered = self.has-hover;
                                                             Tooltip.hide();
                                                             root.tree-comment-hover(
                                                                 true,
@@ -1980,7 +2017,9 @@ export component AppWindow inherits Window {
                                                     width: 24px;
                                                     height: 24px;
                                                     border-radius: Theme.radius-sm;
+                                                    opacity: tr.show-comment-icon ? 1.0 : 0.0;
                                                     background: ch-note-ta.has-hover ? Theme.surface-hover : transparent;
+                                                    animate opacity { duration: 120ms; }
                                                     VectorIcon {
                                                         x: (parent.width - self.width) / 2;
                                                         y: (parent.height - self.height) / 2;
@@ -1993,6 +2032,7 @@ export component AppWindow inherits Window {
                                                     ch-note-ta := TouchArea {
                                                         mouse-cursor: pointer;
                                                         changed has-hover => {
+                                                            tr.note-hovered = self.has-hover;
                                                             Tooltip.hide();
                                                             root.tree-comment-hover(
                                                                 true,
@@ -2086,7 +2126,9 @@ export component AppWindow inherits Window {
                                                     width: 24px;
                                                     height: 24px;
                                                     border-radius: Theme.radius-sm;
+                                                    opacity: tr.show-comment-icon ? 1.0 : 0.0;
                                                     background: user-note-ta.has-hover ? Theme.surface-hover : transparent;
+                                                    animate opacity { duration: 120ms; }
                                                     VectorIcon {
                                                         x: (parent.width - self.width) / 2;
                                                         y: (parent.height - self.height) / 2;
@@ -2099,6 +2141,7 @@ export component AppWindow inherits Window {
                                                     user-note-ta := TouchArea {
                                                         mouse-cursor: pointer;
                                                         changed has-hover => {
+                                                            tr.note-hovered = self.has-hover;
                                                             Tooltip.hide();
                                                             root.tree-comment-hover(
                                                                 false,
@@ -2160,95 +2203,138 @@ export component AppWindow inherits Window {
                                 x: 0px;
                                 width: max(120px, chat-scroll.visible-width - 4px);
                                 padding: 16px;
-                                spacing: 16px;
+                                spacing: 12px;
                                 alignment: start;
 
                                 for msg[msg-idx] in root.chat-rows : VerticalLayout {
                                     spacing: 4px;
 
-                                    // Quiet Unified System / Welcome Notice Card
-                                    if msg.is-system : Rectangle {
-                                        border-radius: Theme.radius-md;
-                                        border-width: 1px;
-                                        border-color: Theme.border;
-                                        background: Theme.surface-alt;
+                                    // Quiet Discord / Slack style borderless single-line system log
+                                    if msg.is-system : VerticalLayout {
+                                        spacing: 2px;
 
-                                        VerticalLayout {
-                                            padding: 16px;
-                                            spacing: 4px;
+                                        Rectangle {
+                                            height: 20px;
+                                            background: transparent;
 
                                             HorizontalLayout {
-                                                spacing: 12px;
-                                                SelectableChatText {
+                                                spacing: 8px;
+
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    horizontal-stretch: 0;
+                                                    Rectangle {
+                                                        width: 4px;
+                                                        height: 4px;
+                                                        border-radius: 2px;
+                                                        background: Theme.text-subtle;
+                                                        opacity: 0.65;
+                                                    }
+                                                }
+
+                                                Text {
                                                     horizontal-stretch: 1;
                                                     min-width: 0px;
-                                                    text: msg.sender != "" ? msg.sender : msg.body;
+                                                    text: msg.body != "" ? msg.body : msg.sender;
                                                     font-size: Theme.fs-label-sm;
-                                                    text-color: Theme.text-muted;
+                                                    color: Theme.text-subtle;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
                                                 }
+
                                                 Text {
                                                     horizontal-stretch: 0;
                                                     text: msg.time;
                                                     font-family: root.mono-font;
                                                     font-size: Theme.fs-mono-sm;
-                                                    font-weight: 500;
-                                                    color: Theme.text-muted;
-                                                    vertical-alignment: top;
+                                                    font-weight: 400;
+                                                    color: Theme.text-subtle;
+                                                    opacity: 0.72;
+                                                    vertical-alignment: center;
                                                 }
                                             }
 
-                                            if msg.sender != "" && msg.body != "" : SelectableChatText {
-                                                text: msg.body;
-                                                font-size: Theme.fs-body-sm;
-                                                text-color: Theme.text-muted;
+                                            sys-ctx := ContextMenuArea {
+                                                enabled: false;
+                                                Menu {
+                                                    MenuItem {
+                                                        title: I18n.zh ? "复制" : "Copy";
+                                                        activated => {
+                                                            root.copy-text(msg.body != "" ? msg.body : msg.sender);
+                                                        }
+                                                    }
+                                                }
                                             }
 
-                                            if msg.has-links : VerticalLayout {
-                                                spacing: 4px;
-                                                for lnk in msg.links : Rectangle {
-                                                    height: 24px;
-                                                    border-radius: Theme.radius-sm;
-                                                    background: sys-link-ta.has-hover ? Theme.accent-soft : Theme.surface-raised;
-                                                    border-width: 1px;
-                                                    border-color: sys-link-ta.has-hover ? Theme.accent-border : Theme.border;
-                                                    HorizontalLayout {
-                                                        padding-left: 8px;
-                                                        padding-right: 8px;
-                                                        spacing: 6px;
-                                                        VerticalLayout {
-                                                            alignment: center;
-                                                            horizontal-stretch: 0;
-                                                            VectorIcon { name: "link"; icon-size: 12px; icon-color: Theme.accent; }
-                                                        }
-                                                        Text {
-                                                            horizontal-stretch: 1;
-                                                            min-width: 0px;
-                                                            text: lnk.label == lnk.url ? lnk.url : (lnk.label + " · " + lnk.url);
-                                                            font-size: Theme.fs-label-sm;
-                                                            color: Theme.accent;
-                                                            vertical-alignment: center;
-                                                            overflow: elide;
+                                            sys-ta := TouchArea {
+                                                changed has-hover => {
+                                                    if (self.has-hover) {
+                                                        Tooltip.show(
+                                                            msg.body != "" ? msg.body : msg.sender,
+                                                            msg.time,
+                                                            self.absolute-position.x,
+                                                            self.absolute-position.y,
+                                                            self.width,
+                                                            self.height
+                                                        );
+                                                    } else {
+                                                        Tooltip.hide();
+                                                    }
+                                                }
+                                                pointer-event(ev) => {
+                                                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                                        Tooltip.hide();
+                                                        sys-ctx.show({ x: self.mouse-x, y: self.mouse-y });
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if msg.has-links : VerticalLayout {
+                                            spacing: 2px;
+                                            for lnk in msg.links : Rectangle {
+                                                height: 18px;
+                                                background: transparent;
+                                                HorizontalLayout {
+                                                    padding-left: 12px;
+                                                    spacing: 6px;
+                                                    VerticalLayout {
+                                                        alignment: center;
+                                                        horizontal-stretch: 0;
+                                                        VectorIcon {
+                                                            name: "link";
+                                                            icon-size: 11px;
+                                                            icon-color: sys-link-ta.has-hover ? Theme.accent : Theme.text-subtle;
                                                         }
                                                     }
-                                                    sys-link-ctx := ContextMenuArea {
-                                                        enabled: false;
-                                                        Menu {
-                                                            MenuItem {
-                                                                title: I18n.zh ? "复制链接" : "Copy link";
-                                                                activated => { root.copy-text(lnk.url); }
-                                                            }
+                                                    Text {
+                                                        horizontal-stretch: 1;
+                                                        min-width: 0px;
+                                                        text: lnk.label == lnk.url ? lnk.url : (lnk.label + " · " + lnk.url);
+                                                        font-size: Theme.fs-label-sm;
+                                                        color: sys-link-ta.has-hover ? Theme.accent : Theme.text-muted;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                }
+                                                sys-link-ctx := ContextMenuArea {
+                                                    enabled: false;
+                                                    Menu {
+                                                        MenuItem {
+                                                            title: I18n.zh ? "复制链接" : "Copy link";
+                                                            activated => { root.copy-text(lnk.url); }
                                                         }
                                                     }
-                                                    sys-link-ta := TouchArea {
-                                                        mouse-cursor: pointer;
-                                                        pointer-event(ev) => {
-                                                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
-                                                                Tooltip.hide();
-                                                                sys-link-ctx.show({ x: self.mouse-x, y: self.mouse-y });
-                                                            }
+                                                }
+                                                sys-link-ta := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    pointer-event(ev) => {
+                                                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                                            Tooltip.hide();
+                                                            sys-link-ctx.show({ x: self.mouse-x, y: self.mouse-y });
                                                         }
-                                                        clicked => { root.chat-link-clicked(lnk.url); }
                                                     }
+                                                    clicked => { root.chat-link-clicked(lnk.url); }
                                                 }
                                             }
                                         }
@@ -2257,7 +2343,7 @@ export component AppWindow inherits Window {
                                     // Flush-left sender row + right-aligned timestamp
                                     if !msg.is-system : HorizontalLayout {
                                         spacing: 8px;
-                                        height: 22px;
+                                        height: 24px;
 
                                         Rectangle {
                                             horizontal-stretch: 0;
@@ -3314,12 +3400,17 @@ export component AppWindow inherits Window {
         cm-edit-desc <=> root.cm-edit-desc;
         cm-edit-desc-dirty <=> root.cm-edit-desc-dirty;
         cm-edit-desc-html-mode <=> root.cm-edit-desc-html-mode;
+        cm-edit-desc-view-mode <=> root.cm-edit-desc-view-mode;
         cm-edit-desc-preview <=> root.cm-edit-desc-preview;
         cm-edit-desc-preview-blocks: root.cm-edit-desc-preview-blocks;
         cm-edit-images: root.cm-edit-images;
         cm-edit-error <=> root.cm-edit-error;
         cm-edit-notice <=> root.cm-edit-notice;
+        cm-edit-desc-status-text: root.cm-edit-desc-status-text;
         cm-edit-desc-scroll-y <=> root.cm-edit-desc-scroll-y;
+        cm-edit-desc-sel-seq: root.cm-edit-desc-sel-seq;
+        cm-edit-desc-sel-start: root.cm-edit-desc-sel-start;
+        cm-edit-desc-sel-end: root.cm-edit-desc-sel-end;
         cm-edit-pos <=> root.cm-edit-pos;
         cm-edit-max-users <=> root.cm-edit-max-users;
         cm-edit-temp <=> root.cm-edit-temp;
@@ -3360,12 +3451,15 @@ export component AppWindow inherits Window {
         submit-channel-edit => { root.submit-channel-edit(); }
         apply-channel-edit => { root.apply-channel-edit(); }
         cm-desc-format(op) => { root.cm-desc-format(op); }
+        cm-desc-format-at(op, a, c) => { root.cm-desc-format-at(op, a, c); }
+        cm-desc-smart-enter(a, c) => { return root.cm-desc-smart-enter(a, c); }
         cm-desc-pick-image => { root.cm-desc-pick-image(); }
         cm-desc-remove-image(idx) => { root.cm-desc-remove-image(idx); }
         cm-desc-open-embedded-image(idx) => { root.cm-desc-open-embedded-image(idx); }
         cm-desc-open-preview-image(idx) => { root.cm-desc-open-preview-image(idx); }
         cm-desc-toggle-html(h) => { root.cm-desc-toggle-html(h); }
         cm-desc-preview-toggled(p) => { root.cm-desc-preview-toggled(p); }
+        cm-desc-view-mode-changed(m) => { root.cm-desc-view-mode-changed(m); }
         cm-desc-changed(txt) => { root.cm-desc-changed(txt); }
         refresh-acl(cid) => { root.refresh-acl(cid); }
         remove-acl-rule(i) => { root.remove-acl-rule(i); }
@@ -3481,6 +3575,8 @@ export component AppWindow inherits Window {
         set-tse-mirror-url <=> root.set-tse-mirror-url;
         set-tse-assets-ready: root.set-tse-assets-ready;
         set-tse-assets-summary: root.set-tse-assets-summary;
+        set-tse-compact-summary: root.set-tse-compact-summary;
+        set-tse-manager-open <=> root.set-tse-manager-open;
         set-tse-runtime-status: root.set-tse-runtime-status;
         set-tse-downloading: root.set-tse-downloading;
         set-tse-download-pct: root.set-tse-download-pct;
@@ -3779,24 +3875,32 @@ export component AppWindow inherits Window {
         oc-text <=> root.oc-text;
         oc-loading: root.oc-loading;
         oc-html-mode <=> root.oc-html-mode;
+        oc-view-mode <=> root.oc-view-mode;
         oc-preview <=> root.oc-preview;
         oc-preview-blocks: root.oc-preview-blocks;
         oc-images: root.oc-images;
         oc-error <=> root.oc-error;
         oc-notice <=> root.oc-notice;
+        oc-status-text: root.oc-status-text;
         oc-has-saved: root.oc-has-saved;
         oc-scroll-y <=> root.oc-scroll-y;
+        oc-sel-seq: root.oc-sel-seq;
+        oc-sel-start: root.oc-sel-start;
+        oc-sel-end: root.oc-sel-end;
         close-clicked => { root.close-modal(); }
         apply-clicked => { root.apply-own-comment-clicked(); }
         save-clicked => { root.save-own-comment-clicked(); }
         clear-clicked => { root.clear-own-comment-clicked(); }
         format-clicked(op) => { root.oc-format(op); }
+        format-at(op, a, c) => { root.oc-format-at(op, a, c); }
+        smart-enter(a, c) => { return root.oc-smart-enter(a, c); }
         pick-image-clicked => { root.oc-pick-image(); }
         remove-image-clicked(idx) => { root.oc-remove-image(idx); }
         open-embedded-image(idx) => { root.oc-open-embedded-image(idx); }
         open-preview-image(idx) => { root.oc-open-preview-image(idx); }
         toggle-html(h) => { root.oc-toggle-html(h); }
         preview-toggled(p) => { root.oc-preview-toggled(p); }
+        view-mode-changed(m) => { root.oc-view-mode-changed(m); }
         text-changed(txt) => { root.oc-changed(txt); }
         open-url(u) => { root.chat-link-clicked(u); }
     }

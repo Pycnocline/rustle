@@ -91,10 +91,14 @@ export struct RichImageModel {
 }
 
 export struct RichBlockModel {
-    kind: int, // 0=heading, 1=quote, 2=code, 3=list, 4=para, 5=rule, 6=link, 7=image, 8=media
+    kind: int, // 0=heading, 1=quote, 2=code, 3=list, 4=para, 5=rule, 6=link, 7=image, 8=media, 9=ordered-list, 10=task
     text: string,
+    styled: styled-text,
     url: string,
     heading-level: int,
+    list-index: int,
+    task-checked: bool,
+    has-inline-link: bool,
     has-image: bool,
     img: image,
     img-w: int,
@@ -663,6 +667,190 @@ export component AppCheckBox inherits Rectangle {
     }
 }
 
+export component AppSwitch inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> disabled: false;
+
+    callback toggled(bool);
+
+    width: 36px;
+    height: 20px;
+    border-radius: 10px;
+    border-width: 1px;
+    opacity: root.disabled ? 0.45 : 1.0;
+    background: root.checked
+        ? (ta.has-hover && !root.disabled ? Theme.accent-hover : Theme.accent)
+        : Theme.slider-track;
+    border-color: root.checked
+        ? (ta.has-hover && !root.disabled ? Theme.accent-hover : Theme.accent)
+        : (ta.has-hover && !root.disabled ? Theme.outline : Theme.checkbox-border);
+
+    animate background { duration: 140ms; }
+    animate border-color { duration: 140ms; }
+
+    Rectangle {
+        x: root.checked ? 19px : 3px;
+        y: 2px;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: root.checked
+            ? Theme.on-accent
+            : (Theme.dark ? #C5CCD6 : #FFFFFF);
+        animate x { duration: 140ms; easing: ease-out; }
+        animate background { duration: 140ms; }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: root.disabled ? default : pointer;
+        clicked => {
+            if (!root.disabled) {
+                root.checked = !root.checked;
+                root.toggled(root.checked);
+            }
+        }
+    }
+}
+
+export component SettingRow inherits Rectangle {
+    in property <string> title: "";
+    in property <string> description: "";
+    in property <color> desc-color: Theme.text-muted;
+    in property <bool> disabled: false;
+    in property <length> row-padding-v: 8px;
+
+    background: transparent;
+
+    HorizontalLayout {
+        padding-left: 0px;
+        padding-right: 0px;
+        padding-top: root.row-padding-v;
+        padding-bottom: root.row-padding-v;
+        spacing: 16px;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            preferred-width: 0px;
+            alignment: center;
+            spacing: 2px;
+
+            HorizontalLayout {
+                min-width: 0px;
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    preferred-width: 0px;
+                    text: root.title;
+                    font-size: Theme.fs-body-sm;
+                    font-weight: 500;
+                    color: root.disabled ? Theme.text-subtle : Theme.text;
+                    wrap: word-wrap;
+                }
+            }
+
+            if root.description != "" : HorizontalLayout {
+                min-width: 0px;
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    preferred-width: 0px;
+                    text: root.description;
+                    font-size: Theme.fs-label-sm;
+                    color: root.disabled ? Theme.text-subtle : root.desc-color;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            @children
+        }
+    }
+}
+
+export component SettingToggleRow inherits Rectangle {
+    in property <string> title: "";
+    in property <string> description: "";
+    in property <color> desc-color: Theme.text-muted;
+    in-out property <bool> checked: false;
+    in property <bool> disabled: false;
+    in property <length> row-padding-v: 8px;
+
+    callback toggled(bool);
+
+    background: transparent;
+
+    HorizontalLayout {
+        padding-left: 0px;
+        padding-right: 0px;
+        padding-top: root.row-padding-v;
+        padding-bottom: root.row-padding-v;
+        spacing: 16px;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            preferred-width: 0px;
+            background: transparent;
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+
+                HorizontalLayout {
+                    min-width: 0px;
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        preferred-width: 0px;
+                        text: root.title;
+                        font-size: Theme.fs-body-sm;
+                        font-weight: 500;
+                        color: root.disabled ? Theme.text-subtle : Theme.text;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if root.description != "" : HorizontalLayout {
+                    min-width: 0px;
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        preferred-width: 0px;
+                        text: root.description;
+                        font-size: Theme.fs-label-sm;
+                        color: root.disabled ? Theme.text-subtle : root.desc-color;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            TouchArea {
+                mouse-cursor: root.disabled ? default : pointer;
+                clicked => {
+                    if (!root.disabled) {
+                        root.checked = !root.checked;
+                        root.toggled(root.checked);
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            AppSwitch {
+                checked <=> root.checked;
+                disabled: root.disabled;
+                toggled(v) => { root.toggled(v); }
+            }
+        }
+    }
+}
+
 export component AppSlider inherits Rectangle {
     in property <float> minimum: 0.0;
     in property <float> maximum: 100.0;
@@ -760,6 +948,68 @@ export component AppSlider inherits Rectangle {
                     root.value = root.snap-value(self.mouse-x);
                     root.changed(root.value);
                 }
+            }
+        }
+    }
+}
+
+export component SettingSliderRow inherits Rectangle {
+    in property <string> title: "";
+    in property <string> description: "";
+    in property <color> desc-color: Theme.text-muted;
+    in property <float> minimum: 0.0;
+    in property <float> maximum: 100.0;
+    in property <float> step: 1.0;
+    in-out property <float> value: 0.0;
+    in property <string> value-text: "";
+    in property <color> value-color: Theme.text;
+    in property <bool> disabled: false;
+    in property <length> control-width: 220px;
+    in property <length> value-width: 64px;
+    in property <length> row-padding-v: 8px;
+    out property <bool> dragging: false;
+
+    callback changed(float);
+    callback released(float);
+
+    background: transparent;
+
+    SettingRow {
+        title: root.title;
+        description: root.description;
+        desc-color: root.desc-color;
+        disabled: root.disabled;
+        row-padding-v: root.row-padding-v;
+
+        HorizontalLayout {
+            width: root.control-width;
+            spacing: 8px;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                alignment: center;
+                slider := AppSlider {
+                    minimum: root.minimum;
+                    maximum: root.maximum;
+                    step: root.step;
+                    disabled: root.disabled;
+                    value <=> root.value;
+                    changed dragging => { root.dragging = self.dragging; }
+                    changed(v) => { root.changed(v); }
+                    released(v) => { root.released(v); }
+                }
+            }
+
+            Text {
+                width: root.value-width;
+                horizontal-stretch: 0;
+                text: root.value-text;
+                font-family: Theme.font-mono;
+                font-size: Theme.fs-mono-sm;
+                color: root.disabled ? Theme.text-subtle : root.value-color;
+                horizontal-alignment: right;
+                vertical-alignment: center;
             }
         }
     }
@@ -950,7 +1200,7 @@ export component AppComboBox inherits Rectangle {
             horizontal-stretch: 1;
             min-width: 0px;
             text: root.display-text;
-            font-size: Theme.fs-body-sm;
+            font-size: Theme.fs-label-md;
             color: root.enabled ? Theme.text : Theme.text-subtle;
             vertical-alignment: center;
             overflow: elide;
@@ -999,7 +1249,7 @@ export component ComboPopupOverlay inherits Rectangle {
     in property <length> host-width: 1000px;
     in property <length> host-height: 680px;
 
-    property <length> pop-w: max(ComboPopup.anchor-w, 168px);
+    property <length> pop-w: max(ComboPopup.anchor-w, 200px);
     property <length> pop-h: min(230px, max(1, ComboPopup.model.length) * 28px + 10px);
     property <bool> flip-above: ComboPopup.anchor-y + ComboPopup.anchor-h + 2px + root.pop-h > root.host-height - 8px;
     property <length> raw-y: root.flip-above
@@ -1367,12 +1617,12 @@ export component RichHoverCard inherits Rectangle {
         for blk in RichHover.blocks : VerticalLayout {
             spacing: 2px;
 
-            if blk.kind == 0 : Text {
-                text: blk.text;
-                font-size: blk.heading-level <= 2 ? Theme.fs-title-sm : Theme.fs-body-sm;
-                font-weight: 600;
-                color: Theme.text;
-                wrap: word-wrap;
+            if blk.kind == 0 : StyledText {
+                width: 100%;
+                text: blk.styled;
+                default-font-size: blk.heading-level <= 2 ? Theme.fs-title-sm : Theme.fs-body-sm;
+                default-color: Theme.text;
+                link-color: Theme.accent;
             }
 
             if blk.kind == 1 : Rectangle {
@@ -1387,11 +1637,12 @@ export component RichHoverCard inherits Rectangle {
                         padding-right: 6px;
                         padding-top: 4px;
                         padding-bottom: 4px;
-                        Text {
-                            text: blk.text;
-                            font-size: Theme.fs-body-sm;
-                            color: Theme.text-muted;
-                            wrap: word-wrap;
+                        StyledText {
+                            width: 100%;
+                            text: blk.styled;
+                            default-font-size: Theme.fs-body-sm;
+                            default-color: Theme.text-muted;
+                            link-color: Theme.accent;
                         }
                     }
                 }
@@ -1423,21 +1674,77 @@ export component RichHoverCard inherits Rectangle {
                     font-weight: 600;
                     color: Theme.text-muted;
                 }
-                Text {
+                StyledText {
                     horizontal-stretch: 1;
                     min-width: 0px;
-                    text: blk.text;
-                    font-size: Theme.fs-body-sm;
-                    color: Theme.text;
-                    wrap: word-wrap;
+                    preferred-width: 0px;
+                    text: blk.styled;
+                    default-font-size: Theme.fs-body-sm;
+                    default-color: Theme.text;
+                    link-color: Theme.accent;
                 }
             }
 
-            if blk.kind == 4 : Text {
-                text: blk.text;
-                font-size: Theme.fs-body-sm;
-                color: Theme.text;
-                wrap: word-wrap;
+            if blk.kind == 9 : HorizontalLayout {
+                spacing: 6px;
+                Text {
+                    horizontal-stretch: 0;
+                    min-width: 16px;
+                    text: blk.list-index + ".";
+                    font-size: Theme.fs-body-sm;
+                    font-weight: 600;
+                    color: Theme.text-muted;
+                }
+                StyledText {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    preferred-width: 0px;
+                    text: blk.styled;
+                    default-font-size: Theme.fs-body-sm;
+                    default-color: Theme.text;
+                    link-color: Theme.accent;
+                }
+            }
+
+            if blk.kind == 10 : HorizontalLayout {
+                spacing: 6px;
+                VerticalLayout {
+                    alignment: start;
+                    padding-top: 2px;
+                    horizontal-stretch: 0;
+                    Rectangle {
+                        width: 13px;
+                        height: 13px;
+                        border-radius: 3px;
+                        border-width: 1px;
+                        border-color: blk.task-checked ? Theme.accent : Theme.checkbox-border;
+                        background: blk.task-checked ? Theme.accent : transparent;
+                        if blk.task-checked : VectorIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            name: "check";
+                            icon-size: 9px;
+                            icon-color: Theme.on-accent;
+                        }
+                    }
+                }
+                StyledText {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    preferred-width: 0px;
+                    text: blk.styled;
+                    default-font-size: Theme.fs-body-sm;
+                    default-color: blk.task-checked ? Theme.text-muted : Theme.text;
+                    link-color: Theme.accent;
+                }
+            }
+
+            if blk.kind == 4 : StyledText {
+                width: 100%;
+                text: blk.styled;
+                default-font-size: Theme.fs-body-sm;
+                default-color: Theme.text;
+                link-color: Theme.accent;
             }
 
             if blk.kind == 5 : Rectangle {
@@ -1539,26 +1846,42 @@ export component AppTextArea inherits Rectangle {
     in property <string> font-family: "";
     in property <bool> read-only: false;
     in property <bool> enabled: true;
+    in property <bool> frameless: false;
+    in property <float> line-height-factor: 1.35;
     in property <length> area-height: 150px;
     in property <length> min-area-height: 80px;
     in-out property <length> scroll-y <=> sv.content-y;
+    in property <int> apply-sel-seq: 0;
+    in property <int> apply-sel-start: 0;
+    in property <int> apply-sel-end: 0;
     out property <length> content-height: sv.content-height;
     out property <length> visible-height: sv.visible-height;
     property <length> max-scroll: max(0px, sv.content-height - sv.visible-height);
     out property <bool> scrollable: root.max-scroll > 1px;
     out property <bool> has-focus: ti.has-focus;
+    out property <int> cursor-offset: ti.cursor-position-byte-offset;
+    out property <int> anchor-offset: ti.anchor-position-byte-offset;
 
     callback edited(string);
+    callback selection-updated(int, int);
+    callback shortcut-pressed(string, int, int) -> bool;
 
     public function focus-input() {
         ti.focus();
     }
 
+    changed apply-sel-seq => {
+        if (root.apply-sel-seq > 0) {
+            ti.set-selection-offsets(root.apply-sel-start, root.apply-sel-end);
+            ti.focus();
+        }
+    }
+
     min-height: root.min-area-height;
     preferred-height: max(root.min-area-height, root.area-height);
-    border-radius: Theme.radius-sm;
-    border-width: ti.has-focus && root.enabled ? 1.5px : 1px;
-    background: root.enabled ? Theme.surface-modal : Theme.surface-alt;
+    border-radius: root.frameless ? 0px : Theme.radius-sm;
+    border-width: root.frameless ? 0px : (ti.has-focus && root.enabled ? 1.5px : 1px);
+    background: root.frameless ? transparent : (root.enabled ? Theme.surface-modal : Theme.surface-alt);
     border-color: !root.enabled
         ? Theme.border-subtle
         : (ti.has-focus
@@ -1586,7 +1909,7 @@ export component AppTextArea inherits Rectangle {
         horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
         vertical-scrollbar-policy: ScrollBarPolicy.always-off;
         content-width: self.visible-width;
-        content-height: max(self.visible-height, ti.preferred-height + 16px);
+        content-height: max(self.visible-height, ti.preferred-height + 20px);
 
         changed content-height => {
             if (self.content-y < min(0px, self.visible-height - self.content-height)) {
@@ -1600,9 +1923,9 @@ export component AppTextArea inherits Rectangle {
             background: transparent;
 
             if root.text == "" && ti.preedit-text == "" : Text {
-                x: 8px;
-                y: 8px;
-                width: max(40px, sv.visible-width - 24px);
+                x: 10px;
+                y: 10px;
+                width: max(40px, sv.visible-width - 28px);
                 text: root.placeholder-text;
                 font-size: root.font-size;
                 font-family: root.font-family;
@@ -1611,14 +1934,15 @@ export component AppTextArea inherits Rectangle {
             }
 
             ti := TextInput {
-                x: 8px;
-                y: 8px;
-                width: max(40px, sv.visible-width - 24px);
-                height: max(sv.visible-height - 16px, self.preferred-height);
+                x: 10px;
+                y: 10px;
+                width: max(40px, sv.visible-width - 28px);
+                height: max(sv.visible-height - 20px, self.preferred-height);
                 page-height: sv.visible-height;
                 text <=> root.text;
                 font-size: root.font-size;
                 font-family: root.font-family;
+                line-height-factor: root.line-height-factor;
                 read-only: root.read-only;
                 enabled: root.enabled;
                 single-line: false;
@@ -1627,20 +1951,64 @@ export component AppTextArea inherits Rectangle {
                 selection-background-color: Theme.accent;
                 selection-foreground-color: Theme.on-accent;
 
-                cursor-position-changed(cp) => {
-                    let line-h = max(20px, root.font-size * 1.45);
-                    let cur-y = cp.y + 8px;
-                    if (cur-y + sv.content-y < 8px) {
-                        sv.content-y = min(0px, -cur-y + 8px);
-                    } else if (cur-y + line-h + sv.content-y > sv.visible-height - 8px) {
-                        sv.content-y = max(
-                            min(0px, sv.visible-height - sv.content-height),
-                            sv.visible-height - cur-y - line-h - 8px
-                        );
-                    }
+                changed cursor-position-byte-offset => {
+                    root.selection-updated(self.anchor-position-byte-offset, self.cursor-position-byte-offset);
                 }
 
-                edited => { root.edited(self.text); }
+                changed anchor-position-byte-offset => {
+                    root.selection-updated(self.anchor-position-byte-offset, self.cursor-position-byte-offset);
+                }
+
+                key-pressed(ev) => {
+                    if (ev.modifiers.control && !ev.modifiers.alt && !ev.modifiers.shift) {
+                        if (ev.text == "b" || ev.text == "B") {
+                            return root.shortcut-pressed("bold", self.anchor-position-byte-offset, self.cursor-position-byte-offset) ? accept : reject;
+                        }
+                        if (ev.text == "i" || ev.text == "I") {
+                            return root.shortcut-pressed("italic", self.anchor-position-byte-offset, self.cursor-position-byte-offset) ? accept : reject;
+                        }
+                        if (ev.text == "e" || ev.text == "E") {
+                            return root.shortcut-pressed("inline-code", self.anchor-position-byte-offset, self.cursor-position-byte-offset) ? accept : reject;
+                        }
+                        if (ev.text == "k" || ev.text == "K") {
+                            return root.shortcut-pressed("link", self.anchor-position-byte-offset, self.cursor-position-byte-offset) ? accept : reject;
+                        }
+                    }
+                    if (ev.modifiers.control && ev.modifiers.shift && !ev.modifiers.alt) {
+                        if (ev.text == "x" || ev.text == "X") {
+                            return root.shortcut-pressed("strike", self.anchor-position-byte-offset, self.cursor-position-byte-offset) ? accept : reject;
+                        }
+                        if (ev.text == "p" || ev.text == "P") {
+                            return root.shortcut-pressed("toggle-preview", self.anchor-position-byte-offset, self.cursor-position-byte-offset) ? accept : reject;
+                        }
+                    }
+                    if (ev.text == Key.Tab && !ev.modifiers.control && !ev.modifiers.alt) {
+                        return root.shortcut-pressed(ev.modifiers.shift ? "outdent" : "indent", self.anchor-position-byte-offset, self.cursor-position-byte-offset) ? accept : reject;
+                    }
+                    if (ev.text == Key.Return && !ev.modifiers.control && !ev.modifiers.alt && !ev.modifiers.shift) {
+                        return root.shortcut-pressed("smart-enter", self.anchor-position-byte-offset, self.cursor-position-byte-offset) ? accept : reject;
+                    }
+                    return reject;
+                }
+
+                cursor-position-changed(cp) => {
+                    let line-h = max(20px, root.font-size * 1.45 * root.line-height-factor);
+                    let cur-y = cp.y + 10px;
+                    if (cur-y + sv.content-y < 10px) {
+                        sv.content-y = min(0px, -cur-y + 10px);
+                    } else if (cur-y + line-h + sv.content-y > sv.visible-height - 10px) {
+                        sv.content-y = max(
+                            min(0px, sv.visible-height - sv.content-height),
+                            sv.visible-height - cur-y - line-h - 10px
+                        );
+                    }
+                    root.selection-updated(self.anchor-position-byte-offset, self.cursor-position-byte-offset);
+                }
+
+                edited => {
+                    root.edited(self.text);
+                    root.selection-updated(self.anchor-position-byte-offset, self.cursor-position-byte-offset);
+                }
             }
         }
     }
@@ -1720,7 +2088,7 @@ export component DescFmtBtn inherits Rectangle {
     callback clicked();
 
     horizontal-stretch: 0;
-    min-width: 24px;
+    min-width: 22px;
     height: 24px;
     border-radius: Theme.radius-sm;
     border-width: 1px;
@@ -1730,8 +2098,8 @@ export component DescFmtBtn inherits Rectangle {
         : (ta.has-hover ? Theme.surface-hover : transparent);
 
     HorizontalLayout {
-        padding-left: root.icon-name != "" && root.label == "" ? 5px : 6px;
-        padding-right: root.icon-name != "" && root.label == "" ? 5px : 6px;
+        padding-left: root.icon-name != "" && root.label == "" ? 4px : 5px;
+        padding-right: root.icon-name != "" && root.label == "" ? 4px : 5px;
         spacing: root.icon-name != "" && root.label != "" ? 4px : 0px;
         alignment: center;
 
@@ -1790,15 +2158,25 @@ export component RichBlockList inherits VerticalLayout {
     }
 
     for blk in root.blocks : VerticalLayout {
-        spacing: 2px;
+        spacing: 3px;
 
-        if blk.kind == 0 : Text {
-            width: 100%;
-            text: blk.text;
-            font-size: blk.heading-level <= 2 ? Theme.fs-title-md : Theme.fs-title-sm;
-            font-weight: 600;
-            color: Theme.text;
-            wrap: word-wrap;
+        if blk.kind == 0 : VerticalLayout {
+            spacing: 4px;
+            StyledText {
+                width: 100%;
+                text: blk.styled;
+                default-font-size: blk.heading-level <= 1 ? 18px : (blk.heading-level == 2 ? 16px : Theme.fs-title-sm);
+                default-color: Theme.text;
+                link-color: Theme.accent;
+                selectable: true;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.on-accent;
+                link-clicked(u) => { root.open-url(u); }
+            }
+            if blk.heading-level <= 2 : Rectangle {
+                height: 1px;
+                background: Theme.border-subtle;
+            }
         }
         if blk.kind == 1 : Rectangle {
             border-radius: Theme.radius-sm;
@@ -1808,13 +2186,17 @@ export component RichBlockList inherits VerticalLayout {
                 Rectangle { width: 3px; background: Theme.accent; }
                 VerticalLayout {
                     horizontal-stretch: 1;
-                    padding: 6px;
-                    Text {
+                    padding: 8px;
+                    StyledText {
                         width: 100%;
-                        text: blk.text;
-                        font-size: Theme.fs-body-sm;
-                        color: Theme.text-muted;
-                        wrap: word-wrap;
+                        text: blk.styled;
+                        default-font-size: Theme.fs-body-sm;
+                        default-color: Theme.text-muted;
+                        link-color: Theme.accent;
+                        selectable: true;
+                        selection-background-color: Theme.accent;
+                        selection-foreground-color: Theme.on-accent;
+                        link-clicked(u) => { root.open-url(u); }
                     }
                 }
             }
@@ -1825,7 +2207,7 @@ export component RichBlockList inherits VerticalLayout {
             border-color: Theme.border;
             background: Theme.surface-rail;
             VerticalLayout {
-                padding: 6px;
+                padding: 8px;
                 Text {
                     width: 100%;
                     text: blk.text;
@@ -1845,21 +2227,90 @@ export component RichBlockList inherits VerticalLayout {
                 font-weight: 600;
                 color: Theme.text-muted;
             }
-            Text {
+            StyledText {
                 horizontal-stretch: 1;
                 min-width: 0px;
-                text: blk.text;
-                font-size: Theme.fs-body-sm;
-                color: Theme.text;
-                wrap: word-wrap;
+                preferred-width: 0px;
+                text: blk.styled;
+                default-font-size: Theme.fs-body-sm;
+                default-color: Theme.text;
+                link-color: Theme.accent;
+                selectable: true;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.on-accent;
+                link-clicked(u) => { root.open-url(u); }
             }
         }
-        if blk.kind == 4 : Text {
+        if blk.kind == 9 : HorizontalLayout {
+            spacing: 6px;
+            Text {
+                horizontal-stretch: 0;
+                min-width: 18px;
+                text: blk.list-index + ".";
+                font-size: Theme.fs-body-sm;
+                font-weight: 600;
+                color: Theme.text-muted;
+            }
+            StyledText {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                preferred-width: 0px;
+                text: blk.styled;
+                default-font-size: Theme.fs-body-sm;
+                default-color: Theme.text;
+                link-color: Theme.accent;
+                selectable: true;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.on-accent;
+                link-clicked(u) => { root.open-url(u); }
+            }
+        }
+        if blk.kind == 10 : HorizontalLayout {
+            spacing: 8px;
+            VerticalLayout {
+                alignment: start;
+                padding-top: 2px;
+                horizontal-stretch: 0;
+                Rectangle {
+                    width: 14px;
+                    height: 14px;
+                    border-radius: 3px;
+                    border-width: 1.2px;
+                    border-color: blk.task-checked ? Theme.accent : Theme.checkbox-border;
+                    background: blk.task-checked ? Theme.accent : transparent;
+                    if blk.task-checked : VectorIcon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        name: "check";
+                        icon-size: 10px;
+                        icon-color: Theme.on-accent;
+                    }
+                }
+            }
+            StyledText {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                preferred-width: 0px;
+                text: blk.styled;
+                default-font-size: Theme.fs-body-sm;
+                default-color: blk.task-checked ? Theme.text-muted : Theme.text;
+                link-color: Theme.accent;
+                selectable: true;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.on-accent;
+                link-clicked(u) => { root.open-url(u); }
+            }
+        }
+        if blk.kind == 4 : StyledText {
             width: 100%;
-            text: blk.text;
-            font-size: Theme.fs-body-sm;
-            color: Theme.text;
-            wrap: word-wrap;
+            text: blk.styled;
+            default-font-size: Theme.fs-body-sm;
+            default-color: Theme.text;
+            link-color: Theme.accent;
+            selectable: true;
+            selection-background-color: Theme.accent;
+            selection-foreground-color: Theme.on-accent;
+            link-clicked(u) => { root.open-url(u); }
         }
         if blk.kind == 5 : Rectangle {
             height: 1px;
@@ -1893,7 +2344,7 @@ export component RichBlockList inherits VerticalLayout {
             }
         }
         if blk.kind == 7 && blk.has-image : Rectangle {
-            property <float> r: min(1.0, min(240.0 / max(1.0, blk.img-w), 150.0 / max(1.0, blk.img-h)));
+            property <float> r: min(1.0, min(280.0 / max(1.0, blk.img-w), 170.0 / max(1.0, blk.img-h)));
             width: max(48.0, blk.img-w * self.r) * 1px;
             height: max(36.0, blk.img-h * self.r) * 1px;
             border-radius: Theme.radius-sm;
@@ -1920,29 +2371,115 @@ export component RichBlockList inherits VerticalLayout {
     }
 }
 
+component ToolbarDivider inherits VerticalLayout {
+    alignment: center;
+    horizontal-stretch: 0;
+    padding-left: 2px;
+    padding-right: 2px;
+    Rectangle {
+        width: 1px;
+        height: 16px;
+        background: Theme.border;
+    }
+}
+
+component EditorModeSegment inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> active: false;
+    callback clicked();
+
+    horizontal-stretch: 0;
+    height: 22px;
+    border-radius: 3px;
+    background: root.active ? Theme.surface-modal : (ta.has-hover ? Theme.surface-hover : transparent);
+    border-width: root.active ? 1px : 0px;
+    border-color: Theme.border-strong;
+
+    HorizontalLayout {
+        padding-left: 7px;
+        padding-right: 7px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-size: 11px;
+            font-weight: root.active ? 600 : 500;
+            color: root.active ? Theme.text : Theme.text-muted;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 export component RichTextEditor inherits VerticalLayout {
     in property <string> header-title: "";
     in-out property <string> text: "";
     in-out property <bool> html-mode: false;
+    in-out property <int> view-mode: 0; // 0=edit, 1=split, 2=preview
     in-out property <bool> preview: false;
     in property <[RichBlockModel]> preview-blocks: [];
     in property <[PendingChatImageModel]> embedded-images: [];
     in property <string> error-text: "";
+    in property <string> status-text: "";
     in property <string> placeholder-md: "";
     in property <string> placeholder-html: "";
     in property <string> empty-preview-text: "";
-    in property <length> min-editor-height: 110px;
+    in property <length> min-editor-height: 120px;
     in-out property <length> scroll-y: 0px;
+    in property <int> apply-sel-seq: 0;
+    in property <int> apply-sel-start: 0;
+    in property <int> apply-sel-end: 0;
+
+    property <int> cur-anchor: 0;
+    property <int> cur-cursor: 0;
+    property <bool> has-interacted: false;
 
     callback format-clicked(string);
+    callback format-at(string, int, int);
+    callback smart-enter(int, int) -> bool;
     callback pick-image-clicked();
     callback remove-image-clicked(int);
     callback open-embedded-image(int);
+    callback open-preview-image(int);
     callback toggle-html(bool);
     callback preview-toggled(bool);
+    callback view-mode-changed(int);
     callback text-changed(string);
     callback open-url(string);
-    callback open-preview-image(int);
+
+    changed preview => {
+        if (self.preview && self.view-mode != 2) {
+            self.view-mode = 2;
+        } else if (!self.preview && self.view-mode == 2) {
+            self.view-mode = 0;
+        }
+    }
+
+    changed view-mode => {
+        if (self.view-mode == 2 && !self.preview) {
+            self.preview = true;
+        } else if (self.view-mode != 2 && self.preview) {
+            self.preview = false;
+        }
+    }
+
+    function emit-format(op: string) {
+        if (root.has-interacted) {
+            root.format-at(op, root.cur-anchor, root.cur-cursor);
+        } else {
+            root.format-at(op, -1, -1);
+        }
+    }
+
+    function switch-mode(m: int) {
+        root.view-mode = m;
+        root.preview = (m == 2);
+        root.view-mode-changed(m);
+        root.preview-toggled(m == 2);
+    }
 
     spacing: 6px;
 
@@ -1952,259 +2489,431 @@ export component RichTextEditor inherits VerticalLayout {
     }
 
     Rectangle {
-        height: 32px;
-        vertical-stretch: 0;
-        border-radius: Theme.radius-sm;
-        border-width: 1px;
-        border-color: Theme.border;
-        background: Theme.surface-rail;
-
-        HorizontalLayout {
-            padding-left: 4px;
-            padding-right: 4px;
-            spacing: 2px;
-
-            if !root.preview : HorizontalLayout {
-                horizontal-stretch: 0;
-                spacing: 2px;
-                alignment: start;
-
-                VerticalLayout {
-                    alignment: center;
-                    DescFmtBtn {
-                        label: "H";
-                        tooltip: I18n.zh ? "插入标题" : "Heading";
-                        clicked => { root.format-clicked("h3"); }
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    DescFmtBtn {
-                        label: "B";
-                        tooltip: I18n.zh ? "粗体" : "Bold";
-                        clicked => { root.format-clicked("bold"); }
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    DescFmtBtn {
-                        label: "I";
-                        tooltip: I18n.zh ? "斜体" : "Italic";
-                        clicked => { root.format-clicked("italic"); }
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    DescFmtBtn {
-                        label: "</>";
-                        tooltip: I18n.zh ? "代码块" : "Code block";
-                        clicked => { root.format-clicked("code"); }
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    DescFmtBtn {
-                        label: "❝";
-                        tooltip: I18n.zh ? "引用" : "Quote";
-                        clicked => { root.format-clicked("quote"); }
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    DescFmtBtn {
-                        label: "•";
-                        tooltip: I18n.zh ? "列表项" : "List item";
-                        clicked => { root.format-clicked("list"); }
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    DescFmtBtn {
-                        icon-name: "link";
-                        tooltip: I18n.zh ? "插入链接" : "Insert link";
-                        clicked => { root.format-clicked("link"); }
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    DescFmtBtn {
-                        icon-name: "image";
-                        tooltip: I18n.zh ? "插入图片（支持 Ctrl+V 粘贴）" : "Insert image (Ctrl+V paste supported)";
-                        clicked => { root.pick-image-clicked(); }
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    DescFmtBtn {
-                        label: "—";
-                        tooltip: I18n.zh ? "分隔线" : "Divider";
-                        clicked => { root.format-clicked("hr"); }
-                    }
-                }
-            }
-
-            if root.preview : HorizontalLayout {
-                horizontal-stretch: 0;
-                padding-left: 6px;
-                Text {
-                    text: I18n.zh ? "预览" : "Preview";
-                    font-size: Theme.fs-label-sm;
-                    color: Theme.text-muted;
-                    vertical-alignment: center;
-                }
-            }
-
-            Rectangle { horizontal-stretch: 1; min-width: 4px; }
-
-            VerticalLayout {
-                alignment: center;
-                horizontal-stretch: 0;
-                DescFmtBtn {
-                    label: root.html-mode ? "HTML" : "Markdown";
-                    active: root.html-mode;
-                    tooltip: root.html-mode
-                        ? (I18n.zh ? "切换回 Markdown 编辑模式" : "Switch to Markdown mode")
-                        : (I18n.zh ? "切换到 HTML 源码模式" : "Switch to raw HTML mode");
-                    clicked => { root.toggle-html(!root.html-mode); }
-                }
-            }
-            VerticalLayout {
-                alignment: center;
-                horizontal-stretch: 0;
-                DescFmtBtn {
-                    label: root.preview
-                        ? (I18n.zh ? "编辑" : "Edit")
-                        : (I18n.zh ? "预览" : "Preview");
-                    active: root.preview;
-                    tooltip: root.preview
-                        ? (I18n.zh ? "返回编辑模式" : "Back to editor")
-                        : (I18n.zh ? "预览富文本渲染效果" : "Preview rendered content");
-                    clicked => { root.preview-toggled(!root.preview); }
-                }
-            }
-        }
-    }
-
-    if !root.preview : AppTextArea {
         vertical-stretch: 1;
-        min-area-height: root.min-editor-height;
-        area-height: 180px;
-        scroll-y <=> root.scroll-y;
-        font-family: root.html-mode ? Theme.font-mono : "";
-        font-size: root.html-mode ? Theme.fs-mono-sm : Theme.fs-body-sm;
-        text <=> root.text;
-        placeholder-text: root.html-mode ? root.placeholder-html : root.placeholder-md;
-        edited(txt) => { root.text-changed(txt); }
-    }
-
-    if !root.preview && root.error-text != "" : Text {
-        vertical-stretch: 0;
-        width: 100%;
-        text: root.error-text;
-        font-size: Theme.fs-label-sm;
-        color: Theme.danger;
-        wrap: word-wrap;
-    }
-
-    if !root.preview && root.embedded-images.length > 0 : Rectangle {
-        height: 48px;
-        vertical-stretch: 0;
+        min-height: root.min-editor-height + 64px;
         border-radius: Theme.radius-sm;
         border-width: 1px;
         border-color: Theme.border;
-        background: Theme.surface-rail;
+        background: Theme.surface-modal;
         clip: true;
 
-        strip-scroll := ScrollView {
-            x: 0px;
-            y: 0px;
-            width: 100%;
-            height: 100%;
-            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-            content-height: self.visible-height;
+        VerticalLayout {
+            spacing: 0px;
 
-            HorizontalLayout {
-                padding-left: 6px;
-                padding-right: 6px;
-                spacing: 6px;
-                alignment: start;
+            // Unified Toolbar
+            Rectangle {
+                height: 36px;
+                vertical-stretch: 0;
+                background: Theme.surface-rail;
 
-                for im[idx] in root.embedded-images : VerticalLayout {
-                    alignment: center;
-                    horizontal-stretch: 0;
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    spacing: 2px;
 
-                    Rectangle {
-                        height: 36px;
-                        border-radius: Theme.radius-sm;
-                        border-width: 1px;
-                        border-color: chip-ta.has-hover ? Theme.accent : Theme.border;
-                        background: Theme.surface-modal;
-                        clip: true;
+                    if root.view-mode != 2 : HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 1px;
+                        alignment: start;
 
-                        HorizontalLayout {
-                            padding-left: 4px;
-                            padding-right: 4px;
-                            spacing: 6px;
-                            alignment: start;
+                        VerticalLayout {
+                            alignment: center;
+                            DescFmtBtn {
+                                label: "H1";
+                                tooltip: I18n.zh ? "一级标题" : "Heading 1";
+                                clicked => { root.emit-format("h1"); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            DescFmtBtn {
+                                label: "H2";
+                                tooltip: I18n.zh ? "二级标题" : "Heading 2";
+                                clicked => { root.emit-format("h2"); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            DescFmtBtn {
+                                label: "H3";
+                                tooltip: I18n.zh ? "三级标题" : "Heading 3";
+                                clicked => { root.emit-format("h3"); }
+                            }
+                        }
 
-                            VerticalLayout {
-                                alignment: center;
-                                horizontal-stretch: 0;
-                                Rectangle {
-                                    width: 28px;
-                                    height: 28px;
-                                    border-radius: 3px;
-                                    background: Theme.surface-rail;
-                                    clip: true;
-                                    Image {
-                                        width: 100%;
-                                        height: 100%;
-                                        source: im.img;
-                                        image-fit: cover;
-                                    }
-                                    chip-ta := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.open-embedded-image(idx); }
-                                    }
+                        ToolbarDivider {}
+
+                        VerticalLayout {
+                            alignment: center;
+                            DescFmtBtn {
+                                label: "B";
+                                tooltip: I18n.zh ? "粗体 (Ctrl+B)" : "Bold (Ctrl+B)";
+                                clicked => { root.emit-format("bold"); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            DescFmtBtn {
+                                label: "I";
+                                tooltip: I18n.zh ? "斜体 (Ctrl+I)" : "Italic (Ctrl+I)";
+                                clicked => { root.emit-format("italic"); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            DescFmtBtn {
+                                label: "S";
+                                tooltip: I18n.zh ? "删除线 (Ctrl+Shift+X)" : "Strikethrough (Ctrl+Shift+X)";
+                                clicked => { root.emit-format("strike"); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            DescFmtBtn {
+                                label: "`";
+                                tooltip: I18n.zh ? "行内代码 (Ctrl+E)" : "Inline code (Ctrl+E)";
+                                clicked => { root.emit-format("inline-code"); }
+                            }
+                        }
+
+                        ToolbarDivider {}
+
+                        VerticalLayout {
+                            alignment: center;
+                            DescFmtBtn {
+                                label: "</>";
+                                tooltip: I18n.zh ? "代码块" : "Code block";
+                                clicked => { root.emit-format("code"); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            DescFmtBtn {
+                                label: "❝";
+                                tooltip: I18n.zh ? "引用" : "Quote";
+                                clicked => { root.emit-format("quote"); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            DescFmtBtn {
+                                label: "•";
+                                tooltip: I18n.zh ? "无序列表" : "Bullet list";
+                                clicked => { root.emit-format("list"); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            DescFmtBtn {
+                                label: "1.";
+                                tooltip: I18n.zh ? "有序列表" : "Numbered list";
+                                clicked => { root.emit-format("olist"); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            DescFmtBtn {
+                                label: "☑";
+                                tooltip: I18n.zh ? "任务列表" : "Task list";
+                                clicked => { root.emit-format("task"); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            DescFmtBtn {
+                                label: "—";
+                                tooltip: I18n.zh ? "分隔线" : "Divider";
+                                clicked => { root.emit-format("hr"); }
+                            }
+                        }
+
+                        ToolbarDivider {}
+
+                        VerticalLayout {
+                            alignment: center;
+                            DescFmtBtn {
+                                icon-name: "link";
+                                tooltip: I18n.zh ? "插入链接 (Ctrl+K)" : "Insert link (Ctrl+K)";
+                                clicked => { root.emit-format("link"); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            DescFmtBtn {
+                                icon-name: "image";
+                                tooltip: I18n.zh ? "插入图片（支持 Ctrl+V 粘贴）" : "Insert image (Ctrl+V paste supported)";
+                                clicked => { root.pick-image-clicked(); }
+                            }
+                        }
+                    }
+
+                    if root.view-mode == 2 : HorizontalLayout {
+                        horizontal-stretch: 0;
+                        padding-left: 6px;
+                        Text {
+                            text: I18n.zh ? "富文本预览" : "Preview";
+                            font-size: Theme.fs-label-sm;
+                            font-weight: 500;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; min-width: 4px; }
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        DescFmtBtn {
+                            label: root.html-mode ? "HTML" : "MD";
+                            active: root.html-mode;
+                            tooltip: root.html-mode
+                                ? (I18n.zh ? "切换回 Markdown 编辑模式" : "Switch to Markdown mode")
+                                : (I18n.zh ? "切换到 HTML 源码模式" : "Switch to raw HTML mode");
+                            clicked => { root.toggle-html(!root.html-mode); }
+                        }
+                    }
+
+                    ToolbarDivider {}
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Rectangle {
+                            height: 26px;
+                            border-radius: Theme.radius-sm;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: Theme.surface-alt;
+                            HorizontalLayout {
+                                padding: 2px;
+                                spacing: 1px;
+                                EditorModeSegment {
+                                    label: I18n.zh ? "编辑" : "Edit";
+                                    active: root.view-mode == 0;
+                                    clicked => { root.switch-mode(0); }
+                                }
+                                EditorModeSegment {
+                                    label: I18n.zh ? "分栏" : "Split";
+                                    active: root.view-mode == 1;
+                                    clicked => { root.switch-mode(1); }
+                                }
+                                EditorModeSegment {
+                                    label: I18n.zh ? "预览" : "Preview";
+                                    active: root.view-mode == 2;
+                                    clicked => { root.switch-mode(2); }
                                 }
                             }
+                        }
+                    }
+                }
+            }
 
-                            Text {
-                                text: im.label;
-                                font-size: Theme.fs-label-sm;
-                                color: Theme.text;
-                                vertical-alignment: center;
+            Rectangle { height: 1px; background: Theme.border; }
+
+            // Editor / Split / Preview Body
+            HorizontalLayout {
+                vertical-stretch: 1;
+                min-height: root.min-editor-height;
+                spacing: 0px;
+
+                if root.view-mode != 2 : AppTextArea {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    preferred-width: 0px;
+                    frameless: true;
+                    line-height-factor: 1.38;
+                    min-area-height: root.min-editor-height;
+                    area-height: 220px;
+                    scroll-y <=> root.scroll-y;
+                    apply-sel-seq: root.apply-sel-seq;
+                    apply-sel-start: root.apply-sel-start;
+                    apply-sel-end: root.apply-sel-end;
+                    font-family: root.html-mode ? Theme.font-mono : "";
+                    font-size: root.html-mode ? Theme.fs-mono-sm : Theme.fs-body-sm;
+                    text <=> root.text;
+                    placeholder-text: root.html-mode ? root.placeholder-html : root.placeholder-md;
+                    selection-updated(a, c) => {
+                        root.cur-anchor = a;
+                        root.cur-cursor = c;
+                        root.has-interacted = true;
+                    }
+                    shortcut-pressed(op, a, c) => {
+                        root.cur-anchor = a;
+                        root.cur-cursor = c;
+                        root.has-interacted = true;
+                        if (op == "toggle-preview") {
+                            root.switch-mode(root.view-mode == 0 ? 2 : 0);
+                            return true;
+                        }
+                        if (op == "smart-enter") {
+                            return root.smart-enter(a, c);
+                        }
+                        root.format-at(op, a, c);
+                        return true;
+                    }
+                    edited(txt) => { root.text-changed(txt); }
+                }
+
+                if root.view-mode == 1 : Rectangle {
+                    width: 1px;
+                    horizontal-stretch: 0;
+                    background: Theme.border;
+                }
+
+                if root.view-mode != 0 : Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    preferred-width: 0px;
+                    background: root.view-mode == 1 ? Theme.surface-alt : Theme.surface-modal;
+                    clip: true;
+
+                    prev-scroll := ScrollView {
+                        x: 0px;
+                        y: 0px;
+                        width: 100%;
+                        height: 100%;
+                        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                        content-width: self.visible-width;
+
+                        VerticalLayout {
+                            x: 0px;
+                            width: max(80px, prev-scroll.visible-width - 4px);
+                            padding: 12px;
+                            alignment: start;
+
+                            RichBlockList {
+                                blocks: root.preview-blocks;
+                                empty-text: root.empty-preview-text;
+                                open-url(u) => { root.open-url(u); }
+                                open-image(idx) => { root.open-preview-image(idx); }
                             }
+                        }
+                    }
+                }
+            }
 
-                            VerticalLayout {
-                                alignment: center;
-                                horizontal-stretch: 0;
-                                Rectangle {
-                                    width: 18px;
-                                    height: 18px;
-                                    border-radius: 9px;
-                                    background: rm-ta.has-hover ? Theme.danger-soft : transparent;
-                                    Text {
-                                        width: 100%;
-                                        height: 100%;
-                                        text: "×";
-                                        font-size: 13px;
-                                        color: rm-ta.has-hover ? Theme.danger : Theme.text-muted;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
-                                    rm-ta := TouchArea {
-                                        mouse-cursor: pointer;
-                                        changed has-hover => {
-                                            if (self.has-hover) {
-                                                Tooltip.show(I18n.zh ? "移除此图片" : "Remove image", "", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
-                                            } else {
-                                                Tooltip.hide();
+            if root.error-text != "" : Rectangle {
+                vertical-stretch: 0;
+                background: Theme.danger-soft;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 4px;
+                    padding-bottom: 4px;
+                    Text {
+                        width: 100%;
+                        text: root.error-text;
+                        font-size: Theme.fs-label-sm;
+                        color: Theme.danger;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            if root.view-mode != 2 && root.embedded-images.length > 0 : Rectangle {
+                height: 1px;
+                background: Theme.border;
+            }
+
+            if root.view-mode != 2 && root.embedded-images.length > 0 : Rectangle {
+                height: 46px;
+                vertical-stretch: 0;
+                background: Theme.surface-rail;
+                clip: true;
+
+                strip-scroll := ScrollView {
+                    x: 0px;
+                    y: 0px;
+                    width: 100%;
+                    height: 100%;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                    content-height: self.visible-height;
+
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        spacing: 6px;
+                        alignment: start;
+
+                        for im[idx] in root.embedded-images : VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+
+                            Rectangle {
+                                height: 34px;
+                                border-radius: Theme.radius-sm;
+                                border-width: 1px;
+                                border-color: chip-ta.has-hover ? Theme.accent : Theme.border;
+                                background: Theme.surface-modal;
+                                clip: true;
+
+                                HorizontalLayout {
+                                    padding-left: 4px;
+                                    padding-right: 4px;
+                                    spacing: 6px;
+                                    alignment: start;
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 0;
+                                        Rectangle {
+                                            width: 26px;
+                                            height: 26px;
+                                            border-radius: 3px;
+                                            background: Theme.surface-rail;
+                                            clip: true;
+                                            Image {
+                                                width: 100%;
+                                                height: 100%;
+                                                source: im.img;
+                                                image-fit: cover;
+                                            }
+                                            chip-ta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.open-embedded-image(idx); }
                                             }
                                         }
-                                        clicked => {
-                                            Tooltip.hide();
-                                            root.remove-image-clicked(idx);
+                                    }
+
+                                    Text {
+                                        text: im.label;
+                                        font-size: Theme.fs-label-sm;
+                                        color: Theme.text;
+                                        vertical-alignment: center;
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 0;
+                                        Rectangle {
+                                            width: 18px;
+                                            height: 18px;
+                                            border-radius: 9px;
+                                            background: rm-ta.has-hover ? Theme.danger-soft : transparent;
+                                            Text {
+                                                width: 100%;
+                                                height: 100%;
+                                                text: "×";
+                                                font-size: 13px;
+                                                color: rm-ta.has-hover ? Theme.danger : Theme.text-muted;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            rm-ta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                changed has-hover => {
+                                                    if (self.has-hover) {
+                                                        Tooltip.show(I18n.zh ? "移除此图片" : "Remove image", "", self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                                    } else {
+                                                        Tooltip.hide();
+                                                    }
+                                                }
+                                                clicked => {
+                                                    Tooltip.hide();
+                                                    root.remove-image-clicked(idx);
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -2213,37 +2922,38 @@ export component RichTextEditor inherits VerticalLayout {
                     }
                 }
             }
-        }
-    }
 
-    if root.preview : Rectangle {
-        vertical-stretch: 1;
-        min-height: root.min-editor-height;
-        border-radius: Theme.radius-sm;
-        border-width: 1px;
-        border-color: Theme.border;
-        background: Theme.surface-modal;
-        clip: true;
+            Rectangle { height: 1px; background: Theme.border; }
 
-        prev-scroll := ScrollView {
-            x: 0px;
-            y: 0px;
-            width: 100%;
-            height: 100%;
-            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-            content-width: self.visible-width;
+            // Status Bar
+            Rectangle {
+                height: 26px;
+                vertical-stretch: 0;
+                background: Theme.surface-rail;
 
-            VerticalLayout {
-                x: 0px;
-                width: max(80px, prev-scroll.visible-width - 4px);
-                padding: 12px;
-                alignment: start;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
 
-                RichBlockList {
-                    blocks: root.preview-blocks;
-                    empty-text: root.empty-preview-text;
-                    open-url(u) => { root.open-url(u); }
-                    open-image(idx) => { root.open-preview-image(idx); }
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: root.status-text;
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        horizontal-stretch: 0;
+                        text: I18n.zh
+                            ? "Ctrl+B/I/K · Tab 缩进 · 粘贴图片"
+                            : "Ctrl+B/I/K · Tab indent · Paste image";
+                        font-size: 11px;
+                        color: Theme.text-subtle;
+                        vertical-alignment: center;
+                    }
                 }
             }
         }

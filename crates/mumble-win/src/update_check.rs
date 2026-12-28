@@ -3,12 +3,8 @@ use std::path::PathBuf;
 pub const REPO_URL: &str = "https://github.com/Pycnocline/rustle";
 pub const RELEASES_URL: &str = "https://github.com/Pycnocline/rustle/releases";
 const DOWNLOAD_URL_PREFIX: &str = "https://github.com/Pycnocline/rustle/releases/download/";
-#[cfg(windows)]
-const LATEST_API_HOST: &str = "api.github.com";
-#[cfg(windows)]
-const LATEST_API_PATH: &str = "/repos/Pycnocline/rustle/releases/latest";
-#[cfg(not(windows))]
 const LATEST_API_URL: &str = "https://api.github.com/repos/Pycnocline/rustle/releases/latest";
+const LATEST_WEB_URL: &str = "https://github.com/Pycnocline/rustle/releases/latest";
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_CHECKSUMS_BYTES: usize = 64 * 1024;
 const MAX_UPDATE_BYTES: usize = 128 * 1024 * 1024;
@@ -418,19 +414,81 @@ pub fn parse_release_response(current_version: &str, body: &str) -> UpdateCheckO
     }
 }
 
+/// Parses the lightweight JSON returned by `https://github.com/<owner>/<repo>/releases/latest`
+/// when requested with `Accept: application/json` (avoids REST API 60/hr unauthenticated rate limits).
+pub fn parse_web_release_response(current_version: &str, body: &str) -> UpdateCheckOutcome {
+    let Some(raw_tag_raw) = extract_json_string_field(body, "tag_name") else {
+        return UpdateCheckOutcome::Failed("missing tag_name".to_owned());
+    };
+    let raw_tag = raw_tag_raw.trim();
+    if raw_tag.is_empty()
+        || raw_tag
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '?' | '#') || c.is_whitespace() || c.is_control())
+    {
+        return UpdateCheckOutcome::Failed(format!("invalid version tag: {raw_tag}"));
+    }
+    let latest_clean = raw_tag
+        .strip_prefix('v')
+        .or_else(|| raw_tag.strip_prefix('V'))
+        .unwrap_or(raw_tag)
+        .to_owned();
+    let current_clean = current_version
+        .trim()
+        .strip_prefix('v')
+        .or_else(|| current_version.trim().strip_prefix('V'))
+        .unwrap_or(current_version.trim())
+        .to_owned();
+
+    let (Some(cur_ver), Some(lat_ver)) = (parse_semver(&current_clean), parse_semver(&latest_clean))
+    else {
+        return UpdateCheckOutcome::Failed(format!("invalid version tag: {raw_tag}"));
+    };
+    if lat_ver > cur_ver {
+        let zip_name = format!("rustle-v{latest_clean}-windows-x86_64.zip");
+        UpdateCheckOutcome::UpdateAvailable {
+            current: current_clean,
+            latest: latest_clean,
+            url: format!("https://github.com/Pycnocline/rustle/releases/tag/{raw_tag}"),
+            zip_asset: Some(ReleaseAssetInfo {
+                download_url: format!("{DOWNLOAD_URL_PREFIX}{raw_tag}/{zip_name}"),
+                name: zip_name,
+                size: 0,
+            }),
+            checksums_asset: Some(ReleaseAssetInfo {
+                name: "SHA256SUMS.txt".to_owned(),
+                download_url: format!("{DOWNLOAD_URL_PREFIX}{raw_tag}/SHA256SUMS.txt"),
+                size: 0,
+            }),
+        }
+    } else {
+        UpdateCheckOutcome::UpToDate {
+            current: current_clean,
+            latest: latest_clean,
+        }
+    }
+}
+
 #[cfg(windows)]
-pub(crate) fn download_https_bytes_cancellable(
+enum WinHttpFailure {
+    Transport(String),
+    Fatal(String),
+}
+
+#[cfg(windows)]
+fn download_https_once_with_access_type(
+    access_type: windows::Win32::Networking::WinHttp::WINHTTP_ACCESS_TYPE,
     url: &str,
     accept: &str,
     expected_size: u64,
     max_bytes: usize,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     mut on_progress: impl FnMut(u64, u64),
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, WinHttpFailure> {
     use std::ffi::c_void;
     use std::sync::atomic::Ordering;
+    use windows::Win32::Foundation::GetLastError;
     use windows::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
         WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
         WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
         WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
@@ -457,24 +515,18 @@ pub(crate) fn download_https_bytes_cancellable(
     let accept_hdr = to_wide(&format!("Accept: {accept}\r\n"));
 
     unsafe {
-        let mut session_raw = WinHttpOpen(
+        let session_raw = WinHttpOpen(
             PCWSTR(ua.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            access_type,
             PCWSTR::null(),
             PCWSTR::null(),
             0,
         );
         if session_raw.is_null() {
-            session_raw = WinHttpOpen(
-                PCWSTR(ua.as_ptr()),
-                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                PCWSTR::null(),
-                PCWSTR::null(),
-                0,
-            );
-        }
-        if session_raw.is_null() {
-            return Err("WinHttpOpen failed".to_owned());
+            return Err(WinHttpFailure::Transport(format!(
+                "WinHttpOpen({})",
+                GetLastError().0
+            )));
         }
         let session = WinHttpHandle(session_raw);
         let _ = WinHttpSetTimeouts(session.0, 15_000, 15_000, 15_000, 60_000);
@@ -483,15 +535,19 @@ pub(crate) fn download_https_bytes_cancellable(
         let mut redirects = 0u8;
         loop {
             if is_cancelled() {
-                return Err("cancelled".to_owned());
+                return Err(WinHttpFailure::Fatal("cancelled".to_owned()));
             }
-            let (host_str, port, path_str) = parse_https_url(&current_url)?;
+            let (host_str, port, path_str) =
+                parse_https_url(&current_url).map_err(WinHttpFailure::Fatal)?;
             let host = to_wide(&host_str);
             let path = to_wide(&path_str);
 
             let conn_raw = WinHttpConnect(session.0, PCWSTR(host.as_ptr()), port, 0);
             if conn_raw.is_null() {
-                return Err("WinHttpConnect failed".to_owned());
+                return Err(WinHttpFailure::Transport(format!(
+                    "WinHttpConnect({})",
+                    GetLastError().0
+                )));
             }
             let conn = WinHttpHandle(conn_raw);
 
@@ -505,7 +561,10 @@ pub(crate) fn download_https_bytes_cancellable(
                 WINHTTP_FLAG_SECURE,
             );
             if req_raw.is_null() {
-                return Err("WinHttpOpenRequest failed".to_owned());
+                return Err(WinHttpFailure::Transport(format!(
+                    "WinHttpOpenRequest({})",
+                    GetLastError().0
+                )));
             }
             let req = WinHttpHandle(req_raw);
 
@@ -516,41 +575,46 @@ pub(crate) fn download_https_bytes_cancellable(
                 Some(&policy_bytes),
             );
 
-            if WinHttpSendRequest(
+            if let Err(err) = WinHttpSendRequest(
                 req.0,
                 Some(&accept_hdr[..accept_hdr.len() - 1]),
                 None,
                 0,
                 0,
                 0,
-            )
-            .is_err()
-            {
-                return Err("WinHttpSendRequest failed".to_owned());
+            ) {
+                return Err(WinHttpFailure::Transport(format!(
+                    "WinHttpSendRequest({:#x})",
+                    err.code().0
+                )));
             }
-            if WinHttpReceiveResponse(req.0, std::ptr::null_mut()).is_err() {
-                return Err("WinHttpReceiveResponse failed".to_owned());
+            if let Err(err) = WinHttpReceiveResponse(req.0, std::ptr::null_mut()) {
+                return Err(WinHttpFailure::Transport(format!(
+                    "WinHttpReceiveResponse({:#x})",
+                    err.code().0
+                )));
             }
 
             let mut status_code: u32 = 0;
             let mut status_size = std::mem::size_of::<u32>() as u32;
-            if WinHttpQueryHeaders(
+            if let Err(err) = WinHttpQueryHeaders(
                 req.0,
                 WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                 PCWSTR::null(),
                 Some((&mut status_code as *mut u32).cast::<c_void>()),
                 &mut status_size,
                 std::ptr::null_mut(),
-            )
-            .is_err()
-            {
-                return Err("WinHttpQueryHeaders failed".to_owned());
+            ) {
+                return Err(WinHttpFailure::Transport(format!(
+                    "WinHttpQueryHeaders({:#x})",
+                    err.code().0
+                )));
             }
 
             if matches!(status_code, 301 | 302 | 307 | 308) {
                 redirects += 1;
                 if redirects > 6 {
-                    return Err("too many HTTP redirects".to_owned());
+                    return Err(WinHttpFailure::Fatal("too many HTTP redirects".to_owned()));
                 }
                 let mut needed_bytes: u32 = 0;
                 let _ = WinHttpQueryHeaders(
@@ -562,20 +626,23 @@ pub(crate) fn download_https_bytes_cancellable(
                     std::ptr::null_mut(),
                 );
                 if needed_bytes == 0 || needed_bytes > 16_384 {
-                    return Err(format!("HTTP {status_code} redirect missing Location"));
+                    return Err(WinHttpFailure::Fatal(format!(
+                        "HTTP {status_code} redirect missing Location"
+                    )));
                 }
                 let mut loc_buf = vec![0u16; (needed_bytes as usize).div_ceil(2)];
-                if WinHttpQueryHeaders(
+                if let Err(err) = WinHttpQueryHeaders(
                     req.0,
                     WINHTTP_QUERY_LOCATION,
                     PCWSTR::null(),
                     Some(loc_buf.as_mut_ptr().cast::<c_void>()),
                     &mut needed_bytes,
                     std::ptr::null_mut(),
-                )
-                .is_err()
-                {
-                    return Err(format!("HTTP {status_code} failed to read Location"));
+                ) {
+                    return Err(WinHttpFailure::Fatal(format!(
+                        "HTTP {status_code} Location({:#x})",
+                        err.code().0
+                    )));
                 }
                 let nul_pos = loc_buf
                     .iter()
@@ -594,12 +661,12 @@ pub(crate) fn download_https_bytes_cancellable(
                     loc_trimmed.to_owned()
                 };
                 // Refuse non-HTTPS redirect downgrades.
-                let _ = parse_https_url(&current_url)?;
+                let _ = parse_https_url(&current_url).map_err(WinHttpFailure::Fatal)?;
                 continue;
             }
 
             if status_code != 200 {
-                return Err(format!("HTTP {status_code}"));
+                return Err(WinHttpFailure::Fatal(format!("HTTP {status_code}")));
             }
 
             let mut content_len: u32 = 0;
@@ -621,30 +688,35 @@ pub(crate) fn download_https_bytes_cancellable(
             };
 
             if total > max_bytes as u64 {
-                return Err(format!("download exceeds size limit ({total} > {max_bytes})"));
+                return Err(WinHttpFailure::Fatal(format!(
+                    "download exceeds size limit ({total} > {max_bytes})"
+                )));
             }
 
             let mut body = Vec::with_capacity((total as usize).min(max_bytes).min(4 * 1024 * 1024));
             let mut buf = vec![0u8; 64 * 1024];
             loop {
                 if is_cancelled() {
-                    return Err("cancelled".to_owned());
+                    return Err(WinHttpFailure::Fatal("cancelled".to_owned()));
                 }
                 let mut read: u32 = 0;
                 let remaining = max_bytes.saturating_sub(body.len());
                 if remaining == 0 {
-                    return Err("download exceeds maximum allowed size".to_owned());
+                    return Err(WinHttpFailure::Fatal(
+                        "download exceeds maximum allowed size".to_owned(),
+                    ));
                 }
                 let want = buf.len().min(remaining) as u32;
-                if WinHttpReadData(
+                if let Err(err) = WinHttpReadData(
                     req.0,
                     buf.as_mut_ptr().cast::<c_void>(),
                     want,
                     &mut read,
-                )
-                .is_err()
-                {
-                    return Err("WinHttpReadData failed".to_owned());
+                ) {
+                    return Err(WinHttpFailure::Transport(format!(
+                        "WinHttpReadData({:#x})",
+                        err.code().0
+                    )));
                 }
                 if read == 0 {
                     break;
@@ -654,6 +726,47 @@ pub(crate) fn download_https_bytes_cancellable(
             }
             return Ok(body);
         }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn download_https_bytes_cancellable(
+    url: &str,
+    accept: &str,
+    expected_size: u64,
+    max_bytes: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<Vec<u8>, String> {
+    use windows::Win32::Networking::WinHttp::{
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
+    };
+
+    match download_https_once_with_access_type(
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        url,
+        accept,
+        expected_size,
+        max_bytes,
+        cancel,
+        &mut on_progress,
+    ) {
+        Ok(bytes) => Ok(bytes),
+        Err(WinHttpFailure::Fatal(err)) => Err(err),
+        Err(WinHttpFailure::Transport(auto_err)) => match download_https_once_with_access_type(
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            url,
+            accept,
+            expected_size,
+            max_bytes,
+            cancel,
+            &mut on_progress,
+        ) {
+            Ok(bytes) => Ok(bytes),
+            Err(WinHttpFailure::Transport(direct_err) | WinHttpFailure::Fatal(direct_err)) => {
+                Err(format!("{auto_err}; direct: {direct_err}"))
+            }
+        },
     }
 }
 
@@ -729,16 +842,17 @@ pub(crate) fn download_https_bytes_cancellable(
 }
 
 #[cfg(windows)]
-pub(crate) fn probe_https_url_latency(
+fn probe_https_once_with_access_type(
+    access_type: windows::Win32::Networking::WinHttp::WINHTTP_ACCESS_TYPE,
     url: &str,
     timeout_ms: u32,
     cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<std::time::Duration, String> {
+) -> Result<std::time::Duration, WinHttpFailure> {
     use std::ffi::c_void;
     use std::sync::atomic::Ordering;
     use std::time::Instant;
+    use windows::Win32::Foundation::GetLastError;
     use windows::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
         WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
         WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
         WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
@@ -765,24 +879,18 @@ pub(crate) fn probe_https_url_latency(
     let start = Instant::now();
 
     unsafe {
-        let mut session_raw = WinHttpOpen(
+        let session_raw = WinHttpOpen(
             PCWSTR(ua.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            access_type,
             PCWSTR::null(),
             PCWSTR::null(),
             0,
         );
         if session_raw.is_null() {
-            session_raw = WinHttpOpen(
-                PCWSTR(ua.as_ptr()),
-                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                PCWSTR::null(),
-                PCWSTR::null(),
-                0,
-            );
-        }
-        if session_raw.is_null() {
-            return Err("WinHttpOpen failed".to_owned());
+            return Err(WinHttpFailure::Transport(format!(
+                "WinHttpOpen({})",
+                GetLastError().0
+            )));
         }
         let session = WinHttpHandle(session_raw);
         let _ = WinHttpSetTimeouts(session.0, t, t, t, t);
@@ -791,15 +899,19 @@ pub(crate) fn probe_https_url_latency(
         let mut redirects = 0u8;
         loop {
             if is_cancelled() {
-                return Err("cancelled".to_owned());
+                return Err(WinHttpFailure::Fatal("cancelled".to_owned()));
             }
-            let (host_str, port, path_str) = parse_https_url(&current_url)?;
+            let (host_str, port, path_str) =
+                parse_https_url(&current_url).map_err(WinHttpFailure::Fatal)?;
             let host = to_wide(&host_str);
             let path = to_wide(&path_str);
 
             let conn_raw = WinHttpConnect(session.0, PCWSTR(host.as_ptr()), port, 0);
             if conn_raw.is_null() {
-                return Err("WinHttpConnect failed".to_owned());
+                return Err(WinHttpFailure::Transport(format!(
+                    "WinHttpConnect({})",
+                    GetLastError().0
+                )));
             }
             let conn = WinHttpHandle(conn_raw);
 
@@ -813,7 +925,10 @@ pub(crate) fn probe_https_url_latency(
                 WINHTTP_FLAG_SECURE,
             );
             if req_raw.is_null() {
-                return Err("WinHttpOpenRequest failed".to_owned());
+                return Err(WinHttpFailure::Transport(format!(
+                    "WinHttpOpenRequest({})",
+                    GetLastError().0
+                )));
             }
             let req = WinHttpHandle(req_raw);
 
@@ -824,32 +939,39 @@ pub(crate) fn probe_https_url_latency(
                 Some(&policy_bytes),
             );
 
-            if WinHttpSendRequest(req.0, None, None, 0, 0, 0).is_err() {
-                return Err("WinHttpSendRequest failed".to_owned());
+            if let Err(err) = WinHttpSendRequest(req.0, None, None, 0, 0, 0) {
+                return Err(WinHttpFailure::Transport(format!(
+                    "WinHttpSendRequest({:#x})",
+                    err.code().0
+                )));
             }
-            if WinHttpReceiveResponse(req.0, std::ptr::null_mut()).is_err() {
-                return Err("WinHttpReceiveResponse failed".to_owned());
+            if let Err(err) = WinHttpReceiveResponse(req.0, std::ptr::null_mut()) {
+                return Err(WinHttpFailure::Transport(format!(
+                    "WinHttpReceiveResponse({:#x})",
+                    err.code().0
+                )));
             }
 
             let mut status_code: u32 = 0;
             let mut status_size = std::mem::size_of::<u32>() as u32;
-            if WinHttpQueryHeaders(
+            if let Err(err) = WinHttpQueryHeaders(
                 req.0,
                 WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                 PCWSTR::null(),
                 Some((&mut status_code as *mut u32).cast::<c_void>()),
                 &mut status_size,
                 std::ptr::null_mut(),
-            )
-            .is_err()
-            {
-                return Err("WinHttpQueryHeaders failed".to_owned());
+            ) {
+                return Err(WinHttpFailure::Transport(format!(
+                    "WinHttpQueryHeaders({:#x})",
+                    err.code().0
+                )));
             }
 
             if matches!(status_code, 301 | 302 | 307 | 308) {
                 redirects += 1;
                 if redirects > 6 {
-                    return Err("too many HTTP redirects".to_owned());
+                    return Err(WinHttpFailure::Fatal("too many HTTP redirects".to_owned()));
                 }
                 let mut needed_bytes: u32 = 0;
                 let _ = WinHttpQueryHeaders(
@@ -861,20 +983,23 @@ pub(crate) fn probe_https_url_latency(
                     std::ptr::null_mut(),
                 );
                 if needed_bytes == 0 || needed_bytes > 16_384 {
-                    return Err(format!("HTTP {status_code} redirect missing Location"));
+                    return Err(WinHttpFailure::Fatal(format!(
+                        "HTTP {status_code} redirect missing Location"
+                    )));
                 }
                 let mut loc_buf = vec![0u16; (needed_bytes as usize).div_ceil(2)];
-                if WinHttpQueryHeaders(
+                if let Err(err) = WinHttpQueryHeaders(
                     req.0,
                     WINHTTP_QUERY_LOCATION,
                     PCWSTR::null(),
                     Some(loc_buf.as_mut_ptr().cast::<c_void>()),
                     &mut needed_bytes,
                     std::ptr::null_mut(),
-                )
-                .is_err()
-                {
-                    return Err(format!("HTTP {status_code} failed to read Location"));
+                ) {
+                    return Err(WinHttpFailure::Fatal(format!(
+                        "HTTP {status_code} Location({:#x})",
+                        err.code().0
+                    )));
                 }
                 let nul_pos = loc_buf
                     .iter()
@@ -893,16 +1018,48 @@ pub(crate) fn probe_https_url_latency(
                     loc_trimmed.to_owned()
                 };
                 // Refuse non-HTTPS redirect downgrades.
-                let _ = parse_https_url(&current_url)?;
+                let _ = parse_https_url(&current_url).map_err(WinHttpFailure::Fatal)?;
                 continue;
             }
 
             return if matches!(status_code, 200 | 206) {
                 Ok(start.elapsed())
             } else {
-                Err(format!("HTTP {status_code}"))
+                Err(WinHttpFailure::Fatal(format!("HTTP {status_code}")))
             };
         }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn probe_https_url_latency(
+    url: &str,
+    timeout_ms: u32,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<std::time::Duration, String> {
+    use windows::Win32::Networking::WinHttp::{
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
+    };
+
+    match probe_https_once_with_access_type(
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        url,
+        timeout_ms,
+        cancel,
+    ) {
+        Ok(d) => Ok(d),
+        Err(WinHttpFailure::Fatal(err)) => Err(err),
+        Err(WinHttpFailure::Transport(auto_err)) => match probe_https_once_with_access_type(
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            url,
+            timeout_ms,
+            cancel,
+        ) {
+            Ok(d) => Ok(d),
+            Err(WinHttpFailure::Transport(direct_err) | WinHttpFailure::Fatal(direct_err)) => {
+                Err(format!("{auto_err}; direct: {direct_err}"))
+            }
+        },
     }
 }
 
@@ -977,27 +1134,8 @@ fn download_https_bytes(
     download_https_bytes_cancellable(url, accept, expected_size, max_bytes, None, on_progress)
 }
 
-#[cfg(windows)]
 pub fn check_latest_release(current_version: &str) -> UpdateCheckOutcome {
-    let url = format!("https://{LATEST_API_HOST}{LATEST_API_PATH}");
-    match download_https_bytes(
-        &url,
-        "application/vnd.github+json",
-        0,
-        MAX_RESPONSE_BYTES,
-        |_, _| {},
-    ) {
-        Ok(body) => match std::str::from_utf8(&body) {
-            Ok(text) => parse_release_response(current_version, text),
-            Err(_) => UpdateCheckOutcome::Failed("invalid UTF-8 response".to_owned()),
-        },
-        Err(e) => UpdateCheckOutcome::Failed(e),
-    }
-}
-
-#[cfg(not(windows))]
-pub fn check_latest_release(current_version: &str) -> UpdateCheckOutcome {
-    match download_https_bytes(
+    let api_outcome = match download_https_bytes(
         LATEST_API_URL,
         "application/vnd.github+json",
         0,
@@ -1009,6 +1147,31 @@ pub fn check_latest_release(current_version: &str) -> UpdateCheckOutcome {
             Err(_) => UpdateCheckOutcome::Failed("invalid UTF-8 response".to_owned()),
         },
         Err(e) => UpdateCheckOutcome::Failed(e),
+    };
+    let UpdateCheckOutcome::Failed(api_err) = api_outcome else {
+        return api_outcome;
+    };
+
+    // Fall back to github.com/releases/latest JSON when api.github.com is rate-limited (HTTP 403)
+    // or unreachable.
+    let web_outcome = match download_https_bytes(
+        LATEST_WEB_URL,
+        "application/json",
+        0,
+        MAX_RESPONSE_BYTES,
+        |_, _| {},
+    ) {
+        Ok(body) => match std::str::from_utf8(&body) {
+            Ok(text) => parse_web_release_response(current_version, text),
+            Err(_) => UpdateCheckOutcome::Failed("invalid UTF-8 response".to_owned()),
+        },
+        Err(e) => UpdateCheckOutcome::Failed(e),
+    };
+    match web_outcome {
+        UpdateCheckOutcome::Failed(web_err) => {
+            UpdateCheckOutcome::Failed(format!("API: {api_err}; web: {web_err}"))
+        }
+        other => other,
     }
 }
 
@@ -1319,6 +1482,63 @@ mod tests {
             find_expected_sha256(&parsed, "RUSTLE.EXE"),
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         );
+    }
+
+    #[test]
+    fn parse_real_v141_api_and_web_responses_work() {
+        let api_json = r#"{"url":"https://api.github.com/repos/Pycnocline/rustle/releases/499581784","html_url":"https://github.com/Pycnocline/rustle/releases/tag/v1.4.1","tag_name":"v1.4.1","name":"Rustle v1.4.1","assets":[{"name":"rustle-v1.4.1-windows-x86_64.zip","size":35048556,"digest":"sha256:efa69355fa6ea815ca8dfcf9d6229b6555e4a573abc1e317c1bc7ef78ef1df1e","browser_download_url":"https://github.com/Pycnocline/rustle/releases/download/v1.4.1/rustle-v1.4.1-windows-x86_64.zip"},{"name":"SHA256SUMS.txt","size":176,"digest":"sha256:cb2cc86bf298d247ae6d311ca9fda5369c7d5b0126d0c5c6382a5c4798c4dbc8","browser_download_url":"https://github.com/Pycnocline/rustle/releases/download/v1.4.1/SHA256SUMS.txt"}],"body":"- **声纹模式推荐纯 VoxLock**\n- **自动直连 / 镜像选源**"}"#;
+        match parse_release_response("1.4.0", api_json) {
+            UpdateCheckOutcome::UpdateAvailable {
+                current,
+                latest,
+                url,
+                zip_asset: Some(zip),
+                checksums_asset: Some(cs),
+            } => {
+                assert_eq!(current, "1.4.0");
+                assert_eq!(latest, "1.4.1");
+                assert_eq!(url, "https://github.com/Pycnocline/rustle/releases/tag/v1.4.1");
+                assert_eq!(zip.name, "rustle-v1.4.1-windows-x86_64.zip");
+                assert_eq!(zip.size, 35_048_556);
+                assert_eq!(cs.name, "SHA256SUMS.txt");
+            }
+            other => panic!("unexpected API parse result: {other:?}"),
+        }
+
+        let web_json = r#"{"id":499581784,"tag_name":"v1.4.1","update_url":"/Pycnocline/rustle/releases/tag/v1.4.1"}"#;
+        match parse_web_release_response("1.4.0", web_json) {
+            UpdateCheckOutcome::UpdateAvailable {
+                current,
+                latest,
+                url,
+                zip_asset: Some(zip),
+                checksums_asset: Some(cs),
+            } => {
+                assert_eq!(current, "1.4.0");
+                assert_eq!(latest, "1.4.1");
+                assert_eq!(url, "https://github.com/Pycnocline/rustle/releases/tag/v1.4.1");
+                assert_eq!(
+                    zip.download_url,
+                    "https://github.com/Pycnocline/rustle/releases/download/v1.4.1/rustle-v1.4.1-windows-x86_64.zip"
+                );
+                assert_eq!(
+                    cs.download_url,
+                    "https://github.com/Pycnocline/rustle/releases/download/v1.4.1/SHA256SUMS.txt"
+                );
+            }
+            other => panic!("unexpected web parse result: {other:?}"),
+        }
+        assert_eq!(
+            parse_web_release_response("1.4.1", web_json),
+            UpdateCheckOutcome::UpToDate {
+                current: "1.4.1".to_owned(),
+                latest: "1.4.1".to_owned(),
+            }
+        );
+        assert!(matches!(
+            parse_web_release_response("1.4.0", r#"{"tag_name":"v1.4.1/evil"}"#),
+            UpdateCheckOutcome::Failed(_)
+        ));
     }
 
     #[test]

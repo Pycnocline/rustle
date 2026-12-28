@@ -1,7 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import {
     AppButton,
-    AppCheckBox,
     AppComboBox,
     AppLineEdit,
     AppSlider,
@@ -16,6 +15,8 @@ import {
     RichImageModel,
     RichLinkModel,
     SectionLabel,
+    SettingRow,
+    SettingToggleRow,
     TabChip,
     Theme,
     Tooltip,
@@ -91,8 +92,8 @@ export component UserModal inherits Rectangle {
     ModalBackdrop { }
 
     Rectangle {
-        width: min(560px, host-width - 32px);
-        height: min(500px, host-height - 32px);
+        width: min(580px, host-width - 32px);
+        height: min(520px, host-height - 32px);
         x: (host-width - self.width) / 2;
         y: (host-height - self.height) / 2;
         border-radius: Theme.radius-md;
@@ -220,7 +221,10 @@ export component UserModal inherits Rectangle {
                 VerticalLayout {
                     x: 0px;
                     width: max(120px, um-scroll.visible-width - 4px);
-                    padding: 16px;
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    padding-top: 16px;
+                    padding-bottom: 18px;
                     spacing: 14px;
                     alignment: start;
 
@@ -254,64 +258,67 @@ export component UserModal inherits Rectangle {
                                         ? (I18n.zh ? "响度处于舒适区间" : "Within comfort loudness window")
                                         : (I18n.zh ? "正在自动调整音量" : "Auto-leveling active");
                                     font-size: Theme.fs-label-sm;
-                                    color: root.um-in-comfort-window ? Theme.ok : Theme.text-muted;
+                                    color: root.um-in-comfort-window ? Theme.ok-text : Theme.text-muted;
                                     wrap: word-wrap;
                                 }
                             }
                         }
 
                         if !root.um-is-self : VerticalLayout {
-                            spacing: 10px;
+                            spacing: 0px;
 
                             Rectangle { height: 1px; background: Theme.border; }
+                            Rectangle { height: 12px; }
                             SectionLabel {
                                 text: I18n.zh ? "音量与处理" : "Volume & Processing";
                             }
+                            Rectangle { height: 4px; }
 
-                            HorizontalLayout {
-                                spacing: 8px;
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    min-width: 0px;
-                                    alignment: center;
-                                    um-vol-slider := AppSlider {
-                                        minimum: 0;
-                                        maximum: 200;
-                                        step: 1;
-                                        value <=> root.um-volume-pct;
-                                        changed dragging => { root.um-vol-dragging = self.dragging; }
-                                        changed(v) => {
-                                            root.set-user-volume-live(root.um-session, v / 100.0);
-                                        }
-                                        released => {
-                                            root.apply-user-prefs(
-                                                root.um-session,
-                                                root.um-local-muted,
-                                                root.um-volume-pct / 100.0,
-                                                root.um-ns-idx,
-                                                root.um-priority,
-                                                root.um-gated-lufs,
-                                                root.um-ignore-messages,
-                                                root.um-spatial-seat-idx
-                                            );
+                            SettingRow {
+                                title: I18n.zh ? "独立音量" : "User Volume";
+                                description: I18n.zh ? "仅影响你收听此成员的音量比例" : "Local playback gain for this user";
+                                HorizontalLayout {
+                                    width: 240px;
+                                    spacing: 8px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        alignment: center;
+                                        um-vol-slider := AppSlider {
+                                            minimum: 0;
+                                            maximum: 200;
+                                            step: 1;
+                                            value <=> root.um-volume-pct;
+                                            changed dragging => { root.um-vol-dragging = self.dragging; }
+                                            changed(v) => {
+                                                root.set-user-volume-live(root.um-session, v / 100.0);
+                                            }
+                                            released => {
+                                                root.apply-user-prefs(
+                                                    root.um-session,
+                                                    root.um-local-muted,
+                                                    root.um-volume-pct / 100.0,
+                                                    root.um-ns-idx,
+                                                    root.um-priority,
+                                                    root.um-gated-lufs,
+                                                    root.um-ignore-messages,
+                                                    root.um-spatial-seat-idx
+                                                );
+                                            }
                                         }
                                     }
-                                }
-                                Text {
-                                    width: 44px;
-                                    text: Math.round(root.um-volume-pct) + "%";
-                                    font-family: Theme.font-mono;
-                                    font-size: Theme.fs-mono-sm;
-                                    font-weight: 500;
-                                    color: Theme.accent;
-                                    vertical-alignment: center;
-                                    horizontal-alignment: right;
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
+                                    Text {
+                                        width: 40px;
+                                        text: Math.round(root.um-volume-pct) + "%";
+                                        font-family: Theme.font-mono;
+                                        font-size: Theme.fs-mono-sm;
+                                        font-weight: 500;
+                                        color: Theme.accent;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: right;
+                                    }
                                     AppButton {
-                                        btn-height: 28px;
+                                        btn-height: 26px;
                                         ghost: true;
                                         text: I18n.zh ? "重置" : "Reset";
                                         clicked => {
@@ -330,156 +337,134 @@ export component UserModal inherits Rectangle {
                                     }
                                 }
                             }
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
 
-                            GridLayout {
-                                spacing-horizontal: 10px;
-                                spacing-vertical: 8px;
-                                Row {
-                                    Text {
-                                        width: 88px;
-                                        text: I18n.zh ? "AI 降噪" : "Noise Supp.";
-                                        font-size: Theme.fs-label-md;
-                                        color: Theme.text;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-                                    AppComboBox {
-                                        combo-id: "um-ns";
-                                        horizontal-stretch: 1;
-                                        min-width: 0px;
-                                        model: root.um-ns-modes;
-                                        current-index <=> root.um-ns-idx;
-                                        current-value <=> root.um-ns-val;
-                                        selected => {
-                                            root.apply-user-prefs(
-                                                root.um-session,
-                                                root.um-local-muted,
-                                                root.um-volume-pct / 100.0,
-                                                root.um-ns-idx,
-                                                root.um-priority,
-                                                root.um-gated-lufs,
-                                                root.um-ignore-messages,
-                                                root.um-spatial-seat-idx
-                                            );
-                                        }
-                                    }
-                                }
-                                Row {
-                                    Text {
-                                        text: I18n.zh ? "空间位置" : "Spatial Seat";
-                                        font-size: Theme.fs-label-md;
-                                        color: Theme.text;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-                                    AppComboBox {
-                                        combo-id: "um-spatial-seat";
-                                        horizontal-stretch: 1;
-                                        min-width: 0px;
-                                        model: root.um-spatial-seats;
-                                        current-index <=> root.um-spatial-seat-idx;
-                                        current-value <=> root.um-spatial-seat-val;
-                                        selected => {
-                                            root.apply-user-prefs(
-                                                root.um-session,
-                                                root.um-local-muted,
-                                                root.um-volume-pct / 100.0,
-                                                root.um-ns-idx,
-                                                root.um-priority,
-                                                root.um-gated-lufs,
-                                                root.um-ignore-messages,
-                                                root.um-spatial-seat-idx
-                                            );
-                                        }
+                            SettingRow {
+                                title: I18n.zh ? "AI 降噪" : "Noise Suppression";
+                                description: I18n.zh ? "覆盖全局接收降噪设置" : "Override global RX denoising";
+                                AppComboBox {
+                                    combo-id: "um-ns";
+                                    width: 200px;
+                                    model: root.um-ns-modes;
+                                    current-index <=> root.um-ns-idx;
+                                    current-value <=> root.um-ns-val;
+                                    selected => {
+                                        root.apply-user-prefs(
+                                            root.um-session,
+                                            root.um-local-muted,
+                                            root.um-volume-pct / 100.0,
+                                            root.um-ns-idx,
+                                            root.um-priority,
+                                            root.um-gated-lufs,
+                                            root.um-ignore-messages,
+                                            root.um-spatial-seat-idx
+                                        );
                                     }
                                 }
                             }
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
 
-                            GridLayout {
-                                spacing-horizontal: 12px;
-                                spacing-vertical: 4px;
-                                Row {
-                                    AppCheckBox {
-                                        horizontal-stretch: 1;
-                                        min-width: 0px;
-                                        preferred-width: 0px;
-                                        text: I18n.zh ? "本地静音" : "Local Mute";
-                                        checked <=> root.um-local-muted;
-                                        toggled => {
-                                            root.apply-user-prefs(
-                                                root.um-session,
-                                                root.um-local-muted,
-                                                root.um-volume-pct / 100.0,
-                                                root.um-ns-idx,
-                                                root.um-priority,
-                                                root.um-gated-lufs,
-                                                root.um-ignore-messages,
-                                                root.um-spatial-seat-idx
-                                            );
-                                        }
-                                    }
-                                    AppCheckBox {
-                                        horizontal-stretch: 1;
-                                        min-width: 0px;
-                                        preferred-width: 0px;
-                                        text: I18n.zh ? "屏蔽消息" : "Ignore Messages";
-                                        checked <=> root.um-ignore-messages;
-                                        toggled => {
-                                            root.apply-user-prefs(
-                                                root.um-session,
-                                                root.um-local-muted,
-                                                root.um-volume-pct / 100.0,
-                                                root.um-ns-idx,
-                                                root.um-priority,
-                                                root.um-gated-lufs,
-                                                root.um-ignore-messages,
-                                                root.um-spatial-seat-idx
-                                            );
-                                        }
-                                    }
-                                }
-                                Row {
-                                    AppCheckBox {
-                                        horizontal-stretch: 1;
-                                        min-width: 0px;
-                                        preferred-width: 0px;
-                                        text: I18n.zh ? "优先发言" : "Priority Speaker";
-                                        checked <=> root.um-priority;
-                                        toggled => {
-                                            root.apply-user-prefs(
-                                                root.um-session,
-                                                root.um-local-muted,
-                                                root.um-volume-pct / 100.0,
-                                                root.um-ns-idx,
-                                                root.um-priority,
-                                                root.um-gated-lufs,
-                                                root.um-ignore-messages,
-                                                root.um-spatial-seat-idx
-                                            );
-                                        }
-                                    }
-                                    AppCheckBox {
-                                        horizontal-stretch: 1;
-                                        min-width: 0px;
-                                        preferred-width: 0px;
-                                        text: I18n.zh ? "自动音量均衡" : "Auto-Level";
-                                        checked <=> root.um-gated-lufs;
-                                        toggled => {
-                                            root.apply-user-prefs(
-                                                root.um-session,
-                                                root.um-local-muted,
-                                                root.um-volume-pct / 100.0,
-                                                root.um-ns-idx,
-                                                root.um-priority,
-                                                root.um-gated-lufs,
-                                                root.um-ignore-messages,
-                                                root.um-spatial-seat-idx
-                                            );
-                                        }
+                            SettingRow {
+                                title: I18n.zh ? "空间位置" : "Spatial Seat";
+                                description: I18n.zh ? "指定此成员在声场中的方位" : "Pin speaker position in spatial field";
+                                AppComboBox {
+                                    combo-id: "um-spatial-seat";
+                                    width: 200px;
+                                    model: root.um-spatial-seats;
+                                    current-index <=> root.um-spatial-seat-idx;
+                                    current-value <=> root.um-spatial-seat-val;
+                                    selected => {
+                                        root.apply-user-prefs(
+                                            root.um-session,
+                                            root.um-local-muted,
+                                            root.um-volume-pct / 100.0,
+                                            root.um-ns-idx,
+                                            root.um-priority,
+                                            root.um-gated-lufs,
+                                            root.um-ignore-messages,
+                                            root.um-spatial-seat-idx
+                                        );
                                     }
                                 }
                             }
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
 
+                            SettingToggleRow {
+                                title: I18n.zh ? "本地静音" : "Local Mute";
+                                description: I18n.zh ? "仅在你本机屏蔽该成员语音" : "Mute this user only on your client";
+                                checked <=> root.um-local-muted;
+                                toggled => {
+                                    root.apply-user-prefs(
+                                        root.um-session,
+                                        root.um-local-muted,
+                                        root.um-volume-pct / 100.0,
+                                        root.um-ns-idx,
+                                        root.um-priority,
+                                        root.um-gated-lufs,
+                                        root.um-ignore-messages,
+                                        root.um-spatial-seat-idx
+                                    );
+                                }
+                            }
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                            SettingToggleRow {
+                                title: I18n.zh ? "屏蔽消息" : "Ignore Messages";
+                                description: I18n.zh ? "隐藏该成员发送的文字与私聊" : "Ignore text messages from this user";
+                                checked <=> root.um-ignore-messages;
+                                toggled => {
+                                    root.apply-user-prefs(
+                                        root.um-session,
+                                        root.um-local-muted,
+                                        root.um-volume-pct / 100.0,
+                                        root.um-ns-idx,
+                                        root.um-priority,
+                                        root.um-gated-lufs,
+                                        root.um-ignore-messages,
+                                        root.um-spatial-seat-idx
+                                    );
+                                }
+                            }
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                            SettingToggleRow {
+                                title: I18n.zh ? "优先发言" : "Priority Speaker";
+                                description: I18n.zh ? "其发言时自动压低其他成员音量" : "Duck other users when they speak";
+                                checked <=> root.um-priority;
+                                toggled => {
+                                    root.apply-user-prefs(
+                                        root.um-session,
+                                        root.um-local-muted,
+                                        root.um-volume-pct / 100.0,
+                                        root.um-ns-idx,
+                                        root.um-priority,
+                                        root.um-gated-lufs,
+                                        root.um-ignore-messages,
+                                        root.um-spatial-seat-idx
+                                    );
+                                }
+                            }
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                            SettingToggleRow {
+                                title: I18n.zh ? "自动音量均衡" : "Auto-Level";
+                                description: I18n.zh ? "动态将该成员响度保持在舒适区间" : "Keep loudness in comfort window";
+                                checked <=> root.um-gated-lufs;
+                                toggled => {
+                                    root.apply-user-prefs(
+                                        root.um-session,
+                                        root.um-local-muted,
+                                        root.um-volume-pct / 100.0,
+                                        root.um-ns-idx,
+                                        root.um-priority,
+                                        root.um-gated-lufs,
+                                        root.um-ignore-messages,
+                                        root.um-spatial-seat-idx
+                                    );
+                                }
+                            }
+
+                            Rectangle { height: 8px; }
                             HorizontalLayout {
                                 spacing: 8px;
                                 alignment: start;
@@ -513,11 +498,20 @@ export component UserModal inherits Rectangle {
                             color: Theme.accent;
                         }
 
-                        RichBlockList {
-                            blocks: root.um-comment-blocks;
-                            empty-text: I18n.zh ? "未设置个人签名。" : "No comment set.";
-                            open-url(u) => { root.open-url(u); }
-                            open-image(idx) => { root.open-comment-image(idx); }
+                        Rectangle {
+                            border-radius: Theme.radius-sm;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: Theme.surface-rail;
+                            VerticalLayout {
+                                padding: 12px;
+                                RichBlockList {
+                                    blocks: root.um-comment-blocks;
+                                    empty-text: I18n.zh ? "未设置个人签名。" : "No comment set.";
+                                    open-url(u) => { root.open-url(u); }
+                                    open-image(idx) => { root.open-comment-image(idx); }
+                                }
+                            }
                         }
 
                         if !root.um-is-self : VerticalLayout {
@@ -529,23 +523,7 @@ export component UserModal inherits Rectangle {
                                 area-height: 84px;
                                 min-area-height: 72px;
                                 text <=> root.um-local-comment;
-                                placeholder-text: I18n.zh ? "仅自己可见（支持多行）" : "Private note (multi-line)";
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                alignment: end;
-                                AppButton {
-                                    text: I18n.zh ? "应用" : "Apply";
-                                    clicked => { root.save-local-comment(root.um-session, root.um-local-comment); }
-                                }
-                                AppButton {
-                                    text: I18n.zh ? "确定" : "OK";
-                                    primary: true;
-                                    clicked => {
-                                        root.save-local-comment(root.um-session, root.um-local-comment);
-                                        root.close-clicked();
-                                    }
-                                }
+                                placeholder-text: I18n.zh ? "仅自己可见（支持多行），点击底部“应用 / 确定”保存" : "Private note (multi-line); save via Apply / OK below";
                             }
                         }
 
@@ -560,6 +538,7 @@ export component UserModal inherits Rectangle {
                                 text: I18n.zh ? "连接统计" : "Connection Stats";
                             }
                             AppButton {
+                                btn-height: 28px;
                                 ghost: true;
                                 text: I18n.zh ? "刷新" : "Refresh";
                                 clicked => { root.refresh-user-stats(root.um-session); }
@@ -589,51 +568,35 @@ export component UserModal inherits Rectangle {
                     if root.um-tab == 2 && !root.um-is-self : VerticalLayout {
                         spacing: 12px;
 
-                        SectionLabel {
-                            text: I18n.zh ? "语音权限" : "Server Flags";
-                        }
+                        VerticalLayout {
+                            spacing: 0px;
+                            SectionLabel {
+                                text: I18n.zh ? "语音权限" : "Server Flags";
+                            }
+                            Rectangle { height: 4px; }
 
-                        GridLayout {
-                            spacing-horizontal: 12px;
-                            spacing-vertical: 4px;
-                            Row {
-                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "服务器禁言" : "Server Mute"; checked <=> root.um-server-muted; }
-                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "服务器拒听" : "Server Deafen"; checked <=> root.um-server-deafened; }
+                            SettingToggleRow {
+                                title: I18n.zh ? "服务器禁言" : "Server Mute";
+                                description: I18n.zh ? "在全服范围内禁止该成员发言" : "Mute user across the server";
+                                checked <=> root.um-server-muted;
                             }
-                            Row {
-                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "频道压制" : "Channel Suppress"; checked <=> root.um-server-suppress; }
-                                AppCheckBox { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; text: I18n.zh ? "优先发言" : "Priority Speaker"; checked <=> root.um-server-priority; }
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
+                            SettingToggleRow {
+                                title: I18n.zh ? "服务器拒听" : "Server Deafen";
+                                description: I18n.zh ? "使其无法收听语音并同步禁言" : "Deafen and mute user server-wide";
+                                checked <=> root.um-server-deafened;
                             }
-                        }
-
-                        HorizontalLayout {
-                            spacing: 8px;
-                            alignment: start;
-                            AppButton {
-                                text: I18n.zh ? "应用" : "Apply";
-                                clicked => {
-                                    root.apply-admin-user-state(
-                                        root.um-session,
-                                        root.um-server-muted,
-                                        root.um-server-deafened,
-                                        root.um-server-suppress,
-                                        root.um-server-priority
-                                    );
-                                }
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
+                            SettingToggleRow {
+                                title: I18n.zh ? "频道压制" : "Channel Suppress";
+                                description: I18n.zh ? "仅在当前频道内压制发言" : "Suppress speaking in current channel";
+                                checked <=> root.um-server-suppress;
                             }
-                            AppButton {
-                                text: I18n.zh ? "确定" : "OK";
-                                primary: true;
-                                clicked => {
-                                    root.apply-admin-user-state(
-                                        root.um-session,
-                                        root.um-server-muted,
-                                        root.um-server-deafened,
-                                        root.um-server-suppress,
-                                        root.um-server-priority
-                                    );
-                                    root.close-clicked();
-                                }
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
+                            SettingToggleRow {
+                                title: I18n.zh ? "优先发言" : "Priority Speaker";
+                                description: I18n.zh ? "赋予该成员服务端优先发言标记" : "Grant server priority speaker flag";
+                                checked <=> root.um-server-priority;
                             }
                         }
 
@@ -641,15 +604,18 @@ export component UserModal inherits Rectangle {
                             spacing: 8px;
                             alignment: start;
                             if !root.um-registered : AppButton {
+                                btn-height: 28px;
                                 text: I18n.zh ? "注册此用户" : "Register User";
                                 clicked => { root.register-other-user(root.um-session); }
                             }
                             AppButton {
+                                btn-height: 28px;
                                 ghost: true;
                                 text: I18n.zh ? "清空签名" : "Reset Comment";
                                 clicked => { root.reset-user-comment(root.um-session); }
                             }
                             AppButton {
+                                btn-height: 28px;
                                 ghost: true;
                                 text: I18n.zh ? "清除头像" : "Remove Avatar";
                                 clicked => { root.remove-user-avatar(root.um-session); }
@@ -657,60 +623,69 @@ export component UserModal inherits Rectangle {
                         }
 
                         if root.um-channel-names.length > 0 : VerticalLayout {
-                            spacing: 8px;
+                            spacing: 6px;
                             Rectangle { height: 1px; background: Theme.border; }
-                            SectionLabel { text: I18n.zh ? "移动至频道" : "Move to Channel"; }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                AppComboBox {
-                                    combo-id: "um-move-ch";
-                                    horizontal-stretch: 1;
-                                    min-width: 0px;
-                                    model: root.um-channel-names;
-                                    current-index <=> root.um-move-ch-idx;
-                                    current-value <=> root.um-move-ch-val;
-                                }
-                                AppButton {
-                                    text: I18n.zh ? "移动" : "Move";
-                                    clicked => { root.move-user-to-channel(root.um-session, root.um-move-ch-idx); }
+                            SettingRow {
+                                title: I18n.zh ? "移动至频道" : "Move to Channel";
+                                description: I18n.zh ? "将该成员直接移动至目标频道" : "Move user directly into target channel";
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    AppComboBox {
+                                        combo-id: "um-move-ch";
+                                        width: 220px;
+                                        model: root.um-channel-names;
+                                        current-index <=> root.um-move-ch-idx;
+                                        current-value <=> root.um-move-ch-val;
+                                    }
+                                    AppButton {
+                                        text: I18n.zh ? "移动" : "Move";
+                                        clicked => { root.move-user-to-channel(root.um-session, root.um-move-ch-idx); }
+                                    }
                                 }
                             }
                         }
 
-                        Rectangle { height: 1px; background: Theme.border; }
-                        SectionLabel { text: I18n.zh ? "踢出与封禁" : "Kick & Ban"; }
-
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                width: 48px;
-                                text: I18n.zh ? "理由" : "Reason";
-                                font-size: Theme.fs-label-md;
-                                color: Theme.text;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                            AppLineEdit {
-                                horizontal-stretch: 1;
-                                min-width: 0px;
-                                text <=> root.um-kick-reason;
-                                clearable: true;
-                                placeholder-text: I18n.zh ? "可选" : "Optional";
-                            }
-                        }
-
-                        HorizontalLayout {
-                            spacing: 8px;
-                            alignment: start;
-                            AppButton {
-                                danger: true;
-                                text: I18n.zh ? "踢出" : "Kick";
-                                clicked => { root.kick-user(root.um-session, root.um-kick-reason); }
-                            }
-                            AppButton {
-                                danger: true;
-                                text: I18n.zh ? "封禁" : "Ban";
-                                clicked => { root.ban-user(root.um-session, root.um-kick-reason); }
+                        Rectangle {
+                            border-radius: Theme.radius-sm;
+                            border-width: 1px;
+                            border-color: Theme.danger-border;
+                            background: Theme.surface-rail;
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 10px;
+                                SectionLabel {
+                                    text: I18n.zh ? "危险操作 · 踢出与封禁" : "Danger Zone · Kick & Ban";
+                                    color: Theme.danger-text;
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        width: 44px;
+                                        text: I18n.zh ? "理由" : "Reason";
+                                        font-size: Theme.fs-label-md;
+                                        color: Theme.text;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    AppLineEdit {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        text <=> root.um-kick-reason;
+                                        clearable: true;
+                                        placeholder-text: I18n.zh ? "可选" : "Optional";
+                                    }
+                                    AppButton {
+                                        danger: true;
+                                        ghost: true;
+                                        text: I18n.zh ? "踢出" : "Kick";
+                                        clicked => { root.kick-user(root.um-session, root.um-kick-reason); }
+                                    }
+                                    AppButton {
+                                        danger: true;
+                                        text: I18n.zh ? "封禁" : "Ban";
+                                        clicked => { root.ban-user(root.um-session, root.um-kick-reason); }
+                                    }
+                                }
                             }
                         }
                     }
@@ -727,13 +702,72 @@ export component UserModal inherits Rectangle {
                 HorizontalLayout {
                     padding-left: 16px;
                     padding-right: 16px;
+                    spacing: 8px;
                     alignment: end;
-                    VerticalLayout {
+
+                    if (root.um-tab == 0 || root.um-is-self) : VerticalLayout {
                         alignment: center;
                         horizontal-stretch: 0;
                         AppButton {
                             text: I18n.zh ? "关闭" : "Close";
                             clicked => { Tooltip.hide(); root.close-clicked(); }
+                        }
+                    }
+
+                    if (root.um-tab == 1 || root.um-tab == 2) && !root.um-is-self : HorizontalLayout {
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            AppButton {
+                                ghost: true;
+                                text: I18n.zh ? "取消" : "Cancel";
+                                clicked => { Tooltip.hide(); root.close-clicked(); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            AppButton {
+                                text: I18n.zh ? "应用" : "Apply";
+                                clicked => {
+                                    Tooltip.hide();
+                                    if (root.um-tab == 1) {
+                                        root.save-local-comment(root.um-session, root.um-local-comment);
+                                    } else {
+                                        root.apply-admin-user-state(
+                                            root.um-session,
+                                            root.um-server-muted,
+                                            root.um-server-deafened,
+                                            root.um-server-suppress,
+                                            root.um-server-priority
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            AppButton {
+                                primary: true;
+                                text: I18n.zh ? "确定" : "OK";
+                                clicked => {
+                                    Tooltip.hide();
+                                    if (root.um-tab == 1) {
+                                        root.save-local-comment(root.um-session, root.um-local-comment);
+                                    } else {
+                                        root.apply-admin-user-state(
+                                            root.um-session,
+                                            root.um-server-muted,
+                                            root.um-server-deafened,
+                                            root.um-server-suppress,
+                                            root.um-server-priority
+                                        );
+                                    }
+                                    root.close-clicked();
+                                }
+                            }
                         }
                     }
                 }

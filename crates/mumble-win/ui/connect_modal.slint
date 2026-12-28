@@ -1,8 +1,8 @@
 import { ScrollView } from "std-widgets.slint";
 import {
     AppButton,
-    AppCheckBox,
     AppLineEdit,
+    AppSwitch,
     BookmarkRowModel,
     I18n,
     IconBtn,
@@ -50,7 +50,7 @@ export component ConnectModal inherits Rectangle {
     ModalBackdrop { }
 
     Rectangle {
-        width: root.narrow ? min(520px, host-width - 24px) : min(720px, host-width - 32px);
+        width: root.narrow ? min(520px, host-width - 24px) : min(740px, host-width - 32px);
         height: root.narrow ? min(520px, host-height - 24px) : min(480px, host-height - 32px);
         x: (host-width - self.width) / 2;
         y: (host-height - self.height) / 2;
@@ -158,7 +158,7 @@ export component ConnectModal inherits Rectangle {
                                 overflow: elide;
                             }
                             AppLineEdit {
-                                width: root.narrow ? 112px : 146px;
+                                width: root.narrow ? 124px : 176px;
                                 text <=> root.server-port;
                                 accepted => {
                                     root.connect-submitted(root.server-host, root.server-port, root.server-user, root.server-pass, root.server-tokens, root.server-channel);
@@ -190,7 +190,7 @@ export component ConnectModal inherits Rectangle {
                                 overflow: elide;
                             }
                             AppLineEdit {
-                                width: root.narrow ? 112px : 146px;
+                                width: root.narrow ? 124px : 176px;
                                 text <=> root.server-pass;
                                 input-type: password;
                                 placeholder-text: I18n.zh ? "可选" : "Optional";
@@ -226,7 +226,7 @@ export component ConnectModal inherits Rectangle {
                                 overflow: elide;
                             }
                             AppLineEdit {
-                                width: root.narrow ? 112px : 146px;
+                                width: root.narrow ? 124px : 176px;
                                 text <=> root.server-tokens;
                                 placeholder-text: "tok1, tok2";
                                 accepted => {
@@ -251,12 +251,37 @@ export component ConnectModal inherits Rectangle {
                                 placeholder-text: I18n.zh ? "留空则使用主机名" : "Defaults to host:port";
                             }
                             Text { text: ""; }
-                            VerticalLayout {
-                                width: root.narrow ? 112px : 146px;
-                                alignment: center;
-                                AppCheckBox {
-                                    text: I18n.zh ? "启动自连" : "Auto-connect";
-                                    checked <=> root.conn-auto-connect;
+                            Rectangle {
+                                width: root.narrow ? 124px : 176px;
+                                height: 32px;
+                                background: transparent;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        background: transparent;
+                                        Text {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            text: I18n.zh ? "启动自连" : "Auto-connect";
+                                            font-size: Theme.fs-label-md;
+                                            color: Theme.text;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.conn-auto-connect = !root.conn-auto-connect; }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 0;
+                                        AppSwitch {
+                                            checked <=> root.conn-auto-connect;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -454,7 +479,6 @@ export component ConnectModal inherits Rectangle {
                         alignment: center;
                         horizontal-stretch: 0;
                         AppButton {
-                            ghost: true;
                             text: I18n.zh ? "保存书签" : "Save Bookmark";
                             clicked => {
                                 Tooltip.hide();

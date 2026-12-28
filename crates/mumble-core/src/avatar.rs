@@ -1407,6 +1407,8 @@ pub enum RichBlockKind {
     Quote,
     Code,
     ListItem,
+    OrderedListItem,
+    TaskItem,
     Paragraph,
     Rule,
     Link,
@@ -1418,9 +1420,326 @@ pub enum RichBlockKind {
 pub struct RichBlock {
     pub kind: RichBlockKind,
     pub text: String,
+    pub inline_md: Option<String>,
     pub url: Option<String>,
     pub image_index: Option<usize>,
     pub heading_level: u8,
+    pub list_index: u32,
+    pub task_checked: bool,
+    pub has_inline_link: bool,
+}
+
+const MAX_RICH_BLOCKS: usize = 120;
+
+impl RichBlock {
+    fn simple(kind: RichBlockKind, text: String) -> Self {
+        Self {
+            kind,
+            text,
+            inline_md: None,
+            url: None,
+            image_index: None,
+            heading_level: 0,
+            list_index: 0,
+            task_checked: false,
+            has_inline_link: false,
+        }
+    }
+}
+
+fn escape_styled_md_plain(s: &str, at_start: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut first = at_start;
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '*' | '~' | '`' | '[' | ']' | '<' | '>' | '_')
+            || (first && matches!(ch, '#' | '-' | '+' | '='))
+        {
+            out.push('\\');
+        }
+        out.push(ch);
+        if !ch.is_whitespace() {
+            first = false;
+        }
+    }
+    out
+}
+
+fn escape_styled_link_label(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    for ch in label.chars() {
+        if matches!(ch, '\\' | '*' | '~' | '`' | '[' | ']' | '<' | '>' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn escape_styled_link_url(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
+    for ch in url.chars() {
+        match ch {
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            ' ' => out.push_str("%20"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn strip_task_prefix(s: &str) -> Option<(bool, &str)> {
+    if let Some(rest) = s.strip_prefix("[ ] ").or_else(|| s.strip_prefix("☐ ")) {
+        Some((false, rest))
+    } else if let Some(rest) = s
+        .strip_prefix("[x] ")
+        .or_else(|| s.strip_prefix("[X] "))
+        .or_else(|| s.strip_prefix("☑ "))
+    {
+        Some((true, rest))
+    } else {
+        None
+    }
+}
+
+fn find_closing_underline_tag(s: &str) -> Option<(usize, usize)> {
+    let lower = s.to_ascii_lowercase();
+    let idx = lower.find("</u>")?;
+    Some((idx, idx + 4))
+}
+
+fn convert_md_inline_for_display(
+    raw: &str,
+    emitted_urls: &mut std::collections::HashSet<String>,
+    at_start: bool,
+) -> (String, String, bool) {
+    let mut plain = String::with_capacity(raw.len());
+    let mut md = String::with_capacity(raw.len() + 16);
+    let mut has_inline_link = false;
+    let mut i = 0usize;
+    let bytes = raw.as_bytes();
+    let mut start_flag = at_start;
+
+    while i < raw.len() {
+        // Inline code: `...`
+        if bytes[i] == b'`'
+            && let Some(rel_end) = raw[i + 1..].find('`')
+            && rel_end > 0
+        {
+            let code = &raw[i + 1..i + 1 + rel_end];
+            plain.push_str(code);
+            md.push('`');
+            md.push_str(code);
+            md.push('`');
+            i += rel_end + 2;
+            start_flag = false;
+            continue;
+        }
+        // Embedded/remote markdown image token inline — keep alt text only
+        if raw[i..].starts_with("![")
+            && let Some(close_bracket_rel) = raw[i + 2..].find("](")
+        {
+            let alt_start = i + 2;
+            let alt_end = alt_start + close_bracket_rel;
+            let src_start = alt_end + 2;
+            if let Some(close_paren_rel) = raw[src_start..].find(')') {
+                let alt = raw[alt_start..alt_end].trim();
+                let src = raw[src_start..src_start + close_paren_rel].trim();
+                if is_supported_image_src(src) {
+                    if !alt.is_empty() {
+                        plain.push_str(alt);
+                        md.push_str(&escape_styled_md_plain(alt, start_flag));
+                        start_flag = false;
+                    }
+                    i = src_start + close_paren_rel + 1;
+                    continue;
+                }
+            }
+        }
+        // Markdown link: [label](url)
+        if bytes[i] == b'['
+            && let Some(close_bracket_rel) = raw[i + 1..].find("](")
+        {
+            let label_start = i + 1;
+            let label_end = label_start + close_bracket_rel;
+            let url_start = label_end + 2;
+            if let Some(close_paren_rel) = raw[url_start..].find(')') {
+                let raw_label = raw[label_start..label_end].trim();
+                let raw_url = raw[url_start..url_start + close_paren_rel].trim();
+                if is_supported_link_url(raw_url) {
+                    let display = if raw_label.is_empty() {
+                        raw_url
+                    } else {
+                        raw_label
+                    };
+                    plain.push_str(display);
+                    md.push('[');
+                    md.push_str(&escape_styled_link_label(display));
+                    md.push_str("](");
+                    md.push_str(&escape_styled_link_url(raw_url));
+                    md.push(')');
+                    emitted_urls.insert(raw_url.to_ascii_lowercase());
+                    has_inline_link = true;
+                    i = url_start + close_paren_rel + 1;
+                    start_flag = false;
+                    continue;
+                }
+            }
+        }
+        // Safe underline: <u>...</u>
+        if bytes[i] == b'<'
+            && raw.len() - i >= 7
+            && bytes[i..i + 3].eq_ignore_ascii_case(b"<u>")
+            && let Some((close_rel, end_rel)) = find_closing_underline_tag(&raw[i + 3..])
+        {
+            let inner = &raw[i + 3..i + 3 + close_rel];
+            let (ip, im, il) = convert_md_inline_for_display(inner, emitted_urls, false);
+            plain.push_str(&ip);
+            md.push_str("<u>");
+            md.push_str(&im);
+            md.push_str("</u>");
+            has_inline_link |= il;
+            i += 3 + end_rel;
+            start_flag = false;
+            continue;
+        }
+        // Strikethrough: ~~...~~
+        if raw[i..].starts_with("~~")
+            && let Some(rel_end) = raw[i + 2..].find("~~")
+            && rel_end > 0
+        {
+            let inner = &raw[i + 2..i + 2 + rel_end];
+            let (ip, im, il) = convert_md_inline_for_display(inner, emitted_urls, false);
+            plain.push_str(&ip);
+            md.push_str("~~");
+            md.push_str(&im);
+            md.push_str("~~");
+            has_inline_link |= il;
+            i += rel_end + 4;
+            start_flag = false;
+            continue;
+        }
+        // Bold: **...**
+        if raw[i..].starts_with("**")
+            && let Some(rel_end) = raw[i + 2..].find("**")
+            && rel_end > 0
+        {
+            let inner = &raw[i + 2..i + 2 + rel_end];
+            let (ip, im, il) = convert_md_inline_for_display(inner, emitted_urls, false);
+            plain.push_str(&ip);
+            md.push_str("**");
+            md.push_str(&im);
+            md.push_str("**");
+            has_inline_link |= il;
+            i += rel_end + 4;
+            start_flag = false;
+            continue;
+        }
+        // Italic: *...*
+        if bytes[i] == b'*'
+            && !raw[i + 1..].starts_with(' ')
+            && let Some(rel_end) = raw[i + 1..].find('*')
+            && rel_end > 0
+            && !raw[i + 1..i + 1 + rel_end].ends_with(' ')
+        {
+            let inner = &raw[i + 1..i + 1 + rel_end];
+            let (ip, im, il) = convert_md_inline_for_display(inner, emitted_urls, false);
+            plain.push_str(&ip);
+            md.push('*');
+            md.push_str(&im);
+            md.push('*');
+            has_inline_link |= il;
+            i += rel_end + 2;
+            start_flag = false;
+            continue;
+        }
+        // Bare URL auto-link
+        let rest_lower = raw[i..].to_ascii_lowercase();
+        let at_scheme = rest_lower.starts_with("https://")
+            || rest_lower.starts_with("http://")
+            || rest_lower.starts_with("mumble://");
+        let prev_is_alnum = i > 0
+            && raw[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if at_scheme && !prev_is_alnum {
+            let raw_end = raw[i..]
+                .char_indices()
+                .find(|&(_, c)| is_bare_url_stop(c))
+                .map_or(raw.len(), |(r, _)| i + r);
+            let slice = &raw[i..raw_end];
+            let trimmed_len = slice
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| !matches!(c, '.' | ',' | '!' | '?' | ':' | ';' | ')' | ']'))
+                .map_or(0, |(r, c)| r + c.len_utf8());
+            let core = &slice[..trimmed_len];
+            let trail = &slice[trimmed_len..];
+            if is_supported_link_url(core) {
+                plain.push_str(core);
+                md.push('[');
+                md.push_str(&escape_styled_link_label(core));
+                md.push_str("](");
+                md.push_str(&escape_styled_link_url(core));
+                md.push(')');
+                emitted_urls.insert(core.to_ascii_lowercase());
+                has_inline_link = true;
+                if !trail.is_empty() {
+                    plain.push_str(trail);
+                    md.push_str(&escape_styled_md_plain(trail, false));
+                }
+                i = raw_end;
+                start_flag = false;
+                continue;
+            }
+        }
+        let Some(ch) = raw[i..].chars().next() else {
+            break;
+        };
+        plain.push(ch);
+        if matches!(ch, '\\' | '*' | '~' | '`' | '[' | ']' | '<' | '>' | '_')
+            || (start_flag && matches!(ch, '#' | '-' | '+' | '='))
+        {
+            md.push('\\');
+        }
+        md.push(ch);
+        if !ch.is_whitespace() {
+            start_flag = false;
+        }
+        i += ch.len_utf8();
+    }
+    (plain, md, has_inline_link)
+}
+
+fn parse_standalone_md_link(trimmed: &str) -> Option<(String, String)> {
+    if trimmed.starts_with('[')
+        && !trimmed.starts_with("![")
+        && let Some(mid_rel) = trimmed[1..].find("](")
+        && trimmed.ends_with(')')
+    {
+        let mid_idx = 1 + mid_rel;
+        let label = trimmed[1..mid_idx].trim();
+        let url = trimmed[mid_idx + 2..trimmed.len() - 1].trim();
+        if !url.is_empty() && !url.contains(')') && is_supported_link_url(url) {
+            let text = if label.is_empty() {
+                url.to_owned()
+            } else {
+                label.to_owned()
+            };
+            return Some((text, url.to_owned()));
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if (lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("mumble://"))
+        && !trimmed.chars().any(char::is_whitespace)
+        && is_supported_link_url(trimmed)
+    {
+        return Some((trimmed.to_owned(), trimmed.to_owned()));
+    }
+    None
 }
 
 fn find_html_tag_end(rest: &str) -> Option<usize> {
@@ -1454,10 +1773,14 @@ fn html_tag_is(tag_lower: &str, name: &str) -> bool {
             .is_some_and(|r| r.starts_with(char::is_whitespace) || r.starts_with('/'))
 }
 
-fn push_bare_links_for_text(text: &str, out: &mut Vec<RichBlock>, already_emitted: &mut std::collections::HashSet<String>) {
+fn push_bare_links_for_text(
+    text: &str,
+    out: &mut Vec<RichBlock>,
+    already_emitted: &mut std::collections::HashSet<String>,
+) {
     let lower = text.to_ascii_lowercase();
     let mut cursor = 0usize;
-    while cursor < text.len() && out.len() < 48 {
+    while cursor < text.len() && out.len() < MAX_RICH_BLOCKS {
         let rest_lower = &lower[cursor..];
         let Some(rel) = ["https://", "http://", "mumble://"]
             .iter()
@@ -1488,66 +1811,12 @@ fn push_bare_links_for_text(text: &str, out: &mut Vec<RichBlock>, already_emitte
             .map_or(0, |(r, c)| r + c.len_utf8());
         let url = &slice[..trimmed_len];
         if is_supported_link_url(url) && already_emitted.insert(url.to_ascii_lowercase()) {
-            out.push(RichBlock {
-                kind: RichBlockKind::Link,
-                text: url.to_owned(),
-                url: Some(url.to_owned()),
-                image_index: None,
-                heading_level: 0,
-            });
+            let mut blk = RichBlock::simple(RichBlockKind::Link, url.to_owned());
+            blk.url = Some(url.to_owned());
+            out.push(blk);
         }
         cursor = raw_end.max(url_start + 1);
     }
-}
-
-fn push_md_inline_links(
-    line: &str,
-    out: &mut Vec<RichBlock>,
-    already_emitted: &mut std::collections::HashSet<String>,
-) {
-    let mut cursor = 0usize;
-    while cursor < line.len() && out.len() < 48 {
-        let Some(rel_open) = line[cursor..].find('[') else {
-            break;
-        };
-        let open_idx = cursor + rel_open;
-        let Some(rel_mid) = line[open_idx + 1..].find("](") else {
-            break;
-        };
-        let mid_idx = open_idx + 1 + rel_mid;
-        let Some(rel_close) = line[mid_idx + 2..].find(')') else {
-            break;
-        };
-        let close_idx = mid_idx + 2 + rel_close;
-        let label = line[open_idx + 1..mid_idx].trim();
-        let url = line[mid_idx + 2..close_idx].trim();
-        if is_supported_link_url(url) && already_emitted.insert(url.to_ascii_lowercase()) {
-            let is_img = open_idx > 0 && line.as_bytes()[open_idx - 1] == b'!';
-            out.push(RichBlock {
-                kind: if is_img {
-                    RichBlockKind::MediaLink
-                } else {
-                    RichBlockKind::Link
-                },
-                text: if is_img {
-                    if label.is_empty() {
-                        format!("[IMG] {url}")
-                    } else {
-                        format!("[IMG] {label}")
-                    }
-                } else if label.is_empty() {
-                    url.to_owned()
-                } else {
-                    label.to_owned()
-                },
-                url: Some(url.to_owned()),
-                image_index: None,
-                heading_level: 0,
-            });
-        }
-        cursor = close_idx + 1;
-    }
-    push_bare_links_for_text(line, out, already_emitted);
 }
 
 fn parse_markdown_plain_into(
@@ -1558,7 +1827,7 @@ fn parse_markdown_plain_into(
     let mut in_fence = false;
     let mut code_lines: Vec<&str> = Vec::new();
     for raw_line in input.lines() {
-        if out.len() >= 48 {
+        if out.len() >= MAX_RICH_BLOCKS {
             break;
         }
         let line = raw_line.trim_end_matches('\r');
@@ -1566,13 +1835,7 @@ fn parse_markdown_plain_into(
         if trimmed.starts_with("```") {
             if in_fence {
                 if !code_lines.is_empty() {
-                    out.push(RichBlock {
-                        kind: RichBlockKind::Code,
-                        text: code_lines.join("\n"),
-                        url: None,
-                        image_index: None,
-                        heading_level: 0,
-                    });
+                    out.push(RichBlock::simple(RichBlockKind::Code, code_lines.join("\n")));
                     code_lines.clear();
                 }
                 in_fence = false;
@@ -1594,66 +1857,80 @@ fn parse_markdown_plain_into(
                 || trimmed.chars().all(|c| c == '_' || c == ' '))
             && trimmed.chars().filter(|c| !c.is_whitespace()).count() >= 3
         {
-            out.push(RichBlock {
-                kind: RichBlockKind::Rule,
-                text: String::new(),
-                url: None,
-                image_index: None,
-                heading_level: 0,
-            });
+            out.push(RichBlock::simple(RichBlockKind::Rule, String::new()));
             continue;
         }
         let hash_count = trimmed.bytes().take_while(|&b| b == b'#').count();
         if (1..=6).contains(&hash_count) && trimmed.as_bytes().get(hash_count) == Some(&b' ') {
-            let text = trimmed[hash_count + 1..].trim();
-            if !text.is_empty() {
-                out.push(RichBlock {
-                    kind: RichBlockKind::Heading,
-                    text: text.to_owned(),
-                    url: None,
-                    image_index: None,
-                    heading_level: hash_count as u8,
-                });
-                push_md_inline_links(text, out, already_emitted);
+            let body = trimmed[hash_count + 1..].trim();
+            if !body.is_empty() {
+                let (plain, md, has_inline_link) =
+                    convert_md_inline_for_display(body, already_emitted, true);
+                let mut blk = RichBlock::simple(RichBlockKind::Heading, plain);
+                blk.inline_md = Some(md);
+                blk.heading_level = hash_count as u8;
+                blk.has_inline_link = has_inline_link;
+                out.push(blk);
                 continue;
             }
         }
         if let Some(q) = trimmed.strip_prefix("> ").or_else(|| (trimmed == ">").then_some("")) {
             let qt = q.trim();
             if !qt.is_empty() {
-                out.push(RichBlock {
-                    kind: RichBlockKind::Quote,
-                    text: qt.to_owned(),
-                    url: None,
-                    image_index: None,
-                    heading_level: 0,
-                });
-                push_md_inline_links(qt, out, already_emitted);
+                let (plain, md, has_inline_link) =
+                    convert_md_inline_for_display(qt, already_emitted, true);
+                let mut blk = RichBlock::simple(RichBlockKind::Quote, plain);
+                blk.inline_md = Some(md);
+                blk.has_inline_link = has_inline_link;
+                out.push(blk);
                 continue;
             }
         }
         if let Some(item) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
-            .or_else(|| {
-                let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
-                if digits > 0 && digits <= 3 && trimmed[digits..].starts_with(". ") {
-                    Some(&trimmed[digits + 2..])
-                } else {
-                    None
-                }
-            })
         {
             let it = item.trim();
             if !it.is_empty() {
-                out.push(RichBlock {
-                    kind: RichBlockKind::ListItem,
-                    text: it.to_owned(),
-                    url: None,
-                    image_index: None,
-                    heading_level: 0,
-                });
-                push_md_inline_links(it, out, already_emitted);
+                if let Some((checked, task_body)) = strip_task_prefix(it) {
+                    let (plain, md, has_inline_link) =
+                        convert_md_inline_for_display(task_body.trim(), already_emitted, true);
+                    let mut blk = RichBlock::simple(RichBlockKind::TaskItem, plain);
+                    blk.inline_md = Some(md);
+                    blk.task_checked = checked;
+                    blk.has_inline_link = has_inline_link;
+                    out.push(blk);
+                    continue;
+                }
+                if let Some((label, url)) = parse_standalone_md_link(it)
+                    && already_emitted.insert(url.to_ascii_lowercase())
+                {
+                    let mut blk = RichBlock::simple(RichBlockKind::Link, label);
+                    blk.url = Some(url);
+                    out.push(blk);
+                    continue;
+                }
+                let (plain, md, has_inline_link) =
+                    convert_md_inline_for_display(it, already_emitted, true);
+                let mut blk = RichBlock::simple(RichBlockKind::ListItem, plain);
+                blk.inline_md = Some(md);
+                blk.has_inline_link = has_inline_link;
+                out.push(blk);
+                continue;
+            }
+        }
+        let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 && digits <= 4 && trimmed[digits..].starts_with(". ") {
+            let num = trimmed[..digits].parse::<u32>().unwrap_or(1);
+            let it = trimmed[digits + 2..].trim();
+            if !it.is_empty() {
+                let (plain, md, has_inline_link) =
+                    convert_md_inline_for_display(it, already_emitted, true);
+                let mut blk = RichBlock::simple(RichBlockKind::OrderedListItem, plain);
+                blk.inline_md = Some(md);
+                blk.list_index = num;
+                blk.has_inline_link = has_inline_link;
+                out.push(blk);
                 continue;
             }
         }
@@ -1670,40 +1947,263 @@ fn parse_markdown_plain_into(
                 if url_lower.starts_with("http://") || url_lower.starts_with("https://") {
                     let alt = trimmed[2..mid_idx].trim();
                     if already_emitted.insert(url_lower) {
-                        out.push(RichBlock {
-                            kind: RichBlockKind::MediaLink,
-                            text: if alt.is_empty() {
-                                format!("[IMG] {url}")
-                            } else {
-                                format!("[IMG] {alt}")
-                            },
-                            url: Some(url.to_owned()),
-                            image_index: None,
-                            heading_level: 0,
-                        });
+                        let label = if alt.is_empty() {
+                            format!("[IMG] {url}")
+                        } else {
+                            format!("[IMG] {alt}")
+                        };
+                        let mut blk = RichBlock::simple(RichBlockKind::MediaLink, label);
+                        blk.url = Some(url.to_owned());
+                        out.push(blk);
                     }
                     continue;
                 }
             }
         }
-        let cleaned = trimmed.replace('`', "");
-        out.push(RichBlock {
-            kind: RichBlockKind::Paragraph,
-            text: cleaned,
-            url: None,
-            image_index: None,
-            heading_level: 0,
-        });
-        push_md_inline_links(trimmed, out, already_emitted);
+        if let Some((label, url)) = parse_standalone_md_link(trimmed) {
+            if already_emitted.insert(url.to_ascii_lowercase()) {
+                let mut blk = RichBlock::simple(RichBlockKind::Link, label);
+                blk.url = Some(url);
+                out.push(blk);
+            }
+            continue;
+        }
+        let (plain, md, has_inline_link) =
+            convert_md_inline_for_display(trimmed, already_emitted, true);
+        let mut blk = RichBlock::simple(RichBlockKind::Paragraph, plain);
+        blk.inline_md = Some(md);
+        blk.has_inline_link = has_inline_link;
+        out.push(blk);
     }
-    if in_fence && !code_lines.is_empty() && out.len() < 48 {
-        out.push(RichBlock {
-            kind: RichBlockKind::Code,
-            text: code_lines.join("\n"),
-            url: None,
-            image_index: None,
+    if in_fence && !code_lines.is_empty() && out.len() < MAX_RICH_BLOCKS {
+        out.push(RichBlock::simple(RichBlockKind::Code, code_lines.join("\n")));
+    }
+}
+
+struct HtmlBlockState {
+    text_buf: String,
+    md_buf: String,
+    heading_level: u8,
+    in_quote: bool,
+    in_pre: bool,
+    in_li: bool,
+    li_order: u32,
+    link_count: u32,
+    has_nonlink_text: bool,
+    last_link: Option<(String, String)>,
+}
+
+impl HtmlBlockState {
+    fn new() -> Self {
+        Self {
+            text_buf: String::new(),
+            md_buf: String::new(),
             heading_level: 0,
-        });
+            in_quote: false,
+            in_pre: false,
+            in_li: false,
+            li_order: 0,
+            link_count: 0,
+            has_nonlink_text: false,
+            last_link: None,
+        }
+    }
+
+    fn push_raw_text(&mut self, raw: &str) {
+        let decoded = unescape_basic_html_entities(raw);
+        if self.in_pre {
+            self.text_buf.push_str(&decoded);
+            return;
+        }
+        if decoded.chars().any(|c| !c.is_whitespace()) {
+            self.has_nonlink_text = true;
+        }
+        let at_start = self.md_buf.is_empty();
+        self.text_buf.push_str(&decoded);
+        self.md_buf.push_str(&escape_styled_md_plain(&decoded, at_start));
+    }
+
+    fn flush(
+        &mut self,
+        out: &mut Vec<RichBlock>,
+        emitted_urls: &mut std::collections::HashSet<String>,
+    ) {
+        if out.len() >= MAX_RICH_BLOCKS {
+            self.text_buf.clear();
+            self.md_buf.clear();
+            self.link_count = 0;
+            self.has_nonlink_text = false;
+            self.last_link = None;
+            return;
+        }
+        let text_raw = std::mem::take(&mut self.text_buf);
+        let md_raw = std::mem::take(&mut self.md_buf);
+        let link_count = std::mem::take(&mut self.link_count);
+        let has_nonlink_text = std::mem::take(&mut self.has_nonlink_text);
+        let last_link = self.last_link.take();
+
+        let trimmed = if self.in_pre {
+            text_raw.trim_matches('\n').to_owned()
+        } else {
+            text_raw.trim().to_owned()
+        };
+        if trimmed.is_empty() {
+            return;
+        }
+
+        // Standalone link (entire paragraph or list item contains only one link)
+        if !self.in_pre
+            && self.heading_level == 0
+            && !self.in_quote
+            && link_count == 1
+            && !has_nonlink_text
+            && let Some((url, label)) = last_link
+        {
+            let clean_label = label.trim();
+            let mut blk = RichBlock::simple(
+                RichBlockKind::Link,
+                if clean_label.is_empty() {
+                    url.clone()
+                } else {
+                    clean_label.to_owned()
+                },
+            );
+            blk.url = Some(url);
+            out.push(blk);
+            return;
+        }
+
+        if !self.in_pre && self.heading_level == 0 && !self.in_quote && !self.in_li && link_count == 0
+        {
+            let first_line = trimmed.lines().next().unwrap_or("");
+            if first_line.starts_with('#')
+                || first_line.starts_with("> ")
+                || first_line.starts_with("- ")
+                || first_line.starts_with("* ")
+                || first_line.starts_with("```")
+            {
+                parse_markdown_plain_into(&trimmed, out, emitted_urls);
+                return;
+            }
+        }
+
+        if self.in_pre {
+            out.push(RichBlock::simple(RichBlockKind::Code, trimmed));
+            return;
+        }
+
+        let mut md_trimmed = md_raw.trim().to_owned();
+        if self.in_li {
+            if let Some((checked, task_text)) = strip_task_prefix(&trimmed) {
+                let md_body = strip_task_prefix(&md_trimmed)
+                    .map_or_else(|| escape_styled_md_plain(task_text, true), |(_, rest)| rest.to_owned());
+                let mut blk = RichBlock::simple(RichBlockKind::TaskItem, task_text.trim().to_owned());
+                blk.inline_md = Some(md_body.trim().to_owned());
+                blk.task_checked = checked;
+                blk.has_inline_link = link_count > 0;
+                out.push(blk);
+                return;
+            }
+            if self.li_order > 0 {
+                let mut blk = RichBlock::simple(RichBlockKind::OrderedListItem, trimmed.clone());
+                blk.inline_md = Some(md_trimmed);
+                blk.list_index = self.li_order;
+                blk.has_inline_link = link_count > 0;
+                out.push(blk);
+                return;
+            }
+        }
+
+        // Convert bare URLs inside plain HTML text nodes when no explicit <a> tag was present.
+        let mut has_inline_link = link_count > 0;
+        if link_count == 0 {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.contains("https://") || lower.contains("http://") || lower.contains("mumble://")
+            {
+                if let Some((label, url)) = parse_standalone_md_link(&trimmed)
+                    && emitted_urls.insert(url.to_ascii_lowercase())
+                {
+                    let mut blk = RichBlock::simple(RichBlockKind::Link, label);
+                    blk.url = Some(url);
+                    out.push(blk);
+                    return;
+                }
+                let mut out_md = String::new();
+                let mut cursor = 0usize;
+                let mut found_bare = false;
+                while cursor < trimmed.len() {
+                    let rest_lower = &lower[cursor..];
+                    let Some(rel) = ["https://", "http://", "mumble://"]
+                        .iter()
+                        .filter_map(|s| rest_lower.find(s))
+                        .min()
+                    else {
+                        out_md.push_str(&escape_styled_md_plain(&trimmed[cursor..], cursor == 0));
+                        break;
+                    };
+                    let url_start = cursor + rel;
+                    let prev_is_alnum = url_start > cursor
+                        && trimmed[..url_start]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_ascii_alphanumeric());
+                    if prev_is_alnum {
+                        out_md.push_str(&escape_styled_md_plain(&trimmed[cursor..url_start + 1], cursor == 0));
+                        cursor = url_start + 1;
+                        continue;
+                    }
+                    let raw_end = trimmed[url_start..]
+                        .char_indices()
+                        .find(|&(_, c)| is_bare_url_stop(c))
+                        .map_or(trimmed.len(), |(r, _)| url_start + r);
+                    let slice = &trimmed[url_start..raw_end];
+                    let trimmed_len = slice
+                        .char_indices()
+                        .rev()
+                        .find(|&(_, c)| !matches!(c, '.' | ',' | '!' | '?' | ':' | ';' | ')' | ']'))
+                        .map_or(0, |(r, c)| r + c.len_utf8());
+                    let core = &slice[..trimmed_len];
+                    let trail = &slice[trimmed_len..];
+                    out_md.push_str(&escape_styled_md_plain(&trimmed[cursor..url_start], cursor == 0));
+                    if is_supported_link_url(core) {
+                        out_md.push('[');
+                        out_md.push_str(&escape_styled_link_label(core));
+                        out_md.push_str("](");
+                        out_md.push_str(&escape_styled_link_url(core));
+                        out_md.push(')');
+                        emitted_urls.insert(core.to_ascii_lowercase());
+                        found_bare = true;
+                        has_inline_link = true;
+                    } else {
+                        out_md.push_str(&escape_styled_md_plain(core, false));
+                    }
+                    if !trail.is_empty() {
+                        out_md.push_str(&escape_styled_md_plain(trail, false));
+                    }
+                    cursor = raw_end.max(url_start + 1);
+                }
+                if found_bare && !md_raw.contains("**") && !md_raw.contains('*') && !md_raw.contains('`') && !md_raw.contains("~~") && !md_raw.contains("<u>") {
+                    md_trimmed = out_md;
+                } else if found_bare {
+                    push_bare_links_for_text(&trimmed, out, emitted_urls);
+                }
+            }
+        }
+
+        let kind = if self.heading_level > 0 {
+            RichBlockKind::Heading
+        } else if self.in_quote {
+            RichBlockKind::Quote
+        } else if self.in_li {
+            RichBlockKind::ListItem
+        } else {
+            RichBlockKind::Paragraph
+        };
+        let mut blk = RichBlock::simple(kind, trimmed);
+        blk.inline_md = Some(md_trimmed);
+        blk.heading_level = self.heading_level;
+        blk.has_inline_link = has_inline_link;
+        out.push(blk);
     }
 }
 
@@ -1723,79 +2223,20 @@ pub fn parse_rich_markdown_blocks(
     if !input.is_empty() && !looks_like_html {
         parse_markdown_plain_into(input, &mut out, &mut emitted_urls);
     } else if !input.is_empty() {
-        let mut text_buf = String::new();
+        let mut st = HtmlBlockState::new();
         let mut skip_block: Option<&'static str> = None;
-        let mut heading_level: u8 = 0;
-        let mut in_quote = false;
-        let mut in_pre = false;
-        let mut in_li = false;
+        let mut list_stack: Vec<Option<u32>> = Vec::new();
         let mut active_link: Option<(String, String)> = None;
 
-        let flush = |text_buf: &mut String,
-                     out: &mut Vec<RichBlock>,
-                     emitted_urls: &mut std::collections::HashSet<String>,
-                     heading_level: u8,
-                     in_quote: bool,
-                     in_pre: bool,
-                     in_li: bool| {
-            if out.len() >= 48 {
-                text_buf.clear();
-                return;
-            }
-            let decoded = unescape_basic_html_entities(text_buf);
-            text_buf.clear();
-            let trimmed = if in_pre {
-                decoded.trim_matches('\n').to_owned()
-            } else {
-                decoded.trim().to_owned()
-            };
-            if trimmed.is_empty() {
-                return;
-            }
-            if !in_pre && heading_level == 0 && !in_quote && !in_li {
-                let first_line = trimmed.lines().next().unwrap_or("");
-                if first_line.starts_with('#')
-                    || first_line.starts_with("> ")
-                    || first_line.starts_with("- ")
-                    || first_line.starts_with("* ")
-                    || first_line.starts_with("```")
-                {
-                    parse_markdown_plain_into(&trimmed, out, emitted_urls);
-                    return;
-                }
-            }
-            let kind = if in_pre {
-                RichBlockKind::Code
-            } else if heading_level > 0 {
-                RichBlockKind::Heading
-            } else if in_quote {
-                RichBlockKind::Quote
-            } else if in_li {
-                RichBlockKind::ListItem
-            } else {
-                RichBlockKind::Paragraph
-            };
-            out.push(RichBlock {
-                kind,
-                text: trimmed.clone(),
-                url: None,
-                image_index: None,
-                heading_level,
-            });
-            if !in_pre {
-                push_bare_links_for_text(&trimmed, out, emitted_urls);
-            }
-        };
-
         let mut i = 0usize;
-        while i < input.len() && out.len() < 48 {
+        while i < input.len() && out.len() < MAX_RICH_BLOCKS {
             if let Some(rel_lt) = input[i..].find('<') {
                 if skip_block.is_none() && rel_lt > 0 {
                     let chunk = &input[i..i + rel_lt];
                     if let Some((_, ref mut label)) = active_link {
                         label.push_str(&unescape_basic_html_entities(chunk));
                     } else {
-                        text_buf.push_str(chunk);
+                        st.push_raw_text(chunk);
                     }
                 }
                 let lt_idx = i + rel_lt;
@@ -1815,66 +2256,115 @@ pub fn parse_rich_markdown_blocks(
                     }
 
                     if html_tag_is(&t, "style") && !t.ends_with('/') {
-                        flush(&mut text_buf, &mut out, &mut emitted_urls, heading_level, in_quote, in_pre, in_li);
+                        st.flush(&mut out, &mut emitted_urls);
                         skip_block = Some("/style");
                     } else if html_tag_is(&t, "script") && !t.ends_with('/') {
-                        flush(&mut text_buf, &mut out, &mut emitted_urls, heading_level, in_quote, in_pre, in_li);
+                        st.flush(&mut out, &mut emitted_urls);
                         skip_block = Some("/script");
                     } else if let Some(lvl) = ["h1", "h2", "h3", "h4", "h5", "h6"]
                         .iter()
                         .position(|h| html_tag_is(&t, h))
                     {
-                        flush(&mut text_buf, &mut out, &mut emitted_urls, heading_level, in_quote, in_pre, in_li);
-                        heading_level = (lvl + 1) as u8;
+                        st.flush(&mut out, &mut emitted_urls);
+                        st.heading_level = (lvl + 1) as u8;
                     } else if ["/h1", "/h2", "/h3", "/h4", "/h5", "/h6"]
                         .iter()
                         .any(|h| html_tag_is(&t, h))
                     {
-                        flush(&mut text_buf, &mut out, &mut emitted_urls, heading_level, in_quote, in_pre, in_li);
-                        heading_level = 0;
+                        st.flush(&mut out, &mut emitted_urls);
+                        st.heading_level = 0;
                     } else if html_tag_is(&t, "blockquote") {
-                        flush(&mut text_buf, &mut out, &mut emitted_urls, heading_level, in_quote, in_pre, in_li);
-                        in_quote = true;
+                        st.flush(&mut out, &mut emitted_urls);
+                        st.in_quote = true;
                     } else if html_tag_is(&t, "/blockquote") {
-                        flush(&mut text_buf, &mut out, &mut emitted_urls, heading_level, in_quote, in_pre, in_li);
-                        in_quote = false;
+                        st.flush(&mut out, &mut emitted_urls);
+                        st.in_quote = false;
                     } else if html_tag_is(&t, "pre") {
-                        flush(&mut text_buf, &mut out, &mut emitted_urls, heading_level, in_quote, in_pre, in_li);
-                        in_pre = true;
+                        st.flush(&mut out, &mut emitted_urls);
+                        st.in_pre = true;
                     } else if html_tag_is(&t, "/pre") {
-                        flush(&mut text_buf, &mut out, &mut emitted_urls, heading_level, in_quote, in_pre, in_li);
-                        in_pre = false;
+                        st.flush(&mut out, &mut emitted_urls);
+                        st.in_pre = false;
+                    } else if html_tag_is(&t, "ul") {
+                        st.flush(&mut out, &mut emitted_urls);
+                        list_stack.push(None);
+                    } else if html_tag_is(&t, "/ul") {
+                        st.flush(&mut out, &mut emitted_urls);
+                        list_stack.pop();
+                    } else if html_tag_is(&t, "ol") {
+                        st.flush(&mut out, &mut emitted_urls);
+                        list_stack.push(Some(1));
+                    } else if html_tag_is(&t, "/ol") {
+                        st.flush(&mut out, &mut emitted_urls);
+                        list_stack.pop();
                     } else if html_tag_is(&t, "li") {
-                        flush(&mut text_buf, &mut out, &mut emitted_urls, heading_level, in_quote, in_pre, in_li);
-                        in_li = true;
+                        st.flush(&mut out, &mut emitted_urls);
+                        st.in_li = true;
+                        st.li_order = match list_stack.last_mut() {
+                            Some(Some(n)) => {
+                                let cur = *n;
+                                *n += 1;
+                                cur
+                            }
+                            _ => 0,
+                        };
                     } else if html_tag_is(&t, "/li") {
-                        flush(&mut text_buf, &mut out, &mut emitted_urls, heading_level, in_quote, in_pre, in_li);
-                        in_li = false;
+                        st.flush(&mut out, &mut emitted_urls);
+                        st.in_li = false;
+                        st.li_order = 0;
                     } else if html_tag_is(&t, "hr") {
-                        flush(&mut text_buf, &mut out, &mut emitted_urls, heading_level, in_quote, in_pre, in_li);
-                        if out.len() < 48 {
-                            out.push(RichBlock {
-                                kind: RichBlockKind::Rule,
-                                text: String::new(),
-                                url: None,
-                                image_index: None,
-                                heading_level: 0,
-                            });
+                        st.flush(&mut out, &mut emitted_urls);
+                        if out.len() < MAX_RICH_BLOCKS {
+                            out.push(RichBlock::simple(RichBlockKind::Rule, String::new()));
                         }
                     } else if html_tag_is(&t, "br") {
-                        if in_pre {
-                            text_buf.push('\n');
+                        if st.in_pre {
+                            st.text_buf.push('\n');
                         } else {
-                            flush(&mut text_buf, &mut out, &mut emitted_urls, heading_level, in_quote, in_pre, in_li);
+                            st.flush(&mut out, &mut emitted_urls);
                         }
                     } else if html_tag_is(&t, "p")
                         || html_tag_is(&t, "/p")
                         || html_tag_is(&t, "div")
                         || html_tag_is(&t, "/div")
                     {
-                        flush(&mut text_buf, &mut out, &mut emitted_urls, heading_level, in_quote, in_pre, in_li);
+                        st.flush(&mut out, &mut emitted_urls);
+                    } else if (html_tag_is(&t, "b")
+                        || html_tag_is(&t, "/b")
+                        || html_tag_is(&t, "strong")
+                        || html_tag_is(&t, "/strong"))
+                        && !st.in_pre
+                        && active_link.is_none()
+                    {
+                        st.md_buf.push_str("**");
+                    } else if (html_tag_is(&t, "i")
+                        || html_tag_is(&t, "/i")
+                        || html_tag_is(&t, "em")
+                        || html_tag_is(&t, "/em"))
+                        && !st.in_pre
+                        && active_link.is_none()
+                    {
+                        st.md_buf.push('*');
+                    } else if (html_tag_is(&t, "del")
+                        || html_tag_is(&t, "/del")
+                        || html_tag_is(&t, "s")
+                        || html_tag_is(&t, "/s")
+                        || html_tag_is(&t, "strike")
+                        || html_tag_is(&t, "/strike"))
+                        && !st.in_pre
+                        && active_link.is_none()
+                    {
+                        st.md_buf.push_str("~~");
+                    } else if html_tag_is(&t, "u") && !st.in_pre && active_link.is_none() {
+                        st.md_buf.push_str("<u>");
+                    } else if html_tag_is(&t, "/u") && !st.in_pre && active_link.is_none() {
+                        st.md_buf.push_str("</u>");
+                    } else if (html_tag_is(&t, "code") || html_tag_is(&t, "/code"))
+                        && !st.in_pre
+                        && active_link.is_none()
+                    {
+                        st.md_buf.push('`');
                     } else if html_tag_is(&t, "a") {
-                        flush(&mut text_buf, &mut out, &mut emitted_urls, heading_level, in_quote, in_pre, in_li);
                         if let Some(url) = extract_tag_attr(tag_orig, &tag_orig_lower, "href")
                             && is_supported_link_url(&url)
                         {
@@ -1882,42 +2372,39 @@ pub fn parse_rich_markdown_blocks(
                         }
                     } else if html_tag_is(&t, "/a") {
                         if let Some((url, label)) = active_link.take()
-                            && out.len() < 48
                             && emitted_urls.insert(url.to_ascii_lowercase())
                         {
                             let clean_label = label.trim();
-                            out.push(RichBlock {
-                                kind: RichBlockKind::Link,
-                                text: if clean_label.is_empty() {
-                                    url.clone()
-                                } else {
-                                    clean_label.to_owned()
-                                },
-                                url: Some(url),
-                                image_index: None,
-                                heading_level: 0,
-                            });
+                            let display = if clean_label.is_empty() {
+                                url.clone()
+                            } else {
+                                clean_label.to_owned()
+                            };
+                            st.text_buf.push_str(&display);
+                            st.md_buf.push('[');
+                            st.md_buf.push_str(&escape_styled_link_label(&display));
+                            st.md_buf.push_str("](");
+                            st.md_buf.push_str(&escape_styled_link_url(&url));
+                            st.md_buf.push(')');
+                            st.link_count += 1;
+                            st.last_link = Some((url, display));
                         }
                     } else if html_tag_is(&t, "img") {
-                        flush(&mut text_buf, &mut out, &mut emitted_urls, heading_level, in_quote, in_pre, in_li);
+                        st.flush(&mut out, &mut emitted_urls);
                         if let Some(src) = extract_tag_attr(tag_orig, &tag_orig_lower, "src") {
                             let src_lower = src.to_ascii_lowercase();
                             if src_lower.starts_with("data:image/") {
-                                if next_img_idx < image_count && out.len() < 48 {
+                                if next_img_idx < image_count && out.len() < MAX_RICH_BLOCKS {
                                     let alt = extract_tag_attr(tag_orig, &tag_orig_lower, "alt")
                                         .unwrap_or_default();
-                                    out.push(RichBlock {
-                                        kind: RichBlockKind::Image,
-                                        text: alt,
-                                        url: None,
-                                        image_index: Some(next_img_idx),
-                                        heading_level: 0,
-                                    });
+                                    let mut blk = RichBlock::simple(RichBlockKind::Image, alt);
+                                    blk.image_index = Some(next_img_idx);
+                                    out.push(blk);
                                 }
                                 next_img_idx += 1;
                             } else if ((src_lower.starts_with("http://") && src.len() > 7)
                                 || (src_lower.starts_with("https://") && src.len() > 8))
-                                && out.len() < 48
+                                && out.len() < MAX_RICH_BLOCKS
                                 && emitted_urls.insert(src_lower)
                             {
                                 let alt = extract_tag_attr(tag_orig, &tag_orig_lower, "alt")
@@ -1927,34 +2414,29 @@ pub fn parse_rich_markdown_blocks(
                                 } else {
                                     format!("[IMG] {alt}")
                                 };
-                                out.push(RichBlock {
-                                    kind: RichBlockKind::MediaLink,
-                                    text: label,
-                                    url: Some(src),
-                                    image_index: None,
-                                    heading_level: 0,
-                                });
+                                let mut blk = RichBlock::simple(RichBlockKind::MediaLink, label);
+                                blk.url = Some(src);
+                                out.push(blk);
                             }
                         }
                     } else if html_tag_is(&t, "video")
                         || html_tag_is(&t, "audio")
                         || html_tag_is(&t, "source")
                     {
-                        flush(&mut text_buf, &mut out, &mut emitted_urls, heading_level, in_quote, in_pre, in_li);
+                        st.flush(&mut out, &mut emitted_urls);
                         if let Some(src) = extract_tag_attr(tag_orig, &tag_orig_lower, "src") {
                             let src_lower = src.to_ascii_lowercase();
                             if ((src_lower.starts_with("http://") && src.len() > 7)
                                 || (src_lower.starts_with("https://") && src.len() > 8))
-                                && out.len() < 48
+                                && out.len() < MAX_RICH_BLOCKS
                                 && emitted_urls.insert(src_lower)
                             {
-                                out.push(RichBlock {
-                                    kind: RichBlockKind::MediaLink,
-                                    text: format!("[Media] {src}"),
-                                    url: Some(src),
-                                    image_index: None,
-                                    heading_level: 0,
-                                });
+                                let mut blk = RichBlock::simple(
+                                    RichBlockKind::MediaLink,
+                                    format!("[Media] {src}"),
+                                );
+                                blk.url = Some(src);
+                                out.push(blk);
                             }
                         }
                     }
@@ -1963,7 +2445,7 @@ pub fn parse_rich_markdown_blocks(
                         if let Some((_, ref mut label)) = active_link {
                             label.push('<');
                         } else {
-                            text_buf.push('<');
+                            st.push_raw_text("<");
                         }
                     }
                     i = lt_idx + 1;
@@ -1973,52 +2455,43 @@ pub fn parse_rich_markdown_blocks(
                     if let Some((_, ref mut label)) = active_link {
                         label.push_str(&unescape_basic_html_entities(&input[i..]));
                     } else {
-                        text_buf.push_str(&input[i..]);
+                        st.push_raw_text(&input[i..]);
                     }
                 }
                 break;
             }
         }
         if let Some((url, label)) = active_link.take()
-            && out.len() < 48
             && emitted_urls.insert(url.to_ascii_lowercase())
         {
             let clean_label = label.trim();
-            out.push(RichBlock {
-                kind: RichBlockKind::Link,
-                text: if clean_label.is_empty() {
-                    url.clone()
-                } else {
-                    clean_label.to_owned()
-                },
-                url: Some(url),
-                image_index: None,
-                heading_level: 0,
-            });
+            let display = if clean_label.is_empty() {
+                url.clone()
+            } else {
+                clean_label.to_owned()
+            };
+            st.text_buf.push_str(&display);
+            st.md_buf.push('[');
+            st.md_buf.push_str(&escape_styled_link_label(&display));
+            st.md_buf.push_str("](");
+            st.md_buf.push_str(&escape_styled_link_url(&url));
+            st.md_buf.push(')');
+            st.link_count += 1;
+            st.last_link = Some((url, display));
         }
-        flush(&mut text_buf, &mut out, &mut emitted_urls, heading_level, in_quote, in_pre, in_li);
+        st.flush(&mut out, &mut emitted_urls);
     }
 
-    while next_img_idx < image_count && out.len() < 48 {
-        out.push(RichBlock {
-            kind: RichBlockKind::Image,
-            text: String::new(),
-            url: None,
-            image_index: Some(next_img_idx),
-            heading_level: 0,
-        });
+    while next_img_idx < image_count && out.len() < MAX_RICH_BLOCKS {
+        let mut blk = RichBlock::simple(RichBlockKind::Image, String::new());
+        blk.image_index = Some(next_img_idx);
+        out.push(blk);
         next_img_idx += 1;
     }
 
     if let Some(note) = local_note.map(str::trim).filter(|s| !s.is_empty()) {
-        if !out.is_empty() && out.len() < 48 {
-            out.push(RichBlock {
-                kind: RichBlockKind::Rule,
-                text: String::new(),
-                url: None,
-                image_index: None,
-                heading_level: 0,
-            });
+        if !out.is_empty() && out.len() < MAX_RICH_BLOCKS {
+            out.push(RichBlock::simple(RichBlockKind::Rule, String::new()));
         }
         parse_markdown_plain_into(note, &mut out, &mut emitted_urls);
     }
@@ -2543,6 +3016,23 @@ pub fn html_to_rich_markdown(html: &str) -> String {
                         out.push('*');
                     }
                 }
+                "del" | "s" | "strike" => {
+                    if link_href.is_some() {
+                        link_text.push_str("~~");
+                    } else {
+                        ensure_quote_prefix(&mut out, &mut line_start, in_quote, in_pre);
+                        out.push_str("~~");
+                    }
+                }
+                "u" => {
+                    let tag = if is_close { "</u>" } else { "<u>" };
+                    if link_href.is_some() {
+                        link_text.push_str(tag);
+                    } else {
+                        ensure_quote_prefix(&mut out, &mut line_start, in_quote, in_pre);
+                        out.push_str(tag);
+                    }
+                }
                 "ul" => {
                     if is_close {
                         list_stack.pop();
@@ -2675,9 +3165,25 @@ pub fn html_to_rich_markdown(html: &str) -> String {
         }
     }
 
+    let mut in_fence_post = false;
     unescape_basic_html_entities(&out)
         .lines()
-        .map(|l| l.trim_end_matches([' ', '\t']))
+        .map(|raw_l| {
+            let l = raw_l.trim_end_matches([' ', '\t']);
+            if l.trim_start().starts_with("```") {
+                in_fence_post = !in_fence_post;
+                return l.to_owned();
+            }
+            if !in_fence_post {
+                if let Some(rest) = l.strip_prefix("- ☐ ") {
+                    return format!("- [ ] {rest}");
+                }
+                if let Some(rest) = l.strip_prefix("- ☑ ") {
+                    return format!("- [x] {rest}");
+                }
+            }
+            l.to_owned()
+        })
         .collect::<Vec<_>>()
         .join("\n")
         .trim()
@@ -2698,6 +3204,29 @@ fn format_markdown_inline_html(text: &str) -> String {
             out.push_str(&escape_html_text(&text[i + 1..i + 1 + rel_end]));
             out.push_str("</code>");
             i += rel_end + 2;
+            continue;
+        }
+        // Safe underline: <u>...</u>
+        if bytes[i] == b'<'
+            && text.len() - i >= 7
+            && bytes[i..i + 3].eq_ignore_ascii_case(b"<u>")
+            && let Some((close_rel, end_rel)) = find_closing_underline_tag(&text[i + 3..])
+        {
+            out.push_str("<u>");
+            out.push_str(&format_markdown_inline_html(&text[i + 3..i + 3 + close_rel]));
+            out.push_str("</u>");
+            i += 3 + end_rel;
+            continue;
+        }
+        // Strikethrough: ~~...~~
+        if text[i..].starts_with("~~")
+            && let Some(rel_end) = text[i + 2..].find("~~")
+            && rel_end > 0
+        {
+            out.push_str("<del>");
+            out.push_str(&format_markdown_inline_html(&text[i + 2..i + 2 + rel_end]));
+            out.push_str("</del>");
+            i += rel_end + 4;
             continue;
         }
         // Markdown image: ![alt](src)
@@ -2881,7 +3410,18 @@ pub fn rich_markdown_to_mumble_html(input: &str) -> String {
         out.push_str("<ul>");
         for item in items.drain(..) {
             out.push_str("<li>");
-            out.push_str(&format_markdown_inline_html(item));
+            if let Some(rest) = item.strip_prefix("[ ] ") {
+                out.push_str("☐ ");
+                out.push_str(&format_markdown_inline_html(rest));
+            } else if let Some(rest) = item
+                .strip_prefix("[x] ")
+                .or_else(|| item.strip_prefix("[X] "))
+            {
+                out.push_str("☑ ");
+                out.push_str(&format_markdown_inline_html(rest));
+            } else {
+                out.push_str(&format_markdown_inline_html(item));
+            }
             out.push_str("</li>");
         }
         out.push_str("</ul>");
@@ -3674,5 +4214,49 @@ mod tests {
         assert!(expanded_multi.contains("data:image/png;base64,TEN"));
         let stripped_html = strip_rich_editor_image_refs(multi_html, 1);
         assert_eq!(stripped_html, "<img src=\"rustle-img:10\"/>");
+    }
+
+    #[test]
+    fn rich_markdown_extended_syntax_and_inline_links_work() {
+        let md = "## Checklist\n\nIntro with **bold**, ~~old~~, <u>note</u>, and [Docs](https://mumble.info/docs).\n\n- [ ] Todo item\n- [x] Done item\n\n1. First step\n2. Second step\n\n[Standalone](https://github.com/Pycnocline/rustle)";
+        let html = rich_markdown_to_mumble_html(md);
+        assert!(html.contains("<h2>Checklist</h2>"));
+        assert!(html.contains("<del>old</del>"));
+        assert!(html.contains("<u>note</u>"));
+        assert!(html.contains("<li>☐ Todo item</li>"));
+        assert!(html.contains("<li>☑ Done item</li>"));
+        assert!(html.contains("<ol><li>First step</li><li>Second step</li></ol>"));
+
+        let back = html_to_rich_markdown(&html);
+        assert!(back.contains("~~old~~"));
+        assert!(back.contains("<u>note</u>"));
+        assert!(back.contains("- [ ] Todo item"));
+        assert!(back.contains("- [x] Done item"));
+        assert!(back.contains("1. First step"));
+        assert!(back.contains("2. Second step"));
+
+        let blocks = parse_rich_markdown_blocks(&html, None, 0);
+        let para = blocks
+            .iter()
+            .find(|b| b.kind == RichBlockKind::Paragraph)
+            .expect("intro paragraph");
+        assert!(para.has_inline_link);
+        let imd = para.inline_md.as_deref().unwrap_or("");
+        assert!(imd.contains("**bold**"), "got: {imd}");
+        assert!(imd.contains("~~old~~"), "got: {imd}");
+        assert!(imd.contains("<u>note</u>"), "got: {imd}");
+        assert!(imd.contains("[Docs](https://mumble.info/docs)"), "got: {imd}");
+        assert!(blocks.iter().any(|b| b.kind == RichBlockKind::TaskItem && !b.task_checked && b.text == "Todo item"));
+        assert!(blocks.iter().any(|b| b.kind == RichBlockKind::TaskItem && b.task_checked && b.text == "Done item"));
+        assert!(blocks.iter().any(|b| b.kind == RichBlockKind::OrderedListItem && b.list_index == 1 && b.text == "First step"));
+        assert!(blocks.iter().any(|b| b.kind == RichBlockKind::OrderedListItem && b.list_index == 2 && b.text == "Second step"));
+        assert!(blocks.iter().any(|b| b.kind == RichBlockKind::Link && b.url.as_deref() == Some("https://github.com/Pycnocline/rustle")));
+
+        // Plain Markdown parsing matches HTML parsing for inline/task/ordered blocks
+        let plain_blocks = parse_rich_markdown_blocks(md, None, 0);
+        assert!(plain_blocks.iter().any(|b| b.kind == RichBlockKind::Paragraph && b.has_inline_link));
+        assert!(plain_blocks.iter().any(|b| b.kind == RichBlockKind::TaskItem && b.task_checked));
+        assert!(plain_blocks.iter().any(|b| b.kind == RichBlockKind::OrderedListItem && b.list_index == 2));
+        assert!(plain_blocks.iter().any(|b| b.kind == RichBlockKind::Link && b.url.as_deref() == Some("https://github.com/Pycnocline/rustle")));
     }
 }

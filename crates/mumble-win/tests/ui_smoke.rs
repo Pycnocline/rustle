@@ -26,7 +26,7 @@ use mumble_core::{
 };
 use mumble_win::app_ui::{
     ChatSendTarget, DiagBarMeta, MeterCache, TreeDragAction, UiHostHooks,
-    apply_audio_preset_to_ui, apply_desc_format_snippet, bind_app_window,
+    apply_audio_preset_to_ui, bind_app_window,
     build_context_menu_for_channel, build_context_menu_for_user, evaluate_tree_drag_target,
     hit_test_tree_row_index, hotkey_idx_from_bind, is_channel_descendant, open_channel_modal,
     open_connect_modal, open_server_hub_modal, open_settings_modal, open_tofu_modal,
@@ -36,7 +36,7 @@ use mumble_win::app_ui::{
     sync_mic_monitor, sync_own_comment_preview, sync_server_hub_models, sync_settings_device_models,
     sync_structural, sync_user_modal_live, update_chat_target_ui,
 };
-use mumble_win::ui_modals::SettingsModalChoices;
+use mumble_win::ui_modals::{SettingsModalChoices, apply_desc_format_snippet};
 use mumble_win::{AppWindow, ComboPopup, I18n, RichHover, Theme, Tooltip, WindowDrag};
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, Model, PhysicalSize};
@@ -1229,6 +1229,21 @@ fn slint_ui_interactive_and_visual_screenshots() {
     let snap = build_rich_snapshot();
     let collapsed = HashSet::new();
     let empty_seen: HashMap<String, String> = HashMap::new();
+    let mut mixed_seen: HashMap<String, String> = HashMap::new();
+    if let Some((k, s)) = snap
+        .channels
+        .get(&2)
+        .and_then(mumble_win::app_ui::channel_comment_key_sig)
+    {
+        mixed_seen.insert(k, s);
+    }
+    if let Some((k, s)) = snap
+        .users
+        .get(&10)
+        .and_then(mumble_win::app_ui::user_comment_key_sig)
+    {
+        mixed_seen.insert(k, s);
+    }
     let empty_recent: HashSet<u32> = HashSet::new();
     let mut avatar_cache = HashMap::new();
     let mut last_chat_seq = 0u64;
@@ -1250,7 +1265,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         true,
         true,
         false,
-        &empty_seen,
+        &mixed_seen,
         &empty_recent,
         &mut last_chat_seq,
         &mut last_chat_zh,
@@ -1355,6 +1370,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert!(self_row.speaking);
     assert_eq!(self_row.talking_mode, 2);
     assert!(self_row.has_avatar_wash, "self row must have avatar wash");
+    assert!(
+        self_row.has_comment && !self_row.comment_unread,
+        "self user 10 comment must be marked read in mixed_seen"
+    );
     let alice_row = tree_vec
         .iter()
         .find(|r| !r.is_channel && r.id == 11)
@@ -1362,11 +1381,19 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert!(alice_row.speaking);
     assert_eq!(alice_row.talking_mode, 1);
     assert!(alice_row.has_avatar_wash, "alice row must have avatar wash");
+    assert!(
+        alice_row.has_comment && alice_row.comment_unread,
+        "alice user 11 comment must stay unread in mixed_seen"
+    );
     let ch1_row = tree_vec
         .iter()
         .find(|r| r.is_channel && r.id == 1)
         .expect("channel 1");
     assert!(ch1_row.is_current_channel);
+    assert!(
+        ch1_row.has_comment && ch1_row.comment_unread,
+        "channel 1 comment must stay unread in mixed_seen"
+    );
     assert!(!ch1_row.badges.contains('L') && !ch1_row.badges.contains('⇄'));
     let ch2_row = tree_vec
         .iter()
@@ -1375,6 +1402,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert!(ch2_row.is_listening);
     assert!(ch2_row.linked_to_current);
     assert!(ch2_row.has_links);
+    assert!(
+        ch2_row.has_comment && !ch2_row.comment_unread,
+        "channel 2 comment must be marked read in mixed_seen"
+    );
     assert!(!ch2_row.badges.contains('L') && !ch2_row.badges.contains('⇄'));
 
     let chat_model = app.get_chat_rows();
@@ -1393,6 +1424,14 @@ fn slint_ui_interactive_and_visual_screenshots() {
     // Screenshot 1: 01_main_light_zh.png (1000x680, Light, ZH, Stitch layout + wash avatars + meter + rich chat + URL pills)
     capture_and_save_png(&app, 1000, 680, "01_main_light_zh.png");
     assert_main_window_ui_alignment_and_radii(&app);
+
+    // Hover over read self user 10 row so its gray comment icon fades in
+    let self_hover_y = tree_row_center_y(&app, false, 10);
+    dispatch_hover(&app, 120.0, self_hover_y);
+    mock_elapsed_time(Duration::from_millis(160));
+    capture_and_save_png(&app, 1000, 680, "01i_tree_read_hover_light_zh.png");
+    app.window().dispatch_event(WindowEvent::PointerExited);
+    mock_elapsed_time(Duration::from_millis(160));
 
     // Stitch menu bar: 配置 dropdown, footer speaking-mode dropdown, compact mode + hide-empty
     app.set_bar_menu_x(250.0);
@@ -1503,7 +1542,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.invoke_apply_theme(false);
     app.invoke_apply_language(true);
     app.set_active_modal("update".into());
-    app.set_update_latest_version("1.3.1".into());
+    app.set_update_latest_version("1.4.2".into());
     app.set_update_can_install(true);
     app.set_update_check_state(5);
     app.set_update_progress_pct(64.0);
@@ -1514,7 +1553,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.invoke_apply_language(false);
     app.set_update_check_state(3);
     app.set_update_progress_pct(0.0);
-    app.set_update_check_text("Update available: v1.3.1. Click Update Now.".into());
+    app.set_update_check_text("Update available: v1.4.2. Click Update Now.".into());
     capture_and_save_png(&app, 1000, 680, "01h_update_available_dark_en.png");
 
     app.invoke_apply_language(true);
@@ -1537,7 +1576,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         true,
         true,
         true,
-        &empty_seen,
+        &mixed_seen,
         &empty_recent,
         &mut last_chat_seq,
         &mut last_chat_zh,
@@ -1831,6 +1870,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     );
     sync_diagnostics(&app, &snap.diagnostics, &meta_en_ok, &mut meter_cache);
     update_chat_target_ui(&app, &snap, ChatSendTarget::CurrentChannel, false);
+    mumble_win::ui_modals::sync_settings_server_limits(&app, &cfg, &snap, false, true);
     app.set_set_tab(4);
     assert!(!app.get_cert_sha256().is_empty());
     capture_and_save_png(&app, 1000, 680, "09_settings_profile_dark_en.png");
@@ -1838,6 +1878,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert_eq!(app.get_known_certs().row_count(), 2);
 
     app.invoke_apply_language(true);
+    mumble_win::ui_modals::sync_settings_server_limits(&app, &cfg, &snap, true, true);
     sync_structural(
         &app,
         &snap,
@@ -1949,7 +1990,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
             enroll_self_sim: 0.91,
             sample_frames: 400,
         });
-        open_settings_modal(&app, &vp_cfg, &snap.devices, &snap, &cert_tmp_dir);
+        let vp_choices = open_settings_modal(&app, &vp_cfg, &snap.devices, &snap, &cert_tmp_dir);
         app.set_set_tab(1);
         let mut vp_diag = mumble_core::AudioDiagnosticsSnapshot {
             tx_gate_rms_db: -24.0,
@@ -1968,6 +2009,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         sync_mic_monitor(&app, &vp_diag, true);
         app.invoke_apply_theme(true);
         app.invoke_apply_language(false);
+        mumble_win::ui_modals::sync_settings_choice_labels(&app, &vp_choices, false);
+        mumble_win::ui_modals::sync_settings_server_limits(&app, &vp_cfg, &snap, false, true);
         capture_and_save_png(&app, 1000, 680, "07e_settings_voiceprint_dark_en.png");
 
         // Restore clean default state for remaining assertions
@@ -2262,9 +2305,23 @@ fn slint_ui_interactive_and_visual_screenshots() {
         assert!(cpu_txt.contains("0.42x"), "got: {cpu_txt}");
         assert!(cpu_txt.contains("40 ms"), "got: {cpu_txt}");
         assert!(!cpu_txt.starts_with("运行状态："), "unexpected prefix: {cpu_txt}");
+        let compact_zh = app.get_set_tse_compact_summary();
+        assert!(
+            compact_zh.contains("CPU INT8") || compact_zh.contains("DirectML FP16"),
+            "unexpected compact summary: {compact_zh}"
+        );
+        assert!(
+            compact_zh.contains("缺少组件"),
+            "expected missing-assets tag in compact summary: {compact_zh}"
+        );
         capture_and_save_png(&app, 1000, 680, "07f_settings_tse_hybrid_light_zh.png");
 
-        // Scroll down to inspect VoxLock backend/chunk/mirror rows, asset card, and Denoise hint
+        // Open secondary Voiceprint Engine & Models sub-modal (Light ZH)
+        app.set_set_tse_manager_open(true);
+        capture_and_save_png(&app, 1000, 680, "07h_settings_tse_manager_light_zh.png");
+        app.set_set_tse_manager_open(false);
+
+        // Scroll down to inspect VoxLock summary row and Denoise/Quality rows
         app.window().dispatch_event(WindowEvent::PointerScrolled {
             position: slint::LogicalPosition::new(600.0, 420.0),
             delta_x: 0.0,
@@ -2316,6 +2373,18 @@ fn slint_ui_interactive_and_visual_screenshots() {
         app.invoke_apply_theme(true);
         app.invoke_apply_language(false);
         mumble_win::ui_modals::sync_settings_choice_labels(&app, &tse_choices, false);
+        mumble_win::ui_modals::sync_settings_server_limits(&app, &tse_cfg, &snap, false, true);
+        mumble_win::ui_modals::sync_tse_inventory_ui(
+            &app,
+            &cert_tmp_dir,
+            mumble_core::ConfigTseDevice::DirectMlFp16,
+            false,
+        );
+        let compact_en = app.get_set_tse_compact_summary();
+        assert!(
+            compact_en.contains("DirectML FP16"),
+            "unexpected English compact summary: {compact_en}"
+        );
         app.set_set_tx_idx(0);
         sync_mic_monitor(&app, &tse_diag, true);
         let dml_txt = app.get_set_tse_runtime_status();
@@ -2324,8 +2393,12 @@ fn slint_ui_interactive_and_visual_screenshots() {
         assert!(dml_txt.contains("overruns 2"), "got: {dml_txt}");
         assert!(!dml_txt.starts_with("Runtime: "), "unexpected prefix: {dml_txt}");
         capture_and_save_png(&app, 1000, 680, "07g_settings_tse_pure_dark_en.png");
+        app.set_set_tse_manager_open(true);
+        capture_and_save_png(&app, 1000, 680, "07i_settings_tse_manager_dark_en.png");
+        app.set_set_tse_manager_open(false);
         app.invoke_apply_language(true);
         mumble_win::ui_modals::sync_settings_choice_labels(&app, &tse_choices, true);
+        mumble_win::ui_modals::sync_settings_server_limits(&app, &tse_cfg, &snap, true, true);
     }
 
     // 5. User modal: screenshot 9 (Light ZH, avatar, 0..200% slider, Comfort Window, Ignore)
@@ -2462,7 +2535,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.set_cm_create_mode(false);
     app.set_cm_tab(1);
     let mut long_ch_html = format!(
-        "<h3>频道公告</h3><p>第一行说明</p><p><img src=\"{test_img_data_uri}\" alt=\"banner\"/></p><ul><li><b>重点</b>条目</li></ul><blockquote><p>引用提示</p></blockquote>"
+        "<h3>频道公告</h3><p>第一行 <b>粗体</b>、<i>斜体</i>、<del>旧规则</del>、<code>/status</code> 与 <a href=\"https://github.com/Pycnocline/rustle\">GitHub</a></p><p><img src=\"{test_img_data_uri}\" alt=\"banner\"/></p><ul><li><b>重点</b>条目</li></ul><ol><li>第一步</li><li>第二步</li></ol><ul><li>☐ 待完成</li><li>☑ 已完成</li></ul><blockquote><p>引用提示</p></blockquote>"
     );
     for i in 1..=22 {
         long_ch_html.push_str(&format!("<p>第 {i} 行频道规则：保持礼貌交流与清晰麦位。</p>"));
@@ -2470,10 +2543,12 @@ fn slint_ui_interactive_and_visual_screenshots() {
     populate_channel_edit_desc(&app, &long_ch_html, &mut cm_editor_images, &mut avatar_cache);
     assert!(!app.get_cm_edit_desc_html_mode(), "standard HTML with embedded image must open in Markdown mode");
     assert_eq!(app.get_cm_edit_images().row_count(), 1, "embedded image must populate thumbnail strip");
+    assert!(!app.get_cm_edit_desc_status_text().is_empty(), "editor status text must be populated");
     let populated_md = app.get_cm_edit_desc().to_string();
     assert!(populated_md.contains("rustle-img:1"), "expected rustle-img:1 token, got: {populated_md:?}");
     let with_snippet = apply_desc_format_snippet(&populated_md, "link", false, true);
     app.set_cm_edit_desc(with_snippet.into());
+    app.set_cm_edit_desc_view_mode(0);
     app.set_cm_edit_desc_preview(false);
     capture_and_save_png(&app, 960, 620, "10b_channel_edit_md_dark_zh.png");
     // Real mouse-wheel scroll test inside ChannelModal AppTextArea
@@ -2490,7 +2565,8 @@ fn slint_ui_interactive_and_visual_screenshots() {
         app.get_cm_edit_desc_scroll_y()
     );
     app.set_cm_edit_desc_scroll_y(0.0);
-    app.set_cm_edit_desc_preview(true);
+    app.set_cm_edit_desc_view_mode(1);
+    app.set_cm_edit_desc_preview(false);
     sync_channel_desc_preview(
         &app,
         app.get_cm_edit_desc().as_ref(),
@@ -2499,6 +2575,9 @@ fn slint_ui_interactive_and_visual_screenshots() {
         &mut cm_preview_images,
         &mut avatar_cache,
     );
+    capture_and_save_png(&app, 960, 620, "10f_channel_split_dark_zh.png");
+    app.set_cm_edit_desc_view_mode(2);
+    app.set_cm_edit_desc_preview(true);
     let cm_blocks = app.get_cm_edit_desc_preview_blocks();
     assert!(cm_blocks.row_count() > 5);
     assert!(
@@ -2507,7 +2586,26 @@ fn slint_ui_interactive_and_visual_screenshots() {
             .any(|b| b.kind == 7 && b.has_image && b.img_w > 0 && b.img_h > 0),
         "ChannelModal Markdown Preview must render embedded image block (kind == 7)"
     );
+    assert!(
+        (0..cm_blocks.row_count())
+            .filter_map(|i| cm_blocks.row_data(i))
+            .any(|b| b.has_inline_link),
+        "ChannelModal Markdown Preview must preserve inline links"
+    );
+    assert!(
+        (0..cm_blocks.row_count())
+            .filter_map(|i| cm_blocks.row_data(i))
+            .any(|b| b.kind == 9 && b.list_index == 2),
+        "ChannelModal Markdown Preview must render ordered list items (kind == 9)"
+    );
+    assert!(
+        (0..cm_blocks.row_count())
+            .filter_map(|i| cm_blocks.row_data(i))
+            .any(|b| b.kind == 10 && b.task_checked),
+        "ChannelModal Markdown Preview must render task items (kind == 10)"
+    );
     capture_and_save_png(&app, 960, 620, "10c_channel_preview_dark_zh.png");
+    app.set_cm_edit_desc_view_mode(0);
     app.set_cm_edit_desc_preview(false);
     // ACL tab loaded view
     app.set_cm_tab(2);
@@ -2598,12 +2696,13 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.invoke_apply_language(true);
     app.set_oc_loading(false);
     app.set_oc_has_saved(true);
+    app.set_oc_view_mode(0);
     app.set_oc_preview(false);
     app.set_oc_notice("已应用".into());
     let mut oc_editor_images: Vec<ExtractedRichImage> = Vec::new();
     let mut oc_preview_images = Vec::new();
     let mut long_oc_html = format!(
-        "<h3>关于我</h3><p>支持 <b>粗体</b>、<i>斜体</i> 与 <a href=\"https://github.com/Pycnocline/rustle\">项目主页</a></p><p><img src=\"{test_img_data_uri}\" alt=\"avatar-card\"/></p><ul><li>正在使用 Rustle 语音</li></ul><blockquote>欢迎随时私聊！</blockquote>"
+        "<h3>关于我</h3><p>支持 <b>粗体</b>、<i>斜体</i>、<del>删除线</del>、<code>Rust</code> 与 <a href=\"https://github.com/Pycnocline/rustle\">项目主页</a></p><p><img src=\"{test_img_data_uri}\" alt=\"avatar-card\"/></p><ul><li>正在使用 Rustle 语音</li></ul><ol><li>低延迟</li><li>高清晰度</li></ol><ul><li>☐ 录音检查</li><li>☑ 声纹已就绪</li></ul><blockquote>欢迎随时私聊！</blockquote>"
     );
     for i in 1..=20 {
         long_oc_html.push_str(&format!("<p>个人签名第 {i} 行：支持滚动与图文混排。</p>"));
@@ -2611,6 +2710,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     populate_own_comment_editor(&app, &long_oc_html, &mut oc_editor_images, &mut avatar_cache);
     assert!(!app.get_oc_html_mode(), "personal comment with embedded image must open in Markdown mode");
     assert_eq!(app.get_oc_images().row_count(), 1);
+    assert!(!app.get_oc_status_text().is_empty(), "comment editor status text must be populated");
     app.set_active_modal("own-comment".into());
     capture_and_save_png(&app, 960, 620, "11d_own_comment_light_zh.png");
     // Real mouse-wheel scroll test inside CommentModal AppTextArea
@@ -2627,10 +2727,22 @@ fn slint_ui_interactive_and_visual_screenshots() {
         app.get_oc_scroll_y()
     );
     app.set_oc_scroll_y(0.0);
+    app.set_oc_view_mode(1);
+    app.set_oc_preview(false);
+    sync_own_comment_preview(
+        &app,
+        app.get_oc_text().as_ref(),
+        false,
+        &oc_editor_images,
+        &mut oc_preview_images,
+        &mut avatar_cache,
+    );
+    capture_and_save_png(&app, 960, 620, "11f_own_comment_split_light_zh.png");
 
     app.invoke_apply_theme(true);
     app.invoke_apply_language(false);
     app.set_oc_notice("".into());
+    app.set_oc_view_mode(2);
     app.set_oc_preview(true);
     sync_own_comment_preview(
         &app,
@@ -2640,6 +2752,11 @@ fn slint_ui_interactive_and_visual_screenshots() {
         &mut oc_preview_images,
         &mut avatar_cache,
     );
+    assert!(
+        app.get_oc_status_text().contains("chars"),
+        "expected English status text after language switch, got {:?}",
+        app.get_oc_status_text()
+    );
     let oc_blocks = app.get_oc_preview_blocks();
     assert!(
         (0..oc_blocks.row_count())
@@ -2648,6 +2765,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         "CommentModal Markdown Preview must render embedded image block (kind == 7)"
     );
     capture_and_save_png(&app, 960, 620, "11e_own_comment_preview_dark_en.png");
+    app.set_oc_view_mode(0);
     app.set_oc_preview(false);
     app.invoke_close_modal();
 
@@ -3344,6 +3462,9 @@ fn slint_ui_interactive_and_visual_screenshots() {
             let mut saw_link = false;
             for bi in 0..blks.row_count() {
                 if let Some(b) = blks.row_data(bi) {
+                    if b.has_inline_link {
+                        saw_link = true;
+                    }
                     match b.kind {
                         0 => saw_heading = true,
                         1 => saw_quote = true,

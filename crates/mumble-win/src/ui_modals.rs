@@ -56,13 +56,13 @@ const TX_MODE_ZH: &[&str] = &["按键说话", "自由麦", "连续发送"];
 pub const VP_MODE_LABELS: &[&str] = &[
     "Off",
     "CAM++ Voiceprint Gate",
-    "VoxLock Causal TSE (Recommended)",
+    "VoxLock (Recommended)",
     "VoxLock + CAM++ Hybrid",
 ];
 const VP_MODE_ZH: &[&str] = &[
     "关闭",
     "CAM++ 声纹门控",
-    "VoxLock 因果声纹提取（推荐）",
+    "VoxLock 因果提取（推荐）",
     "VoxLock + CAM++ 联合模式",
 ];
 
@@ -72,9 +72,9 @@ pub const TSE_DEVICE_CHOICES: &[(ConfigTseDevice, &str)] = &[
     (ConfigTseDevice::DirectMlFp16, "GPU DirectML (FP16)"),
 ];
 const TSE_DEVICE_ZH: &[&str] = &[
-    "自动（优先 DirectML GPU，回退 CPU）",
-    "仅 CPU（INT8 量化）",
-    "GPU DirectML（FP16 加速）",
+    "自动（DirectML / CPU）",
+    "CPU（INT8 轻量）",
+    "GPU DirectML（FP16）",
 ];
 
 pub const TSE_CHUNK_CHOICES: &[(u8, &str)] = &[
@@ -721,6 +721,23 @@ pub fn sync_tse_inventory_ui(
     };
     let summary = format!("{rt_str} · {models_str} · {dml_str}{need_hint}");
     app.set_set_tse_assets_summary(summary.into());
+    let backend_tag = match device {
+        ConfigTseDevice::CpuInt8 => "CPU INT8",
+        ConfigTseDevice::DirectMlFp16 => "DirectML FP16",
+        ConfigTseDevice::Auto => {
+            if inv.recommended_pack_is_fp16(device) {
+                "DirectML FP16"
+            } else {
+                "CPU INT8"
+            }
+        }
+    };
+    let status_tag = if inv.is_ready_for_device(device) {
+        tr(zh, "已就绪", "Ready")
+    } else {
+        tr(zh, "缺少组件", "Setup needed")
+    };
+    app.set_set_tse_compact_summary(format!("{backend_tag} · {status_tag}").into());
     inv
 }
 
@@ -747,8 +764,8 @@ pub fn format_tse_runtime_status(
         .to_owned(),
         TseBackendStatus::MissingReference => tr(
             zh,
-            "缺少 3s 参考干声（请重新录制声纹）",
-            "Missing 3 s reference clip (re-enroll)",
+            "缺少 3s 参考音频（请重新录制声纹样本）",
+            "Missing 3 s reference audio (re-enroll voice sample)",
         )
         .to_owned(),
         TseBackendStatus::Loading => tr(
@@ -1028,6 +1045,32 @@ pub fn build_rich_block_models(
                 RichBlockKind::Link => 6,
                 RichBlockKind::Image => 7,
                 RichBlockKind::MediaLink => 8,
+                RichBlockKind::OrderedListItem => 9,
+                RichBlockKind::TaskItem => 10,
+            };
+            let styled = match blk.kind {
+                RichBlockKind::Heading
+                | RichBlockKind::Quote
+                | RichBlockKind::ListItem
+                | RichBlockKind::OrderedListItem
+                | RichBlockKind::TaskItem
+                | RichBlockKind::Paragraph => {
+                    let raw_md = blk.inline_md.as_deref().unwrap_or(&blk.text);
+                    let md_owned;
+                    let md = if blk.kind == RichBlockKind::Heading && !raw_md.contains("**") {
+                        md_owned = format!("**{raw_md}**");
+                        md_owned.as_str()
+                    } else {
+                        raw_md
+                    };
+                    slint::StyledText::from_markdown(md)
+                        .unwrap_or_else(|_| slint::StyledText::from_plain_text(&blk.text))
+                }
+                RichBlockKind::Code
+                | RichBlockKind::Rule
+                | RichBlockKind::Link
+                | RichBlockKind::Image
+                | RichBlockKind::MediaLink => slint::StyledText::default(),
             };
             if blk.kind == RichBlockKind::Image
                 && let Some(idx) = blk.image_index
@@ -1041,8 +1084,12 @@ pub fn build_rich_block_models(
                 RichBlockModel {
                     kind,
                     text: SharedString::from(blk.text),
+                    styled,
                     url: SharedString::from(blk.url.unwrap_or_default()),
                     heading_level: blk.heading_level as i32,
+                    list_index: blk.list_index as i32,
+                    task_checked: blk.task_checked,
+                    has_inline_link: blk.has_inline_link,
                     has_image: true,
                     img: slint_img,
                     img_w: img.width as i32,
@@ -1053,8 +1100,12 @@ pub fn build_rich_block_models(
                 RichBlockModel {
                     kind,
                     text: SharedString::from(blk.text),
+                    styled,
                     url: SharedString::from(blk.url.unwrap_or_default()),
                     heading_level: blk.heading_level as i32,
+                    list_index: blk.list_index as i32,
+                    task_checked: blk.task_checked,
+                    has_inline_link: blk.has_inline_link,
                     has_image: false,
                     img: slint::Image::default(),
                     img_w: 0,
@@ -3235,6 +3286,18 @@ pub fn sync_channel_modal_live(
     app.set_cm_listen_vol_val(USER_VOL_CHOICES[lv_idx].1.into());
 }
 
+pub fn sync_channel_desc_status(app: &AppWindow, image_count: usize, zh: bool) {
+    let text = app.get_cm_edit_desc();
+    let html_mode = app.get_cm_edit_desc_html_mode();
+    app.set_cm_edit_desc_status_text(format_editor_status(text.as_str(), image_count, html_mode, zh).into());
+}
+
+pub fn sync_own_comment_status(app: &AppWindow, image_count: usize, zh: bool) {
+    let text = app.get_oc_text();
+    let html_mode = app.get_oc_html_mode();
+    app.set_oc_status_text(format_editor_status(text.as_str(), image_count, html_mode, zh).into());
+}
+
 /// Populates the channel description editor, extracting embedded base64 images into compact
 /// `rustle-img:{id}` tokens so standard HTML with images edits cleanly in Markdown mode.
 pub fn populate_channel_edit_desc(
@@ -3243,9 +3306,12 @@ pub fn populate_channel_edit_desc(
     images_out: &mut Vec<ExtractedRichImage>,
     avatar_cache: &mut HashMap<String, slint::Image>,
 ) {
+    let zh = app.global::<crate::I18n>().get_zh();
     let trimmed = raw_src.trim();
     app.set_cm_edit_error("".into());
     app.set_cm_edit_desc_scroll_y(0.0);
+    app.set_cm_edit_desc_view_mode(0);
+    app.set_cm_edit_desc_preview(false);
     if trimmed.is_empty() {
         images_out.clear();
         sync_model_rc(&app.get_cm_edit_images(), Vec::new(), |m| {
@@ -3253,6 +3319,7 @@ pub fn populate_channel_edit_desc(
         });
         app.set_cm_edit_desc_html_mode(false);
         app.set_cm_edit_desc("".into());
+        sync_channel_desc_status(app, 0, zh);
         return;
     }
     let (tokenized, extracted) = extract_rich_editor_images(trimmed);
@@ -3269,6 +3336,7 @@ pub fn populate_channel_edit_desc(
         app.set_cm_edit_desc_html_mode(false);
         app.set_cm_edit_desc(html_to_rich_markdown(&tokenized).into());
     }
+    sync_channel_desc_status(app, images_out.len(), zh);
 }
 
 /// Rebuilds the preview blocks model for the channel modal Edit/Create description preview tab,
@@ -3293,6 +3361,7 @@ pub fn sync_channel_desc_preview(
     sync_model_rc(&app.get_cm_edit_desc_preview_blocks(), blocks, |m| {
         app.set_cm_edit_desc_preview_blocks(m)
     });
+    sync_channel_desc_status(app, editor_images.len(), app.global::<crate::I18n>().get_zh());
 }
 
 /// Populates the standalone personal comment editor, extracting embedded base64 images into compact
@@ -3303,14 +3372,18 @@ pub fn populate_own_comment_editor(
     images_out: &mut Vec<ExtractedRichImage>,
     avatar_cache: &mut HashMap<String, slint::Image>,
 ) {
+    let zh = app.global::<crate::I18n>().get_zh();
     let trimmed = raw_src.trim();
     app.set_oc_error("".into());
     app.set_oc_scroll_y(0.0);
+    app.set_oc_view_mode(0);
+    app.set_oc_preview(false);
     if trimmed.is_empty() {
         images_out.clear();
         sync_model_rc(&app.get_oc_images(), Vec::new(), |m| app.set_oc_images(m));
         app.set_oc_html_mode(false);
         app.set_oc_text("".into());
+        sync_own_comment_status(app, 0, zh);
         return;
     }
     let (tokenized, extracted) = extract_rich_editor_images(trimmed);
@@ -3327,6 +3400,7 @@ pub fn populate_own_comment_editor(
         app.set_oc_html_mode(false);
         app.set_oc_text(html_to_rich_markdown(&tokenized).into());
     }
+    sync_own_comment_status(app, images_out.len(), zh);
 }
 
 /// Rebuilds the preview blocks model for the standalone personal comment editor modal,
@@ -3351,55 +3425,635 @@ pub fn sync_own_comment_preview(
     sync_model_rc(&app.get_oc_preview_blocks(), blocks, |m| {
         app.set_oc_preview_blocks(m)
     });
+    sync_own_comment_status(app, editor_images.len(), app.global::<crate::I18n>().get_zh());
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormatEditResult {
+    pub text: String,
+    pub sel_start: usize,
+    pub sel_end: usize,
+}
+
+fn clamp_char_boundary(s: &str, offset: usize) -> usize {
+    let mut i = offset.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+pub fn selection_range_from_i32(s: &str, anchor: i32, cursor: i32) -> (usize, usize) {
+    if anchor < 0 || cursor < 0 {
+        return (s.len(), s.len());
+    }
+    (
+        clamp_char_boundary(s, anchor as usize),
+        clamp_char_boundary(s, cursor as usize),
+    )
+}
+
+fn strip_heading_prefix(line: &str) -> &str {
+    let hash_count = line.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hash_count) && line.as_bytes().get(hash_count) == Some(&b' ') {
+        &line[hash_count + 1..]
+    } else {
+        line
+    }
+}
+
+fn parse_ordered_prefix(line: &str) -> Option<(usize, usize)> {
+    let digits = line.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || digits > 6 {
+        return None;
+    }
+    if line.as_bytes().get(digits) == Some(&b'.') && line.as_bytes().get(digits + 1) == Some(&b' ') {
+        let num = line[..digits].parse::<usize>().ok()?;
+        Some((num, digits + 2))
+    } else {
+        None
+    }
+}
+
+fn strip_task_prefix_edit(line: &str) -> Option<(&str, &str)> {
+    for p in ["- [ ] ", "- [x] ", "- [X] "] {
+        if let Some(rest) = line.strip_prefix(p) {
+            return Some((p, rest));
+        }
+    }
+    None
+}
+
+fn is_italic_surrounded(before: &str, after: &str) -> bool {
+    if !before.ends_with('*') || !after.starts_with('*') {
+        return false;
+    }
+    let b_stars = before.bytes().rev().take_while(|&b| b == b'*').count();
+    let a_stars = after.bytes().take_while(|&b| b == b'*').count();
+    b_stars % 2 == 1 && a_stars % 2 == 1
+}
+
+fn is_italic_inner(selected: &str) -> bool {
+    if selected.len() < 3 || !selected.starts_with('*') || !selected.ends_with('*') {
+        return false;
+    }
+    let l_stars = selected.bytes().take_while(|&b| b == b'*').count();
+    let r_stars = selected.bytes().rev().take_while(|&b| b == b'*').count();
+    l_stars % 2 == 1 && r_stars % 2 == 1
+}
+
+/// Applies selection-aware Markdown or HTML formatting and returns the updated text and selection offsets.
+pub fn apply_markdown_format_at_selection(
+    current: &str,
+    anchor: usize,
+    cursor: usize,
+    op: &str,
+    html_mode: bool,
+    zh: bool,
+) -> FormatEditResult {
+    let a = clamp_char_boundary(current, anchor);
+    let b = clamp_char_boundary(current, cursor);
+    let (sel_start, sel_end) = (a.min(b), a.max(b));
+    let before = &current[..sel_start];
+    let selected = &current[sel_start..sel_end];
+    let after = &current[sel_end..];
+
+    let apply_inline = |open: &str, close: &str, placeholder: &str, is_italic: bool| -> FormatEditResult {
+        if !selected.is_empty() {
+            let inner_match = if is_italic && !html_mode {
+                is_italic_inner(selected)
+            } else {
+                selected.len() > open.len() + close.len()
+                    && selected.starts_with(open)
+                    && selected.ends_with(close)
+            };
+            if inner_match {
+                let inner = &selected[open.len()..selected.len() - close.len()];
+                let mut text = String::with_capacity(current.len());
+                text.push_str(before);
+                text.push_str(inner);
+                text.push_str(after);
+                return FormatEditResult {
+                    text,
+                    sel_start,
+                    sel_end: sel_start + inner.len(),
+                };
+            }
+            let outer_match = if is_italic && !html_mode {
+                is_italic_surrounded(before, after)
+            } else {
+                before.ends_with(open) && after.starts_with(close)
+            };
+            if outer_match {
+                let new_start = sel_start - open.len();
+                let mut text = String::with_capacity(current.len());
+                text.push_str(&current[..new_start]);
+                text.push_str(selected);
+                text.push_str(&after[close.len()..]);
+                return FormatEditResult {
+                    text,
+                    sel_start: new_start,
+                    sel_end: new_start + selected.len(),
+                };
+            }
+            let mut text = String::with_capacity(current.len() + open.len() + close.len());
+            text.push_str(before);
+            text.push_str(open);
+            text.push_str(selected);
+            text.push_str(close);
+            text.push_str(after);
+            let ns = sel_start + open.len();
+            return FormatEditResult {
+                text,
+                sel_start: ns,
+                sel_end: ns + selected.len(),
+            };
+        }
+        let mut text = String::with_capacity(current.len() + open.len() + placeholder.len() + close.len());
+        text.push_str(before);
+        text.push_str(open);
+        text.push_str(placeholder);
+        text.push_str(close);
+        text.push_str(after);
+        let ns = sel_start + open.len();
+        FormatEditResult {
+            text,
+            sel_start: ns,
+            sel_end: ns + placeholder.len(),
+        }
+    };
+
+    match op {
+        "bold" => {
+            if html_mode {
+                apply_inline("<b>", "</b>", tr(zh, "粗体文本", "bold text"), false)
+            } else {
+                apply_inline("**", "**", tr(zh, "粗体文本", "bold text"), false)
+            }
+        }
+        "italic" => {
+            if html_mode {
+                apply_inline("<i>", "</i>", tr(zh, "斜体文本", "italic text"), false)
+            } else {
+                apply_inline("*", "*", tr(zh, "斜体文本", "italic text"), true)
+            }
+        }
+        "strike" => {
+            if html_mode {
+                apply_inline("<del>", "</del>", tr(zh, "删除线文本", "strikethrough"), false)
+            } else {
+                apply_inline("~~", "~~", tr(zh, "删除线文本", "strikethrough"), false)
+            }
+        }
+        "inline-code" => {
+            if html_mode {
+                apply_inline("<code>", "</code>", "code", false)
+            } else {
+                apply_inline("`", "`", "code", false)
+            }
+        }
+        "link" => {
+            let trimmed = selected.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            let looks_like_url = lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("mumble://");
+            if html_mode {
+                if looks_like_url {
+                    let label = tr(zh, "链接标题", "Link label");
+                    let snippet = format!("<a href=\"{trimmed}\">{label}</a>");
+                    let label_start = sel_start + 9 + trimmed.len() + 2;
+                    let mut text = String::with_capacity(current.len() + snippet.len());
+                    text.push_str(before);
+                    text.push_str(&snippet);
+                    text.push_str(after);
+                    FormatEditResult {
+                        text,
+                        sel_start: label_start,
+                        sel_end: label_start + label.len(),
+                    }
+                } else {
+                    let url = "https://example.com";
+                    let label = if selected.is_empty() {
+                        tr(zh, "链接标题", "Link label")
+                    } else {
+                        selected
+                    };
+                    let snippet = format!("<a href=\"{url}\">{label}</a>");
+                    let url_start = sel_start + 9;
+                    let mut text = String::with_capacity(current.len() + snippet.len());
+                    text.push_str(before);
+                    text.push_str(&snippet);
+                    text.push_str(after);
+                    FormatEditResult {
+                        text,
+                        sel_start: url_start,
+                        sel_end: url_start + url.len(),
+                    }
+                }
+            } else if looks_like_url {
+                let label = tr(zh, "链接标题", "Link label");
+                let snippet = format!("[{label}]({trimmed})");
+                let label_start = sel_start + 1;
+                let mut text = String::with_capacity(current.len() + snippet.len());
+                text.push_str(before);
+                text.push_str(&snippet);
+                text.push_str(after);
+                FormatEditResult {
+                    text,
+                    sel_start: label_start,
+                    sel_end: label_start + label.len(),
+                }
+            } else {
+                let url = "https://example.com";
+                let label = if selected.is_empty() {
+                    tr(zh, "链接标题", "Link label")
+                } else {
+                    selected
+                };
+                let snippet = format!("[{label}]({url})");
+                let url_start = sel_start + 1 + label.len() + 2;
+                let mut text = String::with_capacity(current.len() + snippet.len());
+                text.push_str(before);
+                text.push_str(&snippet);
+                text.push_str(after);
+                FormatEditResult {
+                    text,
+                    sel_start: url_start,
+                    sel_end: url_start + url.len(),
+                }
+            }
+        }
+        "code" => {
+            let line_start = current[..sel_start].rfind('\n').map_or(0, |p| p + 1);
+            let line_end = current[sel_end..].find('\n').map_or(current.len(), |p| sel_end + p);
+            let inner = if selected.is_empty() { "code" } else { selected };
+            let (open, close) = if html_mode {
+                ("<pre><code>", "</code></pre>")
+            } else {
+                ("```\n", "\n```")
+            };
+            let need_leading_nl = selected.is_empty() && !current[line_start..sel_start].trim().is_empty();
+            let need_trailing_nl = !html_mode && !after.is_empty() && !after.starts_with('\n');
+            let prefix_nl = if need_leading_nl { "\n" } else { "" };
+            let suffix_nl = if need_trailing_nl { "\n" } else { "" };
+            // If non-empty single-line selection starts mid-line in Markdown, put fence on its own line.
+            let mid_line_nl = if !html_mode && !selected.is_empty() && !current[line_start..sel_start].is_empty() {
+                "\n"
+            } else {
+                ""
+            };
+            let lead = if !mid_line_nl.is_empty() { mid_line_nl } else { prefix_nl };
+            let snippet = format!("{lead}{open}{inner}{close}{suffix_nl}");
+            let mut text = String::with_capacity(current.len() + snippet.len());
+            text.push_str(before);
+            text.push_str(&snippet);
+            text.push_str(after);
+            let _ = line_end;
+            let ns = sel_start + lead.len() + open.len();
+            FormatEditResult {
+                text,
+                sel_start: ns,
+                sel_end: ns + inner.len(),
+            }
+        }
+        "hr" => {
+            let hr = if html_mode { "<hr/>" } else { "---" };
+            let line_start = current[..sel_start].rfind('\n').map_or(0, |p| p + 1);
+            let lead = if !current[line_start..sel_start].trim().is_empty() {
+                "\n\n"
+            } else if sel_start > 0 && !before.ends_with("\n\n") && !html_mode {
+                "\n"
+            } else {
+                ""
+            };
+            let trail = if after.is_empty() { "\n" } else if after.starts_with('\n') { "" } else { "\n" };
+            let snippet = format!("{lead}{hr}{trail}");
+            let mut text = String::with_capacity(current.len() + snippet.len());
+            text.push_str(before);
+            text.push_str(&snippet);
+            text.push_str(after);
+            let caret = sel_start + snippet.len();
+            FormatEditResult {
+                text,
+                sel_start: caret,
+                sel_end: caret,
+            }
+        }
+        "h1" | "h2" | "h3" | "quote" | "list" | "olist" | "task" | "indent" | "outdent" => {
+            if html_mode && !matches!(op, "indent" | "outdent") {
+                let inner_fallback = match op {
+                    "h1" | "h2" | "h3" => tr(zh, "标题", "Heading"),
+                    "quote" => tr(zh, "引用内容", "Quote"),
+                    "list" | "olist" => tr(zh, "列表项", "List item"),
+                    "task" => tr(zh, "待办事项", "Task item"),
+                    _ => "",
+                };
+                let body = if selected.is_empty() { inner_fallback } else { selected };
+                let (open, close) = match op {
+                    "h1" => ("<h1>", "</h1>"),
+                    "h2" => ("<h2>", "</h2>"),
+                    "h3" => ("<h3>", "</h3>"),
+                    "quote" => ("<blockquote>", "</blockquote>"),
+                    "list" => ("<ul>\n  <li>", "</li>\n</ul>"),
+                    "olist" => ("<ol>\n  <li>", "</li>\n</ol>"),
+                    "task" => ("<ul>\n  <li>☐ ", "</li>\n</ul>"),
+                    _ => ("", ""),
+                };
+                let lead = if !before.is_empty() && !before.ends_with('\n') { "\n" } else { "" };
+                let trail = if !after.is_empty() && !after.starts_with('\n') { "\n" } else { "" };
+                let snippet = format!("{lead}{open}{body}{close}{trail}");
+                let mut text = String::with_capacity(current.len() + snippet.len());
+                text.push_str(before);
+                text.push_str(&snippet);
+                text.push_str(after);
+                let ns = sel_start + lead.len() + open.len();
+                return FormatEditResult {
+                    text,
+                    sel_start: ns,
+                    sel_end: ns + body.len(),
+                };
+            }
+
+            let line_start = current[..sel_start].rfind('\n').map_or(0, |p| p + 1);
+            let effective_end = if sel_end > sel_start && current[..sel_end].ends_with('\n') {
+                sel_end - 1
+            } else {
+                sel_end
+            };
+            let line_end = current[effective_end..]
+                .find('\n')
+                .map_or(current.len(), |p| effective_end + p);
+            let block = &current[line_start..line_end];
+            let lines: Vec<&str> = block.split('\n').collect();
+            let single_line = lines.len() == 1;
+
+            let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
+            let mut new_start = sel_start;
+            let mut new_end = sel_end;
+
+            match op {
+                "h1" | "h2" | "h3" => {
+                    let target = match op {
+                        "h1" => "# ",
+                        "h2" => "## ",
+                        _ => "### ",
+                    };
+                    let all_match = lines
+                        .iter()
+                        .filter(|l| single_line || !l.trim().is_empty())
+                        .all(|l| l.starts_with(target));
+                    for l in &lines {
+                        if !single_line && l.trim().is_empty() {
+                            out_lines.push((*l).to_owned());
+                        } else if all_match {
+                            out_lines.push(l.strip_prefix(target).unwrap_or(l).to_owned());
+                        } else {
+                            out_lines.push(format!("{target}{}", strip_heading_prefix(l)));
+                        }
+                    }
+                }
+                "quote" => {
+                    let all_match = lines
+                        .iter()
+                        .filter(|l| single_line || !l.trim().is_empty())
+                        .all(|l| l.starts_with("> "));
+                    for l in &lines {
+                        if !single_line && l.trim().is_empty() {
+                            out_lines.push((*l).to_owned());
+                        } else if all_match {
+                            out_lines.push(l.strip_prefix("> ").unwrap_or(l).to_owned());
+                        } else {
+                            out_lines.push(format!("> {l}"));
+                        }
+                    }
+                }
+                "list" => {
+                    let all_match = lines
+                        .iter()
+                        .filter(|l| single_line || !l.trim().is_empty())
+                        .all(|l| {
+                            strip_task_prefix_edit(l).is_none()
+                                && (l.starts_with("- ") || l.starts_with("* "))
+                        });
+                    for l in &lines {
+                        if !single_line && l.trim().is_empty() {
+                            out_lines.push((*l).to_owned());
+                        } else if all_match {
+                            out_lines.push(
+                                l.strip_prefix("- ")
+                                    .or_else(|| l.strip_prefix("* "))
+                                    .unwrap_or(l)
+                                    .to_owned(),
+                            );
+                        } else {
+                            out_lines.push(format!("- {l}"));
+                        }
+                    }
+                }
+                "olist" => {
+                    let all_match = lines
+                        .iter()
+                        .filter(|l| single_line || !l.trim().is_empty())
+                        .all(|l| parse_ordered_prefix(l).is_some());
+                    let mut n = 1usize;
+                    for l in &lines {
+                        if !single_line && l.trim().is_empty() {
+                            out_lines.push((*l).to_owned());
+                        } else if all_match {
+                            let plen = parse_ordered_prefix(l).map_or(0, |(_, p)| p);
+                            out_lines.push(l[plen..].to_owned());
+                        } else {
+                            out_lines.push(format!("{n}. {l}"));
+                            n += 1;
+                        }
+                    }
+                }
+                "task" => {
+                    let all_match = lines
+                        .iter()
+                        .filter(|l| single_line || !l.trim().is_empty())
+                        .all(|l| strip_task_prefix_edit(l).is_some());
+                    for l in &lines {
+                        if !single_line && l.trim().is_empty() {
+                            out_lines.push((*l).to_owned());
+                        } else if all_match {
+                            let rest = strip_task_prefix_edit(l).map_or(*l, |(_, r)| r);
+                            out_lines.push(rest.to_owned());
+                        } else {
+                            out_lines.push(format!("- [ ] {l}"));
+                        }
+                    }
+                }
+                "indent" => {
+                    let mut first_delta = 0isize;
+                    let mut total_delta = 0isize;
+                    for (idx, l) in lines.iter().enumerate() {
+                        out_lines.push(format!("  {l}"));
+                        if idx == 0 {
+                            first_delta = 2;
+                        }
+                        total_delta += 2;
+                    }
+                    new_start = (sel_start as isize + first_delta).max(line_start as isize) as usize;
+                    new_end = (sel_end as isize + total_delta).max(new_start as isize) as usize;
+                }
+                "outdent" => {
+                    let mut first_delta = 0isize;
+                    let mut total_delta = 0isize;
+                    for (idx, l) in lines.iter().enumerate() {
+                        let stripped = if let Some(r) = l.strip_prefix("  ") {
+                            r
+                        } else if let Some(r) = l.strip_prefix('\t') {
+                            r
+                        } else if let Some(r) = l.strip_prefix(' ') {
+                            r
+                        } else {
+                            *l
+                        };
+                        let removed = (l.len() - stripped.len()) as isize;
+                        out_lines.push(stripped.to_owned());
+                        if idx == 0 {
+                            first_delta = -removed;
+                        }
+                        total_delta -= removed;
+                    }
+                    new_start = (sel_start as isize + first_delta).max(line_start as isize) as usize;
+                    new_end = (sel_end as isize + total_delta).max(new_start as isize) as usize;
+                }
+                _ => {}
+            }
+
+            let replaced = out_lines.join("\n");
+            let mut text = String::with_capacity(current.len() + replaced.len());
+            text.push_str(&current[..line_start]);
+            text.push_str(&replaced);
+            text.push_str(&current[line_end..]);
+
+            if !matches!(op, "indent" | "outdent") {
+                if sel_start == sel_end {
+                    let caret = if single_line {
+                        let delta = replaced.len() as isize - block.len() as isize;
+                        (sel_start as isize + delta).clamp(line_start as isize, (line_start + replaced.len()) as isize) as usize
+                    } else {
+                        line_start + replaced.len()
+                    };
+                    new_start = caret;
+                    new_end = caret;
+                } else {
+                    new_start = line_start;
+                    new_end = line_start + replaced.len();
+                }
+            } else {
+                new_start = clamp_char_boundary(&text, new_start);
+                new_end = clamp_char_boundary(&text, new_end);
+            }
+
+            FormatEditResult {
+                text,
+                sel_start: new_start,
+                sel_end: new_end,
+            }
+        }
+        _ => FormatEditResult {
+            text: current.to_owned(),
+            sel_start,
+            sel_end,
+        },
+    }
+}
+
+/// Continues Markdown lists, tasks, and quotes on Enter, or strips an empty marker to exit.
+pub fn apply_smart_enter(
+    current: &str,
+    anchor: usize,
+    cursor: usize,
+    html_mode: bool,
+) -> Option<FormatEditResult> {
+    if html_mode {
+        return None;
+    }
+    let a = clamp_char_boundary(current, anchor);
+    let c = clamp_char_boundary(current, cursor);
+    if a != c {
+        return None;
+    }
+    let line_start = current[..c].rfind('\n').map_or(0, |p| p + 1);
+    let line_end = current[c..].find('\n').map_or(current.len(), |p| c + p);
+    let before_cursor = &current[line_start..c];
+    let after_cursor = &current[c..line_end];
+
+    let indent_len = before_cursor
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    let indent = &before_cursor[..indent_len];
+    let rest = &before_cursor[indent_len..];
+
+    let (marker_len, next_prefix): (usize, String) = if let Some((p, _)) = strip_task_prefix_edit(rest) {
+        (p.len(), "- [ ] ".to_owned())
+    } else if rest.starts_with("- ") {
+        (2, "- ".to_owned())
+    } else if rest.starts_with("* ") {
+        (2, "* ".to_owned())
+    } else if rest.starts_with("> ") {
+        (2, "> ".to_owned())
+    } else if let Some((num, plen)) = parse_ordered_prefix(rest) {
+        (plen, format!("{}. ", num + 1))
+    } else {
+        return None;
+    };
+
+    let content_before = &rest[marker_len..];
+    if content_before.trim().is_empty() && after_cursor.trim().is_empty() {
+        let mut text = String::with_capacity(current.len());
+        text.push_str(&current[..line_start]);
+        text.push_str(&current[c..]);
+        return Some(FormatEditResult {
+            text,
+            sel_start: line_start,
+            sel_end: line_start,
+        });
+    }
+
+    let insert = format!("\n{indent}{next_prefix}");
+    let mut text = String::with_capacity(current.len() + insert.len());
+    text.push_str(&current[..c]);
+    text.push_str(&insert);
+    text.push_str(&current[c..]);
+    let caret = c + insert.len();
+    Some(FormatEditResult {
+        text,
+        sel_start: caret,
+        sel_end: caret,
+    })
+}
+
+/// Formats the compact editor status line shown at the bottom of `RichTextEditor`.
+pub fn format_editor_status(text: &str, image_count: usize, html_mode: bool, zh: bool) -> String {
+    let chars = text.chars().count();
+    let lines = if text.is_empty() {
+        0
+    } else {
+        text.lines().count().max(1)
+    };
+    let mode = if html_mode { "HTML" } else { "Markdown" };
+    if zh {
+        if image_count > 0 {
+            format!("{chars} 字 · {lines} 行 · {mode} · {image_count} 张图")
+        } else {
+            format!("{chars} 字 · {lines} 行 · {mode}")
+        }
+    } else if image_count > 0 {
+        format!("{chars} chars · {lines} lines · {mode} · {image_count} img")
+    } else {
+        format!("{chars} chars · {lines} lines · {mode}")
+    }
 }
 
 /// Appends a rich-text formatting snippet for the channel description toolbar in Markdown or HTML mode.
 pub fn apply_desc_format_snippet(current: &str, op: &str, html_mode: bool, zh: bool) -> String {
-    let snippet = if html_mode {
-        match op {
-            "h3" => tr(zh, "<h3>小标题</h3>", "<h3>Heading</h3>"),
-            "bold" => tr(zh, "<b>粗体文本</b>", "<b>Bold text</b>"),
-            "italic" => tr(zh, "<i>斜体文本</i>", "<i>Italic text</i>"),
-            "code" => "<pre><code>code</code></pre>",
-            "quote" => tr(zh, "<blockquote>引用内容</blockquote>", "<blockquote>Quote</blockquote>"),
-            "list" => tr(zh, "<ul>\n  <li>列表项</li>\n</ul>", "<ul>\n  <li>List item</li>\n</ul>"),
-            "link" => tr(zh, "<a href=\"https://example.com\">链接标题</a>", "<a href=\"https://example.com\">Link label</a>"),
-            "hr" => "<hr/>",
-            _ => return current.to_owned(),
-        }
-    } else {
-        match op {
-            "h3" => tr(zh, "### 小标题", "### Heading"),
-            "bold" => tr(zh, "**粗体文本**", "**Bold text**"),
-            "italic" => tr(zh, "*斜体文本*", "*Italic text*"),
-            "code" => "```\ncode\n```",
-            "quote" => tr(zh, "> 引用内容", "> Quote"),
-            "list" => tr(zh, "- 列表项", "- List item"),
-            "link" => tr(zh, "[链接标题](https://example.com)", "[Link label](https://example.com)"),
-            "hr" => "---",
-            _ => return current.to_owned(),
-        }
-    };
-    let is_block = matches!(op, "h3" | "code" | "quote" | "list" | "hr");
-    let mut out = current.to_owned();
-    if is_block {
-        if !out.trim().is_empty() {
-            if !out.ends_with('\n') {
-                out.push('\n');
-            }
-            if !out.ends_with("\n\n") && op != "list" {
-                out.push('\n');
-            }
-        }
-        out.push_str(snippet);
-        out.push('\n');
-    } else {
-        if !out.is_empty() && !out.ends_with([' ', '\n', '\t']) {
-            out.push(' ');
-        }
-        out.push_str(snippet);
-    }
-    out
+    apply_markdown_format_at_selection(current, current.len(), current.len(), op, html_mode, zh).text
 }
 
 pub fn sync_channel_modal_other_list(
@@ -4443,5 +5097,148 @@ pub fn sync_detail_modal(
                 app.set_detail_can_edit(false);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markdown_format_wrap_unwrap_and_cjk_offsets() {
+        let src = "你好世界";
+        let r1 = apply_markdown_format_at_selection(src, 0, 6, "bold", false, true);
+        assert_eq!(r1.text, "**你好**世界");
+        assert!(r1.text.is_char_boundary(r1.sel_start));
+        assert!(r1.text.is_char_boundary(r1.sel_end));
+        assert_eq!(&r1.text[r1.sel_start..r1.sel_end], "你好");
+
+        // Unwrap when delimiters are immediately outside selection
+        let r2 = apply_markdown_format_at_selection(&r1.text, r1.sel_start, r1.sel_end, "bold", false, true);
+        assert_eq!(r2.text, "你好世界");
+        assert_eq!(&r2.text[r2.sel_start..r2.sel_end], "你好");
+
+        // Italic must not mis-unwrap bold stars
+        let r_it = apply_markdown_format_at_selection(&r1.text, r1.sel_start, r1.sel_end, "italic", false, true);
+        assert_eq!(r_it.text, "***你好***世界");
+        let r_it_back = apply_markdown_format_at_selection(
+            &r_it.text,
+            r_it.sel_start,
+            r_it.sel_end,
+            "italic",
+            false,
+            true,
+        );
+        assert_eq!(r_it_back.text, "**你好**世界");
+
+        // Unwrap when delimiters are inside selection
+        let r3 = apply_markdown_format_at_selection("~~删除~~", 0, "~~删除~~".len(), "strike", false, true);
+        assert_eq!(r3.text, "删除");
+        assert_eq!(&r3.text[r3.sel_start..r3.sel_end], "删除");
+
+        // Inline code empty selection selects placeholder
+        let r4 = apply_markdown_format_at_selection("a b", 2, 2, "inline-code", false, false);
+        assert_eq!(r4.text, "a `code`b");
+        assert_eq!(&r4.text[r4.sel_start..r4.sel_end], "code");
+
+        // Mid-character byte offset clamps safely
+        let r5 = apply_markdown_format_at_selection("你好", 1, 4, "strike", false, true);
+        assert!(r5.text.is_char_boundary(r5.sel_start));
+        assert!(r5.text.is_char_boundary(r5.sel_end));
+        assert_eq!(r5.text, "~~你~~好");
+    }
+
+    #[test]
+    fn markdown_format_links_headings_lists_and_indent() {
+        // Link from plain text selects placeholder URL
+        let l1 = apply_markdown_format_at_selection("官网", 0, "官网".len(), "link", false, true);
+        assert_eq!(l1.text, "[官网](https://example.com)");
+        assert_eq!(&l1.text[l1.sel_start..l1.sel_end], "https://example.com");
+
+        // Link from URL selects label
+        let url = "https://github.com/Pycnocline/rustle";
+        let l2 = apply_markdown_format_at_selection(url, 0, url.len(), "link", false, false);
+        assert_eq!(l2.text, format!("[Link label]({url})"));
+        assert_eq!(&l2.text[l2.sel_start..l2.sel_end], "Link label");
+
+        // Heading switch h1 -> h2 -> remove
+        let h1 = apply_markdown_format_at_selection("标题", 0, 0, "h1", false, true);
+        assert_eq!(h1.text, "# 标题");
+        let h2 = apply_markdown_format_at_selection(&h1.text, 2, 2, "h2", false, true);
+        assert_eq!(h2.text, "## 标题");
+        let h0 = apply_markdown_format_at_selection(&h2.text, 3, 3, "h2", false, true);
+        assert_eq!(h0.text, "标题");
+
+        // Multiline list / olist / task / indent / outdent
+        let multi = "一\n二";
+        let ul = apply_markdown_format_at_selection(multi, 0, multi.len(), "list", false, true);
+        assert_eq!(ul.text, "- 一\n- 二");
+        let ol = apply_markdown_format_at_selection(multi, 0, multi.len(), "olist", false, true);
+        assert_eq!(ol.text, "1. 一\n2. 二");
+        let ol_off = apply_markdown_format_at_selection(&ol.text, 0, ol.text.len(), "olist", false, true);
+        assert_eq!(ol_off.text, "一\n二");
+        let tk = apply_markdown_format_at_selection(multi, 0, multi.len(), "task", false, true);
+        assert_eq!(tk.text, "- [ ] 一\n- [ ] 二");
+        let ind = apply_markdown_format_at_selection(multi, 0, multi.len(), "indent", false, true);
+        assert_eq!(ind.text, "  一\n  二");
+        let out = apply_markdown_format_at_selection(&ind.text, 0, ind.text.len(), "outdent", false, true);
+        assert_eq!(out.text, "一\n二");
+
+        // HTML mode & code/hr
+        let hb = apply_markdown_format_at_selection("hi", 0, 2, "bold", true, false);
+        assert_eq!(hb.text, "<b>hi</b>");
+        let cd = apply_markdown_format_at_selection("let x = 1;", 0, 10, "code", false, false);
+        assert_eq!(cd.text, "```\nlet x = 1;\n```");
+        let hr = apply_markdown_format_at_selection("top", 3, 3, "hr", false, false);
+        assert_eq!(hr.text, "top\n\n---\n");
+    }
+
+    #[test]
+    fn smart_enter_continues_and_exits_lists() {
+        let s1 = "- item";
+        let e1 = apply_smart_enter(s1, s1.len(), s1.len(), false).expect("bullet continue");
+        assert_eq!(e1.text, "- item\n- ");
+        assert_eq!(e1.sel_start, e1.text.len());
+
+        let s2 = "2. second";
+        let e2 = apply_smart_enter(s2, s2.len(), s2.len(), false).expect("ordered continue");
+        assert_eq!(e2.text, "2. second\n3. ");
+
+        let s3 = "  - [x] done";
+        let e3 = apply_smart_enter(s3, s3.len(), s3.len(), false).expect("task continue");
+        assert_eq!(e3.text, "  - [x] done\n  - [ ] ");
+
+        let s4 = "> ";
+        let e4 = apply_smart_enter(s4, s4.len(), s4.len(), false).expect("quote exit");
+        assert_eq!(e4.text, "");
+        assert_eq!(e4.sel_start, 0);
+
+        assert!(apply_smart_enter("plain text", 10, 10, false).is_none());
+        assert!(apply_smart_enter("- item", 6, 6, true).is_none());
+        assert!(apply_smart_enter("- item", 2, 6, false).is_none());
+    }
+
+    #[test]
+    fn editor_status_and_styled_blocks_work() {
+        assert_eq!(format_editor_status("", 0, false, true), "0 字 · 0 行 · Markdown");
+        assert_eq!(
+            format_editor_status("你好\nworld", 2, false, true),
+            "8 字 · 2 行 · Markdown · 2 张图"
+        );
+        assert_eq!(
+            format_editor_status("<p>hi</p>", 1, true, false),
+            "9 chars · 1 lines · HTML · 1 img"
+        );
+
+        let mut cache = HashMap::new();
+        let md_html = mumble_core::rich_markdown_to_mumble_html(
+            "# Title\n\nSee [Rustle](https://github.com/Pycnocline/rustle) **now**\n\n1. First\n2. Second\n\n- [ ] Todo\n- [x] Done",
+        );
+        let blocks = build_rich_block_models(&md_html, None, &[], &mut cache);
+        assert!(blocks.iter().any(|b| b.kind == 0 && b.heading_level == 1));
+        assert!(blocks.iter().any(|b| b.kind == 4 && b.has_inline_link));
+        assert!(blocks.iter().any(|b| b.kind == 9 && b.list_index == 2));
+        assert!(blocks.iter().any(|b| b.kind == 10 && !b.task_checked));
+        assert!(blocks.iter().any(|b| b.kind == 10 && b.task_checked));
     }
 }

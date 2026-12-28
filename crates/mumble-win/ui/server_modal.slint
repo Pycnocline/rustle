@@ -611,30 +611,7 @@ export component ServerModal inherits Rectangle {
                                     ? (I18n.zh ? "封禁列表 (" + root.ban-entries.length + ")" : "Ban List (" + root.ban-entries.length + ")")
                                     : (I18n.zh ? "封禁列表" : "Ban List");
                             }
-                            if root.sh-ban-dirty : VerticalLayout {
-                                alignment: center;
-                                horizontal-stretch: 0;
-                                Rectangle {
-                                    height: 22px;
-                                    border-radius: Theme.radius-sm;
-                                    background: Theme.warn-soft;
-                                    border-width: 1px;
-                                    border-color: Theme.warn-border;
-                                    HorizontalLayout {
-                                        padding-left: 8px;
-                                        padding-right: 8px;
-                                        Text {
-                                            text: I18n.zh ? "未保存更改" : "Unsaved changes";
-                                            font-size: Theme.fs-label-sm;
-                                            color: Theme.warn-text;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-                                }
-                            }
-                            AppButton { ghost: true; text: I18n.zh ? "刷新" : "Refresh"; clicked => { root.refresh-ban-list(); } }
-                            AppButton { text: I18n.zh ? "应用" : "Apply"; clicked => { root.apply-ban-list(); } }
-                            AppButton { text: I18n.zh ? "确定" : "OK"; primary: true; clicked => { root.save-ban-list(); } }
+                            AppButton { btn-height: 28px; ghost: true; text: I18n.zh ? "刷新" : "Refresh"; clicked => { root.refresh-ban-list(); } }
                         }
 
                         VerticalLayout {
@@ -1090,13 +1067,68 @@ export component ServerModal inherits Rectangle {
                 HorizontalLayout {
                     padding-left: 16px;
                     padding-right: 16px;
-                    alignment: end;
-                    VerticalLayout {
+                    spacing: 8px;
+
+                    if root.sh-tab == 2 && root.sh-ban-dirty : VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Rectangle {
+                            height: 22px;
+                            border-radius: Theme.radius-sm;
+                            background: Theme.warn-soft;
+                            border-width: 1px;
+                            border-color: Theme.warn-border;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                Text {
+                                    text: I18n.zh ? "未保存更改" : "Unsaved changes";
+                                    font-size: Theme.fs-label-sm;
+                                    color: Theme.warn-text;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; min-width: 0px; }
+
+                    if root.sh-tab != 2 : VerticalLayout {
                         alignment: center;
                         horizontal-stretch: 0;
                         AppButton {
                             text: I18n.zh ? "关闭" : "Close";
                             clicked => { Tooltip.hide(); root.close-clicked(); }
+                        }
+                    }
+
+                    if root.sh-tab == 2 : HorizontalLayout {
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            AppButton {
+                                ghost: true;
+                                text: I18n.zh ? "取消" : "Cancel";
+                                clicked => { Tooltip.hide(); root.close-clicked(); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            AppButton {
+                                text: I18n.zh ? "应用" : "Apply";
+                                clicked => { Tooltip.hide(); root.apply-ban-list(); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            AppButton {
+                                text: I18n.zh ? "确定" : "OK";
+                                primary: true;
+                                clicked => { Tooltip.hide(); root.save-ban-list(); }
+                            }
                         }
                     }
                 }
