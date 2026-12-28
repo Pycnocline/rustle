@@ -1532,7 +1532,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
         &mut last_chat_dark,
         &mut avatar_cache,
     );
-    app.set_app_version("1.4.1".into());
+    app.set_app_version("1.4.2".into());
     app.set_active_modal("about".into());
     capture_and_save_png(&app, 1000, 680, "01f_about_light_zh.png");
     app.invoke_apply_theme(true);
@@ -1542,7 +1542,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.invoke_apply_theme(false);
     app.invoke_apply_language(true);
     app.set_active_modal("update".into());
-    app.set_update_latest_version("1.4.2".into());
+    app.set_update_latest_version("1.4.3".into());
     app.set_update_can_install(true);
     app.set_update_check_state(5);
     app.set_update_progress_pct(64.0);
@@ -1553,7 +1553,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     app.invoke_apply_language(false);
     app.set_update_check_state(3);
     app.set_update_progress_pct(0.0);
-    app.set_update_check_text("Update available: v1.4.2. Click Update Now.".into());
+    app.set_update_check_text("Update available: v1.4.3. Click Update Now.".into());
     capture_and_save_png(&app, 1000, 680, "01h_update_available_dark_en.png");
 
     app.invoke_apply_language(true);
