@@ -348,6 +348,316 @@ fn assert_main_window_ui_alignment_and_radii(app: &AppWindow) {
     assert_radius_md_corner("chat input edit", input_x, input_y);
 }
 
+#[allow(clippy::too_many_lines)]
+fn assert_app_switch_multi_dpi_symmetry(app: &AppWindow) {
+    let near = |a: [u8; 3], b: [u8; 3], tol: i32| -> bool {
+        (a[0] as i32 - b[0] as i32).abs() <= tol
+            && (a[1] as i32 - b[1] as i32).abs() <= tol
+            && (a[2] as i32 - b[2] as i32).abs() <= tol
+    };
+
+    let capture_and_verify = |label: &str,
+                              scale: f32,
+                              dark: bool,
+                              expected_states: &[bool],
+                              save_as: Option<&str>| {
+        mock_elapsed_time(Duration::from_millis(300));
+        app.window().request_redraw();
+        let shot = app
+            .window()
+            .take_snapshot()
+            .unwrap_or_else(|e| panic!("{label}: snapshot failed: {e}"));
+        let w = shot.width() as usize;
+        let h = shot.height() as usize;
+        let bytes = shot.as_bytes();
+        let px = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * w + x) * 4;
+            [bytes[i], bytes[i + 1], bytes[i + 2]]
+        };
+
+        if let Some(filename) = save_as {
+            let png = encode_rgba8_png(shot.width(), shot.height(), bytes);
+            let out_dir = screenshot_dir();
+            fs::create_dir_all(&out_dir).expect("create screenshots dir");
+            fs::write(out_dir.join(filename), &png).expect("write PNG screenshot");
+        }
+
+        let (accent, track, border, on_knob, off_knob) = if dark {
+            (
+                [172u8, 201, 234],
+                [33u8, 38, 45],
+                [90u8, 98, 109],
+                [37u8, 66, 93],
+                [197u8, 204, 214],
+            )
+        } else {
+            (
+                [58u8, 98, 135],
+                [223u8, 228, 236],
+                [184u8, 193, 206],
+                [247u8, 249, 255],
+                [255u8, 255, 255],
+            )
+        };
+
+        let exp_pw = (36.0 * scale).round() as usize;
+        let exp_ph = (20.0 * scale).round() as usize;
+        let exp_inset = (4.0 * scale).round() as usize;
+        let exp_knob = (12.0 * scale).round() as usize;
+        let min_flat_run = exp_pw * 35 / 100;
+        let max_flat_run = exp_pw * 70 / 100;
+        let track_probe_dy = (scale as usize) + 1;
+
+        let mut found: Vec<(bool, usize, usize, usize, usize, [u8; 3])> = Vec::new();
+        for y in 10..h.saturating_sub(exp_ph + 5) {
+            let mut x = w / 2;
+            while x < w.saturating_sub(exp_pw) {
+                let c = px(x, y);
+                let is_on_cand = near(c, accent, 8) && !near(px(x, y - 1), accent, 8);
+                let is_off_cand = !is_on_cand
+                    && near(c, border, 10)
+                    && !near(px(x, y - 1), border, 10)
+                    && y + track_probe_dy < h
+                    && near(px(x, y + track_probe_dy), track, 12);
+                if !is_on_cand && !is_off_cand {
+                    x += 1;
+                    continue;
+                }
+                let match_col = if is_on_cand { accent } else { border };
+                let tol = if is_on_cand { 8 } else { 10 };
+                let mut x2 = x;
+                while x2 < w && near(px(x2, y), match_col, tol) {
+                    x2 += 1;
+                }
+                let run = x2 - x;
+                if (min_flat_run..=max_flat_run).contains(&run) {
+                    let cx = (x + x2) / 2;
+                    let bg = px(cx, y.saturating_sub(4));
+                    let mut py1 = y;
+                    while py1 + 1 < h && !near(px(cx, py1 + 1), bg, 4) && py1 - y <= exp_ph + 3 {
+                        py1 += 1;
+                    }
+                    let pill_h = py1 - y + 1;
+                    let mid_c = px(cx, y + pill_h / 2);
+                    let valid_fill = if is_on_cand {
+                        near(mid_c, accent, 12)
+                    } else {
+                        near(mid_c, track, 12)
+                    };
+                    if valid_fill
+                        && pill_h >= exp_ph.saturating_sub(2)
+                        && pill_h <= exp_ph + 2
+                    {
+                        let half_bound = exp_pw / 2 + 3;
+                        let scan_x0 = cx.saturating_sub(half_bound);
+                        let scan_x1 = (cx + half_bound).min(w.saturating_sub(1));
+                        let mut px0 = scan_x1;
+                        let mut px1 = scan_x0;
+                        for yy in y..=py1 {
+                            if let Some(lx) = (scan_x0..=cx).find(|&xx| !near(px(xx, yy), bg, 4)) {
+                                px0 = px0.min(lx);
+                            }
+                            if let Some(rx) = (cx..=scan_x1).rev().find(|&xx| !near(px(xx, yy), bg, 4)) {
+                                px1 = px1.max(rx);
+                            }
+                        }
+                        let pill_w = px1 - px0 + 1;
+                        if pill_w >= exp_pw.saturating_sub(2)
+                            && pill_w <= exp_pw + 2
+                            && !found.iter().any(|&(_, fx0, fy0, fx1, fy1, _)| {
+                                let prev_cx = (fx0 + fx1) / 2;
+                                let prev_cy = (fy0 + fy1) / 2;
+                                let cur_cy = (y + py1) / 2;
+                                cx.abs_diff(prev_cx) < exp_pw / 2
+                                    && cur_cy.abs_diff(prev_cy) < exp_ph / 2
+                            })
+                        {
+                            found.push((is_on_cand, px0, y, px1, py1, bg));
+                        }
+                    }
+                }
+                x = x2 + 1;
+            }
+        }
+
+        found.sort_by_key(|item| item.2);
+        assert_eq!(
+            found.len(),
+            expected_states.len(),
+            "{label}: expected {} switches, detected {}: {found:?}",
+            expected_states.len(),
+            found.len()
+        );
+
+        for (idx, (&(is_on, px0, py0, px1, py1, bg), &exp_on)) in
+            found.iter().zip(expected_states.iter()).enumerate()
+        {
+            assert_eq!(
+                is_on, exp_on,
+                "{label} switch[{idx}]: expected state on={exp_on}, got on={is_on}"
+            );
+            let pill_w = px1 - px0 + 1;
+            let pill_h = py1 - py0 + 1;
+            assert_eq!(
+                (pill_w, pill_h),
+                (exp_pw, exp_ph),
+                "{label} switch[{idx}] (on={is_on}): pill size ({pill_w}x{pill_h}) != expected ({exp_pw}x{exp_ph})"
+            );
+
+            let cx = (px0 + px1) / 2;
+            let knob_col = if is_on { on_knob } else { off_knob };
+            let mut kxs = Vec::new();
+            let mut kys = Vec::new();
+            for yy in (py0 + 1)..py1 {
+                let Some(row_x0) = (px0..=px1).find(|&xx| !near(px(xx, yy), bg, 4)) else {
+                    continue;
+                };
+                let Some(row_x1) = (px0..=px1).rev().find(|&xx| !near(px(xx, yy), bg, 4)) else {
+                    continue;
+                };
+                let (kx_lo, kx_hi) = if is_on {
+                    (cx, row_x1.saturating_sub(1))
+                } else {
+                    (row_x0 + 1, cx)
+                };
+                for xx in kx_lo..=kx_hi {
+                    if near(px(xx, yy), knob_col, 12) {
+                        kxs.push(xx);
+                        kys.push(yy);
+                    }
+                }
+            }
+            assert!(
+                !kys.is_empty(),
+                "{label} switch[{idx}] (on={is_on}): knob pixels not found inside ({px0}..={px1}, {py0}..={py1})"
+            );
+            let kx0 = *kxs.iter().min().unwrap();
+            let kx1 = *kxs.iter().max().unwrap();
+            let ky0 = *kys.iter().min().unwrap();
+            let ky1 = *kys.iter().max().unwrap();
+            let knob_w = kx1 - kx0 + 1;
+            let knob_h = ky1 - ky0 + 1;
+            let top_gap = ky0 - py0;
+            let bot_gap = py1 - ky1;
+            let side_gap = if is_on { px1 - kx1 } else { kx0 - px0 };
+
+            assert_eq!(
+                top_gap, bot_gap,
+                "{label} switch[{idx}] (on={is_on}, pill=({px0}..={px1},{py0}..={py1}), knob=({kx0}..={kx1},{ky0}..={ky1})): vertical asymmetry top_gap={top_gap} != bot_gap={bot_gap}"
+            );
+            assert_eq!(
+                side_gap, top_gap,
+                "{label} switch[{idx}] (on={is_on}): side_gap={side_gap} != top_gap={top_gap}"
+            );
+            assert_eq!(
+                (top_gap, knob_w, knob_h),
+                (exp_inset, exp_knob, exp_knob),
+                "{label} switch[{idx}] (on={is_on}): got (inset={top_gap}, knob={knob_w}x{knob_h}), expected ({exp_inset}, {exp_knob}x{exp_knob})"
+            );
+
+            for dy in 0..(pill_h / 2) {
+                for dx in 0..pill_w {
+                    let top_px = px(px0 + dx, py0 + dy);
+                    let bot_px = px(px0 + dx, py1 - dy);
+                    assert!(
+                        near(top_px, bot_px, 1),
+                        "{label} switch[{idx}] (on={is_on}): vertical mirror mismatch at dx={dx} dy={dy}: top={top_px:?} vs bot={bot_px:?}"
+                    );
+                }
+            }
+        }
+    };
+
+    for &scale in &[1.5_f32, 1.25, 1.75, 1.0, 2.0] {
+        app.window()
+            .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: scale });
+        app.window().set_size(PhysicalSize::new(
+            (1000.0 * scale).round() as u32,
+            (680.0 * scale).round() as u32,
+        ));
+        app.window().dispatch_event(WindowEvent::Resized {
+            size: slint::LogicalSize::new(1000.0, 680.0),
+        });
+
+        for &dark in &[true, false] {
+            app.invoke_apply_theme(dark);
+            let theme_name = if dark { "dark" } else { "light" };
+
+            // Settings Modal Tab 7 (Network): 2 consecutive SettingToggleRows without divider
+            app.invoke_open_settings();
+            app.set_set_tab(7);
+            for (combo_idx, &(force_tcp, auto_reconnect)) in [
+                (false, true),
+                (true, false),
+                (true, true),
+                (false, false),
+            ]
+            .iter()
+            .enumerate()
+            {
+                app.set_set_force_tcp(force_tcp);
+                app.set_set_auto_reconnect(auto_reconnect);
+                let save_as = if (scale - 1.5).abs() < 0.01 && dark && combo_idx == 0 {
+                    Some("17_switches_network_150pct_dark.png")
+                } else {
+                    None
+                };
+                capture_and_verify(
+                    &format!("settings-tab7 scale={scale:.2} {theme_name} combo={combo_idx}"),
+                    scale,
+                    dark,
+                    &[force_tcp, auto_reconnect],
+                    save_as,
+                );
+            }
+            app.invoke_close_modal();
+
+            // User Modal Tab 0: 4 consecutive SettingToggleRows separated by 1px dividers
+            app.invoke_context_menu_action("u:props:11".into());
+            app.set_um_tab(0);
+            mock_elapsed_time(Duration::from_millis(50));
+            app.window().request_redraw();
+            let _ = app.window().take_snapshot();
+            app.window().dispatch_event(WindowEvent::PointerScrolled {
+                position: slint::LogicalPosition::new(500.0, 400.0),
+                delta_x: 0.0,
+                delta_y: -400.0,
+            });
+            for (combo_idx, &[a, b, c, d]) in
+                [[false, true, false, true], [true, false, true, false]]
+                    .iter()
+                    .enumerate()
+            {
+                app.set_um_local_muted(a);
+                app.set_um_ignore_messages(b);
+                app.set_um_priority(c);
+                app.set_um_gated_lufs(d);
+                let save_as = if (scale - 1.5).abs() < 0.01 && dark && combo_idx == 0 {
+                    Some("18_switches_user_150pct_dark.png")
+                } else {
+                    None
+                };
+                capture_and_verify(
+                    &format!("user-tab0 scale={scale:.2} {theme_name} combo={combo_idx}"),
+                    scale,
+                    dark,
+                    &[a, b, c, d],
+                    save_as,
+                );
+            }
+            app.invoke_close_modal();
+        }
+    }
+
+    // Restore 1.0x light closed state so trailing 0 Hz idle timer assertion stays clean.
+    app.window()
+        .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+    app.window().set_size(PhysicalSize::new(1000, 680));
+    app.invoke_close_modal();
+    app.invoke_apply_theme(false);
+    mock_elapsed_time(Duration::from_millis(300));
+}
+
 fn tree_row_center_y(app: &AppWindow, is_channel: bool, target_id: i32) -> f32 {
     let rows = app.get_tree_rows();
     // Outer border (1) + Header (60) + hairline (1) + list top padding (8)
@@ -4900,6 +5210,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
             );
             core.borrow().send(mumble_core::CoreCommand::Disconnect);
         }
+
+        core.borrow().seed_snapshot_for_test(build_rich_snapshot());
+        rt.refresh_from_core(&live_app);
+        assert_app_switch_multi_dpi_symmetry(&live_app);
 
         drop(rt);
         drop(live_app);

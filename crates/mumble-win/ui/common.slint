@@ -673,9 +673,11 @@ export component AppSwitch inherits Rectangle {
 
     callback toggled(bool);
 
+    // Keep track (36x20), knob (12x12), and inset (4px) on a 4px grid so 25%-step
+    // Windows DPI scales (100%-300%) map every edge to exact integers with matching parity.
     width: 36px;
     height: 20px;
-    border-radius: 10px;
+    border-radius: self.height / 2;
     border-width: 1px;
     opacity: root.disabled ? 0.45 : 1.0;
     background: root.checked
@@ -689,10 +691,10 @@ export component AppSwitch inherits Rectangle {
     animate border-color { duration: 140ms; }
 
     Rectangle {
-        width: 14px;
-        height: 14px;
+        width: 12px;
+        height: 12px;
         border-radius: self.height / 2;
-        x: root.checked ? (parent.width - self.width - 3px) : 3px;
+        x: root.checked ? (parent.width - self.width - 4px) : 4px;
         y: (parent.height - self.height) / 2;
         background: root.checked
             ? Theme.on-accent
