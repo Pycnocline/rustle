@@ -155,7 +155,7 @@ component DiagJumpRow inherits Rectangle {
     in property <string> target-label;
     callback clicked();
 
-    height: 40px;
+    height: 38px;
     border-radius: Theme.radius-sm;
     background: row-ta.has-hover ? Theme.surface-hover : transparent;
 
@@ -165,7 +165,7 @@ component DiagJumpRow inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 8px;
+        padding-left: 0px;
         padding-right: 4px;
         spacing: 12px;
         Text {
@@ -397,8 +397,17 @@ export component SettingsModal inherits Rectangle {
     in-out property <bool> set-theme-dark: false;
     in-out property <bool> set-lang-zh: true;
     in-out property <bool> set-minimize-tray: true;
+    in-out property <bool> set-launch-at-startup: false;
+    in-out property <bool> set-start-minimized: false;
+    in-out property <bool> set-mumble-url-handler: false;
     in-out property <bool> set-show-user-count: true;
     in-out property <string> set-recording-dir: "";
+    in property <bool> set-portable-mode: false;
+    in property <bool> set-portable-can-switch: false;
+    in property <bool> set-portable-needs-restart: false;
+    in property <string> set-data-dir-path: "";
+    in property <string> set-portable-status: "";
+    in property <bool> set-portable-status-error: false;
 
     // Tab 4: Avatar, Network & Certs
     in property <image> set-own-avatar;
@@ -410,12 +419,12 @@ export component SettingsModal inherits Rectangle {
     in property <string> set-avatar-error: "";
     in-out property <bool> set-force-tcp: false;
     in-out property <bool> set-auto-reconnect: true;
-    in-out property <bool> set-auto-connect-startup: false;
     in-out property <string> set-reconnect-secs: "3";
     in property <string> cert-path: "";
     in property <string> cert-sha1: "";
     in property <string> cert-sha256: "";
     in property <string> cert-status: "";
+    in property <bool> cert-status-error: false;
     in property <[KnownCertModel]> known-certs: [];
 
     // Tab 5: Sound Cues & Voice Announcements (TTS)
@@ -466,9 +475,14 @@ export component SettingsModal inherits Rectangle {
     callback lang-preview-toggled(bool);
     callback pick-own-avatar();
     callback clear-own-avatar();
+    callback export-client-cert();
+    callback import-client-cert();
     callback regenerate-client-cert();
     callback delete-known-cert(string);
     callback clear-known-certs();
+    callback open-data-dir();
+    callback toggle-portable-mode();
+    callback restart-app-clicked();
     callback start-ptt-capture();
     callback cancel-ptt-capture();
     callback start-hotkey-capture(int);
@@ -638,16 +652,16 @@ export component SettingsModal inherits Rectangle {
                     VerticalLayout {
                         x: 0px;
                         width: max(120px, set-scroll.visible-width - 4px);
-                        padding-left: 20px;
-                        padding-right: 20px;
-                        padding-top: 16px;
+                        padding-left: 22px;
+                        padding-right: 22px;
+                        padding-top: 18px;
                         padding-bottom: 20px;
                         spacing: 18px;
                         alignment: start;
 
                         // ---- TAB 0: AUDIO DEVICES & PRESETS ----
                         if root.set-tab == 0 : VerticalLayout {
-                            spacing: 16px;
+                            spacing: 18px;
 
                             VerticalLayout {
                                 spacing: 0px;
@@ -687,7 +701,7 @@ export component SettingsModal inherits Rectangle {
                                         clicked => { root.toggle-mic-preview(!root.set-mic-preview); }
                                     }
                                 }
-                                Rectangle { height: 6px; }
+                                Rectangle { height: 2px; }
 
                                 SettingRow {
                                     title: I18n.zh ? "输入设备" : "Input Device";
@@ -701,7 +715,6 @@ export component SettingsModal inherits Rectangle {
                                         current-value <=> root.set-in-val;
                                     }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                 SettingRow {
                                     title: I18n.zh ? "输出设备" : "Output Device";
@@ -715,7 +728,6 @@ export component SettingsModal inherits Rectangle {
                                         current-value <=> root.set-out-val;
                                     }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                 SettingSliderRow {
                                     title: I18n.zh ? "主输出音量" : "Output Volume";
@@ -737,7 +749,7 @@ export component SettingsModal inherits Rectangle {
                             Rectangle { height: 1px; background: Theme.border; }
 
                             VerticalLayout {
-                                spacing: 8px;
+                                spacing: 10px;
                                 VerticalLayout {
                                     spacing: 2px;
                                     SectionLabel { text: I18n.zh ? "快速预设" : "Presets"; }
@@ -783,14 +795,14 @@ export component SettingsModal inherits Rectangle {
 
                                 if root.set-preset-notice != "" : SettingsHintText {
                                     text: root.set-preset-notice;
-                                    text-color: Theme.ok-text;
+                                    text-color: Theme.text-muted;
                                 }
                             }
                         }
 
                         // ---- TAB 1: MICROPHONE ----
                         if root.set-tab == 1 : VerticalLayout {
-                            spacing: 14px;
+                            spacing: 18px;
 
                             // Live Input Monitor Card
                             Rectangle {
@@ -1091,48 +1103,6 @@ export component SettingsModal inherits Rectangle {
                                         }
                                     }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
-
-                                if root.set-tx-idx == 0 : VerticalLayout {
-                                    spacing: 0px;
-                                    SettingRow {
-                                        title: I18n.zh ? "按键说话快捷键" : "PTT Key";
-                                        description: I18n.zh
-                                            ? "支持键盘按键或鼠标中键 / 侧键"
-                                            : "Keyboard key or Mouse 3/4/5";
-                                        HorizontalLayout {
-                                            width: 220px;
-                                            spacing: 6px;
-                                            AppComboBox {
-                                                combo-id: "set-ptt-key";
-                                                width: 124px;
-                                                model: root.set-ptt-options;
-                                                current-index <=> root.set-ptt-idx;
-                                                current-value <=> root.set-ptt-val;
-                                                selected(_v) => {
-                                                    if (root.set-hotkey-capture-slot >= 0 || root.set-ptt-capturing) {
-                                                        root.cancel-hotkey-capture();
-                                                    }
-                                                }
-                                            }
-                                            AppButton {
-                                                width: 90px;
-                                                text: root.set-hotkey-capture-slot == 0
-                                                    ? (I18n.zh ? "请按键 (Esc)" : "Press (Esc)")
-                                                    : (I18n.zh ? "按键绑定" : "Record Key");
-                                                primary: root.set-hotkey-capture-slot == 0;
-                                                clicked => {
-                                                    if (root.set-hotkey-capture-slot == 0) {
-                                                        root.cancel-hotkey-capture();
-                                                    } else {
-                                                        root.start-hotkey-capture(0);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
-                                }
 
                                 SettingSliderRow {
                                     title: I18n.zh ? "输入增益" : "Input Gain";
@@ -1147,24 +1117,75 @@ export component SettingsModal inherits Rectangle {
                                     changed(_v) => { root.preview-audio-changed(); }
                                 }
 
-                                if root.set-tx-idx == 1 : VerticalLayout {
+                                if root.set-tx-idx == 1 : SettingSliderRow {
+                                    title: I18n.zh ? "近场音量门槛" : "Min Level";
+                                    description: I18n.zh
+                                        ? "低于此电平时不触发发言，可有效过滤远处轻声交谈"
+                                        : "Prevents distant faint voices below this level from opening the mic";
+                                    control-width: 220px;
+                                    value-width: 60px;
+                                    minimum: -60.0;
+                                    maximum: -15.0;
+                                    step: 1.0;
+                                    value <=> root.set-vad-min-db;
+                                    value-text: root.set-vad-min-db <= -59.5
+                                        ? (I18n.zh ? "关闭" : "Off")
+                                        : (Math.round(root.set-vad-min-db) + " dB");
+                                    changed(_v) => { root.preview-audio-changed(); }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.border; }
+
+                            VerticalLayout {
+                                spacing: 0px;
+                                SectionLabel { text: I18n.zh ? "耳语目标" : "Whisper Target"; }
+                                Rectangle { height: 4px; }
+
+                                SettingRow {
+                                    title: I18n.zh ? "目标类型" : "Target Type";
+                                    description: I18n.zh ? "定向发送到频道树或指定成员会话" : "Send whisper to a channel tree or users";
+                                    AppComboBox {
+                                        combo-id: "set-wh-mode";
+                                        width: 220px;
+                                        model: root.set-wh-mode-options;
+                                        current-index <=> root.set-wh-mode-idx;
+                                        current-value <=> root.set-wh-mode-val;
+                                    }
+                                }
+
+                                if root.set-wh-mode-idx == 0 : VerticalLayout {
                                     spacing: 0px;
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
-                                    SettingSliderRow {
-                                        title: I18n.zh ? "近场音量门槛" : "Min Level";
-                                        description: I18n.zh
-                                            ? "低于此电平时不触发发言，可有效过滤远处轻声交谈"
-                                            : "Prevents distant faint voices below this level from opening the mic";
-                                        control-width: 220px;
-                                        value-width: 60px;
-                                        minimum: -60.0;
-                                        maximum: -15.0;
-                                        step: 1.0;
-                                        value <=> root.set-vad-min-db;
-                                        value-text: root.set-vad-min-db <= -59.5
-                                            ? (I18n.zh ? "关闭" : "Off")
-                                            : (Math.round(root.set-vad-min-db) + " dB");
-                                        changed(_v) => { root.preview-audio-changed(); }
+                                    SettingRow {
+                                        title: I18n.zh ? "目标频道" : "Channel";
+                                        description: I18n.zh ? "按住耳语时接收语音的频道" : "Channel receiving whisper audio";
+                                        AppComboBox {
+                                            combo-id: "set-wh-ch";
+                                            width: 220px;
+                                            model: root.whisper-channel-names;
+                                            current-index <=> root.set-wh-ch-idx;
+                                            current-value <=> root.set-wh-ch-val;
+                                        }
+                                    }
+                                    SettingToggleRow {
+                                        title: I18n.zh ? "包含子频道" : "Include Subchannels";
+                                        description: I18n.zh ? "同时向目标频道下的所有子频道耳语" : "Include nested child channels";
+                                        checked <=> root.set-wh-subs;
+                                    }
+                                    SettingToggleRow {
+                                        title: I18n.zh ? "包含链接频道" : "Include Linked Channels";
+                                        description: I18n.zh ? "同时向与该频道已链接的频道耳语" : "Include linked channels";
+                                        checked <=> root.set-wh-links;
+                                    }
+                                }
+
+                                if root.set-wh-mode-idx == 1 : SettingRow {
+                                    title: I18n.zh ? "会话 ID" : "Session IDs";
+                                    description: I18n.zh ? "多个 ID 用英文逗号分隔，例如 12, 15" : "Comma-separated user session IDs";
+                                    AppLineEdit {
+                                        width: 220px;
+                                        text <=> root.set-wh-sessions;
+                                        placeholder-text: "12, 15, 21";
                                     }
                                 }
                             }
@@ -1192,12 +1213,12 @@ export component SettingsModal inherits Rectangle {
                                                     ? "自由麦下通过 CAM++ 校验说话人声纹，阻断旁人误触发"
                                                     : "Verifies speaker identity with CAM++ in Voice Activity mode")
                                                 : (I18n.zh
-                                                    ? "提示：CAM++ 仅在“自由麦”下生效；按键/连续发送请改用 VoxLock"
-                                                    : "Note: CAM++ applies in VAD only. Use VoxLock for PTT/Continuous"))
+                                                    ? "当前为非自由麦模式：CAM++ 仅在“自由麦”触发下生效"
+                                                    : "Non-VAD mode: CAM++ verification only runs in Voice Activity mode"))
                                             : (root.set-vp-mode-idx == 2
                                                 ? (I18n.zh
-                                                    ? "推荐：因果流式分离目标人声并接管降噪；不计算 CAM++ 匹配度"
-                                                    : "Recommended: causal TSE (replaces denoise); skips CAM++ score")
+                                                    ? "通过 VoxLock 因果流式分离目标人声并接管环境降噪；不计算 CAM++ 匹配度"
+                                                    : "Causal streaming target speaker extraction (replaces denoise); skips CAM++ score")
                                                 : (root.set-tx-idx == 1
                                                     ? (I18n.zh
                                                         ? "先由 VoxLock 分离人声并接管降噪，再经 CAM++ 阻断旁人单独触发"
@@ -1221,12 +1242,10 @@ export component SettingsModal inherits Rectangle {
                                     }
                                 }
 
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
-
                                 if !root.set-vp-enrolling : SettingRow {
                                     title: I18n.zh ? "声纹样本" : "Voice Sample";
                                     desc-color: root.set-vp-has-profile
-                                        ? ((root.set-vp-mode-idx >= 2 && !root.set-vp-has-ref-wav) ? Theme.warn-text : Theme.ok-text)
+                                        ? ((root.set-vp-mode-idx >= 2 && !root.set-vp-has-ref-wav) ? Theme.warn-text : Theme.text-muted)
                                         : (root.set-vp-legacy ? Theme.warn-text : Theme.text-muted);
                                     description: root.set-vp-has-profile
                                         ? ((root.set-vp-mode-idx >= 2 && !root.set-vp-has-ref-wav)
@@ -1339,28 +1358,24 @@ export component SettingsModal inherits Rectangle {
                                     }
                                 }
 
-                                if root.set-vp-has-profile && !root.set-vp-enrolling && root.set-tx-idx == 1 && (root.set-vp-mode-idx == 1 || root.set-vp-mode-idx == 3) : VerticalLayout {
-                                    spacing: 0px;
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
-                                    SettingSliderRow {
-                                        title: I18n.zh ? "声纹匹配严格度" : "Strictness";
-                                        description: I18n.zh
-                                            ? "默认 46%；本人易被拦请调低，旁人误触发请调高"
-                                            : "Default 46%. Lower if blocked; raise if bystanders trigger";
-                                        control-width: 220px;
-                                        value-width: 60px;
-                                        minimum: 25.0;
-                                        maximum: 80.0;
-                                        step: 1.0;
-                                        value <=> root.set-vp-thresh-pct;
-                                        value-text: Math.round(root.set-vp-thresh-pct) + "%";
-                                        changed(_v) => { root.preview-audio-changed(); }
-                                    }
+                                if root.set-vp-has-profile && !root.set-vp-enrolling && root.set-tx-idx == 1 && (root.set-vp-mode-idx == 1 || root.set-vp-mode-idx == 3) : SettingSliderRow {
+                                    title: I18n.zh ? "声纹匹配严格度" : "Strictness";
+                                    description: I18n.zh
+                                        ? "默认 46%；本人易被拦请调低，旁人误触发请调高"
+                                        : "Default 46%. Lower if blocked; raise if bystanders trigger";
+                                    control-width: 220px;
+                                    value-width: 60px;
+                                    minimum: 25.0;
+                                    maximum: 80.0;
+                                    step: 1.0;
+                                    value <=> root.set-vp-thresh-pct;
+                                    value-text: Math.round(root.set-vp-thresh-pct) + "%";
+                                    changed(_v) => { root.preview-audio-changed(); }
                                 }
 
                                 // Compact single-line summary opening Engine & Models sub-modal
                                 if root.set-vp-mode-idx == 2 || root.set-vp-mode-idx == 3 : VerticalLayout {
-                                    padding-top: 8px;
+                                    padding-top: 6px;
                                     padding-bottom: 2px;
                                     Rectangle {
                                         height: 44px;
@@ -1411,19 +1426,37 @@ export component SettingsModal inherits Rectangle {
 
                                             Rectangle { horizontal-stretch: 1; min-width: 0px; }
 
-                                            Text {
+                                            HorizontalLayout {
                                                 horizontal-stretch: 0;
-                                                text: root.set-tse-downloading
-                                                    ? (I18n.zh
-                                                        ? ("下载中 " + Math.round(root.set-tse-download-pct) + "%")
-                                                        : ("Downloading " + Math.round(root.set-tse-download-pct) + "%"))
-                                                    : root.set-tse-compact-summary;
-                                                font-size: Theme.fs-label-sm;
-                                                color: root.set-tse-downloading
-                                                    ? Theme.accent
-                                                    : (root.set-tse-assets-ready ? Theme.ok-text : Theme.warn-text);
-                                                vertical-alignment: center;
-                                                overflow: elide;
+                                                spacing: 6px;
+
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    horizontal-stretch: 0;
+                                                    Rectangle {
+                                                        width: 6px;
+                                                        height: 6px;
+                                                        border-radius: 3px;
+                                                        background: root.set-tse-downloading
+                                                            ? Theme.accent
+                                                            : (root.set-tse-assets-ready ? Theme.ok : Theme.warn);
+                                                    }
+                                                }
+
+                                                Text {
+                                                    horizontal-stretch: 0;
+                                                    text: root.set-tse-downloading
+                                                        ? (I18n.zh
+                                                            ? ("下载中 " + Math.round(root.set-tse-download-pct) + "%")
+                                                            : ("Downloading " + Math.round(root.set-tse-download-pct) + "%"))
+                                                        : root.set-tse-compact-summary;
+                                                    font-size: Theme.fs-label-sm;
+                                                    color: root.set-tse-downloading
+                                                        ? Theme.accent
+                                                        : (root.set-tse-assets-ready ? Theme.text-muted : Theme.warn-text);
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
                                             }
 
                                             VerticalLayout {
@@ -1470,7 +1503,6 @@ export component SettingsModal inherits Rectangle {
                                         selected(_v) => { root.preview-audio-changed(); }
                                     }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                 SettingSliderRow {
                                     title: I18n.zh ? "音质码率" : "Bitrate";
@@ -1489,7 +1521,6 @@ export component SettingsModal inherits Rectangle {
                                         root.preview-audio-changed();
                                     }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                 SettingToggleRow {
                                     title: I18n.zh ? "自动增益 (AGC)" : "Auto Gain Control";
@@ -1499,7 +1530,6 @@ export component SettingsModal inherits Rectangle {
                                     checked <=> root.set-agc;
                                     toggled(_v) => { root.preview-audio-changed(); }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                 SettingToggleRow {
                                     title: I18n.zh ? "回声消除 (AEC)" : "Echo Cancellation";
@@ -1521,6 +1551,8 @@ export component SettingsModal inherits Rectangle {
                             }
 
                             if root.set-mic-advanced : VerticalLayout {
+                                padding-top: 6px;
+                                padding-left: 12px;
                                 spacing: 14px;
 
                                 if root.set-tx-idx == 1 : VerticalLayout {
@@ -1540,7 +1572,6 @@ export component SettingsModal inherits Rectangle {
                                         value-text: Math.round(root.set-vad-thresh-pct) + "%";
                                         changed(_v) => { root.preview-audio-changed(); }
                                     }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                     SettingSliderRow {
                                         title: I18n.zh ? "尾音保持时长" : "Hangover";
@@ -1554,7 +1585,6 @@ export component SettingsModal inherits Rectangle {
                                         value-text: Math.round(root.set-vad-hangover-ms) + " ms";
                                         changed(_v) => { root.preview-audio-changed(); }
                                     }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                     SettingSliderRow {
                                         title: I18n.zh ? "防吞字预录" : "Pre-Roll";
@@ -1586,24 +1616,19 @@ export component SettingsModal inherits Rectangle {
                                         toggled(_v) => { root.preview-audio-changed(); }
                                     }
 
-                                    if root.set-aec : VerticalLayout {
-                                        spacing: 0px;
-                                        Rectangle { height: 1px; background: Theme.border-subtle; }
-                                        SettingSliderRow {
-                                            title: I18n.zh ? "回声初始延迟" : "AEC Delay";
-                                            description: I18n.zh ? "外放与麦克风之间的参考对齐偏移" : "Estimated playback-to-capture delay";
-                                            control-width: 220px;
-                                            value-width: 60px;
-                                            minimum: 0.0;
-                                            maximum: 200.0;
-                                            step: 10.0;
-                                            value <=> root.set-aec-delay-ms;
-                                            value-text: Math.round(root.set-aec-delay-ms) + " ms";
-                                            changed(_v) => { root.preview-audio-changed(); }
-                                        }
+                                    if root.set-aec : SettingSliderRow {
+                                        title: I18n.zh ? "回声初始延迟" : "AEC Delay";
+                                        description: I18n.zh ? "外放与麦克风之间的参考对齐偏移" : "Estimated playback-to-capture delay";
+                                        control-width: 220px;
+                                        value-width: 60px;
+                                        minimum: 0.0;
+                                        maximum: 200.0;
+                                        step: 10.0;
+                                        value <=> root.set-aec-delay-ms;
+                                        value-text: Math.round(root.set-aec-delay-ms) + " ms";
+                                        changed(_v) => { root.preview-audio-changed(); }
                                     }
 
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
                                     SettingRow {
                                         title: I18n.zh ? "抗丢包冗余" : "Redundancy";
                                         description: I18n.zh ? "弱网时附加 FEC/DRED 纠错数据" : "Attach FEC/DRED packets on lossy links";
@@ -1622,7 +1647,7 @@ export component SettingsModal inherits Rectangle {
 
                         // ---- TAB 2: LISTEN & MIX ----
                         if root.set-tab == 2 : VerticalLayout {
-                            spacing: 16px;
+                            spacing: 18px;
 
                             VerticalLayout {
                                 spacing: 0px;
@@ -1643,7 +1668,6 @@ export component SettingsModal inherits Rectangle {
                                         selected(_v) => { root.preview-audio-changed(); }
                                     }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                 SettingRow {
                                     title: I18n.zh ? "听感均衡" : "EQ Preset";
@@ -1659,7 +1683,6 @@ export component SettingsModal inherits Rectangle {
                                         selected(_v) => { root.preview-audio-changed(); }
                                     }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                 SettingToggleRow {
                                     title: I18n.zh ? "自动拉平说话人响度" : "Auto Loudness Leveling";
@@ -1687,22 +1710,18 @@ export component SettingsModal inherits Rectangle {
                                     toggled(_v) => { root.preview-audio-changed(); }
                                 }
 
-                                if root.set-spatial : VerticalLayout {
-                                    spacing: 0px;
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
-                                    SettingRow {
-                                        title: I18n.zh ? "分席策略" : "Seating Mode";
-                                        description: I18n.zh
-                                            ? "自动圆桌、固定席位或居中监听"
-                                            : "Smart round table, fixed seats, or center";
-                                        AppComboBox {
-                                            combo-id: "set-spatial-mode";
-                                            width: 220px;
-                                            model: root.set-spatial-mode-options;
-                                            current-index <=> root.set-spatial-mode-idx;
-                                            current-value <=> root.set-spatial-mode-val;
-                                            selected(_v) => { root.preview-audio-changed(); }
-                                        }
+                                if root.set-spatial : SettingRow {
+                                    title: I18n.zh ? "分席策略" : "Seating Mode";
+                                    description: I18n.zh
+                                        ? "自动圆桌、固定席位或居中监听"
+                                        : "Smart round table, fixed seats, or center";
+                                    AppComboBox {
+                                        combo-id: "set-spatial-mode";
+                                        width: 220px;
+                                        model: root.set-spatial-mode-options;
+                                        current-index <=> root.set-spatial-mode-idx;
+                                        current-value <=> root.set-spatial-mode-val;
+                                        selected(_v) => { root.preview-audio-changed(); }
                                     }
                                 }
                             }
@@ -1716,6 +1735,8 @@ export component SettingsModal inherits Rectangle {
                             }
 
                             if root.set-rx-advanced : VerticalLayout {
+                                padding-top: 6px;
+                                padding-left: 12px;
                                 spacing: 14px;
 
                                 if root.set-spatial : VerticalLayout {
@@ -1735,7 +1756,6 @@ export component SettingsModal inherits Rectangle {
                                         value-text: "±" + Math.round(root.set-spatial-width-deg) + "°";
                                         changed(_v) => { root.preview-audio-changed(); }
                                     }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                     SettingRow {
                                         title: I18n.zh ? "空间深度" : "Spatial Depth";
@@ -1749,7 +1769,6 @@ export component SettingsModal inherits Rectangle {
                                             selected(_v) => { root.preview-audio-changed(); }
                                         }
                                     }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                     SettingRow {
                                         title: I18n.zh ? "席位保持" : "Seat Hold Time";
@@ -1784,7 +1803,6 @@ export component SettingsModal inherits Rectangle {
                                             selected(_v) => { root.preview-audio-changed(); }
                                         }
                                     }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                     SettingToggleRow {
                                         title: I18n.zh ? "自适应抖动缓冲" : "Adaptive Jitter Buffer";
@@ -1792,7 +1810,6 @@ export component SettingsModal inherits Rectangle {
                                         checked <=> root.set-neteq-timescale;
                                         toggled(_v) => { root.preview-audio-changed(); }
                                     }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                     SettingToggleRow {
                                         title: I18n.zh ? "频带扩展 (BWE)" : "Bandwidth Extension";
@@ -1815,7 +1832,6 @@ export component SettingsModal inherits Rectangle {
                                         checked <=> root.set-dugan;
                                         toggled(_v) => { root.preview-audio-changed(); }
                                     }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                     SettingToggleRow {
                                         title: I18n.zh ? "人声频谱避让" : "Spectral Unmasking";
@@ -1823,7 +1839,6 @@ export component SettingsModal inherits Rectangle {
                                         checked <=> root.set-spectral-unmask;
                                         toggled(_v) => { root.preview-audio-changed(); }
                                     }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                     SettingRow {
                                         title: I18n.zh ? "舒适底噪" : "Comfort Ambience";
@@ -1837,7 +1852,6 @@ export component SettingsModal inherits Rectangle {
                                             selected(_v) => { root.preview-audio-changed(); }
                                         }
                                     }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                     SettingSliderRow {
                                         title: I18n.zh ? "说话时闪避他人" : "TX Ducking";
@@ -1851,7 +1865,6 @@ export component SettingsModal inherits Rectangle {
                                         value-text: root.set-tx-duck-db < 0.5 ? (I18n.zh ? "关闭" : "Off") : ("-" + Math.round(root.set-tx-duck-db) + " dB");
                                         changed(_v) => { root.preview-audio-changed(); }
                                     }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                     SettingSliderRow {
                                         title: I18n.zh ? "优先发言闪避" : "Priority Duck";
@@ -1892,7 +1905,6 @@ export component SettingsModal inherits Rectangle {
                                             root.preview-audio-changed();
                                         }
                                     }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                     SettingSliderRow {
                                         title: I18n.zh ? "响度上限" : "Ceiling";
@@ -1912,7 +1924,6 @@ export component SettingsModal inherits Rectangle {
                                             root.preview-audio-changed();
                                         }
                                     }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                     SettingSliderRow {
                                         title: I18n.zh ? "最大提声" : "Max Boost";
@@ -1927,7 +1938,6 @@ export component SettingsModal inherits Rectangle {
                                         value-text: "+" + Math.round(root.set-lufs-boost) + " dB";
                                         changed(_v) => { root.preview-audio-changed(); }
                                     }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                     SettingRow {
                                         title: I18n.zh ? "调节速度" : "Leveling Speed";
@@ -1943,7 +1953,6 @@ export component SettingsModal inherits Rectangle {
                                             selected(_v) => { root.preview-audio-changed(); }
                                         }
                                     }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                     SettingRow {
                                         title: I18n.zh ? "去齿音" : "De-Esser";
@@ -1957,7 +1966,6 @@ export component SettingsModal inherits Rectangle {
                                             selected(_v) => { root.preview-audio-changed(); }
                                         }
                                     }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                     SettingSliderRow {
                                         title: I18n.zh ? "限幅上限" : "Limiter Ceiling";
@@ -1977,7 +1985,7 @@ export component SettingsModal inherits Rectangle {
 
                         // ---- TAB 5: SOUNDS & SPEECH (TTS) ----
                         if root.set-tab == 5 : VerticalLayout {
-                            spacing: 16px;
+                            spacing: 18px;
 
                             VerticalLayout {
                                 spacing: 0px;
@@ -1996,14 +2004,13 @@ export component SettingsModal inherits Rectangle {
                                         clicked => { root.test-cue-clicked(); }
                                     }
                                 }
-                                Rectangle { height: 4px; }
+                                Rectangle { height: 2px; }
 
                                 SettingToggleRow {
                                     title: I18n.zh ? "启用提示音效" : "Enable Sound Cues";
                                     description: I18n.zh ? "在进出频道、静音及收到消息时播放提示音" : "Play audio cues on voice and channel events";
                                     checked <=> root.set-cues;
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                 SettingSliderRow {
                                     title: I18n.zh ? "音效音量" : "Cue Volume";
@@ -2018,7 +2025,7 @@ export component SettingsModal inherits Rectangle {
                                     value-text: Math.round(root.set-cue-vol-pct) + "%";
                                     value-color: Theme.text-muted;
                                 }
-                                Rectangle { height: 8px; }
+                                Rectangle { height: 6px; }
 
                                 Rectangle {
                                     border-radius: Theme.radius-sm;
@@ -2045,74 +2052,74 @@ export component SettingsModal inherits Rectangle {
                                         }
                                     }
                                 }
-                            }
 
-                            Rectangle { height: 1px; background: Theme.border; }
+                                Rectangle { height: 10px; }
 
-                            VerticalLayout {
-                                spacing: 8px;
-                                AdvancedToggleRow {
-                                    title: I18n.zh ? "自定义音效（WAV，≤ 5 秒）" : "Custom Sound Files (WAV, ≤ 5 s)";
-                                    summary: root.set-cues-custom-expanded
-                                        ? (I18n.zh ? "收起" : "Hide")
-                                        : (I18n.zh ? "展开替换单项提示音" : "Expand to customize individual cues");
-                                    expanded <=> root.set-cues-custom-expanded;
-                                }
+                                VerticalLayout {
+                                    spacing: 8px;
+                                    AdvancedToggleRow {
+                                        title: I18n.zh ? "自定义音效（WAV，≤ 5 秒）" : "Custom Sound Files (WAV, ≤ 5 s)";
+                                        summary: root.set-cues-custom-expanded
+                                            ? (I18n.zh ? "收起" : "Hide")
+                                            : (I18n.zh ? "展开替换单项提示音" : "Expand to customize individual cues");
+                                        expanded <=> root.set-cues-custom-expanded;
+                                    }
 
-                                if root.set-cue-error != "" : SettingsHintText {
-                                    text: root.set-cue-error;
-                                    text-color: Theme.danger;
-                                }
+                                    if root.set-cue-error != "" : SettingsHintText {
+                                        text: root.set-cue-error;
+                                        text-color: Theme.danger;
+                                    }
 
-                                if root.set-cues-custom-expanded : VerticalLayout {
-                                    spacing: 0px;
-                                    for row[idx] in root.set-cue-rows : VerticalLayout {
+                                    if root.set-cues-custom-expanded : VerticalLayout {
                                         spacing: 0px;
-                                        if idx > 0 : Rectangle { height: 1px; background: Theme.border-subtle; }
-                                        Rectangle {
-                                            height: 38px;
-                                            HorizontalLayout {
-                                                spacing: 8px;
-                                                Text {
-                                                    width: 120px;
-                                                    text: row.label;
-                                                    font-size: Theme.fs-body-sm;
-                                                    color: Theme.text;
-                                                    vertical-alignment: center;
-                                                    overflow: elide;
-                                                }
-                                                Text {
-                                                    horizontal-stretch: 1;
-                                                    min-width: 0px;
-                                                    text: row.source-label;
-                                                    font-family: row.is-custom ? Theme.font-mono : "";
-                                                    font-size: Theme.fs-label-sm;
-                                                    color: row.is-custom ? Theme.accent : Theme.text-muted;
-                                                    vertical-alignment: center;
-                                                    overflow: elide;
-                                                }
-                                                VerticalLayout {
-                                                    alignment: center;
-                                                    horizontal-stretch: 0;
-                                                    HorizontalLayout {
-                                                        spacing: 4px;
-                                                        AppButton {
-                                                            btn-height: 26px;
-                                                            ghost: true;
-                                                            text: I18n.zh ? "试听" : "Play";
-                                                            clicked => { root.preview-cue-clicked(row.index); }
-                                                        }
-                                                        AppButton {
-                                                            btn-height: 26px;
-                                                            text: I18n.zh ? "替换…" : "Browse…";
-                                                            clicked => { root.pick-custom-cue(row.index); }
-                                                        }
-                                                        if row.is-custom : AppButton {
-                                                            btn-height: 26px;
-                                                            ghost: true;
-                                                            danger: true;
-                                                            text: I18n.zh ? "恢复" : "Reset";
-                                                            clicked => { root.reset-custom-cue(row.index); }
+                                        for row[idx] in root.set-cue-rows : VerticalLayout {
+                                            spacing: 0px;
+                                            if idx > 0 : Rectangle { height: 1px; background: Theme.border-subtle; }
+                                            Rectangle {
+                                                height: 38px;
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    Text {
+                                                        width: 120px;
+                                                        text: row.label;
+                                                        font-size: Theme.fs-body-sm;
+                                                        color: Theme.text;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                    Text {
+                                                        horizontal-stretch: 1;
+                                                        min-width: 0px;
+                                                        text: row.source-label;
+                                                        font-family: row.is-custom ? Theme.font-mono : "";
+                                                        font-size: Theme.fs-label-sm;
+                                                        color: row.is-custom ? Theme.accent : Theme.text-muted;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                    VerticalLayout {
+                                                        alignment: center;
+                                                        horizontal-stretch: 0;
+                                                        HorizontalLayout {
+                                                            spacing: 4px;
+                                                            AppButton {
+                                                                btn-height: 26px;
+                                                                ghost: true;
+                                                                text: I18n.zh ? "试听" : "Play";
+                                                                clicked => { root.preview-cue-clicked(row.index); }
+                                                            }
+                                                            AppButton {
+                                                                btn-height: 26px;
+                                                                text: I18n.zh ? "替换…" : "Browse…";
+                                                                clicked => { root.pick-custom-cue(row.index); }
+                                                            }
+                                                            if row.is-custom : AppButton {
+                                                                btn-height: 26px;
+                                                                ghost: true;
+                                                                danger: true;
+                                                                text: I18n.zh ? "恢复" : "Reset";
+                                                                clicked => { root.reset-custom-cue(row.index); }
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -2141,14 +2148,13 @@ export component SettingsModal inherits Rectangle {
                                         clicked => { root.test-tts-clicked(); }
                                     }
                                 }
-                                Rectangle { height: 4px; }
+                                Rectangle { height: 2px; }
 
                                 SettingToggleRow {
                                     title: I18n.zh ? "启用语音播报" : "Enable Voice Announcements";
                                     description: I18n.zh ? "使用系统 TTS 朗读进出频道、连接或文字消息" : "Use system TTS to speak events aloud";
                                     checked <=> root.set-tts-enabled;
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                 SettingSliderRow {
                                     title: I18n.zh ? "播报音量" : "Voice Volume";
@@ -2163,7 +2169,6 @@ export component SettingsModal inherits Rectangle {
                                     value-text: Math.round(root.set-tts-vol-pct) + "%";
                                     value-color: Theme.text-muted;
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                 SettingSliderRow {
                                     title: I18n.zh ? "播报语速" : "Speech Speed";
@@ -2178,7 +2183,7 @@ export component SettingsModal inherits Rectangle {
                                     value-text: (Math.round(root.set-tts-rate) > 0 ? "+" : "") + Math.round(root.set-tts-rate);
                                     value-color: Theme.text-muted;
                                 }
-                                Rectangle { height: 8px; }
+                                Rectangle { height: 6px; }
 
                                 Rectangle {
                                     border-radius: Theme.radius-sm;
@@ -2210,7 +2215,7 @@ export component SettingsModal inherits Rectangle {
 
                         // ---- TAB 3: HOTKEYS & APPEARANCE ----
                         if root.set-tab == 3 : VerticalLayout {
-                            spacing: 16px;
+                            spacing: 18px;
 
                             VerticalLayout {
                                 spacing: 0px;
@@ -2223,7 +2228,7 @@ export component SettingsModal inherits Rectangle {
                                             : "Pick from the list or click Record Key for any key or Mouse 3/4/5 (Esc cancels).";
                                     }
                                 }
-                                Rectangle { height: 6px; }
+                                Rectangle { height: 4px; }
 
                                 // Slot 0: Push-to-Talk
                                 SettingRow {
@@ -2260,7 +2265,6 @@ export component SettingsModal inherits Rectangle {
                                         }
                                     }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                 // Slot 1: Mute
                                 SettingRow {
@@ -2297,7 +2301,6 @@ export component SettingsModal inherits Rectangle {
                                         }
                                     }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                 // Slot 2: Deafen
                                 SettingRow {
@@ -2334,12 +2337,11 @@ export component SettingsModal inherits Rectangle {
                                         }
                                     }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                 // Slot 3: Whisper
                                 SettingRow {
                                     title: I18n.zh ? "按住耳语" : "Whisper";
-                                    description: I18n.zh ? "向下方设置的耳语目标定向喊话" : "Hold to whisper to target below";
+                                    description: I18n.zh ? "向「麦克风」页设置的耳语目标定向喊话" : "Hold to whisper to target set in Microphone";
                                     HorizontalLayout {
                                         width: 220px;
                                         spacing: 6px;
@@ -2371,7 +2373,6 @@ export component SettingsModal inherits Rectangle {
                                         }
                                     }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                 // Slot 4: Push-to-Mute
                                 SettingRow {
@@ -2408,7 +2409,6 @@ export component SettingsModal inherits Rectangle {
                                         }
                                     }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                 // Slot 5: Record
                                 SettingRow {
@@ -2451,64 +2451,6 @@ export component SettingsModal inherits Rectangle {
 
                             VerticalLayout {
                                 spacing: 0px;
-                                SectionLabel { text: I18n.zh ? "耳语目标" : "Whisper Target"; }
-                                Rectangle { height: 4px; }
-
-                                SettingRow {
-                                    title: I18n.zh ? "目标类型" : "Target Type";
-                                    description: I18n.zh ? "定向发送到频道树或指定成员会话" : "Send whisper to a channel tree or users";
-                                    AppComboBox {
-                                        combo-id: "set-wh-mode";
-                                        width: 220px;
-                                        model: root.set-wh-mode-options;
-                                        current-index <=> root.set-wh-mode-idx;
-                                        current-value <=> root.set-wh-mode-val;
-                                    }
-                                }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
-
-                                if root.set-wh-mode-idx == 0 : VerticalLayout {
-                                    spacing: 0px;
-                                    SettingRow {
-                                        title: I18n.zh ? "目标频道" : "Channel";
-                                        description: I18n.zh ? "按住耳语时接收语音的频道" : "Channel receiving whisper audio";
-                                        AppComboBox {
-                                            combo-id: "set-wh-ch";
-                                            width: 220px;
-                                            model: root.whisper-channel-names;
-                                            current-index <=> root.set-wh-ch-idx;
-                                            current-value <=> root.set-wh-ch-val;
-                                        }
-                                    }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
-                                    SettingToggleRow {
-                                        title: I18n.zh ? "包含子频道" : "Include Subchannels";
-                                        description: I18n.zh ? "同时向目标频道下的所有子频道耳语" : "Include nested child channels";
-                                        checked <=> root.set-wh-subs;
-                                    }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
-                                    SettingToggleRow {
-                                        title: I18n.zh ? "包含链接频道" : "Include Linked Channels";
-                                        description: I18n.zh ? "同时向与该频道已链接的频道耳语" : "Include linked channels";
-                                        checked <=> root.set-wh-links;
-                                    }
-                                }
-
-                                if root.set-wh-mode-idx == 1 : SettingRow {
-                                    title: I18n.zh ? "会话 ID" : "Session IDs";
-                                    description: I18n.zh ? "多个 ID 用英文逗号分隔，例如 12, 15" : "Comma-separated user session IDs";
-                                    AppLineEdit {
-                                        width: 220px;
-                                        text <=> root.set-wh-sessions;
-                                        placeholder-text: "12, 15, 21";
-                                    }
-                                }
-                            }
-
-                            Rectangle { height: 1px; background: Theme.border; }
-
-                            VerticalLayout {
-                                spacing: 0px;
                                 SectionLabel { text: I18n.zh ? "外观与通用" : "Appearance & General"; }
                                 Rectangle { height: 4px; }
 
@@ -2518,7 +2460,6 @@ export component SettingsModal inherits Rectangle {
                                     checked <=> root.set-theme-dark;
                                     toggled => { root.theme-preview-toggled(self.checked); }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                 SettingToggleRow {
                                     title: I18n.zh ? "中文界面" : "Chinese UI";
@@ -2526,21 +2467,36 @@ export component SettingsModal inherits Rectangle {
                                     checked <=> root.set-lang-zh;
                                     toggled => { root.lang-preview-toggled(self.checked); }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                                SettingToggleRow {
+                                    title: I18n.zh ? "开机自动启动" : "Launch at Startup";
+                                    description: I18n.zh ? "登录系统后自动启动 Rustle" : "Start Rustle automatically when you sign in";
+                                    checked <=> root.set-launch-at-startup;
+                                }
+
+                                SettingToggleRow {
+                                    title: I18n.zh ? "启动时静默最小化到托盘" : "Start Minimized to Tray";
+                                    description: I18n.zh ? "启动时直接驻留系统托盘而不弹出主窗口" : "Launch directly in the system tray without showing the window";
+                                    checked <=> root.set-start-minimized;
+                                }
 
                                 SettingToggleRow {
                                     title: I18n.zh ? "最小化到系统托盘" : "Minimize to Tray";
                                     description: I18n.zh ? "关闭主窗口时保持在后台托盘运行" : "Keep running in tray when window closes";
                                     checked <=> root.set-minimize-tray;
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                                SettingToggleRow {
+                                    title: I18n.zh ? "关联 mumble:// 协议链接" : "Handle mumble:// Links";
+                                    description: I18n.zh ? "点击网页或聊天中的 mumble:// 链接时由 Rustle 接管" : "Open mumble:// links from browsers and apps in Rustle";
+                                    checked <=> root.set-mumble-url-handler;
+                                }
 
                                 SettingToggleRow {
                                     title: I18n.zh ? "显示频道人数" : "Show User Count";
                                     description: I18n.zh ? "在频道右侧显示当前在线成员数量角标" : "Show numeric member badge on channels";
                                     checked <=> root.set-show-user-count;
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                 SettingRow {
                                     title: I18n.zh ? "录音目录" : "Recording Folder";
@@ -2553,11 +2509,74 @@ export component SettingsModal inherits Rectangle {
                                     }
                                 }
                             }
+
+                            Rectangle { height: 1px; background: Theme.border; }
+
+                            VerticalLayout {
+                                spacing: 10px;
+                                SectionLabel { text: I18n.zh ? "数据存储与便携模式" : "Data Storage & Portable Mode"; }
+
+                                Rectangle {
+                                    border-radius: Theme.radius-sm;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.surface-rail;
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 8px;
+
+                                        SettingsHintText {
+                                            text: (I18n.zh ? "当前模式：" : "Current mode: ")
+                                                + (root.set-portable-mode
+                                                    ? (I18n.zh ? "便携模式（数据保存在程序目录旁）" : "Portable (stored beside executable)")
+                                                    : (I18n.zh ? "标准模式（系统用户配置目录）" : "Standard (OS user config folder)"));
+                                            text-color: Theme.text;
+                                        }
+                                        SettingsHintText {
+                                            text: root.set-data-dir-path;
+                                            font-family: Theme.font-mono;
+                                            font-size: Theme.fs-mono-sm;
+                                            text-color: Theme.text-muted;
+                                            wrap-mode: char-wrap;
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            AppButton {
+                                                btn-height: 28px;
+                                                ghost: true;
+                                                text: I18n.zh ? "打开目录" : "Open Folder";
+                                                clicked => { root.open-data-dir(); }
+                                            }
+                                            AppButton {
+                                                btn-height: 28px;
+                                                disabled: !root.set-portable-can-switch;
+                                                text: root.set-portable-mode
+                                                    ? (I18n.zh ? "切回标准模式并迁移" : "Switch to Standard & Migrate")
+                                                    : (I18n.zh ? "切换至便携模式并迁移" : "Switch to Portable & Migrate");
+                                                clicked => { root.toggle-portable-mode(); }
+                                            }
+                                            if root.set-portable-needs-restart : AppButton {
+                                                btn-height: 28px;
+                                                primary: true;
+                                                text: I18n.zh ? "立即重启" : "Restart Now";
+                                                clicked => { root.restart-app-clicked(); }
+                                            }
+                                        }
+
+                                        if root.set-portable-status != "" : SettingsHintText {
+                                            text: root.set-portable-status;
+                                            text-color: root.set-portable-status-error ? Theme.danger : Theme.text-muted;
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         // ---- TAB 4: PROFILE ----
                         if root.set-tab == 4 : VerticalLayout {
-                            spacing: 16px;
+                            spacing: 18px;
 
                             VerticalLayout {
                                 spacing: 10px;
@@ -2680,38 +2699,20 @@ export component SettingsModal inherits Rectangle {
                             Rectangle { height: 1px; background: Theme.border; }
 
                             VerticalLayout {
-                                spacing: 8px;
-                                HorizontalLayout {
-                                    spacing: 12px;
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        min-width: 0px;
-                                        preferred-width: 0px;
-                                        alignment: center;
-                                        spacing: 2px;
-                                        SectionLabel {
-                                            overflow: elide;
-                                            text: I18n.zh ? "身份证书" : "Identity Certificate";
-                                        }
-                                        HorizontalLayout {
-                                            min-width: 0px;
-                                            Text {
-                                                horizontal-stretch: 1;
-                                                min-width: 0px;
-                                                preferred-width: 0px;
-                                                text: I18n.zh
-                                                    ? "用于服务器识别注册身份，重新生成将更换证书指纹"
-                                                    : "Identifies your registered account; regenerating replaces fingerprint";
-                                                font-size: Theme.fs-label-sm;
-                                                color: Theme.text-muted;
-                                                wrap: word-wrap;
-                                            }
-                                        }
+                                spacing: 10px;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    SectionLabel {
+                                        overflow: elide;
+                                        text: I18n.zh ? "身份证书" : "Identity Certificate";
                                     }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        horizontal-stretch: 0;
-                                        AppButton { btn-height: 28px; text: I18n.zh ? "重新生成" : "Regenerate"; clicked => { root.regenerate-client-cert(); } }
+                                    Text {
+                                        text: I18n.zh
+                                            ? "用于服务器识别注册身份，重新生成将更换证书指纹"
+                                            : "Identifies your registered account; regenerating replaces fingerprint";
+                                        font-size: Theme.fs-label-sm;
+                                        color: Theme.text-muted;
+                                        wrap: word-wrap;
                                     }
                                 }
 
@@ -2722,13 +2723,34 @@ export component SettingsModal inherits Rectangle {
                                     background: Theme.surface-rail;
                                     VerticalLayout {
                                         padding: 10px;
-                                        spacing: 4px;
+                                        spacing: 6px;
                                         SettingsHintText { text: (I18n.zh ? "路径：" : "Path: ") + root.cert-path; font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; text-color: Theme.text-muted; wrap-mode: char-wrap; }
                                         SettingsHintText { text: "SHA-1: " + root.cert-sha1; font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; text-color: Theme.text; wrap-mode: char-wrap; }
                                         SettingsHintText { text: "SHA-256: " + root.cert-sha256; font-family: Theme.font-mono; font-size: Theme.fs-mono-sm; text-color: Theme.text; wrap-mode: char-wrap; }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            AppButton {
+                                                btn-height: 28px;
+                                                text: I18n.zh ? "导出备份…" : "Export Backup…";
+                                                clicked => { root.export-client-cert(); }
+                                            }
+                                            AppButton {
+                                                btn-height: 28px;
+                                                text: I18n.zh ? "导入证书…" : "Import…";
+                                                clicked => { root.import-client-cert(); }
+                                            }
+                                            AppButton {
+                                                btn-height: 28px;
+                                                ghost: true;
+                                                danger: true;
+                                                text: I18n.zh ? "重新生成" : "Regenerate";
+                                                clicked => { root.regenerate-client-cert(); }
+                                            }
+                                        }
                                         if root.cert-status != "" : SettingsHintText {
                                             text: root.cert-status;
-                                            text-color: Theme.ok;
+                                            text-color: root.cert-status-error ? Theme.danger : Theme.text-muted;
                                         }
                                     }
                                 }
@@ -2737,7 +2759,7 @@ export component SettingsModal inherits Rectangle {
 
                         // ---- TAB 7: NETWORK ----
                         if root.set-tab == 7 : VerticalLayout {
-                            spacing: 16px;
+                            spacing: 18px;
 
                             VerticalLayout {
                                 spacing: 0px;
@@ -2752,7 +2774,6 @@ export component SettingsModal inherits Rectangle {
                                     checked <=> root.set-force-tcp;
                                     toggled(v) => { root.force-tcp-toggled(v); }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
                                 SettingToggleRow {
                                     title: I18n.zh ? "断线自动重连" : "Auto-reconnect";
                                     description: I18n.zh
@@ -2760,20 +2781,11 @@ export component SettingsModal inherits Rectangle {
                                         : "Automatically reconnect after unexpected disconnects";
                                     checked <=> root.set-auto-reconnect;
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
-                                SettingToggleRow {
-                                    title: I18n.zh ? "启动时连接首个书签" : "Auto-connect on startup";
-                                    description: I18n.zh
-                                        ? "打开应用时自动连接到书签列表中的首个服务器"
-                                        : "Connect to the first bookmark when Rustle starts";
-                                    checked <=> root.set-auto-connect-startup;
-                                }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
                                 SettingRow {
-                                    title: I18n.zh ? "重连间隔" : "Retry delay";
+                                    title: I18n.zh ? "初始重连间隔" : "Initial Retry Delay";
                                     description: I18n.zh
-                                        ? "断线后每次自动重试之间的等待时间"
-                                        : "Wait time between automatic reconnect attempts";
+                                        ? "首次重试等待时间，失败后指数退避至最长 60 秒"
+                                        : "Initial delay before reconnecting; doubles on failure up to 60 s";
                                     HorizontalLayout {
                                         spacing: 6px;
                                         AppLineEdit {
@@ -2793,7 +2805,7 @@ export component SettingsModal inherits Rectangle {
                             Rectangle { height: 1px; background: Theme.border; }
 
                             VerticalLayout {
-                                spacing: 8px;
+                                spacing: 10px;
                                 HorizontalLayout {
                                     spacing: 8px;
                                     SectionLabel {
@@ -2847,7 +2859,7 @@ export component SettingsModal inherits Rectangle {
 
                         // ---- TAB 6: TROUBLESHOOTING ----
                         if root.set-tab == 6 : VerticalLayout {
-                            spacing: 16px;
+                            spacing: 18px;
 
                             VerticalLayout {
                                 spacing: 10px;
@@ -2909,49 +2921,41 @@ export component SettingsModal inherits Rectangle {
                                 }
                             }
 
-                            Rectangle { height: 1px; background: Theme.border; }
-
                             VerticalLayout {
                                 spacing: 0px;
                                 SectionLabel { text: I18n.zh ? "常见问题" : "Common Issues"; }
-                                Rectangle { height: 6px; }
+                                Rectangle { height: 4px; }
 
                                 DiagJumpRow {
                                     symptom: I18n.zh ? "听不到他人或自己没有声音" : "No audio output or microphone input";
                                     target-label: I18n.zh ? "检查设备" : "Audio Devices";
                                     clicked => { root.set-tab = 0; }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
                                 DiagJumpRow {
                                     symptom: I18n.zh ? "说话时容易吞字或误触发" : "Clipped words or false triggers";
                                     target-label: I18n.zh ? "调整麦克风" : "Microphone";
                                     clicked => { root.set-tab = 1; }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
                                 DiagJumpRow {
                                     symptom: I18n.zh ? "被远处或周围他人声音误触发" : "Triggered by distant or nearby voices";
                                     target-label: I18n.zh ? "调整麦克风" : "Microphone";
                                     clicked => { root.set-tab = 1; }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
                                 DiagJumpRow {
                                     symptom: I18n.zh ? "声音有回声或外放串音" : "Echo or speaker bleed";
                                     target-label: I18n.zh ? "开启回声消除" : "Microphone";
                                     clicked => { root.set-tab = 1; }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
                                 DiagJumpRow {
                                     symptom: I18n.zh ? "声音卡顿、丢包或断线" : "Choppy voice, packet loss, or drops";
                                     target-label: I18n.zh ? "切换 TCP" : "Network";
                                     clicked => { root.set-tab = 7; }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
                                 DiagJumpRow {
                                     symptom: I18n.zh ? "快捷键冲突或无法触发" : "Hotkey conflict or not responding";
                                     target-label: I18n.zh ? "检查键位" : "Hotkeys & UI";
                                     clicked => { root.set-tab = 3; }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
                                 DiagJumpRow {
                                     symptom: I18n.zh ? "没有提示音或播报无声" : "Missing sound cues or announcements";
                                     target-label: I18n.zh ? "检查音效" : "Sounds & Speech";
@@ -3112,8 +3116,8 @@ export component SettingsModal inherits Rectangle {
                         VerticalLayout {
                             horizontal-stretch: 1;
                             min-width: 0px;
-                            padding: 16px;
-                            spacing: 14px;
+                            padding: 18px;
+                            spacing: 16px;
                             alignment: start;
 
                             // Component status & download card
@@ -3128,7 +3132,7 @@ export component SettingsModal inherits Rectangle {
 
                                     SettingsHintText {
                                         text: root.set-tse-assets-summary;
-                                        text-color: root.set-tse-assets-ready ? Theme.ok-text : Theme.text;
+                                        text-color: Theme.text;
                                     }
 
                                     if root.set-tse-downloading : VerticalLayout {
@@ -3171,7 +3175,7 @@ export component SettingsModal inherits Rectangle {
 
                                     if !root.set-tse-downloading && root.set-tse-download-status != "" : SettingsHintText {
                                         text: root.set-tse-download-status;
-                                        text-color: Theme.ok-text;
+                                        text-color: Theme.text-muted;
                                     }
 
                                     if root.set-tse-download-error != "" : SettingsHintText {
@@ -3223,8 +3227,6 @@ export component SettingsModal inherits Rectangle {
                                 }
                             }
 
-                            Rectangle { height: 1px; background: Theme.border; }
-
                             VerticalLayout {
                                 spacing: 0px;
                                 SectionLabel { text: I18n.zh ? "推理配置" : "Inference Configuration"; }
@@ -3247,7 +3249,6 @@ export component SettingsModal inherits Rectangle {
                                         }
                                     }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
                                 SettingRow {
                                     title: I18n.zh ? "分块延迟" : "Chunk Latency";
                                     description: I18n.zh
@@ -3262,7 +3263,6 @@ export component SettingsModal inherits Rectangle {
                                         selected(_v) => { root.preview-audio-changed(); }
                                     }
                                 }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
                                 SettingRow {
                                     title: I18n.zh ? "自定义镜像" : "Custom Mirror";
                                     description: I18n.zh

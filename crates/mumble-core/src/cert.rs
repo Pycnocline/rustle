@@ -312,6 +312,304 @@ pub fn regenerate_client_identity(config_dir: &std::path::Path) -> Result<Client
         .ok_or_else(|| "generated certificate could not be read".to_owned())
 }
 
+const MAX_IMPORT_PEM_BYTES: u64 = 256 * 1024;
+const B64_TABLE: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode_pem(data: &[u8]) -> String {
+    let mut raw = Vec::with_capacity(data.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < data.len() {
+        let b0 = data[i];
+        let b1 = if i + 1 < data.len() { data[i + 1] } else { 0 };
+        let b2 = if i + 2 < data.len() { data[i + 2] } else { 0 };
+        raw.push(B64_TABLE[(b0 >> 2) as usize]);
+        raw.push(B64_TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize]);
+        if i + 1 < data.len() {
+            raw.push(B64_TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize]);
+        } else {
+            raw.push(b'=');
+        }
+        if i + 2 < data.len() {
+            raw.push(B64_TABLE[(b2 & 0x3f) as usize]);
+        } else {
+            raw.push(b'=');
+        }
+        i += 3;
+    }
+    let mut out = String::with_capacity(raw.len() + raw.len() / 64 + 2);
+    for chunk in raw.chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        out.push('\n');
+    }
+    out
+}
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64_decode_pem(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((input.len() / 4) * 3);
+    let mut q = [0u8; 4];
+    let mut qlen = 0usize;
+    let mut pad = 0usize;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad += 1;
+            if pad > 2 || qlen < 2 {
+                return Err("invalid base64 padding in PEM block".to_owned());
+            }
+            q[qlen] = 0;
+            qlen += 1;
+        } else if pad > 0 {
+            return Err("unexpected data after base64 padding in PEM block".to_owned());
+        } else if let Some(v) = b64_val(b) {
+            q[qlen] = v;
+            qlen += 1;
+        } else {
+            return Err("invalid base64 character in PEM block".to_owned());
+        }
+        if qlen == 4 {
+            out.push((q[0] << 2) | (q[1] >> 4));
+            if pad < 2 {
+                out.push((q[1] << 4) | (q[2] >> 2));
+            }
+            if pad == 0 {
+                out.push((q[2] << 6) | q[3]);
+            }
+            qlen = 0;
+            pad = 0;
+        }
+    }
+    if qlen != 0 {
+        return Err("truncated base64 block in PEM".to_owned());
+    }
+    Ok(out)
+}
+
+fn encode_pem_block(label: &str, der: &[u8]) -> String {
+    format!(
+        "-----BEGIN {label}-----\n{}-----END {label}-----\n",
+        base64_encode_pem(der)
+    )
+}
+
+fn parse_pem_blocks(raw: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut blocks = Vec::new();
+    let mut cur_label: Option<String> = None;
+    let mut cur_body = String::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("-----BEGIN ")
+            && let Some(label) = rest.strip_suffix("-----")
+        {
+            if cur_label.is_some() {
+                return Err("nested PEM BEGIN marker".to_owned());
+            }
+            cur_label = Some(label.trim().to_owned());
+            cur_body.clear();
+        } else if let Some(rest) = trimmed.strip_prefix("-----END ")
+            && let Some(label) = rest.strip_suffix("-----")
+        {
+            let expected = cur_label
+                .take()
+                .ok_or_else(|| "unexpected PEM END marker".to_owned())?;
+            if expected != label.trim() {
+                return Err(format!(
+                    "mismatched PEM END marker: expected '{expected}', got '{}'",
+                    label.trim()
+                ));
+            }
+            let decoded = base64_decode_pem(&cur_body)?;
+            blocks.push((expected, decoded));
+            cur_body.clear();
+        } else if cur_label.is_some() {
+            cur_body.push_str(trimmed);
+        }
+    }
+    if cur_label.is_some() {
+        return Err("unterminated PEM block".to_owned());
+    }
+    Ok(blocks)
+}
+
+fn der_header_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 2 || bytes[0] != 0x30 {
+        return None;
+    }
+    let len_byte = bytes[1];
+    if len_byte < 0x80 {
+        Some(2)
+    } else if len_byte == 0x81 && bytes.len() >= 3 {
+        Some(3)
+    } else if len_byte == 0x82 && bytes.len() >= 4 {
+        Some(4)
+    } else {
+        None
+    }
+}
+
+fn is_valid_pkcs8_der(bytes: &[u8]) -> bool {
+    if !is_valid_der_sequence(bytes) {
+        return false;
+    }
+    let Some(hdr) = der_header_len(bytes) else {
+        return false;
+    };
+    // PKCS#8 PrivateKeyInfo starts with INTEGER version = 0 (0x02 0x01 0x00).
+    bytes.get(hdr..hdr + 3) == Some(&[0x02, 0x01, 0x00])
+}
+
+#[cfg(unix)]
+fn set_private_file_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn set_private_file_permissions(_path: &Path) {}
+
+/// Exports the local client certificate and PKCS#8 private key as a combined PEM backup file.
+pub fn export_client_identity_pem(
+    config_dir: &Path,
+    dest_path: &Path,
+) -> Result<ClientCertSummary, String> {
+    let summary = inspect_client_identity(config_dir)
+        .ok_or_else(|| "client identity could not be loaded or generated".to_owned())?;
+    let cert_der = fs::read(config_dir.join("client_cert.der"))
+        .map_err(|e| format!("failed to read client_cert.der: {e}"))?;
+    let key_der = fs::read(config_dir.join("client_key.der"))
+        .map_err(|e| format!("failed to read client_key.der: {e}"))?;
+    let mut pem = encode_pem_block("CERTIFICATE", &cert_der);
+    pem.push_str(&encode_pem_block("PRIVATE KEY", &key_der));
+
+    if let Some(parent) = dest_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create export directory: {e}"))?;
+    }
+    let tmp_path = dest_path.with_extension(format!(
+        "{}tmp",
+        dest_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!("{e}."))
+            .unwrap_or_default()
+    ));
+    fs::write(&tmp_path, pem.as_bytes())
+        .map_err(|e| format!("failed to write PEM backup temp file: {e}"))?;
+    set_private_file_permissions(&tmp_path);
+    if let Err(err) = fs::rename(&tmp_path, dest_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to save PEM backup: {err}"));
+    }
+    set_private_file_permissions(dest_path);
+    Ok(summary)
+}
+
+/// Imports a client certificate and PKCS#8 private key from a PEM bundle (<= 256 KB),
+/// atomically replacing the active identity with backup rollback on failure.
+pub fn import_client_identity_pem(
+    config_dir: &Path,
+    src_path: &Path,
+) -> Result<ClientCertSummary, String> {
+    let meta = fs::metadata(src_path)
+        .map_err(|e| format!("failed to access PEM file: {e}"))?;
+    if !meta.is_file() {
+        return Err("selected path is not a file".to_owned());
+    }
+    if meta.len() == 0 || meta.len() > MAX_IMPORT_PEM_BYTES {
+        return Err("PEM file must be between 1 byte and 256 KB".to_owned());
+    }
+    let raw = fs::read_to_string(src_path)
+        .map_err(|e| format!("failed to read PEM file as UTF-8: {e}"))?;
+    let blocks = parse_pem_blocks(&raw)?;
+    if blocks
+        .iter()
+        .any(|(label, _)| label == "RSA PRIVATE KEY" || label == "EC PRIVATE KEY")
+    {
+        return Err(
+            "legacy RSA/EC private key format is not supported; convert to PKCS#8 PRIVATE KEY PEM"
+                .to_owned(),
+        );
+    }
+    let cert_der = blocks
+        .iter()
+        .find(|(label, _)| label == "CERTIFICATE")
+        .map(|(_, data)| data.as_slice())
+        .ok_or_else(|| "PEM file is missing a CERTIFICATE block".to_owned())?;
+    let key_der = blocks
+        .iter()
+        .find(|(label, _)| label == "PRIVATE KEY")
+        .map(|(_, data)| data.as_slice())
+        .ok_or_else(|| "PEM file is missing a PKCS#8 PRIVATE KEY block".to_owned())?;
+    if !is_valid_der_sequence(cert_der) {
+        return Err("CERTIFICATE block contains invalid DER data".to_owned());
+    }
+    if !is_valid_pkcs8_der(key_der) {
+        return Err("PRIVATE KEY block does not contain a valid PKCS#8 DER key".to_owned());
+    }
+
+    fs::create_dir_all(config_dir).map_err(|e| format!("failed to create config dir: {e}"))?;
+    let cert_path = config_dir.join("client_cert.der");
+    let key_path = config_dir.join("client_key.der");
+    let cert_tmp = config_dir.join("client_cert.der.tmp");
+    let key_tmp = config_dir.join("client_key.der.tmp");
+    let cert_bak = config_dir.join("client_cert.der.bak");
+    let key_bak = config_dir.join("client_key.der.bak");
+
+    fs::write(&cert_tmp, cert_der).map_err(|e| format!("failed to stage client cert: {e}"))?;
+    if let Err(e) = fs::write(&key_tmp, key_der) {
+        let _ = fs::remove_file(&cert_tmp);
+        return Err(format!("failed to stage client key: {e}"));
+    }
+    set_private_file_permissions(&key_tmp);
+
+    let had_cert = cert_path.exists();
+    let had_key = key_path.exists();
+    if had_cert {
+        let _ = fs::copy(&cert_path, &cert_bak);
+    }
+    if had_key {
+        let _ = fs::copy(&key_path, &key_bak);
+        set_private_file_permissions(&key_bak);
+    }
+
+    if let Err(e) = fs::rename(&cert_tmp, &cert_path) {
+        let _ = fs::remove_file(&cert_tmp);
+        let _ = fs::remove_file(&key_tmp);
+        let _ = fs::remove_file(&cert_bak);
+        let _ = fs::remove_file(&key_bak);
+        return Err(format!("failed to install client cert: {e}"));
+    }
+    if let Err(e) = fs::rename(&key_tmp, &key_path) {
+        let _ = fs::remove_file(&key_tmp);
+        if had_cert && cert_bak.exists() {
+            let _ = fs::rename(&cert_bak, &cert_path);
+        }
+        let _ = fs::remove_file(&key_bak);
+        return Err(format!("failed to install client key: {e}"));
+    }
+    set_private_file_permissions(&key_path);
+    let _ = fs::remove_file(&cert_bak);
+    let _ = fs::remove_file(&key_bak);
+
+    inspect_client_identity(config_dir)
+        .ok_or_else(|| "imported certificate could not be inspected".to_owned())
+}
+
 #[cfg(test)]
 mod client_cert_tests {
     use super::*;
@@ -345,5 +643,74 @@ mod client_cert_tests {
         assert_ne!(first.sha256_hex, second.sha256_hex);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_and_import_pem_roundtrip_preserves_fingerprints() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rustle_cert_pem_rt_{nonce}"));
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        let backup = root.join("identity.pem");
+
+        let exported = export_client_identity_pem(&src_dir, &backup).expect("export PEM");
+        assert!(backup.is_file());
+        let imported = import_client_identity_pem(&dst_dir, &backup).expect("import PEM");
+        assert_eq!(imported.sha256_hex, exported.sha256_hex);
+        assert_eq!(imported.sha1_hex, exported.sha1_hex);
+        assert_eq!(
+            fs::read(src_dir.join("client_cert.der")).unwrap(),
+            fs::read(dst_dir.join("client_cert.der")).unwrap()
+        );
+        assert_eq!(
+            fs::read(src_dir.join("client_key.der")).unwrap(),
+            fs::read(dst_dir.join("client_key.der")).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_pem_rejects_corrupt_or_missing_key_without_destroying_existing() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rustle_cert_pem_bad_{nonce}"));
+        let dir = root.join("cfg");
+        let original = inspect_client_identity(&dir).expect("initial cert");
+
+        // Missing PRIVATE KEY block
+        let cert_only = root.join("cert_only.pem");
+        let cert_der = fs::read(dir.join("client_cert.der")).unwrap();
+        fs::write(&cert_only, encode_pem_block("CERTIFICATE", &cert_der)).unwrap();
+        let err = import_client_identity_pem(&dir, &cert_only).unwrap_err();
+        assert!(err.contains("PRIVATE KEY"), "unexpected err: {err}");
+
+        // Legacy EC PRIVATE KEY block
+        let legacy_key = root.join("legacy.pem");
+        let mut legacy = encode_pem_block("CERTIFICATE", &cert_der);
+        legacy.push_str(&encode_pem_block("EC PRIVATE KEY", &[0x30; 24]));
+        fs::write(&legacy_key, legacy).unwrap();
+        let err2 = import_client_identity_pem(&dir, &legacy_key).unwrap_err();
+        assert!(err2.contains("PKCS#8"), "unexpected err: {err2}");
+
+        // Corrupt base64
+        let corrupt = root.join("corrupt.pem");
+        fs::write(
+            &corrupt,
+            "-----BEGIN CERTIFICATE-----\n!!!bad!!!\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        assert!(import_client_identity_pem(&dir, &corrupt).is_err());
+
+        // Existing cert must remain intact
+        let after = inspect_client_identity(&dir).expect("cert still valid");
+        assert_eq!(after.sha256_hex, original.sha256_hex);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

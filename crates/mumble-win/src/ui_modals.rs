@@ -1802,6 +1802,7 @@ pub fn open_settings_modal(
     app.set_set_rx_advanced(false);
     app.set_set_cues_custom_expanded(false);
     app.set_cert_status("".into());
+    app.set_cert_status_error(false);
     app.set_set_avatar_error("".into());
     app.set_set_cue_error("".into());
     app.set_settings_vol_dragging(false);
@@ -2110,12 +2111,14 @@ pub fn open_settings_modal(
     app.set_set_theme_dark(matches!(cfg.ui.theme, UiTheme::Dark));
     app.set_set_lang_zh(is_zh(cfg.ui.language));
     app.set_set_minimize_tray(cfg.ui.minimize_to_tray);
+    app.set_set_launch_at_startup(cfg.ui.launch_at_startup);
+    app.set_set_start_minimized(cfg.ui.start_minimized_to_tray);
+    app.set_set_mumble_url_handler(crate::platform_os::is_mumble_url_handler_registered());
     app.set_set_show_user_count(cfg.ui.show_user_count);
     app.set_set_recording_dir(cfg.ui.recording_dir.clone().unwrap_or_default().into());
 
     app.set_set_force_tcp(cfg.network.force_tcp);
     app.set_set_auto_reconnect(cfg.network.auto_reconnect);
-    app.set_set_auto_connect_startup(cfg.network.auto_connect_first_bookmark);
     app.set_set_reconnect_secs(cfg.network.reconnect_delay_secs.to_string().into());
 
     let choices = SettingsModalChoices {
@@ -2361,7 +2364,6 @@ pub fn read_settings_from_ui(
     let mut network = cfg.network.clone();
     network.force_tcp = app.get_set_force_tcp();
     network.auto_reconnect = app.get_set_auto_reconnect();
-    network.auto_connect_first_bookmark = app.get_set_auto_connect_startup();
     network.reconnect_delay_secs = app
         .get_set_reconnect_secs()
         .trim()
@@ -2371,6 +2373,8 @@ pub fn read_settings_from_ui(
 
     let mut ui = cfg.ui.clone();
     ui.minimize_to_tray = app.get_set_minimize_tray();
+    ui.launch_at_startup = app.get_set_launch_at_startup();
+    ui.start_minimized_to_tray = app.get_set_start_minimized();
     ui.show_user_count = app.get_set_show_user_count();
     let rec_dir = app.get_set_recording_dir();
     let rec_trim = rec_dir.trim();
@@ -3093,7 +3097,7 @@ pub fn open_user_modal(
     avatar_cache: &mut HashMap<String, slint::Image>,
 ) -> Vec<u32> {
     let zh = app.global::<crate::I18n>().get_zh();
-    app.set_um_tab(0);
+    app.set_um_tab(if user.is_self { 1 } else { 0 });
     app.set_um_session(user.session as i32);
     app.set_um_name(user.name.clone().into());
     app.set_um_initial(name_initial(&user.name));

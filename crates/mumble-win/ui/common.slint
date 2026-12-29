@@ -689,11 +689,11 @@ export component AppSwitch inherits Rectangle {
     animate border-color { duration: 140ms; }
 
     Rectangle {
-        x: root.checked ? 19px : 3px;
-        y: 2px;
         width: 14px;
         height: 14px;
-        border-radius: 7px;
+        border-radius: self.height / 2;
+        x: root.checked ? (parent.width - self.width - 3px) : 3px;
+        y: (parent.height - self.height) / 2;
         background: root.checked
             ? Theme.on-accent
             : (Theme.dark ? #C5CCD6 : #FFFFFF);
@@ -717,7 +717,7 @@ export component SettingRow inherits Rectangle {
     in property <string> description: "";
     in property <color> desc-color: Theme.text-muted;
     in property <bool> disabled: false;
-    in property <length> row-padding-v: 8px;
+    in property <length> row-padding-v: 7px;
 
     background: transparent;
 
@@ -777,7 +777,7 @@ export component SettingToggleRow inherits Rectangle {
     in property <color> desc-color: Theme.text-muted;
     in-out property <bool> checked: false;
     in property <bool> disabled: false;
-    in property <length> row-padding-v: 8px;
+    in property <length> row-padding-v: 7px;
 
     callback toggled(bool);
 
@@ -966,7 +966,7 @@ export component SettingSliderRow inherits Rectangle {
     in property <bool> disabled: false;
     in property <length> control-width: 220px;
     in property <length> value-width: 64px;
-    in property <length> row-padding-v: 8px;
+    in property <length> row-padding-v: 7px;
     out property <bool> dragging: false;
 
     callback changed(float);

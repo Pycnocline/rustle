@@ -19,19 +19,22 @@ pub use avatar::{
     prepare_upload_avatar_png, rich_markdown_to_mumble_html, strip_rich_editor_image_refs,
 };
 pub use cert::{
-    ClientCertSummary, TofuDecision, TofuPrompt, TofuReason, inspect_client_identity,
-    regenerate_client_identity, sha256_hex,
+    ClientCertSummary, TofuDecision, TofuPrompt, TofuReason, export_client_identity_pem,
+    import_client_identity_pem, inspect_client_identity, regenerate_client_identity, sha256_hex,
 };
 pub use config::{
     AppConfig, AudioSettings, ConfigComfortAmbience, ConfigDeEsserMode, ConfigDeepFilterStrength,
     ConfigNsMode, ConfigOpusEnhanceMode, ConfigRxEqPreset, ConfigSpatialSeatMode,
     ConfigSpatialStrength, ConfigSpeakerVoiceprint, ConfigTransmitMode, ConfigTseDevice,
     ConfigTxNsLevel, ConfigTxRedundancyMode, ConfigUserNsOverride, ConfigUserSpatialSeat,
-    ConfigVoiceprintMode, MUMBLE_TCP_OVERHEAD_20MS_BPS, MUMBLE_UDP_OVERHEAD_20MS_BPS,
-    NetworkSettings, PinnedCert, PttKeyBind, SavedServer, SavedUserPrefs, ShortcutsConfig,
+    ConfigVoiceprintMode, MAX_RECONNECT_BACKOFF_SECS, MUMBLE_TCP_OVERHEAD_20MS_BPS,
+    MUMBLE_UDP_OVERHEAD_20MS_BPS, NetworkSettings, PORTABLE_DATA_DIR_NAME, PORTABLE_MARKER_FILE,
+    PinnedCert, PttKeyBind, ResolvedDataDir, SavedServer, SavedUserPrefs, ShortcutsConfig,
     TtsSettings, UiLanguage, UiSettings, UiTheme, VOICEPRINT_CALIB_VERSION, WhisperConfig,
-    WhisperTargetMode, clear_voiceprint_ref_wav, has_voxlock_model_pair, load_voiceprint_ref_wav,
-    mumble_bitrate_bounds, sanitize_tse_chunk_frames, save_voiceprint_ref_wav, tse_dir,
+    WhisperTargetMode, check_dir_writable, clear_voiceprint_ref_wav,
+    compute_reconnect_backoff_secs, has_voxlock_model_pair, load_voiceprint_ref_wav,
+    mumble_bitrate_bounds, resolve_app_data_dir, resolve_data_dir_for_exe,
+    sanitize_tse_chunk_frames, save_voiceprint_ref_wav, switch_portable_mode, tse_dir,
     tse_runtime_dir, tse_runtime_lib_path, tse_voxlock_model_dir, voiceprint_ref_wav_path,
 };
 pub use engine::{CoreEngine, UiNotifyCallback};

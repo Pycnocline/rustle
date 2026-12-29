@@ -967,6 +967,22 @@ impl Default for WhisperConfig {
     }
 }
 
+pub const MAX_RECONNECT_BACKOFF_SECS: u64 = 60;
+
+/// Computes an exponential reconnect retry delay in seconds, doubling from `base_delay_secs`
+/// on each consecutive failed attempt and capping at `max_delay_secs.max(base_delay_secs)`.
+pub fn compute_reconnect_backoff_secs(
+    base_delay_secs: u64,
+    attempt: u32,
+    max_delay_secs: u64,
+) -> u64 {
+    let base = base_delay_secs.max(1);
+    let cap = max_delay_secs.max(base);
+    let shift = attempt.min(16);
+    let factor = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
+    base.saturating_mul(factor).min(cap)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NetworkSettings {
     #[serde(default)]
@@ -975,8 +991,8 @@ pub struct NetworkSettings {
     pub auto_reconnect: bool,
     #[serde(default = "default_reconnect_secs")]
     pub reconnect_delay_secs: u64,
-    #[serde(default)]
-    pub auto_connect_first_bookmark: bool,
+    #[serde(default = "default_reconnect_max_secs")]
+    pub reconnect_max_delay_secs: u64,
 }
 
 impl Default for NetworkSettings {
@@ -985,7 +1001,7 @@ impl Default for NetworkSettings {
             force_tcp: false,
             auto_reconnect: true,
             reconnect_delay_secs: 3,
-            auto_connect_first_bookmark: false,
+            reconnect_max_delay_secs: MAX_RECONNECT_BACKOFF_SECS,
         }
     }
 }
@@ -1026,6 +1042,10 @@ impl Default for SavedUserPrefs {
 pub struct UiSettings {
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub launch_at_startup: bool,
+    #[serde(default)]
+    pub start_minimized_to_tray: bool,
     #[serde(default = "default_width")]
     pub window_width: i32,
     #[serde(default = "default_height")]
@@ -1052,6 +1072,8 @@ impl Default for UiSettings {
     fn default() -> Self {
         Self {
             minimize_to_tray: true,
+            launch_at_startup: false,
+            start_minimized_to_tray: false,
             window_width: 820,
             window_height: 540,
             splitter_ratio: 0.42,
@@ -1346,6 +1368,186 @@ fn default_one() -> f32 {
 }
 fn default_reconnect_secs() -> u64 {
     3
+}
+fn default_reconnect_max_secs() -> u64 {
+    MAX_RECONNECT_BACKOFF_SECS
+}
+
+pub const PORTABLE_MARKER_FILE: &str = "portable.flag";
+pub const PORTABLE_DATA_DIR_NAME: &str = "rustle-data";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDataDir {
+    pub path: PathBuf,
+    pub portable: bool,
+    pub marker_path: Option<PathBuf>,
+    pub exe_dir: Option<PathBuf>,
+}
+
+/// Resolves whether the app should store its configuration and state in portable mode
+/// (`<exe_dir>/rustle-data`) or in the OS-standard per-user config directory.
+pub fn resolve_data_dir_for_exe(
+    exe_path: Option<&Path>,
+    standard_dir: PathBuf,
+    force_portable: bool,
+) -> ResolvedDataDir {
+    let exe_dir = exe_path.and_then(|p| p.parent());
+    if let Some(dir) = exe_dir {
+        let marker = dir.join(PORTABLE_MARKER_FILE);
+        if force_portable || marker.is_file() {
+            return ResolvedDataDir {
+                path: dir.join(PORTABLE_DATA_DIR_NAME),
+                portable: true,
+                marker_path: Some(marker),
+                exe_dir: Some(dir.to_path_buf()),
+            };
+        }
+        return ResolvedDataDir {
+            path: standard_dir,
+            portable: false,
+            marker_path: Some(marker),
+            exe_dir: Some(dir.to_path_buf()),
+        };
+    }
+    ResolvedDataDir {
+        path: standard_dir,
+        portable: false,
+        marker_path: None,
+        exe_dir: None,
+    }
+}
+
+/// Resolves the active data directory for the currently running executable.
+pub fn resolve_app_data_dir(force_portable: bool) -> ResolvedDataDir {
+    let exe_path = std::env::current_exe().ok();
+    resolve_data_dir_for_exe(
+        exe_path.as_deref(),
+        AppConfig::default_config_dir(),
+        force_portable,
+    )
+}
+
+/// Verifies that `dir` can be created and written to by probing a temporary file.
+pub fn check_dir_writable(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("cannot create directory '{}': {e}", dir.display()))?;
+    let probe = dir.join(format!(".rustle-write-probe-{}", std::process::id()));
+    fs::write(&probe, b"ok")
+        .map_err(|e| format!("directory '{}' is not writable: {e}", dir.display()))?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
+fn should_skip_portable_entry(name: &str) -> bool {
+    name == "crash.log" || name.ends_with(".tmp") || name.ends_with(".bak")
+}
+
+fn copy_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = dst.with_extension(format!(
+        "{}tmp",
+        dst.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!("{e}."))
+            .unwrap_or_default()
+    ));
+    fs::copy(src, &tmp)?;
+    if let Err(err) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        fs::copy(src, dst).map_err(|_| err)?;
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if should_skip_portable_entry(&name_str) {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if ft.is_file() {
+            copy_file_atomic(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Migrates user configuration and runtime assets between standard and portable mode,
+/// then creates or removes `portable.flag` next to the executable.
+pub fn switch_portable_mode(
+    current_dir: &Path,
+    exe_dir: &Path,
+    standard_dir: &Path,
+    enable_portable: bool,
+) -> Result<PathBuf, String> {
+    let target_dir = if enable_portable {
+        exe_dir.join(PORTABLE_DATA_DIR_NAME)
+    } else {
+        standard_dir.to_path_buf()
+    };
+    let marker_path = exe_dir.join(PORTABLE_MARKER_FILE);
+    if enable_portable {
+        check_dir_writable(exe_dir)?;
+    }
+    check_dir_writable(&target_dir)?;
+
+    const ITEMS: &[&str] = &[
+        "config.toml",
+        "client_cert.der",
+        "client_key.der",
+        "own_avatar.png",
+        "voiceprint_ref.wav",
+        "tse",
+        "recordings",
+    ];
+    if current_dir != target_dir {
+        for item in ITEMS {
+            let src = current_dir.join(item);
+            if !src.exists() {
+                continue;
+            }
+            let dst = target_dir.join(item);
+            if src.is_dir() {
+                copy_dir_recursive(&src, &dst).map_err(|e| {
+                    format!("failed to copy directory '{}': {e}", src.display())
+                })?;
+            } else if src.is_file() {
+                copy_file_atomic(&src, &dst)
+                    .map_err(|e| format!("failed to copy file '{}': {e}", src.display()))?;
+            }
+        }
+    }
+
+    if enable_portable {
+        fs::write(&marker_path, b"1\n").map_err(|e| {
+            format!(
+                "failed to write portable marker '{}': {e}",
+                marker_path.display()
+            )
+        })?;
+    } else {
+        match fs::remove_file(&marker_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed to remove portable marker '{}': {e}",
+                    marker_path.display()
+                ));
+            }
+        }
+    }
+    Ok(target_dir)
 }
 fn default_port() -> u16 {
     64738
@@ -1967,5 +2169,111 @@ tse_chunk_frames = 99
         clear_voiceprint_ref_wav(&dir);
         assert!(load_voiceprint_ref_wav(&dir).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconnect_backoff_doubles_and_caps() {
+        assert_eq!(compute_reconnect_backoff_secs(3, 0, 60), 3);
+        assert_eq!(compute_reconnect_backoff_secs(3, 1, 60), 6);
+        assert_eq!(compute_reconnect_backoff_secs(3, 2, 60), 12);
+        assert_eq!(compute_reconnect_backoff_secs(3, 3, 60), 24);
+        assert_eq!(compute_reconnect_backoff_secs(3, 4, 60), 48);
+        assert_eq!(compute_reconnect_backoff_secs(3, 5, 60), 60);
+        assert_eq!(compute_reconnect_backoff_secs(3, 25, 60), 60);
+        assert_eq!(compute_reconnect_backoff_secs(0, 0, 10), 1);
+        assert_eq!(compute_reconnect_backoff_secs(0, 2, 10), 4);
+        assert_eq!(compute_reconnect_backoff_secs(30, 1, 10), 30);
+    }
+
+    #[test]
+    fn legacy_config_with_auto_connect_first_bookmark_loads_cleanly() {
+        let legacy = r#"
+last_host = "mumble.example.com"
+[network]
+force_tcp = false
+auto_reconnect = true
+reconnect_delay_secs = 4
+auto_connect_first_bookmark = true
+[ui]
+minimize_to_tray = true
+"#;
+        let parsed: AppConfig = toml::from_str(legacy).expect("legacy toml parses");
+        assert!(parsed.network.auto_reconnect);
+        assert_eq!(parsed.network.reconnect_delay_secs, 4);
+        assert_eq!(parsed.network.reconnect_max_delay_secs, MAX_RECONNECT_BACKOFF_SECS);
+        assert!(!parsed.ui.launch_at_startup);
+        assert!(!parsed.ui.start_minimized_to_tray);
+    }
+
+    #[test]
+    fn portable_mode_resolve_and_migrate_roundtrip() {
+        let root = std::env::temp_dir().join(format!(
+            "rustle-portable-rt-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let exe_dir = root.join("bin");
+        let exe_path = exe_dir.join("rustle.exe");
+        let std_dir = root.join("appdata").join("rustle");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(std_dir.join("tse").join("models")).unwrap();
+        fs::create_dir_all(std_dir.join("recordings")).unwrap();
+        fs::write(std_dir.join("config.toml"), "last_host = \"p.local\"\n").unwrap();
+        fs::write(std_dir.join("client_cert.der"), b"cert-bytes").unwrap();
+        fs::write(std_dir.join("client_key.der"), b"key-bytes").unwrap();
+        fs::write(std_dir.join("own_avatar.png"), b"png-bytes").unwrap();
+        fs::write(std_dir.join("voiceprint_ref.wav"), b"wav-bytes").unwrap();
+        fs::write(std_dir.join("tse").join("models").join("chunk_int8.onnx"), b"onnx").unwrap();
+        fs::write(std_dir.join("tse").join("partial.tmp"), b"skip").unwrap();
+        fs::write(std_dir.join("recordings").join("clip.wav"), b"rec").unwrap();
+        fs::write(std_dir.join("crash.log"), b"skip").unwrap();
+        fs::write(std_dir.join("config.toml.bak"), b"skip").unwrap();
+
+        let r0 = resolve_data_dir_for_exe(Some(&exe_path), std_dir.clone(), false);
+        assert!(!r0.portable);
+        assert_eq!(r0.path, std_dir);
+
+        let r_force = resolve_data_dir_for_exe(Some(&exe_path), std_dir.clone(), true);
+        assert!(r_force.portable);
+        assert_eq!(r_force.path, exe_dir.join(PORTABLE_DATA_DIR_NAME));
+
+        // Switch standard -> portable
+        let portable_dir = switch_portable_mode(&std_dir, &exe_dir, &std_dir, true).unwrap();
+        assert_eq!(portable_dir, exe_dir.join(PORTABLE_DATA_DIR_NAME));
+        assert!(exe_dir.join(PORTABLE_MARKER_FILE).is_file());
+        assert_eq!(fs::read(portable_dir.join("client_cert.der")).unwrap(), b"cert-bytes");
+        assert_eq!(fs::read(portable_dir.join("client_key.der")).unwrap(), b"key-bytes");
+        assert_eq!(fs::read(portable_dir.join("own_avatar.png")).unwrap(), b"png-bytes");
+        assert_eq!(fs::read(portable_dir.join("voiceprint_ref.wav")).unwrap(), b"wav-bytes");
+        assert_eq!(
+            fs::read(portable_dir.join("tse").join("models").join("chunk_int8.onnx")).unwrap(),
+            b"onnx"
+        );
+        assert!(!portable_dir.join("tse").join("partial.tmp").exists());
+        assert!(portable_dir.join("recordings").join("clip.wav").is_file());
+        assert!(!portable_dir.join("crash.log").exists());
+        assert!(!portable_dir.join("config.toml.bak").exists());
+
+        let r1 = resolve_data_dir_for_exe(Some(&exe_path), std_dir.clone(), false);
+        assert!(r1.portable);
+        assert_eq!(r1.path, portable_dir);
+
+        // Modify config in portable dir and migrate back -> standard
+        fs::write(portable_dir.join("config.toml"), "last_host = \"back.local\"\n").unwrap();
+        let back_dir = switch_portable_mode(&portable_dir, &exe_dir, &std_dir, false).unwrap();
+        assert_eq!(back_dir, std_dir);
+        assert!(!exe_dir.join(PORTABLE_MARKER_FILE).exists());
+        assert_eq!(
+            fs::read_to_string(std_dir.join("config.toml")).unwrap(),
+            "last_host = \"back.local\"\n"
+        );
+
+        let r2 = resolve_data_dir_for_exe(Some(&exe_path), std_dir.clone(), false);
+        assert!(!r2.portable);
+        assert_eq!(r2.path, std_dir);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

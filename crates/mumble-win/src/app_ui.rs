@@ -4,16 +4,19 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mumble_core::cert::regenerate_client_identity;
+use mumble_core::cert::{
+    export_client_identity_pem, import_client_identity_pem, regenerate_client_identity,
+};
 use mumble_core::{
     AclView, AppConfig, AudioDiagnosticsSnapshot, AudioSettings, BanView, ChannelView, ChatEntry,
     ChatImage, ChatMessageTarget, ChatTargetMode, ConfigTransmitMode, ConfigVoiceprintMode,
-    ContextActionScope, CoreCommand, CoreEngine, CueKind, DecodedAvatar, ExtractedRichImage,
+    ContextActionScope, ConnectionStatus, CoreCommand, CoreEngine, CueKind, DecodedAvatar,
+    ExtractedRichImage,
     PttKeyBind, SavedServer, ShortcutsConfig, TofuDecision, UiLanguage, UiSnapshot, UiTheme,
     UserRxNsOverride, UserRxPrefs, UserSpatialSeatOverride, UserView, WhisperTargetMode,
     build_mumble_url, decode_chat_image, decode_chat_image_full_rgba,
     encode_embedded_image_data_uri, expand_rich_editor_images, parse_mumble_url,
-    prepare_upload_avatar_png, strip_rich_editor_image_refs, tse_dir,
+    prepare_upload_avatar_png, strip_rich_editor_image_refs, switch_portable_mode, tse_dir,
 };
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{
@@ -23,8 +26,9 @@ use slint::{
 
 use crate::file_dialog::{
     MAX_CLIP_IMAGES, is_supported_image_ext, open_directory_in_explorer,
-    parse_dropped_shortcut_url, pick_audio_file, pick_image_file, pick_tse_asset_file,
-    read_clipboard_media, save_image_file, write_clipboard_text,
+    parse_dropped_shortcut_url, pick_audio_file, pick_cert_pem_file, pick_image_file,
+    pick_tse_asset_file, read_clipboard_media, save_cert_pem_file, save_image_file,
+    write_clipboard_text,
 };
 use crate::i18n::{
     format_connection_status, format_connection_tooltip, format_diag_line, format_diag_tooltip,
@@ -194,8 +198,79 @@ pub struct UiHostHooks {
     pub tray_available: bool,
     pub on_hide_to_tray: Rc<dyn Fn()>,
     pub on_quit: Rc<dyn Fn()>,
+    pub on_restart_app: Rc<dyn Fn()>,
     pub on_hotkeys_changed: Rc<dyn Fn(bool, PttKeyBind, ShortcutsConfig)>,
     pub on_set_ptt_capture: Rc<dyn Fn(bool)>,
+    pub data_dir_info: mumble_core::ResolvedDataDir,
+}
+
+/// Handles an incoming `mumble://` URL from CLI launch or single-instance IPC.
+/// Joins the target channel directly if already connected to the same host and port;
+/// otherwise connects using matching bookmark credentials when available.
+pub fn handle_external_mumble_url(core: &CoreEngine, raw_url: &str) -> bool {
+    let Some(parsed) = parse_mumble_url(raw_url.trim()) else {
+        tracing::warn!(url = %raw_url, "Ignoring invalid mumble:// URL");
+        return false;
+    };
+    let cfg = core.config_copy();
+    let snap = core.snapshot();
+
+    if let ConnectionStatus::Connected { host, port, .. } = &snap.status
+        && host.eq_ignore_ascii_case(&parsed.host)
+        && *port == parsed.port
+    {
+        if !parsed.channel_path.is_empty() {
+            let mut cur_cid = 0u32;
+            let mut found_all = true;
+            for seg in &parsed.channel_path {
+                let next = snap
+                    .channels
+                    .values()
+                    .find(|c| c.parent == Some(cur_cid) && c.id != cur_cid && c.name == *seg)
+                    .or_else(|| {
+                        snap.channels.values().find(|c| {
+                            c.parent == Some(cur_cid)
+                                && c.id != cur_cid
+                                && c.name.eq_ignore_ascii_case(seg)
+                        })
+                    });
+                if let Some(child) = next {
+                    cur_cid = child.id;
+                } else {
+                    found_all = false;
+                    break;
+                }
+            }
+            if found_all && cur_cid != 0 {
+                core.send(CoreCommand::JoinChannel(cur_cid));
+            }
+        }
+        return true;
+    }
+
+    let matched = cfg
+        .servers
+        .iter()
+        .find(|s| s.host.eq_ignore_ascii_case(&parsed.host) && s.port == parsed.port);
+    let username = parsed
+        .username
+        .filter(|u| !u.trim().is_empty())
+        .or_else(|| matched.map(|s| s.username.clone()).filter(|u| !u.trim().is_empty()))
+        .unwrap_or_else(|| cfg.last_username.clone());
+    let password = parsed
+        .password
+        .or_else(|| matched.and_then(|s| s.password.clone()));
+    let tokens = matched.map(|s| s.tokens.clone()).unwrap_or_default();
+
+    core.send(CoreCommand::Connect {
+        host: parsed.host,
+        port: parsed.port,
+        username,
+        password,
+        tokens,
+        initial_channel: parsed.channel_path,
+    });
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +278,9 @@ pub struct SettingsOpenSnapshot {
     pub theme: UiTheme,
     pub language: UiLanguage,
     pub audio: AudioSettings,
+    pub launch_at_startup: bool,
+    pub start_minimized_to_tray: bool,
+    pub mumble_url_handler: bool,
 }
 
 #[derive(Clone)]
@@ -246,6 +324,7 @@ pub struct UiState {
     pub settings_choices: crate::ui_modals::SettingsModalChoices,
     pub pending_custom_cues: BTreeMap<String, String>,
     pub settings_snapshot_before_open: Option<SettingsOpenSnapshot>,
+    pub portable_pending_mode: Option<bool>,
     pub last_preview_audio: Option<AudioSettings>,
     pub mic_monitor_cache: MicMonitorCache,
     pub vp_enroll_seen_active: bool,
@@ -306,6 +385,7 @@ impl Default for UiState {
             settings_choices: crate::ui_modals::SettingsModalChoices::default(),
             pending_custom_cues: BTreeMap::new(),
             settings_snapshot_before_open: None,
+            portable_pending_mode: None,
             last_preview_audio: None,
             mic_monitor_cache: MicMonitorCache::default(),
             vp_enroll_seen_active: false,
@@ -2531,9 +2611,9 @@ pub fn build_context_menu_for_channel(
 
     items.extend([
         ContextMenuItemModel {
-            id: SharedString::from(format!("ch:edit:{cid}")),
-            label: SharedString::from(tr(zh, "编辑频道...", "Edit Channel...")),
-            icon: SharedString::from("note"),
+            id: SharedString::from(format!("ch:props:{cid}")),
+            label: SharedString::from(tr(zh, "频道属性与权限...", "Channel Properties & ACL...")),
+            icon: SharedString::from("settings"),
             separator_before: true,
             checked: false,
             danger: false,
@@ -2543,24 +2623,6 @@ pub fn build_context_menu_for_channel(
             id: SharedString::from(format!("ch:sub:{cid}")),
             label: SharedString::from(tr(zh, "新建子频道...", "Create Subchannel...")),
             icon: SharedString::from("expand-all"),
-            separator_before: false,
-            checked: false,
-            danger: false,
-            disabled: false,
-        },
-        ContextMenuItemModel {
-            id: SharedString::from(format!("ch:acl:{cid}")),
-            label: SharedString::from(tr(zh, "权限控制 (ACL)...", "Permissions (ACL)...")),
-            icon: SharedString::from("shield"),
-            separator_before: false,
-            checked: false,
-            danger: false,
-            disabled: false,
-        },
-        ContextMenuItemModel {
-            id: SharedString::from(format!("ch:props:{cid}")),
-            label: SharedString::from(tr(zh, "频道详情与旁听...", "Channel Details & Listen...")),
-            icon: SharedString::from("settings"),
             separator_before: false,
             checked: false,
             danger: false,
@@ -2640,15 +2702,6 @@ pub fn build_context_menu_for_user(
             danger: false,
             disabled: false,
         });
-        items.push(ContextMenuItemModel {
-            id: SharedString::from(format!("u:self_avatar:{sid}")),
-            label: SharedString::from(tr(zh, "个人头像与名牌...", "Avatar & Nameplate...")),
-            icon: SharedString::from("user"),
-            separator_before: false,
-            checked: false,
-            danger: false,
-            disabled: false,
-        });
         if user.is_some_and(|u| u.user_id.is_none()) {
             items.push(ContextMenuItemModel {
                 id: SharedString::from(format!("u:self_register:{sid}")),
@@ -2662,7 +2715,7 @@ pub fn build_context_menu_for_user(
         }
         items.push(ContextMenuItemModel {
             id: SharedString::from(format!("u:stats:{sid}")),
-            label: SharedString::from(tr(zh, "查看网络统计", "Session Stats")),
+            label: SharedString::from(tr(zh, "连接与通话统计...", "Connection & Voice Stats...")),
             icon: SharedString::from("server"),
             separator_before: true,
             checked: false,
@@ -2692,24 +2745,13 @@ pub fn build_context_menu_for_user(
     });
     items.push(ContextMenuItemModel {
         id: SharedString::from(format!("u:props:{sid}")),
-        label: SharedString::from(tr(zh, "音量调节与详情...", "Volume & Properties...")),
+        label: SharedString::from(tr(zh, "用户属性与管理...", "User Properties & Admin...")),
         icon: SharedString::from("user"),
         separator_before: false,
         checked: false,
         danger: false,
         disabled: false,
     });
-    if user.is_some_and(|u| user_comment_key_sig(u).is_some()) {
-        items.push(ContextMenuItemModel {
-            id: SharedString::from(format!("u:view_comment:{sid}")),
-            label: SharedString::from(tr(zh, "查看对方签名", "View Comment")),
-            icon: SharedString::from("note"),
-            separator_before: false,
-            checked: false,
-            danger: false,
-            disabled: false,
-        });
-    }
 
     if let Some(u) = user {
         if let Some(oc) = own_cid
@@ -2799,15 +2841,6 @@ pub fn build_context_menu_for_user(
         });
     }
 
-    items.push(ContextMenuItemModel {
-        id: SharedString::from(format!("u:stats:{sid}")),
-        label: SharedString::from(tr(zh, "查看网络统计", "Session Stats")),
-        icon: SharedString::from("server"),
-        separator_before: true,
-        checked: false,
-        danger: false,
-        disabled: false,
-    });
     if let Some(u) = user {
         items.push(ContextMenuItemModel {
             id: SharedString::from(format!("u:srv_mute:{sid}")),
@@ -2870,15 +2903,6 @@ pub fn build_context_menu_for_user(
             });
         }
     }
-    items.push(ContextMenuItemModel {
-        id: SharedString::from(format!("u:admin:{sid}")),
-        label: SharedString::from(tr(zh, "管理与踢出/封禁...", "Moderation...")),
-        icon: SharedString::from("shield"),
-        separator_before: user.is_none(),
-        checked: false,
-        danger: false,
-        disabled: false,
-    });
 
     let mut added_ca_sep = false;
     for ca in &snap.context_actions {
@@ -4048,6 +4072,7 @@ pub fn bind_app_window(
         let core = Rc::clone(&core);
         let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
+        let data_info_open = hooks.data_dir_info.clone();
         app.on_open_settings(move || {
             let Some(app) = app_w.upgrade() else { return };
             let c = core.borrow();
@@ -4064,7 +4089,32 @@ pub fn bind_app_window(
                 );
                 (choices, sig)
             });
+            let data_info = data_info_open.clone();
+            let zh_cur = is_zh(cfg.ui.language);
             let mut st = rt.state.borrow_mut();
+            let eff_portable = st.portable_pending_mode.unwrap_or(data_info.portable);
+            let needs_restart = st
+                .portable_pending_mode
+                .is_some_and(|p| p != data_info.portable);
+            app.set_set_data_dir_path(data_info.path.display().to_string().into());
+            app.set_set_portable_mode(eff_portable);
+            app.set_set_portable_can_switch(data_info.exe_dir.is_some());
+            app.set_set_portable_needs_restart(needs_restart);
+            if !needs_restart {
+                app.set_set_portable_status("".into());
+                app.set_set_portable_status_error(false);
+            } else {
+                app.set_set_portable_status(
+                    tr(
+                        zh_cur,
+                        "已切换并完成数据迁移，重启 Rustle 后生效。",
+                        "Switched and migrated data. Restart Rustle to apply.",
+                    )
+                    .into(),
+                );
+                app.set_set_portable_status_error(false);
+            }
+            let prev_mumble_handler = app.get_set_mumble_url_handler();
             st.settings_choices = choices;
             st.pending_custom_cues = cfg.audio.custom_cue_paths.clone();
             st.mic_monitor_cache = MicMonitorCache::default();
@@ -4075,6 +4125,9 @@ pub fn bind_app_window(
                 theme: cfg.ui.theme,
                 language: cfg.ui.language,
                 audio: cfg.audio.clone(),
+                launch_at_startup: cfg.ui.launch_at_startup,
+                start_minimized_to_tray: cfg.ui.start_minimized_to_tray,
+                mumble_url_handler: prev_mumble_handler,
             });
             drop(st);
             drop(c);
@@ -4895,7 +4948,7 @@ pub fn bind_app_window(
                         drop(c);
                         rt.refresh_from_core(&app);
                     }
-                    "props" | "edit" | "acl" => {
+                    "props" => {
                         if let Some(ch) = snap.channels.get(&cid) {
                             let others = {
                                 let mut st = rt.state.borrow_mut();
@@ -4927,12 +4980,7 @@ pub fn bind_app_window(
                                 o
                             };
                             rt.state.borrow_mut().link_other_ids = others;
-                            let target_tab = match op {
-                                "edit" => 1,
-                                "acl" => 2,
-                                _ => 0,
-                            };
-                            app.set_cm_tab(target_tab);
+                            app.set_cm_tab(0);
                             app.set_cm_create_mode(false);
                             app.set_cm_acl_error("".into());
                             request_missing_channel_desc(&c, &snap, cid);
@@ -4995,7 +5043,17 @@ pub fn bind_app_window(
                             c.send(CoreCommand::QueryAcl(cid));
                         }
                     }
-                    "del" => c.send(CoreCommand::RemoveChannel(cid)),
+                    "del" if cid != 0 => {
+                        let ch_name = snap
+                            .channels
+                            .get(&cid)
+                            .map(|ch| ch.name.clone())
+                            .unwrap_or_else(|| format!("#{cid}"));
+                        app.invoke_dismiss_overlays();
+                        app.set_del_ch_id(cid as i32);
+                        app.set_del_ch_name(ch_name.into());
+                        app.set_active_modal("confirm-delete-channel".into());
+                    }
                     _ => {}
                 }
             } else if let Some(rest) = act.strip_prefix("u:") {
@@ -5013,35 +5071,6 @@ pub fn bind_app_window(
                         wh.mode = WhisperTargetMode::Users;
                         wh.target_sessions = vec![sid];
                         c.send(CoreCommand::UpdateWhisperConfig(wh));
-                    }
-                    "view_comment" => {
-                        if let Some(u) = snap.users.get(&sid) {
-                            if u.comment_hash.is_some() && u.comment_html.is_none() {
-                                request_missing_user_comment(&c, &snap, sid);
-                            } else if let Some((k, s)) = user_comment_key_sig(u)
-                                && cfg.seen_comments.get(&k).map(String::as_str) != Some(s.as_str())
-                            {
-                                c.send(CoreCommand::MarkCommentSeen {
-                                    key: k,
-                                    signature: s,
-                                });
-                            }
-                            {
-                                let mut st = rt.state.borrow_mut();
-                                st.hover_note = None;
-                                st.detail_target = Some(("user".to_owned(), sid));
-                                sync_detail_modal(
-                                    &app,
-                                    &snap,
-                                    "user",
-                                    sid,
-                                    zh,
-                                    &mut st.avatar_cache,
-                                );
-                            }
-                            app.invoke_dismiss_overlays();
-                            app.set_active_modal("detail".into());
-                        }
                     }
                     "pull_here" => {
                         if let Some(own_cid) = snapshot_own_channel_id(&snap) {
@@ -5081,23 +5110,6 @@ pub fn bind_app_window(
                             };
                             rt.state.borrow_mut().move_channel_ids = move_ids;
                             app.set_um_tab(1);
-                            rt.sync_diag_timer(&app, c.is_audio_active());
-                            request_missing_user_comment(&c, &snap, sid);
-                            c.send(CoreCommand::RequestUserStats {
-                                session: sid,
-                                stats_only: false,
-                            });
-                        }
-                    }
-                    "admin" => {
-                        if let Some(u) = snap.users.get(&sid) {
-                            let dark = matches!(cfg.ui.theme, UiTheme::Dark);
-                            let move_ids = {
-                                let mut st = rt.state.borrow_mut();
-                                open_user_modal(&app, &snap, u, dark, &mut st.avatar_cache)
-                            };
-                            rt.state.borrow_mut().move_channel_ids = move_ids;
-                            app.set_um_tab(2);
                             rt.sync_diag_timer(&app, c.is_audio_active());
                             request_missing_user_comment(&c, &snap, sid);
                             c.send(CoreCommand::RequestUserStats {
@@ -5199,44 +5211,6 @@ pub fn bind_app_window(
                     "self_comment" => {
                         drop(c);
                         open_own_comment_modal(&app, &core, &rt);
-                    }
-                    "self_avatar" => {
-                        let diag = c.diagnostics_snapshot();
-                        let active = c.is_audio_active();
-                        let choices = open_settings_modal(
-                            &app,
-                            &cfg,
-                            &snap.devices,
-                            &snap,
-                            c.config_dir(),
-                        );
-                        sync_troubleshooting_summary(
-                            &app,
-                            &diag,
-                            active,
-                            &snap,
-                            is_zh(cfg.ui.language),
-                        );
-                        let dev_sig = (
-                            snap.devices.inputs.iter().map(|d| d.id.clone()).collect(),
-                            snap.devices.outputs.iter().map(|d| d.id.clone()).collect(),
-                        );
-                        {
-                            let mut st = rt.state.borrow_mut();
-                            st.settings_choices = choices;
-                            st.pending_custom_cues = cfg.audio.custom_cue_paths.clone();
-                            st.mic_monitor_cache = MicMonitorCache::default();
-                            st.last_preview_audio = None;
-                            st.vp_enroll_seen_active = diag.voiceprint_enrolling;
-                            st.last_settings_devices = dev_sig;
-                            st.settings_snapshot_before_open = Some(SettingsOpenSnapshot {
-                                theme: cfg.ui.theme,
-                                language: cfg.ui.language,
-                                audio: cfg.audio.clone(),
-                            });
-                        }
-                        app.set_set_tab(4);
-                        rt.sync_diag_timer(&app, active);
                     }
                     "self_clear_avatar" => {
                         c.send(CoreCommand::SetOwnAvatar(None));
@@ -6350,6 +6324,16 @@ pub fn bind_app_window(
 
         let saved_theme = new_ui.theme;
         let saved_lang = new_ui.language;
+        let new_launch = new_ui.launch_at_startup;
+        let new_start_min = new_ui.start_minimized_to_tray;
+        let new_proto = app.get_set_mumble_url_handler();
+        let (prev_launch, prev_start_min, prev_proto) = rt
+            .state
+            .borrow()
+            .settings_snapshot_before_open
+            .as_ref()
+            .map(|s| (s.launch_at_startup, s.start_minimized_to_tray, s.mumble_url_handler))
+            .unwrap_or((new_launch, new_start_min, new_proto));
         {
             let c = core.borrow();
             c.update_ui_settings(|cfg_mut| {
@@ -6365,6 +6349,29 @@ pub fn bind_app_window(
             c.send(CoreCommand::UpdateShortcutsConfig(new_shortcuts));
             c.send(CoreCommand::UpdateWhisperConfig(new_whisper));
             c.send(CoreCommand::UpdateNetworkConfig(new_network));
+        }
+
+        if (new_launch != prev_launch || (new_launch && new_start_min != prev_start_min))
+            && let Err(e) = crate::platform_os::set_autostart_enabled(new_launch, new_start_min)
+        {
+            tracing::warn!(error = %e, "failed to update launch-at-startup setting");
+            let msg = if is_zh(saved_lang) {
+                format!("开机自启设置失败：{e}")
+            } else {
+                format!("Failed to update launch-at-startup: {e}")
+            };
+            core.borrow().push_system_notice(&msg);
+        }
+        if new_proto != prev_proto
+            && let Err(e) = crate::platform_os::set_mumble_url_handler(new_proto)
+        {
+            tracing::warn!(error = %e, "failed to update mumble:// handler");
+            let msg = if is_zh(saved_lang) {
+                format!("mumble:// 协议关联设置失败：{e}")
+            } else {
+                format!("Failed to update mumble:// handler: {e}")
+            };
+            core.borrow().push_system_notice(&msg);
         }
 
         let (was_preview, was_loopback) = {
@@ -6386,6 +6393,9 @@ pub fn bind_app_window(
                     theme: saved_theme,
                     language: saved_lang,
                     audio: new_audio.clone(),
+                    launch_at_startup: new_launch,
+                    start_minimized_to_tray: new_start_min,
+                    mumble_url_handler: new_proto,
                 });
             }
             st.meta.transmit_mode = new_audio.transmit_mode;
@@ -7244,6 +7254,79 @@ pub fn bind_app_window(
     {
         let core = Rc::clone(&core);
         let app_w = app.as_weak();
+        app.on_export_client_cert(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            let zh = app.global::<crate::I18n>().get_zh();
+            let title = tr(zh, "导出身份证书备份 (PEM)", "Export Identity Certificate Backup (PEM)");
+            let Some(dest) = save_cert_pem_file(title, "rustle-identity.pem") else {
+                return;
+            };
+            let cfg_dir = core.borrow().config_dir().to_path_buf();
+            match export_client_identity_pem(&cfg_dir, &dest) {
+                Ok(_) => {
+                    let msg = if zh {
+                        format!("已导出备份至：{}", dest.display())
+                    } else {
+                        format!("Exported backup to: {}", dest.display())
+                    };
+                    app.set_cert_status(msg.into());
+                    app.set_cert_status_error(false);
+                }
+                Err(e) => {
+                    let msg = if zh {
+                        format!("导出失败：{e}")
+                    } else {
+                        format!("Export failed: {e}")
+                    };
+                    app.set_cert_status(msg.into());
+                    app.set_cert_status_error(true);
+                }
+            }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let app_w = app.as_weak();
+        app.on_import_client_cert(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            let zh = app.global::<crate::I18n>().get_zh();
+            let title = tr(zh, "导入身份证书备份 (PEM)", "Import Identity Certificate Backup (PEM)");
+            let Some(src) = pick_cert_pem_file(title) else {
+                return;
+            };
+            let cfg_dir = core.borrow().config_dir().to_path_buf();
+            match import_client_identity_pem(&cfg_dir, &src) {
+                Ok(summary) => {
+                    app.set_cert_path(summary.cert_path.into());
+                    app.set_cert_sha1(summary.sha1_hex.into());
+                    app.set_cert_sha256(summary.sha256_hex.into());
+                    app.set_cert_status(
+                        tr(
+                            zh,
+                            "已导入身份证书，下次重连生效。",
+                            "Certificate imported; takes effect on next reconnect.",
+                        )
+                        .into(),
+                    );
+                    app.set_cert_status_error(false);
+                }
+                Err(e) => {
+                    let msg = if zh {
+                        format!("导入失败：{e}")
+                    } else {
+                        format!("Import failed: {e}")
+                    };
+                    app.set_cert_status(msg.into());
+                    app.set_cert_status_error(true);
+                }
+            }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let app_w = app.as_weak();
         app.on_regenerate_client_cert(move || {
             let Some(app) = app_w.upgrade() else { return };
             let zh = app.global::<crate::I18n>().get_zh();
@@ -7254,8 +7337,14 @@ pub fn bind_app_window(
                     app.set_cert_sha1(summary.sha1_hex.into());
                     app.set_cert_sha256(summary.sha256_hex.into());
                     app.set_cert_status(
-                        tr(zh, "已重新生成身份证书。", "Generated new client certificate.").into(),
+                        tr(
+                            zh,
+                            "已重新生成身份证书，下次重连生效。",
+                            "Generated new client certificate; takes effect on next reconnect.",
+                        )
+                        .into(),
                     );
+                    app.set_cert_status_error(false);
                 }
                 Err(e) => {
                     let msg = if zh {
@@ -7264,8 +7353,81 @@ pub fn bind_app_window(
                         format!("Failed: {e}")
                     };
                     app.set_cert_status(msg.into());
+                    app.set_cert_status_error(true);
                 }
             }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        app.on_open_data_dir(move || {
+            let dir = core.borrow().config_dir().to_path_buf();
+            open_directory_in_explorer(&dir);
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
+        let app_w = app.as_weak();
+        let data_info = hooks.data_dir_info.clone();
+        app.on_toggle_portable_mode(move || {
+            let Some(app) = app_w.upgrade() else { return };
+            let zh = app.global::<crate::I18n>().get_zh();
+            let Some(exe_dir) = data_info.exe_dir.as_deref() else {
+                app.set_set_portable_status(
+                    tr(zh, "无法定位程序目录，无法切换便携模式。", "Cannot locate executable directory.").into(),
+                );
+                app.set_set_portable_status_error(true);
+                return;
+            };
+            let _ = core.borrow().save_config_now();
+            let cur_dir = core.borrow().config_dir().to_path_buf();
+            let eff_portable = rt
+                .state
+                .borrow()
+                .portable_pending_mode
+                .unwrap_or(data_info.portable);
+            let target_portable = !eff_portable;
+            let std_dir = AppConfig::default_config_dir();
+            match switch_portable_mode(&cur_dir, exe_dir, &std_dir, target_portable) {
+                Ok(dest_dir) => {
+                    let needs_restart = target_portable != data_info.portable;
+                    rt.state.borrow_mut().portable_pending_mode = Some(target_portable);
+                    app.set_set_portable_mode(target_portable);
+                    app.set_set_portable_needs_restart(needs_restart);
+                    app.set_set_portable_status_error(false);
+                    let msg = if needs_restart {
+                        if zh {
+                            format!("已迁移数据至 {}，请重启 Rustle 生效。", dest_dir.display())
+                        } else {
+                            format!("Migrated data to {}. Restart Rustle to apply.", dest_dir.display())
+                        }
+                    } else if zh {
+                        "已恢复为当前运行模式。".to_owned()
+                    } else {
+                        "Restored current running mode.".to_owned()
+                    };
+                    app.set_set_portable_status(msg.into());
+                }
+                Err(e) => {
+                    let msg = if zh {
+                        format!("切换便携模式失败：{e}")
+                    } else {
+                        format!("Failed to switch portable mode: {e}")
+                    };
+                    app.set_set_portable_status(msg.into());
+                    app.set_set_portable_status_error(true);
+                }
+            }
+        });
+    }
+
+    {
+        let restart_cb = Rc::clone(&hooks.on_restart_app);
+        app.on_restart_app_clicked(move || {
+            restart_cb();
         });
     }
 
@@ -7684,7 +7846,35 @@ pub fn bind_app_window(
         let core = Rc::clone(&core);
         let app_w = app.as_weak();
         app.on_remove_channel_clicked(move |cid| {
-            core.borrow().send(CoreCommand::RemoveChannel(cid as u32));
+            let cid = cid as u32;
+            if cid == 0 {
+                return;
+            }
+            if let Some(app) = app_w.upgrade() {
+                let ch_name = core
+                    .borrow()
+                    .with_snapshot(|snap| {
+                        snap.channels
+                            .get(&cid)
+                            .map(|ch| ch.name.clone())
+                            .unwrap_or_else(|| format!("#{cid}"))
+                    });
+                app.invoke_dismiss_overlays();
+                app.set_del_ch_id(cid as i32);
+                app.set_del_ch_name(ch_name.into());
+                app.set_active_modal("confirm-delete-channel".into());
+            }
+        });
+    }
+
+    {
+        let core = Rc::clone(&core);
+        let app_w = app.as_weak();
+        app.on_confirm_delete_channel(move |cid| {
+            let cid = cid as u32;
+            if cid != 0 {
+                core.borrow().send(CoreCommand::RemoveChannel(cid));
+            }
             if let Some(app) = app_w.upgrade() {
                 app.set_active_modal("".into());
             }

@@ -893,6 +893,11 @@ impl CoreEngine {
         }
     }
 
+    pub fn save_config_now(&self) -> std::io::Result<()> {
+        let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        cfg.save_to_dir(&self.config_dir)
+    }
+
     pub fn update_audio_config(&self, audio: AudioSettings) {
         if let Ok(mut cfg) = self.config.lock() {
             cfg.audio = audio.clone();
@@ -2537,6 +2542,7 @@ async fn network_control_loop(
     let mut last_connect_req: Option<PendingConnect> = None;
     let mut user_requested_disconnect = false;
     let mut reconnect_deadline: Option<tokio::time::Instant> = None;
+    let mut reconnect_attempts: u32 = 0;
     let mut cue_audio_deadline: Option<tokio::time::Instant> = None;
     let mut avatar_cache: AvatarCacheMap = HashMap::new();
     let mut avatar_cache_tick: u64 = 0;
@@ -2845,6 +2851,7 @@ async fn network_control_loop(
                     CoreCommand::Connect { host, port, username, password, tokens, initial_channel } => {
                         user_requested_disconnect = false;
                         reconnect_deadline = None;
+                        reconnect_attempts = 0;
 
                         let audio_cfg = {
                             let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
@@ -2921,6 +2928,7 @@ async fn network_control_loop(
                     CoreCommand::Disconnect => {
                         user_requested_disconnect = true;
                         reconnect_deadline = None;
+                        reconnect_attempts = 0;
                         if let Some(jh) = in_flight_connect.take() {
                             jh.abort();
                         }
@@ -3702,6 +3710,7 @@ async fn network_control_loop(
                     CoreCommand::UpdateNetworkConfig(net) => {
                         if !net.auto_reconnect {
                             reconnect_deadline = None;
+                            reconnect_attempts = 0;
                         }
                         let force_tcp_changed = applied_force_tcp != net.force_tcp;
                         {
@@ -4722,6 +4731,7 @@ async fn network_control_loop(
                         }
                         pending_acl_channel = None;
                         list_state = ServerListQueryState::default();
+                        reconnect_attempts = 0;
 
                         proto_events = Some(next_proto);
                         voice_events = next_voice;
@@ -4822,8 +4832,22 @@ async fn network_control_loop(
                         );
                         notify_structural(&snapshot_version, &ui_notify);
                         if retryable && cfg_now.network.auto_reconnect && !user_requested_disconnect {
-                            let delay = cfg_now.network.reconnect_delay_secs.max(1);
-                            reconnect_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(delay));
+                            let delay = crate::config::compute_reconnect_backoff_secs(
+                                cfg_now.network.reconnect_delay_secs,
+                                reconnect_attempts,
+                                cfg_now.network.reconnect_max_delay_secs,
+                            );
+                            reconnect_attempts = reconnect_attempts.saturating_add(1);
+                            reconnect_deadline =
+                                Some(tokio::time::Instant::now() + Duration::from_secs(delay));
+                            let zh = current_lang_zh(&config);
+                            let msg = if zh {
+                                format!("第 {reconnect_attempts} 次自动重连将在 {delay} 秒后进行...")
+                            } else {
+                                format!("Auto-reconnecting in {delay}s (attempt {reconnect_attempts})...")
+                            };
+                            push_system_log(&snapshot, &msg);
+                            notify_structural(&snapshot_version, &ui_notify);
                         }
                     }
                     Err(join_err) if join_err.is_cancelled() => {}
@@ -4991,14 +5015,30 @@ async fn network_control_loop(
                                 && !matches!(reason, DisconnectReason::Requested | DisconnectReason::Kicked { .. })
                                 && last_connect_req.is_some()
                             {
-                                let (auto_rec, delay_s) = {
+                                let (auto_rec, base_delay, max_delay, zh) = {
                                     let cfg = config.lock().unwrap_or_else(|e| e.into_inner());
-                                    (cfg.network.auto_reconnect, cfg.network.reconnect_delay_secs.max(1))
+                                    (
+                                        cfg.network.auto_reconnect,
+                                        cfg.network.reconnect_delay_secs,
+                                        cfg.network.reconnect_max_delay_secs,
+                                        cfg.ui.language == crate::config::UiLanguage::Zh,
+                                    )
                                 };
                                 if auto_rec {
+                                    let delay_s = crate::config::compute_reconnect_backoff_secs(
+                                        base_delay,
+                                        reconnect_attempts,
+                                        max_delay,
+                                    );
+                                    reconnect_attempts = reconnect_attempts.saturating_add(1);
                                     reconnect_deadline =
                                         Some(tokio::time::Instant::now() + Duration::from_secs(delay_s));
-                                    push_system_log(&snapshot, &format!("Auto-reconnecting in {delay_s}s..."));
+                                    let msg = if zh {
+                                        format!("第 {reconnect_attempts} 次自动重连将在 {delay_s} 秒后进行...")
+                                    } else {
+                                        format!("Auto-reconnecting in {delay_s}s (attempt {reconnect_attempts})...")
+                                    };
+                                    push_system_log(&snapshot, &msg);
                                     notify_structural(&snapshot_version, &ui_notify);
                                 }
                             }
@@ -5079,9 +5119,22 @@ async fn network_control_loop(
                                 && cfg_now.network.auto_reconnect
                                 && last_connect_req.is_some()
                             {
-                                let delay = cfg_now.network.reconnect_delay_secs.max(1);
+                                let delay = crate::config::compute_reconnect_backoff_secs(
+                                    cfg_now.network.reconnect_delay_secs,
+                                    reconnect_attempts,
+                                    cfg_now.network.reconnect_max_delay_secs,
+                                );
+                                reconnect_attempts = reconnect_attempts.saturating_add(1);
                                 reconnect_deadline =
                                     Some(tokio::time::Instant::now() + Duration::from_secs(delay));
+                                let zh = cfg_now.ui.language == crate::config::UiLanguage::Zh;
+                                let msg = if zh {
+                                    format!("第 {reconnect_attempts} 次自动重连将在 {delay} 秒后进行...")
+                                } else {
+                                    format!("Auto-reconnecting in {delay}s (attempt {reconnect_attempts})...")
+                                };
+                                push_system_log(&snapshot, &msg);
+                                notify_structural(&snapshot_version, &ui_notify);
                             }
                         }
                     }

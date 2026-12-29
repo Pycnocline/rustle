@@ -244,6 +244,128 @@ pub fn pick_tse_asset_file(title: &str) -> Option<PathBuf> {
     None
 }
 
+/// Opens a native OS Save dialog for exporting the client identity PEM backup.
+#[cfg(windows)]
+pub fn save_cert_pem_file(title: &str, default_name: &str) -> Option<PathBuf> {
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    use windows::core::PWSTR;
+
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let def_ext_w: Vec<u16> = "pem".encode_utf16().chain(std::iter::once(0)).collect();
+    let filter_w: Vec<u16> = "PEM Certificate Backup (*.pem)\0*.pem\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut file_buf = vec![0u16; 1024];
+    for (i, u) in default_name.encode_utf16().take(file_buf.len() - 1).enumerate() {
+        file_buf[i] = u;
+    }
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: windows::core::PCWSTR(filter_w.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: windows::core::PCWSTR(title_w.as_ptr()),
+        lpstrDefExt: windows::core::PCWSTR(def_ext_w.as_ptr()),
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+
+    let accepted = unsafe { GetSaveFileNameW(&mut ofn) }.as_bool();
+    let _ = (&title_w, &def_ext_w, &filter_w);
+    if !accepted {
+        return None;
+    }
+    let nul_pos = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    if nul_pos == 0 {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..nul_pos])))
+}
+
+#[cfg(not(windows))]
+pub fn save_cert_pem_file(title: &str, default_name: &str) -> Option<PathBuf> {
+    if let Ok(out) = std::process::Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--save",
+            "--confirm-overwrite",
+            "--title",
+            title,
+            "--filename",
+            default_name,
+            "--file-filter=PEM Certificate | *.pem *.crt *.key",
+        ])
+        .output()
+        && out.status.success()
+    {
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    None
+}
+
+/// Opens a native OS Open dialog for importing a client identity PEM backup.
+#[cfg(windows)]
+pub fn pick_cert_pem_file(title: &str) -> Option<PathBuf> {
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    use windows::core::PWSTR;
+
+    let mut title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let filter_w: Vec<u16> =
+        "PEM Certificate Backup (*.pem;*.crt;*.cer)\0*.pem;*.crt;*.cer\0All Files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+    let mut file_buf = vec![0u16; 1024];
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: windows::core::PCWSTR(filter_w.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: windows::core::PCWSTR(title_w.as_mut_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+
+    let accepted = unsafe { GetOpenFileNameW(&mut ofn) }.as_bool();
+    let _ = (&mut title_w, &filter_w);
+    if !accepted {
+        return None;
+    }
+    let nul_pos = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    if nul_pos == 0 {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..nul_pos])))
+}
+
+#[cfg(not(windows))]
+pub fn pick_cert_pem_file(title: &str) -> Option<PathBuf> {
+    if let Ok(out) = std::process::Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--title",
+            title,
+            "--file-filter=PEM Certificate | *.pem *.PEM *.crt *.cer",
+        ])
+        .output()
+        && out.status.success()
+    {
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    None
+}
+
 /// Ensures `dir` exists and opens it in the OS file manager.
 pub fn open_directory_in_explorer(dir: &std::path::Path) {
     let _ = std::fs::create_dir_all(dir);

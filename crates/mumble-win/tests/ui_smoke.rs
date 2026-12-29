@@ -1176,8 +1176,15 @@ fn slint_ui_interactive_and_visual_screenshots() {
                 tray_available: true,
                 on_hide_to_tray: Rc::new(|| {}),
                 on_quit: Rc::new(|| {}),
+                on_restart_app: Rc::new(|| {}),
                 on_hotkeys_changed: Rc::new(|_, _, _| {}),
                 on_set_ptt_capture: Rc::new(|_| {}),
+                data_dir_info: mumble_core::ResolvedDataDir {
+                    path: std::env::temp_dir().join("rustle-smoke-idle"),
+                    portable: false,
+                    marker_path: None,
+                    exe_dir: None,
+                },
             },
         );
         rt.refresh_from_core(&idle_app);
@@ -3042,8 +3049,15 @@ fn slint_ui_interactive_and_visual_screenshots() {
                 tray_available: true,
                 on_hide_to_tray: Rc::new(|| {}),
                 on_quit: Rc::new(|| {}),
+                on_restart_app: Rc::new(|| {}),
                 on_hotkeys_changed: Rc::new(|_, _, _| {}),
                 on_set_ptt_capture: Rc::new(|_| {}),
+                data_dir_info: mumble_core::ResolvedDataDir {
+                    path: std::env::temp_dir().join("rustle-smoke-live"),
+                    portable: false,
+                    marker_path: None,
+                    exe_dir: None,
+                },
             },
         );
         rt.refresh_from_core(&live_app);
@@ -3496,19 +3510,88 @@ fn slint_ui_interactive_and_visual_screenshots() {
             // Verify zero duplicate action IDs across top-bar menus in ui/app.slint
             let app_slint = include_str!("../ui/app.slint");
             let mut seen_ids = HashSet::new();
+            let mut menu_server_body = "";
+            let mut menu_self_ids = Vec::new();
+            let mut menu_self_body = "";
             for menu_name in ["menu-server:", "menu-self:", "menu-config:", "menu-help:"] {
                 let start = app_slint.find(menu_name).expect("menu definition in app.slint");
                 let body = &app_slint[start..];
                 let end = body.find("];").expect("menu closing bracket");
+                if menu_name == "menu-server:" {
+                    menu_server_body = &body[..end];
+                }
+                if menu_name == "menu-self:" {
+                    menu_self_body = &body[..end];
+                }
                 for line in body[..end].lines() {
                     if let Some(id_pos) = line.find("id: \"") {
                         let rest = &line[id_pos + 5..];
                         let q = rest.find('"').expect("closing quote for menu id");
                         let id = &rest[..q];
+                        if menu_name == "menu-self:" {
+                            menu_self_ids.push(id);
+                        }
                         assert!(seen_ids.insert(id.to_owned()), "duplicate top-bar menu action id: {id}");
                     }
                 }
             }
+            assert!(menu_server_body.contains("id: \"server-manage\""));
+            for merged_srv in ["server-info", "server-tokens", "server-bans", "server-users"] {
+                assert!(
+                    !menu_server_body.contains(&format!("id: \"{merged_srv}\"")),
+                    "menu-server must merge {merged_srv} into server-manage"
+                );
+            }
+            for removed in ["self-mute", "self-deaf", "self-record", "avatar-manage"] {
+                assert!(
+                    !menu_self_ids.contains(&removed),
+                    "menu-self must not contain removed entry: {removed}"
+                );
+            }
+            assert_eq!(
+                menu_self_ids,
+                vec!["comment", "register", "self-stats"],
+                "menu-self must keep only non-bottom-bar self actions"
+            );
+            assert!(
+                menu_self_body.contains("连接与通话统计…")
+                    && menu_self_body.contains("Connection & Voice Stats…"),
+                "menu-self self-stats label must match unified copy"
+            );
+            let tx_start = app_slint.find("menu-txmode:").expect("menu-txmode in app.slint");
+            let tx_body = &app_slint[tx_start..];
+            let tx_end = tx_body.find("];").expect("menu-txmode closing bracket");
+            let tx_slice = &tx_body[..tx_end];
+            assert!(
+                tx_slice.contains("打开快捷键设置…") && tx_slice.contains("Open Hotkey Settings…"),
+                "menu-txmode tx-rebind must clarify it opens Hotkey Settings"
+            );
+            let comment_line = menu_self_body
+                .lines()
+                .find(|l| l.contains("id: \"comment\""))
+                .expect("comment entry in menu-self");
+            assert!(
+                comment_line.contains("separator-before: false"),
+                "first menu-self entry must not have a leading separator"
+            );
+            let settings_slint = include_str!("../ui/settings_modal.slint");
+            assert!(
+                !settings_slint.contains("推荐：") && !settings_slint.contains("Recommended:"),
+                "voiceprint Mode description must stay purely descriptive without recommendation pitch"
+            );
+            assert!(
+                !settings_slint.contains("set-auto-connect-startup"),
+                "duplicate set-auto-connect-startup must be removed from settings_modal.slint"
+            );
+            let tab1_start = settings_slint.find("if root.set-tab == 1 :").expect("tab 1 in settings_modal.slint");
+            let tab2_start = settings_slint.find("if root.set-tab == 2 :").expect("tab 2 in settings_modal.slint");
+            let tab3_start = settings_slint.find("if root.set-tab == 3 :").expect("tab 3 in settings_modal.slint");
+            let tab4_start = settings_slint.find("if root.set-tab == 4 :").expect("tab 4 in settings_modal.slint");
+            let tab1_slice = &settings_slint[tab1_start..tab2_start];
+            let tab3_slice = &settings_slint[tab3_start..tab4_start];
+            assert!(!tab1_slice.contains("set-ptt-key"), "Tab 1 must not duplicate set-ptt-key");
+            assert!(tab1_slice.contains("combo-id: \"set-wh-mode\""), "Whisper Target must live in Tab 1");
+            assert!(!tab3_slice.contains("combo-id: \"set-wh-mode\""), "Whisper Target must be removed from Tab 3");
             assert!(!app_slint.contains("pick-chat-image"), "pick-chat-image button must be removed");
             assert!(!app_slint.contains("paste-chat-image-clicked"), "paste-chat-image-clicked button must be removed");
 
@@ -3554,7 +3637,15 @@ fn slint_ui_interactive_and_visual_screenshots() {
             !self_menu.iter().any(|i| i.id == "u:self_clear_comment:10"),
             "self menu must not include separate self_clear_comment entry"
         );
-        assert!(self_menu.iter().any(|i| i.id == "u:self_avatar:10"));
+        assert!(
+            !self_menu.iter().any(|i| i.id == "u:self_avatar:10"),
+            "self menu must not include removed self_avatar entry"
+        );
+        let self_stats_item = self_menu
+            .iter()
+            .find(|i| i.id == "u:stats:10")
+            .expect("self menu must include u:stats");
+        assert!(self_stats_item.label.contains("连接与通话统计"));
         assert!(
             !self_menu.iter().any(|i| i.id == "u:self_clear_avatar:10"),
             "self menu must merge avatar choose/clear into a single entry"
@@ -3564,21 +3655,23 @@ fn slint_ui_interactive_and_visual_screenshots() {
             alice.comment_html = Some("<p>Alice note</p>".into());
         }
         let (_, remote_menu) = build_context_menu_for_user(&pre_snap, 11, true);
-        assert!(remote_menu.iter().any(|i| i.id == "u:view_comment:11"));
+        assert!(remote_menu.iter().any(|i| i.id == "u:props:11"));
+        assert!(!remote_menu.iter().any(|i| i.id == "u:view_comment:11"));
+        assert!(!remote_menu.iter().any(|i| i.id == "u:stats:11"));
+        assert!(!remote_menu.iter().any(|i| i.id == "u:admin:11"));
         assert!(remote_menu.iter().any(|i| i.id == "u:whisper:11"));
         assert!(remote_menu.iter().any(|i| i.id == "u:ns:11"));
         assert!(remote_menu.iter().any(|i| i.id == "u:reset_lufs:11"));
         assert!(remote_menu.iter().any(|i| i.id == "u:srv_mute:11"));
         assert!(remote_menu.iter().any(|i| i.id == "u:srv_deaf:11"));
         assert!(remote_menu.iter().any(|i| i.id == "u:srv_prio:11"));
-        assert!(remote_menu.iter().any(|i| i.id == "u:admin:11"));
         let (_, ch2_menu) = build_context_menu_for_channel(&pre_snap, 2, true);
         assert!(ch2_menu.iter().any(|i| i.id == "ch:link_toggle:2"));
         assert!(ch2_menu.iter().any(|i| i.id == "ch:chat_ch:2"));
         assert!(ch2_menu.iter().any(|i| i.id == "ch:toggle_expand:2"));
-        assert!(ch2_menu.iter().any(|i| i.id == "ch:edit:2"));
+        assert!(!ch2_menu.iter().any(|i| i.id == "ch:edit:2"));
         assert!(ch2_menu.iter().any(|i| i.id == "ch:sub:2"));
-        assert!(ch2_menu.iter().any(|i| i.id == "ch:acl:2"));
+        assert!(!ch2_menu.iter().any(|i| i.id == "ch:acl:2"));
         assert!(ch2_menu.iter().any(|i| i.id == "ch:props:2"));
         assert!(
             !ch2_menu.iter().any(|i| i.id == "ch:view_desc:2"),
@@ -4185,6 +4278,78 @@ fn slint_ui_interactive_and_visual_screenshots() {
             "StyledText chat selection must not start a cursor blink timer"
         );
 
+        // Hovering a system chat message must not show a tooltip, and drag selection must keep 0 Hz idle
+        {
+            let mut sys_snap = build_rich_snapshot();
+            sys_snap.chat_log.retain(|e| e.is_system);
+            sys_snap.chat_log.truncate(1);
+            core.borrow().seed_snapshot_for_test(sys_snap);
+            rt.refresh_from_core(&live_app);
+            live_app.window().set_size(PhysicalSize::new(1000, 680));
+            mock_elapsed_time(Duration::from_millis(50));
+            live_app.window().request_redraw();
+            let _ = live_app.window().take_snapshot();
+
+            live_app.window().dispatch_event(WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(4.0, 4.0),
+            });
+            live_app.global::<Tooltip>().invoke_hide();
+
+            for hover_x in [480.0, 620.0] {
+                live_app.window().dispatch_event(WindowEvent::PointerMoved {
+                    position: slint::LogicalPosition::new(hover_x, 68.0),
+                });
+                assert!(
+                    live_app.global::<Tooltip>().get_text().is_empty(),
+                    "hovering a system chat message must not populate Tooltip.text, got {:?}",
+                    live_app.global::<Tooltip>().get_text()
+                );
+            }
+
+            let sys_start = slint::LogicalPosition::new(460.0, 68.0);
+            let sys_end = slint::LogicalPosition::new(680.0, 68.0);
+            live_app.window().dispatch_event(WindowEvent::PointerMoved {
+                position: sys_start,
+            });
+            live_app.window().dispatch_event(WindowEvent::PointerPressed {
+                position: sys_start,
+                button: slint::platform::PointerEventButton::Left,
+            });
+            live_app.window().dispatch_event(WindowEvent::PointerMoved {
+                position: sys_end,
+            });
+            live_app.window().dispatch_event(WindowEvent::PointerReleased {
+                position: sys_end,
+                button: slint::platform::PointerEventButton::Left,
+            });
+            live_app.window().dispatch_event(WindowEvent::KeyPressed {
+                text: slint::platform::Key::Control.into(),
+            });
+            live_app.window().dispatch_event(WindowEvent::KeyPressed {
+                text: "c".into(),
+            });
+            live_app.window().dispatch_event(WindowEvent::KeyReleased {
+                text: "c".into(),
+            });
+            live_app.window().dispatch_event(WindowEvent::KeyReleased {
+                text: slint::platform::Key::Control.into(),
+            });
+            live_app.window().dispatch_event(WindowEvent::KeyPressed {
+                text: slint::platform::Key::Escape.into(),
+            });
+            live_app.window().dispatch_event(WindowEvent::KeyReleased {
+                text: slint::platform::Key::Escape.into(),
+            });
+            mock_elapsed_time(Duration::from_millis(50));
+            assert!(
+                slint::platform::duration_until_next_timer_update().is_none(),
+                "system message StyledText selection must not start a cursor blink timer"
+            );
+
+            core.borrow().seed_snapshot_for_test(build_rich_snapshot());
+            rt.refresh_from_core(&live_app);
+        }
+
         // 9o. Draggable splitter drag, config persistence, and double-click reset
         live_app.window().set_size(PhysicalSize::new(1000, 680));
         live_app.window().request_redraw();
@@ -4628,9 +4793,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
                 ch1_mut.description_hash = Some("hash-ch1".to_owned());
             }
             core.borrow().seed_snapshot_for_test(ch_img_snap);
-            live_app.invoke_context_menu_action("ch:edit:1".into());
+            live_app.invoke_context_menu_action("ch:props:1".into());
             assert_eq!(live_app.get_active_modal().as_str(), "channel-menu");
-            assert_eq!(live_app.get_cm_tab(), 1);
+            assert_eq!(live_app.get_cm_tab(), 0);
+            live_app.set_cm_tab(1);
             assert!(!live_app.get_cm_create_mode());
             assert!(!live_app.get_cm_edit_desc_html_mode());
             assert_eq!(live_app.get_cm_edit_images().row_count(), 1);
@@ -4647,6 +4813,82 @@ fn slint_ui_interactive_and_visual_screenshots() {
             assert_eq!(live_app.get_cm_edit_images().row_count(), 0);
             assert_eq!(live_app.get_cm_edit_desc().as_str(), "");
             live_app.invoke_close_modal();
+
+            // Self stats modal (tabless single-page view) + screenshot 15
+            core.borrow().seed_snapshot_for_test(build_rich_snapshot());
+            live_app.invoke_theme_toggled(false);
+            live_app.invoke_language_toggled(true);
+            live_app.invoke_apply_theme(false);
+            live_app.invoke_apply_language(true);
+            rt.refresh_from_core(&live_app);
+            live_app.invoke_open_self_stats();
+            assert_eq!(live_app.get_active_modal().as_str(), "user-menu");
+            assert!(live_app.get_um_is_self());
+            assert_eq!(live_app.get_um_tab(), 1);
+            capture_and_save_png(&live_app, 1000, 680, "15_self_stats_light_zh.png");
+            live_app.invoke_close_modal();
+            assert_eq!(live_app.get_active_modal().as_str(), "");
+
+            // Channel delete secondary confirmation modal + screenshot 16
+            live_app.invoke_context_menu_action("ch:del:2".into());
+            assert_eq!(live_app.get_active_modal().as_str(), "confirm-delete-channel");
+            assert_eq!(live_app.get_del_ch_id(), 2);
+            let ch2_name = live_app.get_del_ch_name().to_string();
+            assert!(!ch2_name.is_empty(), "del_ch_name must show target channel");
+            capture_and_save_png(&live_app, 1000, 680, "16_confirm_delete_channel_light_zh.png");
+            // Cancel must leave channel intact
+            live_app.invoke_close_modal();
+            assert_eq!(live_app.get_active_modal().as_str(), "");
+            assert!(core.borrow().snapshot().channels.contains_key(&2));
+            // ChannelModal remove button must also route through confirmation
+            live_app.invoke_remove_channel_clicked(2);
+            assert_eq!(live_app.get_active_modal().as_str(), "confirm-delete-channel");
+            live_app.invoke_confirm_delete_channel(2);
+            assert_eq!(live_app.get_active_modal().as_str(), "");
+
+            // External mumble:// handler: invalid rejected, same-server join keeps connection, other-server connects
+            assert!(!mumble_win::app_ui::handle_external_mumble_url(
+                &core.borrow(),
+                "https://not-mumble.example"
+            ));
+            let mut murl_snap = build_rich_snapshot();
+            murl_snap.status = ConnectionStatus::Connected {
+                host: "voice.test.local".to_owned(),
+                port: 64738,
+                server_name: "Test Server".to_owned(),
+            };
+            core.borrow().seed_snapshot_for_test(murl_snap);
+            assert!(mumble_win::app_ui::handle_external_mumble_url(
+                &core.borrow(),
+                "mumble://voice.test.local:64738/Lobby"
+            ));
+            assert!(matches!(
+                core.borrow().snapshot().status,
+                ConnectionStatus::Connected { ref host, port: 64738, .. } if host == "voice.test.local"
+            ));
+            core.borrow().update_ui_settings(|c| {
+                c.upsert_server(mumble_core::SavedServer {
+                    name: "Local Test".to_owned(),
+                    host: "127.0.0.1".to_owned(),
+                    port: 1,
+                    username: "BookmarkAlice".to_owned(),
+                    password: Some("secret".to_owned()),
+                    channel: String::new(),
+                    tokens: vec!["tok1".to_owned()],
+                    auto_connect: false,
+                });
+            });
+            assert!(mumble_win::app_ui::handle_external_mumble_url(
+                &core.borrow(),
+                "mumble://127.0.0.1:1/Room"
+            ));
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    core.borrow().with_config(|c| c.last_host == "127.0.0.1" && c.last_port == 1 && c.last_username == "BookmarkAlice")
+                }),
+                "different-host mumble:// should trigger Connect inheriting matching bookmark username"
+            );
+            core.borrow().send(mumble_core::CoreCommand::Disconnect);
         }
 
         drop(rt);

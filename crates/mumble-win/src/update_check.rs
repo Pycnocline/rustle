@@ -1274,7 +1274,10 @@ pub fn apply_staged_update(staged: &StagedUpdate) -> Result<UpdateApplyResult, S
                 let _ = fs::remove_file(&new_exe);
                 return Err(format!("failed to replace executable: {err}"));
             } else {
-                match Command::new(&current_exe).spawn() {
+                match Command::new(&current_exe)
+                    .args(["--wait-old-pid", &std::process::id().to_string()])
+                    .spawn()
+                {
                     Ok(_) => return Ok(UpdateApplyResult::Restarting),
                     Err(err) => {
                         let _ = fs::rename(&current_exe, &new_exe);

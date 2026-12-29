@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mumble_core::{AppConfig, CoreCommand, CoreEngine};
+use mumble_core::{CoreCommand, CoreEngine, ResolvedDataDir, resolve_app_data_dir};
 #[cfg(windows)]
 use mumble_core::{ConfigTransmitMode, ConnectionStatus, CueKind};
 #[cfg(windows)]
@@ -16,10 +16,15 @@ use mumble_win::tray_icon::compute_tray_state;
 use mumble_win::win_tray::{HotkeyConfig, TrayAction, WinTray};
 use mumble_win::{
     AppWindow,
-    app_ui::{UiHostHooks, UiRuntime, bind_app_window},
-    crash_log,
+    app_ui::{UiHostHooks, UiRuntime, bind_app_window, handle_external_mumble_url},
+    crash_log, platform_os,
+    single_instance::{
+        InstanceMessage, SingleInstanceGuard, SingleInstanceOutcome, acquire_single_instance,
+        parse_cli_args,
+    },
 };
 use slint::ComponentHandle;
+use slint::winit_030::WinitWindowAccessor;
 
 struct LiveWindow {
     app: AppWindow,
@@ -32,6 +37,8 @@ struct AppController {
     quitting: Cell<bool>,
     hide_gen: Cell<u64>,
     tray_available: bool,
+    data_dir_info: ResolvedDataDir,
+    single_instance: RefCell<Option<SingleInstanceGuard>>,
     #[cfg(windows)]
     tray: RefCell<Option<WinTray>>,
 }
@@ -51,6 +58,7 @@ impl AppController {
     fn build_hooks(self: &Rc<Self>) -> UiHostHooks {
         let ctrl_hide = Rc::downgrade(self);
         let ctrl_quit = Rc::downgrade(self);
+        let ctrl_restart = Rc::downgrade(self);
         let ctrl_hotkeys = Rc::downgrade(self);
 
         UiHostHooks {
@@ -62,6 +70,10 @@ impl AppController {
             on_quit: Rc::new(move || {
                 let Some(ctrl) = ctrl_quit.upgrade() else { return };
                 ctrl.request_quit();
+            }),
+            on_restart_app: Rc::new(move || {
+                let Some(ctrl) = ctrl_restart.upgrade() else { return };
+                ctrl.request_restart();
             }),
             on_hotkeys_changed: Rc::new(move |_enabled, _bind, _shortcuts| {
                 #[cfg(windows)]
@@ -94,6 +106,7 @@ impl AppController {
                     let _ = &ctrl_cap;
                 })
             },
+            data_dir_info: self.data_dir_info.clone(),
         }
     }
 
@@ -118,6 +131,10 @@ impl AppController {
         let existing = self.live.borrow().clone();
         if let Some(live) = existing {
             live.app.window().set_minimized(false);
+            live.app.window().with_winit_window(|w| {
+                w.set_minimized(false);
+                w.focus_window();
+            });
             if let Err(err) = live.app.show() {
                 tracing::error!(error = %err, "failed to show AppWindow");
             }
@@ -128,10 +145,26 @@ impl AppController {
         match AppWindow::new() {
             Ok(app) => {
                 self.bind_existing_window(app);
+                if let Some(live) = self.live.borrow().clone() {
+                    live.app.window().with_winit_window(|w| {
+                        w.set_minimized(false);
+                        w.focus_window();
+                    });
+                }
             }
             Err(err) => {
                 tracing::error!(error = %err, "failed to recreate Slint AppWindow");
             }
+        }
+    }
+
+    fn handle_instance_message(self: &Rc<Self>, msg: InstanceMessage) {
+        if self.quitting.get() {
+            return;
+        }
+        self.ensure_window_visible();
+        if let InstanceMessage::OpenMumbleUrl(url) = msg {
+            handle_external_mumble_url(&self.core.borrow(), &url);
         }
     }
 
@@ -166,6 +199,28 @@ impl AppController {
         if let Some(live) = self.live.borrow().clone() {
             live.runtime.stop_timers_and_preview();
             let _ = live.app.hide();
+        }
+        *self.single_instance.borrow_mut() = None;
+        let _ = slint::invoke_from_event_loop(|| {
+            with_controller(|ctrl| {
+                ctrl.destroy_live_window();
+            });
+            let _ = slint::quit_event_loop();
+        });
+    }
+
+    fn request_restart(&self) {
+        if self.quitting.replace(true) {
+            return;
+        }
+        let _ = self.core.borrow().save_config_now();
+        if let Some(live) = self.live.borrow().clone() {
+            live.runtime.stop_timers_and_preview();
+            let _ = live.app.hide();
+        }
+        *self.single_instance.borrow_mut() = None;
+        if let Err(err) = platform_os::spawn_self_relaunch() {
+            tracing::error!(error = %err, "failed to relaunch Rustle");
         }
         let _ = slint::invoke_from_event_loop(|| {
             with_controller(|ctrl| {
@@ -359,7 +414,9 @@ impl AppController {
 }
 
 fn main() {
-    let config_dir = AppConfig::default_config_dir();
+    let cli = parse_cli_args(std::env::args().skip(1));
+    let data_dir_info = resolve_app_data_dir(cli.force_portable);
+    let config_dir = data_dir_info.path.clone();
     crash_log::install_crash_handlers(&config_dir);
     mumble_win::update_check::cleanup_old_executable_on_startup();
 
@@ -369,6 +426,19 @@ fn main() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .try_init();
+
+    let incoming_msg = cli
+        .mumble_url
+        .as_ref()
+        .map(|u| InstanceMessage::OpenMumbleUrl(u.clone()))
+        .unwrap_or(InstanceMessage::Wake);
+    let single_instance = match acquire_single_instance(cli.wait_old_pid.is_some(), incoming_msg) {
+        SingleInstanceOutcome::Primary(guard) => guard,
+        SingleInstanceOutcome::Secondary { forwarded } => {
+            tracing::info!(forwarded, "Existing Rustle instance detected; exiting secondary process");
+            return;
+        }
+    };
 
     #[cfg(windows)]
     {
@@ -451,6 +521,8 @@ fn main() {
         quitting: Cell::new(false),
         hide_gen: Cell::new(0),
         tray_available,
+        data_dir_info,
+        single_instance: RefCell::new(Some(single_instance)),
         #[cfg(windows)]
         tray: RefCell::new(tray),
     });
@@ -459,30 +531,39 @@ fn main() {
         *slot.borrow_mut() = Some(Rc::clone(&controller));
     });
 
-    controller.bind_existing_window(init_app);
+    if let Some(ref guard) = *controller.single_instance.borrow() {
+        guard.set_handler(|msg| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_controller(|ctrl| ctrl.handle_instance_message(msg));
+            });
+        });
+    }
+
+    let cfg = core.borrow().config_copy();
+    let start_hidden = tray_available
+        && cli.mumble_url.is_none()
+        && (cli.start_minimized || cfg.ui.start_minimized_to_tray);
+    if start_hidden {
+        let _ = init_app.hide();
+        drop(init_app);
+        mumble_core::trim_process_memory_now();
+    } else {
+        controller.bind_existing_window(init_app);
+    }
     #[cfg(windows)]
     controller.sync_tray_from_core();
     slint::Timer::single_shot(std::time::Duration::from_millis(1800), || {
         mumble_core::trim_process_memory();
     });
 
-    let cfg = core.borrow().config_copy();
     let ping_targets: Vec<(String, u16)> =
         cfg.servers.iter().map(|s| (s.host.clone(), s.port)).collect();
     if !ping_targets.is_empty() {
         core.borrow().send(CoreCommand::PingServers(ping_targets));
     }
-    if let Some(bookmark) = cfg
-        .servers
-        .iter()
-        .find(|s| s.auto_connect)
-        .or_else(|| {
-            cfg.network
-                .auto_connect_first_bookmark
-                .then(|| cfg.servers.first())
-                .flatten()
-        })
-    {
+    if let Some(url) = cli.mumble_url.as_deref() {
+        handle_external_mumble_url(&core.borrow(), url);
+    } else if let Some(bookmark) = cfg.servers.iter().find(|s| s.auto_connect) {
         let initial_channel: Vec<String> = bookmark
             .channel
             .split('/')
@@ -505,6 +586,7 @@ fn main() {
     }
 
     controller.destroy_live_window();
+    *controller.single_instance.borrow_mut() = None;
     #[cfg(windows)]
     {
         *controller.tray.borrow_mut() = None;
