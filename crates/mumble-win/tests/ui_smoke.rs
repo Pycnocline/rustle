@@ -4283,8 +4283,14 @@ fn slint_ui_interactive_and_visual_screenshots() {
             let mut sys_snap = build_rich_snapshot();
             sys_snap.chat_log.retain(|e| e.is_system);
             sys_snap.chat_log.truncate(1);
+            sys_snap.chat_seq = 9001;
             core.borrow().seed_snapshot_for_test(sys_snap);
             rt.refresh_from_core(&live_app);
+            assert_eq!(
+                live_app.get_chat_rows().row_count(),
+                1,
+                "system-only snapshot must rebuild chat_rows to 1 row"
+            );
             live_app.window().set_size(PhysicalSize::new(1000, 680));
             mock_elapsed_time(Duration::from_millis(50));
             live_app.window().request_redraw();
@@ -4348,6 +4354,10 @@ fn slint_ui_interactive_and_visual_screenshots() {
 
             core.borrow().seed_snapshot_for_test(build_rich_snapshot());
             rt.refresh_from_core(&live_app);
+            assert!(
+                live_app.get_chat_rows().row_count() > 1,
+                "restoring rich snapshot must rebuild full chat_rows"
+            );
         }
 
         // 9o. Draggable splitter drag, config persistence, and double-click reset
