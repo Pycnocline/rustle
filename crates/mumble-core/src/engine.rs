@@ -414,6 +414,7 @@ pub struct CoreEngine {
     server_rx_deaf: Arc<AtomicBool>,
     recording_flag: Arc<AtomicBool>,
     self_voice: Arc<Mutex<SelfVoiceState>>,
+    live_preview_audio: Arc<Mutex<Option<AudioSettings>>>,
     wake_gate: CaptureWakeGate,
     cmd_tx: tokio_mpsc::UnboundedSender<EngineCmd>,
     mixer_tx: Sender<MixerMessage>,
@@ -470,6 +471,7 @@ impl CoreEngine {
         let audio_active = Arc::new(AtomicBool::new(false));
         let effective_deaf = Arc::new(AtomicBool::new(false));
         let self_voice = Arc::new(Mutex::new(SelfVoiceState::default()));
+        let live_preview_audio: Arc<Mutex<Option<AudioSettings>>> = Arc::new(Mutex::new(None));
         let loopback_active = Arc::new(AtomicBool::new(false));
         let tx_loss_hint = Arc::new(AtomicI32::new(0));
         let net_tx_active = Arc::new(AtomicBool::new(false));
@@ -608,6 +610,7 @@ impl CoreEngine {
             let mixer_tx_net = mixer_tx.clone();
             let tx_wake_net = tx_thread.clone();
             let self_voice_net = Arc::clone(&self_voice);
+            let shared_preview_audio = Arc::clone(&live_preview_audio);
             if let Ok(jh) = thread::Builder::new()
                 .name("mumble-net".to_owned())
                 .spawn(move || {
@@ -625,6 +628,7 @@ impl CoreEngine {
                         audio_act,
                         eff_deaf,
                         self_voice_net,
+                        shared_preview_audio,
                         loop_act,
                         whisper_net,
                         srv_block,
@@ -662,6 +666,7 @@ impl CoreEngine {
             server_rx_deaf,
             recording_flag,
             self_voice,
+            live_preview_audio,
             wake_gate,
             cmd_tx,
             mixer_tx,
@@ -799,18 +804,44 @@ impl CoreEngine {
 
     pub fn set_master_volume_live(&self, volume: f32) {
         let clamped = volume.clamp(0.0, 2.0);
-        let audio = {
+        let (snap_changed, snap_audio) = {
             let mut s = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
-            if (s.audio_settings.master_volume - clamped).abs() < 1e-4 {
-                return;
+            let changed = (s.audio_settings.master_volume - clamped).abs() >= 1e-4;
+            if changed {
+                s.audio_settings.master_volume = clamped;
             }
-            s.audio_settings.master_volume = clamped;
-            s.audio_settings.clone()
+            (changed, s.audio_settings.clone())
         };
+        let (preview_changed, audio) = {
+            let mut prev_slot = self
+                .live_preview_audio
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = prev_slot.as_mut() {
+                let changed = (prev.master_volume - clamped).abs() >= 1e-4;
+                if changed {
+                    prev.master_volume = clamped;
+                }
+                (changed, prev.clone())
+            } else {
+                (false, snap_audio)
+            }
+        };
+        if !snap_changed && !preview_changed {
+            return;
+        }
         let eff_deaf = self.effective_deaf.load(Ordering::Acquire);
         let _ = self
             .mixer_tx
             .send(MixerMessage::UpdateConfig(mixer_cfg_from(&audio, eff_deaf)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_preview_audio_for_test(&self) -> Option<AudioSettings> {
+        self.live_preview_audio
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn snapshot_version(&self) -> u64 {
@@ -2505,6 +2536,7 @@ async fn network_control_loop(
     audio_active: Arc<AtomicBool>,
     effective_deaf: Arc<AtomicBool>,
     self_voice: Arc<Mutex<SelfVoiceState>>,
+    shared_preview_audio: Arc<Mutex<Option<AudioSettings>>>,
     loopback_active: Arc<AtomicBool>,
     whisper_active: Arc<AtomicBool>,
     server_tx_blocked: Arc<AtomicBool>,
@@ -2535,6 +2567,11 @@ async fn network_control_loop(
     let mut audio_preview = false;
     let mut enroll_active = false;
     let mut active_preview_audio: Option<AudioSettings> = None;
+    let sync_live_preview = |preview: &Option<AudioSettings>| {
+        if let Ok(mut slot) = shared_preview_audio.lock() {
+            *slot = preview.clone();
+        }
+    };
     let mut stream_ctrl: Option<AudioStreamController> = None;
     let mut loopback_test = false;
     let mut loopback_seq: u64 = 0;
@@ -2780,9 +2817,14 @@ async fn network_control_loop(
                             }
                             let _ = cfg.save_to_dir(&config_dir);
                         }
-                        if !audio_preview && !loopback_test {
+                        if !audio_preview
+                            && !loopback_test
+                            && active.is_none()
+                            && in_flight_connect.is_none()
+                        {
                             active_preview_audio = None;
                         }
+                        sync_live_preview(&active_preview_audio);
                         let eff_audio = active_preview_audio.as_ref().unwrap_or(&applied_audio);
                         let (cur_self_muted, _) = read_self_voice();
                         let bw = server_max_bw.load(Ordering::Relaxed);
@@ -3775,8 +3817,13 @@ async fn network_control_loop(
                         if !enabled {
                             while tx_opus_rx.try_recv().is_ok() {}
                             let _ = mixer_tx.send(MixerMessage::StopLoopback);
-                            if !audio_preview && !enroll_active {
+                            if !audio_preview
+                                && !enroll_active
+                                && active.is_none()
+                                && in_flight_connect.is_none()
+                            {
                                 active_preview_audio = None;
+                                sync_live_preview(&active_preview_audio);
                             }
                         }
                         if let Some(t) = &tx_wake {
@@ -4018,6 +4065,10 @@ async fn network_control_loop(
                         if let Some(prev) = active_preview_audio.as_mut() {
                             prev.master_volume = clamped;
                         }
+                        if active_preview_audio.as_ref() == Some(&applied_audio) {
+                            active_preview_audio = None;
+                        }
+                        sync_live_preview(&active_preview_audio);
                         let mut snapshot_audio = applied_audio.clone();
                         if let Ok(mut s) = snapshot.write() {
                             s.audio_settings.master_volume = clamped;
@@ -4217,6 +4268,7 @@ async fn network_control_loop(
                         }
                         applied_audio = new_audio.clone();
                         active_preview_audio = None;
+                        sync_live_preview(&active_preview_audio);
 
                         {
                             let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
@@ -4272,11 +4324,12 @@ async fn network_control_loop(
                         notify_structural(&snapshot_version, &ui_notify);
                     }
                     CoreCommand::PreviewAudioSettings(preview_audio) => {
-                        active_preview_audio = if audio_preview || loopback_test || enroll_active {
-                            Some(preview_audio.clone())
-                        } else {
+                        active_preview_audio = if preview_audio == applied_audio {
                             None
+                        } else {
+                            Some(preview_audio.clone())
                         };
+                        sync_live_preview(&active_preview_audio);
                         let (cur_self_muted, cur_self_deaf) = read_self_voice();
                         let bw = server_max_bw.load(Ordering::Relaxed);
                         let eff_tx = effective_tx_config_with_dir(
@@ -4329,8 +4382,13 @@ async fn network_control_loop(
                         enroll_active = false;
                         wake_gate.enroll_active.store(false, Ordering::Release);
                         diagnostics.set_voiceprint_enroll_state(false, 0);
-                        if !audio_preview && !loopback_test {
+                        if !audio_preview
+                            && !loopback_test
+                            && active.is_none()
+                            && in_flight_connect.is_none()
+                        {
                             active_preview_audio = None;
+                            sync_live_preview(&active_preview_audio);
                         }
                         let _ = tx_cfg_tx.send(TxThreadMsg::CancelEnroll);
                         if let Some(t) = &tx_wake {
@@ -4364,6 +4422,7 @@ async fn network_control_loop(
                             prev.speaker_profile = None;
                             prev.set_voiceprint_mode(crate::config::ConfigVoiceprintMode::Off);
                         }
+                        sync_live_preview(&active_preview_audio);
                         {
                             let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
                             cfg.audio.speaker_profile = None;
@@ -4430,8 +4489,14 @@ async fn network_control_loop(
                     CoreCommand::SetAudioPreview(preview) => {
                         audio_preview = preview;
                         wake_gate.mic_preview.store(preview, Ordering::Release);
-                        if !preview && !loopback_test && !enroll_active {
+                        if !preview
+                            && !loopback_test
+                            && !enroll_active
+                            && active.is_none()
+                            && in_flight_connect.is_none()
+                        {
                             active_preview_audio = None;
+                            sync_live_preview(&active_preview_audio);
                         }
                         if let Some(t) = &tx_wake {
                             t.unpark();
@@ -8401,5 +8466,83 @@ mod tests {
             channel_presence_cue_for_user_removed(Some(1), Some(5), 1, 5),
             None
         );
+    }
+
+    #[test]
+    fn preview_audio_settings_persists_across_master_volume_updates() {
+        use crate::config::ConfigDeepFilterStrength;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rustle-preview-persist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut engine = CoreEngine::start(dir.clone(), Arc::new(|| {}));
+
+        let applied = engine.config_copy().audio;
+        assert_eq!(applied.rx_denoise_strength, ConfigDeepFilterStrength::Off);
+        assert!(engine.live_preview_audio_for_test().is_none());
+
+        // Preview RX denoise without enabling mic preview or loopback test.
+        let mut preview = applied.clone();
+        preview.rx_denoise_strength = ConfigDeepFilterStrength::Strong30dB;
+        engine.send(CoreCommand::PreviewAudioSettings(preview));
+        thread::sleep(Duration::from_millis(80));
+
+        let live = engine
+            .live_preview_audio_for_test()
+            .expect("preview should persist even without mic preview/loopback");
+        assert_eq!(live.rx_denoise_strength, ConfigDeepFilterStrength::Strong30dB);
+        assert_eq!(
+            engine.snapshot().audio_settings.rx_denoise_strength,
+            ConfigDeepFilterStrength::Off
+        );
+
+        // Live and queued master volume adjustments must keep previewed RX denoise intact.
+        engine.set_master_volume_live(1.25);
+        engine.send(CoreCommand::SetMasterVolume(1.25));
+        thread::sleep(Duration::from_millis(80));
+
+        let live_after_vol = engine
+            .live_preview_audio_for_test()
+            .expect("master volume update must not drop active preview");
+        assert_eq!(
+            live_after_vol.rx_denoise_strength,
+            ConfigDeepFilterStrength::Strong30dB
+        );
+        assert!((live_after_vol.master_volume - 1.25).abs() < 1e-4);
+        assert_eq!(
+            AppConfig::load_from_dir(&dir).audio.rx_denoise_strength,
+            ConfigDeepFilterStrength::Off
+        );
+
+        // Reverting preview back to applied audio clears active preview.
+        let mut revert = applied;
+        revert.master_volume = 1.25;
+        engine.send(CoreCommand::PreviewAudioSettings(revert.clone()));
+        thread::sleep(Duration::from_millis(80));
+        assert!(engine.live_preview_audio_for_test().is_none());
+
+        // UpdateAudioSettings also clears active preview and persists to disk.
+        let mut preview2 = revert.clone();
+        preview2.rx_denoise_strength = ConfigDeepFilterStrength::Max;
+        engine.send(CoreCommand::PreviewAudioSettings(preview2.clone()));
+        thread::sleep(Duration::from_millis(60));
+        assert!(engine.live_preview_audio_for_test().is_some());
+
+        engine.update_audio_config(preview2);
+        thread::sleep(Duration::from_millis(80));
+        assert!(engine.live_preview_audio_for_test().is_none());
+        assert_eq!(
+            AppConfig::load_from_dir(&dir).audio.rx_denoise_strength,
+            ConfigDeepFilterStrength::Max
+        );
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

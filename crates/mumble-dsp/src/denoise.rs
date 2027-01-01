@@ -74,7 +74,7 @@ fn acquire_shared_df_tract() -> Result<(DfTract, Arc<SharedDfTemplate>), String>
     let r_params = RuntimeParams::default_with_ch(1)
         .with_atten_lim(18.0)
         .with_post_filter(0.0)
-        .with_thresholds(-15.5, 30.0, 20.0);
+        .with_thresholds(-13.5, 30.0, 20.0);
     let df_params = DfParams::default();
     let built = DfTract::new(df_params, &r_params).map_err(|e| format!("{e:#}"))?;
     let built_arc = Arc::new(SharedDfTemplate {
@@ -147,9 +147,13 @@ impl Hpf80Hz {
     }
 }
 
-const DF_COND_TARGET_RMS: f32 = 0.12; // ~ -18.5 dBFS operating point for DeepFilterNet3
+const DF_COND_TARGET_RMS: f32 = 0.095; // ~ -20.5 dBFS: normal speech stays at unity 1.0x
 const DF_COND_MIN_ACTIVE_RMS: f32 = 1.0e-3; // -60 dBFS floor so silence does not ramp gain
+const DF_COND_MIN_ENV: f32 = 0.0079; // yields up to ~12x boost for -42 dBFS mics
 const DF_COND_MAX_GAIN: f32 = 12.0; // +21.6 dB max pre-conditioning boost
+const DF_SKIP_MEAN_SQ_THRESH: f32 = 1e-7; // matches deep-filter-rt tract.rs silence skip threshold
+const DF_SKIP_FRAME_LIMIT: usize = 5; // matches deep-filter-rt tract.rs skip_counter > 5
+const DF_DELAY_FRAMES: usize = 3; // DfTract::delay() == 1440 samples == 3 x 10 ms frames
 
 /// Real-time pure-Rust DeepFilterNet3 denoiser + dereverberator (48 kHz / 10 ms frames).
 /// Clones immutable compiled ONNX plan weights from a lazy global cache so multiple
@@ -159,13 +163,15 @@ pub struct DeepFilterEngine {
     df: DfTract,
     shared_template: Arc<SharedDfTemplate>,
     strength: DeepFilterStrength,
-    raw_arr: Array2<f32>,
     in_arr: Array2<f32>,
     out_arr: Array2<f32>,
     last_lsnr_db: f32,
     level_env: f32,
     has_level_env: bool,
+    warmup_frames: u8,
     pre_gain: f32,
+    gain_delay: [(f32, f32); DF_DELAY_FRAMES],
+    df_skip_counter: usize,
 }
 
 impl DeepFilterEngine {
@@ -180,13 +186,15 @@ impl DeepFilterEngine {
             df,
             shared_template,
             strength,
-            raw_arr: Array2::zeros((ch, hop)),
             in_arr: Array2::zeros((ch, hop)),
             out_arr: Array2::zeros((ch, hop)),
             last_lsnr_db: 0.0,
             level_env: DF_COND_TARGET_RMS,
             has_level_env: false,
+            warmup_frames: 0,
             pre_gain: 1.0,
+            gain_delay: [(1.0, 1.0); DF_DELAY_FRAMES],
+            df_skip_counter: 0,
         })
     }
 
@@ -194,7 +202,9 @@ impl DeepFilterEngine {
     fn reset_conditioning(&mut self) {
         self.level_env = DF_COND_TARGET_RMS;
         self.has_level_env = false;
+        self.warmup_frames = 0;
         self.pre_gain = 1.0;
+        self.gain_delay = [(1.0, 1.0); DF_DELAY_FRAMES];
     }
 
     #[inline]
@@ -212,7 +222,7 @@ impl DeepFilterEngine {
                 self.last_lsnr_db = 35.0;
                 self.reset_conditioning();
             } else if !was_enabled {
-                self.reset_conditioning();
+                self.reset();
             }
         }
     }
@@ -230,10 +240,10 @@ impl DeepFilterEngine {
         if self.hpf.is_some() {
             self.hpf = Some(Hpf80Hz::new());
         }
-        self.raw_arr.fill(0.0);
         self.in_arr.fill(0.0);
         self.out_arr.fill(0.0);
         self.last_lsnr_db = if self.strength.is_enabled() { 0.0 } else { 35.0 };
+        self.df_skip_counter = 0;
         self.reset_conditioning();
     }
 
@@ -266,59 +276,84 @@ impl DeepFilterEngine {
         let frame_rms = (sum_sq / FRAME_SAMPLES_10MS as f32).sqrt();
 
         if frame_rms > DF_COND_MIN_ACTIVE_RMS {
-            let level_meas = frame_rms.max(frame_peak * 0.45);
+            let level_meas = frame_rms.max(frame_peak * 0.35);
             if !self.has_level_env {
                 self.level_env = level_meas;
                 self.has_level_env = true;
             } else if level_meas > self.level_env {
-                self.level_env = self.level_env * 0.85 + level_meas * 0.15;
+                self.level_env = self.level_env * 0.75 + level_meas * 0.25;
             } else {
-                self.level_env = self.level_env * 0.99 + level_meas * 0.01;
+                self.level_env = self.level_env * 0.996 + level_meas * 0.004;
+            }
+            if self.warmup_frames < 30 {
+                self.warmup_frames += 1;
             }
         }
+
         let target_gain =
-            (DF_COND_TARGET_RMS / self.level_env.max(0.01)).clamp(1.0, DF_COND_MAX_GAIN);
+            (DF_COND_TARGET_RMS / self.level_env.max(DF_COND_MIN_ENV)).clamp(1.0, DF_COND_MAX_GAIN);
+        let (max_up, max_down) = if self.warmup_frames < 30 {
+            (1.12, 0.85)
+        } else {
+            (1.02, 0.94)
+        };
         let mut next_gain = target_gain
-            .min(self.pre_gain * 1.15)
-            .max(self.pre_gain * 0.80)
+            .min(self.pre_gain * max_up)
+            .max(self.pre_gain * max_down)
             .clamp(1.0, DF_COND_MAX_GAIN);
-        if frame_peak * next_gain > 0.90 {
-            next_gain = (0.90 / frame_peak.max(1e-6)).max(1.0);
+        if frame_peak * next_gain > 0.88 {
+            next_gain = (0.88 / frame_peak.max(1e-6)).clamp(1.0, next_gain);
         }
+        let start_g = self.pre_gain;
         self.pre_gain = next_gain;
 
-        if let (Some(raw_dst), Some(in_dst)) = (self.raw_arr.as_slice_mut(), self.in_arr.as_slice_mut()) {
-            let n = raw_dst.len().min(in_dst.len()).min(FRAME_SAMPLES_10MS);
-            for ((r, d), &s) in raw_dst[..n]
-                .iter_mut()
-                .zip(in_dst[..n].iter_mut())
-                .zip(&frame[..n])
-            {
+        let mut in_sum_sq = 0.0f32;
+        if let Some(in_dst) = self.in_arr.as_slice_mut() {
+            let n = in_dst.len().min(FRAME_SAMPLES_10MS);
+            let inv_n = 1.0 / FRAME_SAMPLES_10MS as f32;
+            for (i, (d, &s)) in in_dst[..n].iter_mut().zip(&frame[..n]).enumerate() {
                 let x = if s.is_finite() { s } else { 0.0 };
-                *r = x.clamp(-0.99, 0.99);
-                *d = (x * self.pre_gain).clamp(-0.99, 0.99);
+                let g = start_g + (next_gain - start_g) * ((i + 1) as f32 * inv_n);
+                let y = (x * g).clamp(-0.99, 0.99);
+                *d = y;
+                in_sum_sq += y * y;
             }
         }
+        let in_mean_sq = in_sum_sq / FRAME_SAMPLES_10MS as f32;
+        if in_mean_sq < DF_SKIP_MEAN_SQ_THRESH {
+            self.df_skip_counter = self.df_skip_counter.saturating_add(1);
+        } else {
+            self.df_skip_counter = 0;
+        }
+        let df_skipped = self.df_skip_counter > DF_SKIP_FRAME_LIMIT;
+
         let res = {
             let _guard = self
                 .shared_template
                 .process_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            self.df.process_with(
-                self.in_arr.view(),
-                Some(self.raw_arr.view()),
-                true,
-                self.out_arr.view_mut(),
-            )
+            self.df.process(self.in_arr.view(), self.out_arr.view_mut())
         };
         match res {
             Ok(lsnr) => {
                 self.last_lsnr_db = lsnr;
-                if let Some(src) = self.out_arr.as_slice() {
-                    let n = src.len().min(FRAME_SAMPLES_10MS);
-                    for (dst, &s) in frame[..n].iter_mut().zip(&src[..n]) {
-                        *dst = if s.is_finite() { s } else { 0.0 };
+                if df_skipped {
+                    // Keep gain_delay phase-locked to DfTract::rolling_spec_buf_x when it skips processing.
+                    frame.fill(0.0);
+                } else {
+                    let (out_start_g, out_end_g) = self.gain_delay[0];
+                    self.gain_delay[0] = self.gain_delay[1];
+                    self.gain_delay[1] = self.gain_delay[2];
+                    self.gain_delay[2] = (start_g, next_gain);
+                    if let Some(src) = self.out_arr.as_slice() {
+                        let n = src.len().min(FRAME_SAMPLES_10MS);
+                        let inv_n = 1.0 / FRAME_SAMPLES_10MS as f32;
+                        for (i, (dst, &s)) in frame[..n].iter_mut().zip(&src[..n]).enumerate() {
+                            let u = (i + 1) as f32 * inv_n;
+                            let inv_g = 1.0 / (out_start_g + (out_end_g - out_start_g) * u).max(1.0);
+                            *dst = if s.is_finite() { s * inv_g } else { 0.0 };
+                        }
                     }
                 }
                 lsnr
@@ -630,6 +665,164 @@ mod tests {
         assert!(
             lsnr_s32 >= lsnr_m20 - 2.0 && drop_s32 <= drop_m20 + 10,
             "quiet -32 dBFS (Strong) unstable: lsnr={lsnr_s32:.2} (ref {lsnr_m20:.2}), dropouts={drop_s32}/{chk_s32} (ref {drop_m20})"
+        );
+    }
+
+    #[test]
+    fn deepfilternet3_max_zero_masks_pure_noise_deeply() {
+        let mut df_max = DeepFilterEngine::new(DeepFilterStrength::Max, true).unwrap();
+        let mut seed = 0x51A7_E9C3u32;
+        let mut raw_sq = 0.0f32;
+        let mut out_sq = 0.0f32;
+        let mut tail_n = 0usize;
+
+        for step in 0..120usize {
+            let mut frame = lcg_noise_frame(&mut seed, 0.06);
+            if step >= 60 {
+                raw_sq += frame.iter().map(|s| s * s).sum::<f32>();
+                tail_n += FRAME_SAMPLES_10MS;
+            }
+            df_max.process_10ms(&mut frame);
+            assert!(frame.iter().all(|s| s.is_finite()));
+            if step >= 60 {
+                out_sq += frame.iter().map(|s| s * s).sum::<f32>();
+            }
+        }
+        let raw_rms = (raw_sq / tail_n as f32).sqrt();
+        let out_rms = (out_sq / tail_n as f32).sqrt();
+        assert!(
+            out_rms < raw_rms * 0.01,
+            "expected Max DF3 to zero-mask pure noise >40 dB: raw={raw_rms:.6}, out={out_rms:.6}"
+        );
+    }
+
+    #[test]
+    fn deepfilternet3_keeps_normal_speech_at_unity_gain_and_suppresses_noise() {
+        let mut df_sp = DeepFilterEngine::new(DeepFilterStrength::Strong30dB, true).unwrap();
+        let mut seed_sp = 0xBEEF_1234u32;
+        let mut phase = 0usize;
+
+        let mut in_sp_sq = 0.0f32;
+        let mut out_sp_sq = 0.0f32;
+        let mut checked = 0usize;
+        for step in 0..120usize {
+            let mut frame = [0.0f32; FRAME_SAMPLES_10MS];
+            for s in &mut frame {
+                let t = phase as f32 / 48_000.0;
+                phase += 1;
+                let f0 = 165.0 + 15.0 * (TAU * 3.0 * t).sin();
+                *s = (TAU * f0 * t).sin() * 0.14
+                    + (TAU * 2.0 * f0 * t).sin() * 0.09
+                    + (TAU * 3.0 * f0 * t).sin() * 0.05;
+            }
+            let noise = lcg_noise_frame(&mut seed_sp, 0.025);
+            let in_rms =
+                (frame.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES_10MS as f32).sqrt();
+            for (d, n) in frame.iter_mut().zip(noise.iter()) {
+                *d = (*d + n).clamp(-0.95, 0.95);
+            }
+            df_sp.process_10ms(&mut frame);
+            let out_rms =
+                (frame.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES_10MS as f32).sqrt();
+            if step >= 25 {
+                in_sp_sq += in_rms * in_rms;
+                out_sp_sq += out_rms * out_rms;
+                checked += 1;
+            }
+        }
+        let pre_gain_after_speech = df_sp.pre_gain;
+
+        let mut noise_sq = 0.0f32;
+        let mut tail_sq = 0.0f32;
+        let mut tail_n = 0usize;
+        for step in 0..80usize {
+            let mut frame = lcg_noise_frame(&mut seed_sp, 0.025);
+            if step >= 30 {
+                noise_sq += frame.iter().map(|s| s * s).sum::<f32>();
+                tail_n += FRAME_SAMPLES_10MS;
+            }
+            df_sp.process_10ms(&mut frame);
+            assert!(frame.iter().all(|s| s.is_finite()));
+            if step >= 30 {
+                tail_sq += frame.iter().map(|s| s * s).sum::<f32>();
+            }
+        }
+
+        let ratio = (out_sp_sq / checked.max(1) as f32).sqrt()
+            / (in_sp_sq / checked.max(1) as f32).sqrt().max(1e-6);
+        let noise_rms = (noise_sq / tail_n.max(1) as f32).sqrt();
+        let tail_rms = (tail_sq / tail_n.max(1) as f32).sqrt();
+        assert!(
+            pre_gain_after_speech <= 1.05,
+            "normal speech must keep DF3 pre_gain at unity, got {pre_gain_after_speech}"
+        );
+        assert!(
+            df_sp.pre_gain <= 1.35,
+            "slow release must resist gain pumping across 800 ms noise pause, got {}",
+            df_sp.pre_gain
+        );
+        assert!(
+            ratio >= 0.40,
+            "Strong30dB degraded normal speech+noise too much: ratio={ratio:.3}"
+        );
+        assert!(
+            tail_rms < noise_rms * 0.06,
+            "expected >24 dB noise suppression in pause tail: noise={noise_rms:.6}, tail={tail_rms:.6}"
+        );
+    }
+
+    #[test]
+    fn deepfilternet3_preserves_quiet_speech_after_long_silence_gap() {
+        let target_rms = 0.00794; // -42 dBFS
+        let utt = synth_syllabic_speech_frames(target_rms, 120);
+
+        let measure_second_pass = |gap_frames: (usize, usize)| -> (f32, f32) {
+            let mut df = DeepFilterEngine::new(DeepFilterStrength::Balanced18dB, true).unwrap();
+            for _ in 0..gap_frames.0 {
+                let mut sil = [0.0f32; FRAME_SAMPLES_10MS];
+                df.process_10ms(&mut sil);
+            }
+            for mut frame in utt.iter().copied() {
+                df.process_10ms(&mut frame);
+                assert!(frame.iter().all(|s| s.is_finite()));
+            }
+            for _ in 0..gap_frames.1 {
+                let mut sil = [0.0f32; FRAME_SAMPLES_10MS];
+                df.process_10ms(&mut sil);
+            }
+
+            let mut in_sq = 0.0f32;
+            let mut out_sq = 0.0f32;
+            let mut checked = 0usize;
+            for (step, mut frame) in utt.iter().copied().enumerate() {
+                let frac = ((step as f32 * 0.01) * 4.0).fract();
+                let in_rms =
+                    (frame.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES_10MS as f32).sqrt();
+                df.process_10ms(&mut frame);
+                let out_rms =
+                    (frame.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES_10MS as f32).sqrt();
+                assert!(frame.iter().all(|s| s.is_finite()));
+                if step >= 20 && (0.25..0.68).contains(&frac) && in_rms > target_rms * 0.3 {
+                    in_sq += in_rms * in_rms;
+                    out_sq += out_rms * out_rms;
+                    checked += 1;
+                }
+            }
+            let ratio = (out_sq / checked.max(1) as f32).sqrt()
+                / (in_sq / checked.max(1) as f32).sqrt().max(1e-6);
+            (ratio, df.pre_gain)
+        };
+
+        let (ref_ratio, _) = measure_second_pass((0, 0));
+        let (gap_ratio, gap_pre_gain) = measure_second_pass((100, 40));
+        assert!(
+            gap_pre_gain > 3.0,
+            "expected pre_gain > 3.0 for -42 dBFS mic after silence gaps, got {gap_pre_gain}"
+        );
+        let rel = gap_ratio / ref_ratio.max(1e-6);
+        assert!(
+            (0.75..=1.25).contains(&rel),
+            "quiet speech after silence gap showed gain desync/overshoot: gap={gap_ratio:.3}, ref={ref_ratio:.3}, rel={rel:.3}"
         );
     }
 }

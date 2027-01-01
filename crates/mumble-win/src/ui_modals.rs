@@ -2658,7 +2658,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             set_bitrate_kbps(40.0);
             set_redundancy(2);
             set_tx_ns(3);
-            set_rx_ns(2);
+            set_rx_ns(3);
             app.set_set_hpf(true);
             app.set_set_agc(true);
             app.set_set_neteq_timescale(true);

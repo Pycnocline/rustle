@@ -29,13 +29,10 @@ impl UserRxNsOverride {
         match self {
             Self::FollowGlobal => global,
             Self::Off => DeepFilterStrength::Off,
-            Self::ForceDeepFilter => {
-                if global.is_enabled() {
-                    global
-                } else {
-                    DeepFilterStrength::Balanced18dB
-                }
-            }
+            Self::ForceDeepFilter => match global {
+                DeepFilterStrength::Max => DeepFilterStrength::Max,
+                _ => DeepFilterStrength::Strong30dB,
+            },
         }
     }
 }
@@ -104,6 +101,9 @@ pub struct RxUserTrack {
     df_engine: Option<Box<DeepFilterEngine>>,
     lsnr_delay: [f32; 3],
     last_lsnr_db: Option<f32>,
+    last_lookahead_lsnr_db: Option<f32>,
+    rx_ns_gate_hold: u8,
+    rx_ns_gate_gain: f32,
     idle_frames: u32,
     ns_suspended: bool,
     tail_drain_frames: u8,
@@ -159,6 +159,9 @@ impl RxUserTrack {
             df_engine: None,
             lsnr_delay: [-15.0; 3],
             last_lsnr_db: None,
+            last_lookahead_lsnr_db: None,
+            rx_ns_gate_hold: 0,
+            rx_ns_gate_gain: 1.0,
             idle_frames: Self::NS_IDLE_SUSPEND_FRAMES,
             ns_suspended: true,
             tail_drain_frames: 0,
@@ -208,16 +211,25 @@ impl RxUserTrack {
         self.sync_ns_engine_state();
     }
 
+    #[inline]
+    fn reset_rx_ns_post_gate(&mut self) {
+        self.last_lookahead_lsnr_db = None;
+        self.rx_ns_gate_hold = 0;
+        self.rx_ns_gate_gain = 1.0;
+    }
+
     fn sync_ns_engine_state(&mut self) {
         let strength = self.effective_ns_strength();
         if strength != self.last_applied_ns_strength {
             self.last_applied_ns_strength = strength;
             self.lsnr_delay = [-15.0; 3];
+            self.reset_rx_ns_post_gate();
             self.lufs.on_input_stage_changed();
         }
         if !strength.is_enabled() {
             self.df_engine = None;
             self.last_lsnr_db = None;
+            self.reset_rx_ns_post_gate();
         } else if let Some(df) = self.df_engine.as_mut() {
             df.set_strength(strength);
         }
@@ -288,6 +300,7 @@ impl RxUserTrack {
         self.dred_cache = None;
         self.tail_drain_frames = 0;
         self.lufs.mark_idle();
+        self.reset_rx_ns_post_gate();
         self.is_speaking = false;
         self.smoothed_rms = 0.0;
         self.speech_streak_ticks = 0;
@@ -447,6 +460,7 @@ impl RxUserTrack {
                 self.df_engine = None;
                 self.last_lsnr_db = None;
                 self.lsnr_delay = [-15.0; 3];
+                self.reset_rx_ns_post_gate();
             }
             self.lufs.mark_idle();
             self.is_speaking = false;
@@ -458,8 +472,11 @@ impl RxUserTrack {
                 self.tail_drain_frames -= 1;
                 if !self.ns_suspended {
                     self.run_lazy_ns(out_frame);
+                } else {
+                    self.last_lookahead_lsnr_db = None;
                 }
                 self.lufs.apply_frozen_gain_in_place(out_frame);
+                self.apply_rx_ns_post_gate(out_frame);
                 self.deesser.process_10ms_in_place(out_frame);
                 let vol = (self.prefs.volume.clamp(0.0, 2.5) * self.listener_gain).clamp(0.0, 4.0);
                 if (vol - 1.0).abs() > 1e-4 {
@@ -504,6 +521,7 @@ impl RxUserTrack {
         if self.prefs.local_mute {
             out_frame.fill(0.0);
             self.lufs.mark_idle();
+            self.reset_rx_ns_post_gate();
             self.tail_drain_frames = 0;
             self.limiter.reset();
             self.deesser.reset();
@@ -519,11 +537,15 @@ impl RxUserTrack {
             self.run_lazy_ns(out_frame);
         } else {
             self.last_lsnr_db = None;
+            self.last_lookahead_lsnr_db = None;
         }
 
         // Upgraded Gated LUFS normalization (freezes strictly on noise/silence/PLC)
         self.lufs
             .process_10ms_in_place(out_frame, frame_is_real, self.last_lsnr_db);
+
+        // Zero-latency 30 ms lookahead noise-pause expander + positive-LUFS-boost ducking
+        self.apply_rx_ns_post_gate(out_frame);
 
         // 5-8 kHz split-band vocal De-Esser before final gain
         self.deesser.process_10ms_in_place(out_frame);
@@ -670,6 +692,7 @@ impl RxUserTrack {
         if !strength.is_enabled() {
             self.df_engine = None;
             self.last_lsnr_db = None;
+            self.last_lookahead_lsnr_db = None;
             return;
         }
         if self.df_engine.is_none()
@@ -687,6 +710,56 @@ impl RxUserTrack {
             self.lsnr_delay[1] = d1;
             self.lsnr_delay[2] = lsnr;
             self.last_lsnr_db = Some(d3.max(d2));
+            let mut win = [d3, d2, d1, lsnr];
+            win.sort_unstable_by(|a, b| a.total_cmp(b));
+            // 2nd-largest of 4 frames (40 ms window): opens 20 ms BEFORE real speech exits DF3,
+            // while rejecting single-frame 10 ms impulsive keyboard clicks / desk thumps.
+            self.last_lookahead_lsnr_db = Some(win[2]);
+        }
+    }
+
+    fn apply_rx_ns_post_gate(&mut self, frame: &mut [f32; FRAME_SAMPLES_10MS]) {
+        if self.ns_suspended {
+            return;
+        }
+        let strength = self.effective_ns_strength();
+        if !strength.is_enabled() {
+            return;
+        }
+        let Some(lookahead_lsnr) = self.last_lookahead_lsnr_db else {
+            return;
+        };
+        if lookahead_lsnr > -7.5 {
+            self.rx_ns_gate_hold = 18; // 180 ms hangover to protect trailing consonants & breaths
+        } else {
+            self.rx_ns_gate_hold = self.rx_ns_gate_hold.saturating_sub(1);
+        }
+
+        let extra_pause_cut_db = match strength {
+            DeepFilterStrength::Off => 0.0,
+            DeepFilterStrength::Light12dB => 6.0,
+            DeepFilterStrength::Balanced18dB => 12.0,
+            DeepFilterStrength::Strong30dB => 18.0,
+            DeepFilterStrength::Max => 24.0,
+        };
+        let lufs_undo_db = self.lufs.current_gain_db().max(0.0);
+        let target_gain = if self.rx_ns_gate_hold > 0 {
+            1.0
+        } else {
+            let t = ((-7.5 - lookahead_lsnr) / 4.0).clamp(0.0, 1.0);
+            let cut_db = (extra_pause_cut_db + lufs_undo_db) * t;
+            10.0f32.powf(-cut_db / 20.0)
+        };
+
+        let start = self.rx_ns_gate_gain;
+        let alpha = if target_gain > start { 0.88 } else { 0.22 };
+        let next = start + (target_gain - start) * alpha;
+        self.rx_ns_gate_gain = next;
+
+        let inv_n = 1.0 / FRAME_SAMPLES_10MS as f32;
+        for (i, s) in frame.iter_mut().enumerate() {
+            let g = start + (next - start) * ((i + 1) as f32 * inv_n);
+            *s *= g;
         }
     }
 
@@ -1066,6 +1139,138 @@ mod tests {
         assert!(
             str_db > str_no_lufs_db + 1.5,
             "Strong DF3 + Gated LUFS should actively boost over DF3 without LUFS: with_lufs={str_db:.1} dB, no_lufs={str_no_lufs_db:.1} dB"
+        );
+    }
+
+    #[test]
+    fn user_rx_ns_override_force_deep_filter_uses_strong_by_default() {
+        assert_eq!(
+            UserRxNsOverride::ForceDeepFilter.resolve(DeepFilterStrength::Off),
+            DeepFilterStrength::Strong30dB
+        );
+        assert_eq!(
+            UserRxNsOverride::ForceDeepFilter.resolve(DeepFilterStrength::Light12dB),
+            DeepFilterStrength::Strong30dB
+        );
+        assert_eq!(
+            UserRxNsOverride::ForceDeepFilter.resolve(DeepFilterStrength::Balanced18dB),
+            DeepFilterStrength::Strong30dB
+        );
+        assert_eq!(
+            UserRxNsOverride::ForceDeepFilter.resolve(DeepFilterStrength::Strong30dB),
+            DeepFilterStrength::Strong30dB
+        );
+        assert_eq!(
+            UserRxNsOverride::ForceDeepFilter.resolve(DeepFilterStrength::Max),
+            DeepFilterStrength::Max
+        );
+    }
+
+    #[test]
+    fn rx_track_suppresses_noise_pauses_under_gated_lufs_without_clipping_speech_onset() {
+        let mut enc = VoiceEncoder::new(40_000).unwrap();
+        let mut packets = Vec::with_capacity(175); // 3.5 s = 75 (1.5s) + 50 (1.0s) + 50 (1.0s)
+        let mut pkt_buf = [0u8; 512];
+        let mut sample_idx = 0usize;
+        let mut seed = 0x5A3C_9E17u32;
+        let sr = 48_000.0f32;
+
+        // (a) 0..75: 1.5s quiet 3-harmonic speech (-28 dBFS) + noise (learns positive LUFS boost)
+        // (b) 75..125: 1.0s pure background noise + keyboard-like clicks
+        // (c) 125..175: 1.0s resumed quiet 3-harmonic speech + noise
+        for k in 0..175usize {
+            let in_speech = !(75..125).contains(&k);
+            let pcm: Vec<f32> = (0..960)
+                .map(|j| {
+                    let t = sample_idx as f32 / sr;
+                    sample_idx += 1;
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let wn = ((seed >> 8) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+                    let mut sample = wn * 0.008;
+                    if in_speech {
+                        let f0 = 165.0 + 15.0 * (TAU * 3.0 * t).sin();
+                        sample += (TAU * f0 * t).sin() * 0.045
+                            + (TAU * 2.0 * f0 * t).sin() * 0.028
+                            + (TAU * 3.0 * f0 * t).sin() * 0.015;
+                    } else if (k == 90 || k == 105) && j < 96 {
+                        let env = (-(j as f32) / 16.0).exp();
+                        sample += wn * 0.08 * env;
+                    }
+                    sample.clamp(-0.95, 0.95)
+                })
+                .collect();
+            let n = enc.encode(&pcm, &mut pkt_buf).unwrap();
+            packets.push(Bytes::copy_from_slice(&pkt_buf[..n]));
+        }
+
+        let eval = |strength: DeepFilterStrength| -> (f32, f32, f32, f32) {
+            let prefs = UserRxPrefs {
+                ns_mode: UserRxNsOverride::FollowGlobal,
+                gated_lufs_enabled: true,
+                ..Default::default()
+            };
+            let mut track = RxUserTrack::new(77, prefs, AutoLevelConfig::default()).unwrap();
+            track.set_global_audio_options(strength, true, DeEsserMode::Off);
+
+            let mut out = [0.0f32; FRAME_SAMPLES_10MS];
+            let mut sp1_sq = 0.0f32;
+            let mut sp1_n = 0usize;
+            let mut pause_sq = 0.0f32;
+            let mut pause_n = 0usize;
+            let mut onset_sq = 0.0f32;
+            let mut onset_n = 0usize;
+            let mut lufs_peak_gain = 0.0f32;
+
+            for (k, p) in packets.iter().enumerate() {
+                track.push_packet((k as u64) * 2, p.clone(), false);
+                for f in 0..2usize {
+                    let frame_idx = k * 2 + f;
+                    track.render_10ms(&mut out);
+                    let e: f32 = out.iter().map(|s| s * s).sum();
+                    if (60..140).contains(&frame_idx) {
+                        sp1_sq += e;
+                        sp1_n += out.len();
+                    }
+                    if (190..240).contains(&frame_idx) {
+                        pause_sq += e;
+                        pause_n += out.len();
+                    }
+                    if (254..284).contains(&frame_idx) {
+                        onset_sq += e;
+                        onset_n += out.len();
+                    }
+                    lufs_peak_gain = lufs_peak_gain.max(track.telemetry().lufs_gain_db);
+                }
+            }
+            let sp1_db = linear_to_dbfs((sp1_sq / sp1_n.max(1) as f32).sqrt(), -96.0);
+            let pause_db = linear_to_dbfs((pause_sq / pause_n.max(1) as f32).sqrt(), -96.0);
+            let onset_db = linear_to_dbfs((onset_sq / onset_n.max(1) as f32).sqrt(), -96.0);
+            (sp1_db, pause_db, onset_db, lufs_peak_gain)
+        };
+
+        let (_, off_pause, _, off_lufs) = eval(DeepFilterStrength::Off);
+        let (bal_sp1, bal_pause, bal_onset, bal_lufs) = eval(DeepFilterStrength::Balanced18dB);
+        let (str_sp1, str_pause, str_onset, str_lufs) = eval(DeepFilterStrength::Strong30dB);
+
+        assert!(
+            off_lufs > 4.0 && bal_lufs > 4.0 && str_lufs > 4.0,
+            "expected LUFS to learn >4 dB boost on quiet speech: off={off_lufs:.2}, bal={bal_lufs:.2}, str={str_lufs:.2}"
+        );
+        assert!(
+            bal_pause <= off_pause - 24.0,
+            "Balanced18dB must suppress pause noise >=24 dB below Off under LUFS: off={off_pause:.1}, bal={bal_pause:.1}"
+        );
+        assert!(
+            str_pause <= off_pause - 36.0,
+            "Strong30dB must suppress pause noise >=36 dB below Off under LUFS: off={off_pause:.1}, str={str_pause:.1}"
+        );
+        assert!(
+            (bal_onset - bal_sp1).abs() <= 2.5,
+            "Balanced18dB clipped resumed speech onset: sp1={bal_sp1:.1}, onset={bal_onset:.1}"
+        );
+        assert!(
+            (str_onset - str_sp1).abs() <= 3.5,
+            "Strong30dB clipped resumed speech onset: sp1={str_sp1:.1}, onset={str_onset:.1}"
         );
     }
 }

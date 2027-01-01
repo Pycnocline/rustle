@@ -2341,7 +2341,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     // Preset #2 ("Strong Denoise") updates coordinated TX/RX DeepFilter3, Pre-Roll, DRED, De-Esser & Ambience
     app.invoke_apply_audio_preset(2);
     assert_eq!(app.get_set_tx_ns_idx(), 3);
-    assert_eq!(app.get_set_rx_ns_idx(), 2);
+    assert_eq!(app.get_set_rx_ns_idx(), 3);
     assert!((app.get_set_vad_thresh_pct() - 62.0).abs() < 0.01);
     assert!((app.get_set_vad_min_db() - (-46.0)).abs() < 0.01);
     assert!((app.get_set_vad_hangover_ms() - 480.0).abs() < 0.01);
