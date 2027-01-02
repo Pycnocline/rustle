@@ -16,6 +16,7 @@ use crate::codec::{TxRedundancyMode, VoiceEncoder};
 use crate::denoise::{DeepFilterEngine, DeepFilterStrength};
 use crate::diagnostics::{AtomicAudioDiagnostics, linear_to_dbfs};
 use crate::resampler::{Decimator3to1, StreamingResampler};
+use crate::silero_v6::SileroVadV6;
 use crate::tse::{
     AsyncTseProcessor, TSE_FRAME_10MS, TseBackendStatus, TsePipelineConfig, VoiceprintMode,
 };
@@ -24,7 +25,10 @@ use crate::voiceprint::{
     DEFAULT_VOICEPRINT_THRESHOLD, SpeakerVoiceprint, VOICEPRINT_PREROLL_FLOOR_FRAMES,
     VoiceprintEngine,
 };
-use crate::{FRAME_SAMPLES_10MS, FRAME_SAMPLES_20MS, INTERNAL_SAMPLE_RATE, VAD_SAMPLE_RATE};
+use crate::{
+    FRAME_SAMPLES_10MS, FRAME_SAMPLES_20MS, INTERNAL_SAMPLE_RATE, VAD_FRAME_SAMPLES,
+    VAD_SAMPLE_RATE,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransmitMode {
@@ -300,6 +304,15 @@ pub struct TxPipeline {
     tse_upsampler: StreamingResampler,
     tse_last_config: Option<TsePipelineConfig>,
     tse_missing_status: TseBackendStatus,
+    tse_wake_vad: SileroVadV6,
+    tse_wake_stage_16k: [f32; VAD_FRAME_SAMPLES * 2],
+    tse_wake_stage_len: usize,
+    tse_wake_last_prob: f32,
+    tse_pre_ring: [[f32; TSE_FRAME_10MS]; Self::TSE_PRE_RING_CAP],
+    tse_pre_ring_write: usize,
+    tse_pre_ring_count: usize,
+    tse_sleeping: bool,
+    tse_idle_frames: u32,
     encoder: VoiceEncoder,
     hpf_10ms: [f32; FRAME_SAMPLES_10MS],
     gained_10ms: [f32; FRAME_SAMPLES_10MS],
@@ -327,6 +340,11 @@ impl TxPipeline {
     const VP_PRE_DELAY_CAP: usize = 2;
     const VP_PRE_DELAY_DF3_FRAMES: usize = 2; // Exact deep-filter-rt lookahead (20 ms)
     const VP_PRE_DELAY_NODF_FRAMES: usize = 0; // No DF3 delay when denoiser is disabled
+    const TSE_PRE_RING_CAP: usize = 10; // 100 ms raw 16 kHz pre-roll for sleep->wake onset
+    const TSE_WAKE_MIN_RMS: f32 = 0.0008; // ~-62 dBFS: skip wake VAD inference on near-silence
+    const TSE_WAKE_PROB_ONSET: f32 = 0.18;
+    const TSE_WAKE_PROB_HOLD: f32 = 0.15;
+    const TSE_SLEEP_HANGOVER_FRAMES: u32 = 150; // 1.5 s quiet hangover before sleeping VoxLock
 
     #[inline]
     fn calc_mic_gain_lin(mic_gain_db: f32) -> f32 {
@@ -409,6 +427,7 @@ impl TxPipeline {
 
         let encoder = VoiceEncoder::new(config.bitrate_bps).map_err(|e| e.to_string())?;
         let mic_gain_lin = Self::calc_mic_gain_lin(config.mic_gain_db);
+        let tse_sleeping = config.transmit_mode == TransmitMode::Vad;
 
         let mut pipe = Self {
             config,
@@ -432,6 +451,15 @@ impl TxPipeline {
             tse_upsampler,
             tse_last_config,
             tse_missing_status,
+            tse_wake_vad: SileroVadV6::new(),
+            tse_wake_stage_16k: [0.0; VAD_FRAME_SAMPLES * 2],
+            tse_wake_stage_len: 0,
+            tse_wake_last_prob: 0.0,
+            tse_pre_ring: [[0.0; TSE_FRAME_10MS]; Self::TSE_PRE_RING_CAP],
+            tse_pre_ring_write: 0,
+            tse_pre_ring_count: 0,
+            tse_sleeping,
+            tse_idle_frames: 0,
             encoder,
             hpf_10ms: [0.0; FRAME_SAMPLES_10MS],
             gained_10ms: [0.0; FRAME_SAMPLES_10MS],
@@ -508,13 +536,94 @@ impl TxPipeline {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub fn tse_chunks_executed(&self) -> u64 {
+        self.tse.as_deref().map_or(0, AsyncTseProcessor::chunks_executed)
+    }
+
+    #[cfg(test)]
+    pub fn is_tse_sleeping(&self) -> bool {
+        self.tse_sleeping
+    }
+
+    fn reset_tse_wake_state(&mut self) {
+        self.tse_wake_vad.reset();
+        self.tse_wake_stage_16k.fill(0.0);
+        self.tse_wake_stage_len = 0;
+        self.tse_wake_last_prob = 0.0;
+        self.tse_pre_ring_write = 0;
+        self.tse_pre_ring_count = 0;
+        self.tse_idle_frames = 0;
+        self.tse_sleeping = self.config.transmit_mode == TransmitMode::Vad;
+    }
+
     fn reset_tse_frontend(&mut self) {
         self.tse_decimator.reset();
         self.tse_decim_scratch.fill(0.0);
         Self::prime_tse_upsampler(&mut self.tse_upsampler);
+        self.reset_tse_wake_state();
         if let Some(tse) = self.tse.as_mut() {
             tse.reset();
         }
+    }
+
+    fn score_tse_wake_10ms(&mut self, in_16k: &[f32; TSE_FRAME_10MS]) -> f32 {
+        let rms = (in_16k.iter().map(|&s| s * s).sum::<f32>() / TSE_FRAME_10MS as f32).sqrt();
+        if rms < Self::TSE_WAKE_MIN_RMS {
+            self.tse_wake_last_prob *= 0.5;
+            if self.tse_wake_last_prob < 0.01 {
+                self.tse_wake_last_prob = 0.0;
+            }
+            return self.tse_wake_last_prob;
+        }
+        if self.tse_wake_stage_len + TSE_FRAME_10MS <= self.tse_wake_stage_16k.len() {
+            self.tse_wake_stage_16k
+                [self.tse_wake_stage_len..self.tse_wake_stage_len + TSE_FRAME_10MS]
+                .copy_from_slice(in_16k);
+            self.tse_wake_stage_len += TSE_FRAME_10MS;
+        }
+        while self.tse_wake_stage_len >= VAD_FRAME_SAMPLES {
+            let chunk: &[f32; VAD_FRAME_SAMPLES] = (&self.tse_wake_stage_16k[..VAD_FRAME_SAMPLES])
+                .try_into()
+                .expect("512-sample wake VAD chunk");
+            let prob = self.tse_wake_vad.process_512(chunk);
+            self.tse_wake_last_prob = if prob.is_finite() {
+                prob.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let rem = self.tse_wake_stage_len - VAD_FRAME_SAMPLES;
+            if rem > 0 {
+                self.tse_wake_stage_16k
+                    .copy_within(VAD_FRAME_SAMPLES..self.tse_wake_stage_len, 0);
+            }
+            self.tse_wake_stage_len = rem;
+        }
+        #[cfg(test)]
+        if let Some(p) = self.vad.as_ref().and_then(SileroVadGate::test_prob_override) {
+            return self.tse_wake_last_prob.max(p);
+        }
+        self.tse_wake_last_prob
+    }
+
+    #[inline]
+    fn push_tse_pre_ring(&mut self, frame: &[f32; TSE_FRAME_10MS]) {
+        self.tse_pre_ring[self.tse_pre_ring_write] = *frame;
+        self.tse_pre_ring_write = (self.tse_pre_ring_write + 1) % Self::TSE_PRE_RING_CAP;
+        self.tse_pre_ring_count = (self.tse_pre_ring_count + 1).min(Self::TSE_PRE_RING_CAP);
+    }
+
+    fn copy_tse_pre_ring(
+        &self,
+        max_frames: usize,
+        dst: &mut [[f32; TSE_FRAME_10MS]; Self::TSE_PRE_RING_CAP],
+    ) -> usize {
+        let take = self.tse_pre_ring_count.min(max_frames).min(Self::TSE_PRE_RING_CAP);
+        let start = (self.tse_pre_ring_write + Self::TSE_PRE_RING_CAP - take) % Self::TSE_PRE_RING_CAP;
+        for (i, slot) in dst.iter_mut().take(take).enumerate() {
+            *slot = self.tse_pre_ring[(start + i) % Self::TSE_PRE_RING_CAP];
+        }
+        take
     }
 
     fn reset_vp_frontend(&mut self) {
@@ -693,6 +802,7 @@ impl TxPipeline {
                 self.tse = None;
                 self.tse_last_config = None;
             }
+            self.reset_tse_wake_state();
         } else if mode_changed || profile_changed {
             self.reset_tse_frontend();
         }
@@ -1017,38 +1127,96 @@ impl TxPipeline {
         let campp_active = self.config.campp_gate_active();
         let want_tse =
             !enrolling && self.config.effective_voiceprint_mode() == VoiceprintMode::CausalTse;
+        let can_sleep_tse = self.config.transmit_mode == TransmitMode::Vad && target == 0;
         let pre_df_48k = self.processed_10ms;
         let mut tse_used = false;
         let mut tse_vp_16k = [0.0f32; TSE_FRAME_10MS];
+        let mut raw_wake_prob = 1.0f32;
         if want_tse {
-            if let Some(tse) = self.tse.as_mut() {
+            let tse_active_now = self
+                .tse
+                .as_ref()
+                .is_some_and(|tse| tse.metrics().status.is_active());
+            if self.tse.is_some() {
                 let n = self
                     .tse_decimator
                     .process_48k_to_16k(&pre_df_48k, &mut self.tse_decim_scratch);
                 let mut tse_in = [0.0f32; TSE_FRAME_10MS];
                 let copy_n = n.min(TSE_FRAME_10MS);
                 tse_in[..copy_n].copy_from_slice(&self.tse_decim_scratch[..copy_n]);
-                if let Some(tse_out) = tse.step_10ms(&tse_in) {
-                    let pre_rms = frame_rms(&self.processed_10ms);
-                    self.tse_upsampler.push_interleaved(&tse_out);
-                    if !self.tse_upsampler.pop_exact(&mut self.processed_10ms) {
-                        let got = self.tse_upsampler.pop_available(&mut self.processed_10ms);
-                        if got < FRAME_SAMPLES_10MS {
-                            self.processed_10ms[got..].fill(0.0);
+
+                let mut wake_pre_buf = [[0.0f32; TSE_FRAME_10MS]; Self::TSE_PRE_RING_CAP];
+                let mut wake_pre_len = 0usize;
+                let mut do_wake_batch = false;
+                let mut run_tse_step = false;
+
+                if !can_sleep_tse {
+                    self.tse_idle_frames = 0;
+                    if self.tse_sleeping {
+                        self.tse_sleeping = false;
+                    }
+                    self.push_tse_pre_ring(&tse_in);
+                    run_tse_step = true;
+                } else {
+                    raw_wake_prob = self.score_tse_wake_10ms(&tse_in);
+                    if self.tse_sleeping {
+                        if tse_active_now && raw_wake_prob >= Self::TSE_WAKE_PROB_ONSET {
+                            let n_pre = self
+                                .tse_last_config
+                                .as_ref()
+                                .map_or(6, |c| (c.chunk_frames as usize + 1).clamp(5, 8));
+                            wake_pre_len = self.copy_tse_pre_ring(n_pre, &mut wake_pre_buf);
+                            self.push_tse_pre_ring(&tse_in);
+                            self.tse_sleeping = false;
+                            self.tse_idle_frames = 0;
+                            do_wake_batch = true;
+                            run_tse_step = true;
+                        } else {
+                            self.push_tse_pre_ring(&tse_in);
+                            if tse_active_now {
+                                self.processed_10ms.fill(0.0);
+                                tse_vp_16k = [0.0; TSE_FRAME_10MS];
+                                tse_used = true;
+                                self.smoothed_ns_reduction_db = 0.0;
+                            }
+                        }
+                    } else {
+                        self.push_tse_pre_ring(&tse_in);
+                        run_tse_step = true;
+                    }
+                }
+
+                if let Some(tse) = self.tse.as_mut() {
+                    if run_tse_step {
+                        let tse_out_opt = if do_wake_batch {
+                            tse.wake_and_step_10ms(&wake_pre_buf[..wake_pre_len], &tse_in)
+                        } else {
+                            tse.step_10ms(&tse_in)
+                        };
+                        if let Some(tse_out) = tse_out_opt {
+                            let pre_rms = frame_rms(&self.processed_10ms);
+                            self.tse_upsampler.push_interleaved(&tse_out);
+                            if !self.tse_upsampler.pop_exact(&mut self.processed_10ms) {
+                                let got = self.tse_upsampler.pop_available(&mut self.processed_10ms);
+                                if got < FRAME_SAMPLES_10MS {
+                                    self.processed_10ms[got..].fill(0.0);
+                                }
+                            }
+                            let post_rms = frame_rms(&self.processed_10ms);
+                            if pre_rms > 1e-5 && post_rms > 1e-9 && post_rms < pre_rms {
+                                let inst_db =
+                                    (20.0 * (pre_rms / post_rms).log10()).clamp(0.0, 40.0);
+                                self.smoothed_ns_reduction_db =
+                                    self.smoothed_ns_reduction_db * 0.90 + inst_db * 0.10;
+                            }
+                            tse_vp_16k = tse_out;
+                            tse_used = true;
                         }
                     }
-                    let post_rms = frame_rms(&self.processed_10ms);
-                    if pre_rms > 1e-5 && post_rms > 1e-9 && post_rms < pre_rms {
-                        let inst_db = (20.0 * (pre_rms / post_rms).log10()).clamp(0.0, 40.0);
-                        self.smoothed_ns_reduction_db =
-                            self.smoothed_ns_reduction_db * 0.90 + inst_db * 0.10;
+                    if let Some(diag) = diagnostics {
+                        let m = tse.metrics();
+                        diag.set_tse_metrics(m.status as u8, m.rtf_x1000, m.latency_ms, m.overruns);
                     }
-                    tse_vp_16k = tse_out;
-                    tse_used = true;
-                }
-                if let Some(diag) = diagnostics {
-                    let m = tse.metrics();
-                    diag.set_tse_metrics(m.status as u8, m.rtf_x1000, m.latency_ms, m.overruns);
                 }
             } else if let Some(diag) = diagnostics {
                 diag.set_tse_metrics(self.tse_missing_status as u8, 0, 0, 0);
@@ -1224,6 +1392,17 @@ impl TxPipeline {
                 ),
                 TransmitMode::Continuous => (true, 1.0, true, false, VadGateReason::Open, -1.0),
             };
+
+        if want_tse && can_sleep_tse && !self.tse_sleeping {
+            if raw_wake_prob < Self::TSE_WAKE_PROB_HOLD && !vad_open && !self.was_transmitting {
+                self.tse_idle_frames = self.tse_idle_frames.saturating_add(1);
+                if self.tse_idle_frames >= Self::TSE_SLEEP_HANGOVER_FRAMES {
+                    self.reset_tse_frontend();
+                }
+            } else {
+                self.tse_idle_frames = 0;
+            }
+        }
 
         if let Some(diag) = diagnostics {
             diag.set_tx_state(vad_prob, vad_open, ptt_active, should_tx && !skip_encode);
@@ -3216,5 +3395,130 @@ mod tests {
         let burst_rms = rms(&burst_out);
         eprintln!("Pure CausalTSE PTT 0.4s burst: pkts={burst_pkts}, rms={burst_rms:.4}");
         assert!(burst_pkts >= 15 && burst_rms > 0.01, "expected short burst transmitted cleanly");
+    }
+
+    #[test]
+    fn causal_tse_sleeps_at_zero_inferences_during_silence_and_fan_noise_then_wakes_on_real_speech() {
+        let ort_lib = std::path::PathBuf::from(
+            "/tmp/tse_spike/venv/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so.1.32.0",
+        );
+        let model_dir = std::path::PathBuf::from("/tmp/tse_spike/models/voxlock");
+        let fj_en_p = std::path::Path::new("/tmp/tse_spike/audio/clean/fangjun-sr-2.wav");
+        let fj_te_p = std::path::Path::new("/tmp/tse_spike/audio/clean/fangjun-test-sr-1.wav");
+        if !(ort_lib.is_file()
+            && model_dir.join("chunk_int8.onnx").is_file()
+            && fj_en_p.is_file()
+            && fj_te_p.is_file())
+        {
+            return;
+        }
+        let read_wav = |p: &std::path::Path| -> Vec<f32> {
+            let b = std::fs::read(p).unwrap();
+            let mut pos = 12usize;
+            while pos + 8 <= b.len() {
+                let sz = u32::from_le_bytes(b[pos + 4..pos + 8].try_into().unwrap()) as usize;
+                if &b[pos..pos + 4] == b"data" {
+                    let body = &b[pos + 8..(pos + 8 + sz).min(b.len())];
+                    return body
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| i16::from_le_bytes(*c) as f32 / 32768.0)
+                        .collect();
+                }
+                pos += 8 + sz + (sz & 1);
+            }
+            panic!("no data chunk in {}", p.display());
+        };
+
+        let ref_pcm = std::sync::Arc::new(crate::tse::prepare_enroll_clip_16k(&read_wav(fj_en_p)));
+        let fj_te_16k = read_wav(fj_te_p);
+        let n_sp = fj_te_16k.len().min(16_000 * 2);
+        let speech_48k = upsample_16k_to_48k(&fj_te_16k[..n_sp]);
+        let tse_cfg = TsePipelineConfig {
+            runtime_lib_path: ort_lib,
+            model_dir,
+            device: crate::tse::TseDevicePreference::CpuInt8,
+            chunk_frames: 5,
+            ref_pcm_16k: ref_pcm,
+        };
+
+        // Real Silero VAD v6.2 (NO override!) in VAD mode.
+        let mut tx = TxPipeline::new(TxConfig {
+            enable_hpf: false,
+            enable_aec3: false,
+            denoise_strength: DeepFilterStrength::Off,
+            enable_agc2: false,
+            transmit_mode: TransmitMode::Vad,
+            voiceprint_mode: VoiceprintMode::CausalTse,
+            tse_campp_guard: false,
+            tse_has_ref: true,
+            tse_config: Some(tse_cfg),
+            ..Default::default()
+        })
+        .unwrap();
+        tx.set_tse_sync_mode(true).unwrap();
+
+        // 1. Feed 2.0 s of pure silence -> must stay sleeping at 0 chunk inferences.
+        let silence = [0.0f32; FRAME_SAMPLES_10MS];
+        for _ in 0..200 {
+            assert!(tx.process_capture_10ms(&silence, false, false, None).is_none());
+        }
+        assert!(tx.is_tse_sleeping(), "VoxLock must sleep during silence");
+        assert_eq!(tx.tse_chunks_executed(), 0, "expected 0 inferences during silence");
+
+        // 2. Feed 2.5 s of stationary -38 dBFS pink-ish broadband fan noise -> must stay sleeping at 0 inferences.
+        let mut rng: u32 = 0x1234_5678;
+        let mut lp = 0.0f32;
+        for _ in 0..250 {
+            let mut fan = [0.0f32; FRAME_SAMPLES_10MS];
+            for s in &mut fan {
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let white = ((rng >> 8) as f32 / (1u32 << 23) as f32) - 1.0;
+                lp = lp * 0.85 + white * 0.15;
+                *s = lp * 0.055; // ~-38 dBFS RMS stationary fan noise
+            }
+            let _ = tx.process_capture_10ms(&fan, false, false, None);
+        }
+        assert!(tx.is_tse_sleeping(), "VoxLock must stay sleeping during stationary fan noise");
+        assert_eq!(
+            tx.tse_chunks_executed(),
+            0,
+            "expected 0 inferences during stationary fan noise"
+        );
+
+        // 3. Feed 2.0 s of real Mandarin speech -> must wake, run VoxLock, emit packets, RMS > 0.01.
+        let mut pkts = 0usize;
+        let mut out_pcm = Vec::with_capacity(speech_48k.len());
+        for frame in speech_48k.as_chunks::<FRAME_SAMPLES_10MS>().0 {
+            let arr: [f32; FRAME_SAMPLES_10MS] = *frame;
+            if tx.process_capture_10ms(&arr, false, false, None).is_some() {
+                pkts += 1;
+                while tx.take_pending_packet().is_some() {
+                    pkts += 1;
+                }
+            }
+            out_pcm.extend_from_slice(tx.last_processed_10ms());
+        }
+        let rms = (out_pcm.iter().map(|v| v * v).sum::<f32>() / out_pcm.len() as f32).sqrt();
+        assert!(!tx.is_tse_sleeping(), "VoxLock must wake on real speech");
+        assert!(tx.tse_chunks_executed() > 0, "expected VoxLock chunks during speech");
+        assert!(pkts >= 20, "expected >= 20 packets emitted on real speech, got {pkts}");
+        assert!(rms > 0.01, "expected extracted speech RMS > 0.01, got {rms:.4}");
+
+        // 4. Feed 2.5 s of trailing silence -> returns to sleep and stops executing chunks.
+        for _ in 0..250 {
+            let _ = tx.process_capture_10ms(&silence, false, false, None);
+        }
+        assert!(tx.is_tse_sleeping(), "VoxLock must return to sleep after trailing silence");
+        let chunks_at_sleep = tx.tse_chunks_executed();
+        for _ in 0..200 {
+            let _ = tx.process_capture_10ms(&silence, false, false, None);
+        }
+        assert_eq!(
+            tx.tse_chunks_executed(),
+            chunks_at_sleep,
+            "expected 0 additional inferences after returning to sleep"
+        );
     }
 }

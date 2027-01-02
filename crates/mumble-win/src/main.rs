@@ -445,6 +445,7 @@ fn main() {
         use slint::winit_030::winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
         let _ = slint::BackendSelector::new()
             .backend_name("winit".into())
+            .renderer_name("software".into())
             .with_winit_window_attributes_hook(|attrs| {
                 attrs.with_corner_preference(CornerPreference::Round)
             })

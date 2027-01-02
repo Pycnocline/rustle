@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use crate::ort_dyn::{OrtExecBackend, OrtRuntime, OrtSession};
+use crate::ort_dyn::{OrtExecBackend, OrtIoBinding, OrtRuntime, OrtSession};
 
 pub const TSE_SAMPLE_RATE: u32 = 16_000;
 pub const TSE_ENROLL_SAMPLES: usize = 48_000;
@@ -214,15 +214,21 @@ fn build_hann_sq_window() -> [f32; TSE_NFFT] {
 }
 
 pub struct VoxLockStream {
+    // CRITICAL DROP ORDER: `io_binding` must be declared before `chunk_session` and every
+    // pinned input/output buffer so `ReleaseIoBinding` runs before backing memory is freed.
+    io_binding: Option<OrtIoBinding>,
     chunk_session: OrtSession,
     backend: OrtExecBackend,
     chunk_frames: usize,
-    enroll_n: Vec<f32>,
+    enroll_n: Box<[f32]>,
     enroll_n_shape: Vec<i64>,
-    k_tensor: Vec<f32>,
+    k_tensor: Box<[f32]>,
     k_shape: Vec<i64>,
-    v_tensor: Vec<f32>,
+    v_tensor: Box<[f32]>,
     v_shape: Vec<i64>,
+    frames_out_buf: Box<[f32]>,
+    h_out_buf: Box<[f32]>,
+    c_out_buf: Box<[f32]>,
     h_state: Vec<f32>,
     c_state: Vec<f32>,
     win2: [f32; TSE_NFFT],
@@ -233,6 +239,7 @@ pub struct VoxLockStream {
     dropped: usize,
     n_in: usize,
     n_out: usize,
+    chunks_executed: u64,
 }
 
 impl VoxLockStream {
@@ -244,10 +251,21 @@ impl VoxLockStream {
 
         let intra_threads = thread::available_parallelism()
             .map_or(2, |n| (n.get() / 2).clamp(2, 4));
+        let chunk_frames = cfg.chunk_frames.clamp(3, 8) as usize;
+        let seg_len = (chunk_frames - 1) * TSE_HOP + TSE_NFFT;
 
-        // Run enrollment once, then drop the enroll session immediately to free ~21 MB RAM.
-        let (enroll_n_shape, enroll_n, k_shape, k_tensor, v_shape, v_tensor) = {
-            let (mut enroll_sess, _) = rt.create_session(&enroll_path, use_directml, intra_threads)?;
+        // Run one-shot enrollment on CPU first to avoid compiling an extra DirectML shader graph
+        // on GPU for a single 3 s pass; fall back to DirectML only if CPU fails.
+        struct EnrollTensors {
+            enroll_n_shape: Vec<i64>,
+            enroll_n: Box<[f32]>,
+            k_shape: Vec<i64>,
+            k_tensor: Box<[f32]>,
+            v_shape: Vec<i64>,
+            v_tensor: Box<[f32]>,
+        }
+        let run_enroll = |prefer_dml: bool| -> Result<EnrollTensors, String> {
+            let (mut enroll_sess, _) = rt.create_session(&enroll_path, prefer_dml, intra_threads)?;
             let clip = prepare_enroll_clip_16k(&cfg.ref_pcm_16k);
             let mut outputs = enroll_sess.run_f32(
                 &[("enroll", &[1, TSE_ENROLL_SAMPLES as i64], &clip)],
@@ -262,14 +280,67 @@ impl VoxLockStream {
             let (v_shape, v_tensor) = outputs.pop().unwrap();
             let (k_shape, k_tensor) = outputs.pop().unwrap();
             let (enroll_n_shape, enroll_n) = outputs.pop().unwrap();
-            (enroll_n_shape, enroll_n, k_shape, k_tensor, v_shape, v_tensor)
+            Ok(EnrollTensors {
+                enroll_n_shape,
+                enroll_n: enroll_n.into_boxed_slice(),
+                k_shape,
+                k_tensor: k_tensor.into_boxed_slice(),
+                v_shape,
+                v_tensor: v_tensor.into_boxed_slice(),
+            })
+        };
+        let EnrollTensors {
+            enroll_n_shape,
+            enroll_n,
+            k_shape,
+            k_tensor,
+            v_shape,
+            v_tensor,
+        } = match run_enroll(false) {
+            Ok(res) => res,
+            Err(cpu_err) => {
+                if use_directml {
+                    run_enroll(true)?
+                } else {
+                    return Err(cpu_err);
+                }
+            }
         };
 
-        let (chunk_session, backend) =
-            rt.create_session(&chunk_path, use_directml, intra_threads)?;
+        let dim_overrides = [(c"S", seg_len as i64), (c"K", chunk_frames as i64)];
+        let (chunk_session, backend) = rt.create_session_with_dim_overrides(
+            &chunk_path,
+            use_directml,
+            intra_threads,
+            &dim_overrides,
+        )?;
 
-        let chunk_frames = cfg.chunk_frames.clamp(3, 8) as usize;
+        let mut frames_out_buf = vec![0.0f32; chunk_frames * TSE_NFFT].into_boxed_slice();
+        let mut h_out_buf = vec![0.0f32; STATE_ELEMS].into_boxed_slice();
+        let mut c_out_buf = vec![0.0f32; STATE_ELEMS].into_boxed_slice();
+        let frames_shape = [1i64, chunk_frames as i64, TSE_NFFT as i64];
+        let state_shape = [6i64, 32, 256];
+
+        let io_binding = (|| -> Result<OrtIoBinding, String> {
+            let mut binding = chunk_session.create_io_binding()?;
+            // SAFETY: `enroll_n`, `k_tensor`, `v_tensor`, `frames_out_buf`, `h_out_buf`, and
+            // `c_out_buf` are heap-allocated `Box<[f32]>` values stored after `io_binding` in
+            // `VoxLockStream` and never reallocated, so their addresses stay valid until after
+            // `io_binding` is dropped.
+            unsafe {
+                binding.bind_static_input_f32(c"enroll_n", &enroll_n_shape, &enroll_n)?;
+                binding.bind_static_input_f32(c"k", &k_shape, &k_tensor)?;
+                binding.bind_static_input_f32(c"v", &v_shape, &v_tensor)?;
+                binding.bind_output_f32(c"frames", &frames_shape, &mut frames_out_buf)?;
+                binding.bind_output_f32(c"h_out", &state_shape, &mut h_out_buf)?;
+                binding.bind_output_f32(c"c_out", &state_shape, &mut c_out_buf)?;
+            }
+            Ok(binding)
+        })()
+        .ok();
+
         Ok(Self {
+            io_binding,
             chunk_session,
             backend,
             chunk_frames,
@@ -279,6 +350,9 @@ impl VoxLockStream {
             k_shape,
             v_tensor,
             v_shape,
+            frames_out_buf,
+            h_out_buf,
+            c_out_buf,
             h_state: vec![0.0; STATE_ELEMS],
             c_state: vec![0.0; STATE_ELEMS],
             win2: build_hann_sq_window(),
@@ -289,7 +363,18 @@ impl VoxLockStream {
             dropped: 0,
             n_in: 0,
             n_out: 0,
+            chunks_executed: 0,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disable_io_binding_for_test(&mut self) {
+        self.io_binding = None;
+    }
+
+    #[inline]
+    pub fn chunks_executed(&self) -> u64 {
+        self.chunks_executed
     }
 
     pub fn reset_stream(&mut self) {
@@ -306,7 +391,12 @@ impl VoxLockStream {
         self.n_out = 0;
     }
 
-    fn run_frames(&mut self, max_frames_per_run: usize, exact_batch: bool, out: &mut Vec<f32>) -> Result<usize, String> {
+    fn run_frames(
+        &mut self,
+        max_frames_per_run: usize,
+        exact_batch: bool,
+        out: &mut Vec<f32>,
+    ) -> Result<usize, String> {
         let mut produced_total = 0usize;
         let state_shape = [6i64, 32, 256];
 
@@ -319,42 +409,72 @@ impl VoxLockStream {
             let seg_len = (k - 1) * TSE_HOP + TSE_NFFT;
             let wav_shape = [1i64, seg_len as i64];
 
-            let mut outputs = self.chunk_session.run_f32(
-                &[
-                    ("wav", &wav_shape, &self.in_buf[..seg_len]),
-                    ("enroll_n", &self.enroll_n_shape, &self.enroll_n),
-                    ("k", &self.k_shape, &self.k_tensor),
-                    ("v", &self.v_shape, &self.v_tensor),
-                    ("h", &state_shape, &self.h_state),
-                    ("c", &state_shape, &self.c_state),
-                ],
-                &["frames", "h_out", "c_out"],
-            )?;
-            if outputs.len() != 3 {
-                return Err(format!(
-                    "expected 3 outputs from chunk model, got {}",
-                    outputs.len()
-                ));
+            let mut used_binding = false;
+            if k == self.chunk_frames
+                && let Some(binding) = self.io_binding.as_mut()
+            {
+                if self
+                    .chunk_session
+                    .run_with_binding(
+                        binding,
+                        &[
+                            (c"wav", &wav_shape, &self.in_buf[..seg_len]),
+                            (c"h", &state_shape, &self.h_state),
+                            (c"c", &state_shape, &self.c_state),
+                        ],
+                    )
+                    .is_ok()
+                {
+                    self.h_state.copy_from_slice(&self.h_out_buf);
+                    self.c_state.copy_from_slice(&self.c_out_buf);
+                    used_binding = true;
+                } else {
+                    self.io_binding = None;
+                }
             }
-            let (_, c_out) = outputs.pop().unwrap();
-            let (_, h_out) = outputs.pop().unwrap();
-            let (_, frames) = outputs.pop().unwrap();
-            if h_out.len() != STATE_ELEMS || c_out.len() != STATE_ELEMS {
-                return Err(format!(
-                    "unexpected VoxLock state size: h={} c={} (expected {STATE_ELEMS})",
-                    h_out.len(),
-                    c_out.len()
-                ));
-            }
-            if frames.len() < k * TSE_NFFT {
-                return Err(format!(
-                    "unexpected VoxLock frames size: {} < {}",
-                    frames.len(),
-                    k * TSE_NFFT
-                ));
-            }
-            self.h_state.copy_from_slice(&h_out);
-            self.c_state.copy_from_slice(&c_out);
+            let dynamic_frames = if used_binding {
+                None
+            } else {
+                let mut outputs = self.chunk_session.run_f32(
+                    &[
+                        ("wav", &wav_shape, &self.in_buf[..seg_len]),
+                        ("enroll_n", &self.enroll_n_shape, &self.enroll_n),
+                        ("k", &self.k_shape, &self.k_tensor),
+                        ("v", &self.v_shape, &self.v_tensor),
+                        ("h", &state_shape, &self.h_state),
+                        ("c", &state_shape, &self.c_state),
+                    ],
+                    &["frames", "h_out", "c_out"],
+                )?;
+                if outputs.len() != 3 {
+                    return Err(format!(
+                        "expected 3 outputs from chunk model, got {}",
+                        outputs.len()
+                    ));
+                }
+                let (_, c_out) = outputs.pop().unwrap();
+                let (_, h_out) = outputs.pop().unwrap();
+                let (_, frames) = outputs.pop().unwrap();
+                if h_out.len() != STATE_ELEMS || c_out.len() != STATE_ELEMS {
+                    return Err(format!(
+                        "unexpected VoxLock state size: h={} c={} (expected {STATE_ELEMS})",
+                        h_out.len(),
+                        c_out.len()
+                    ));
+                }
+                if frames.len() < k * TSE_NFFT {
+                    return Err(format!(
+                        "unexpected VoxLock frames size: {} < {}",
+                        frames.len(),
+                        k * TSE_NFFT
+                    ));
+                }
+                self.h_state.copy_from_slice(&h_out);
+                self.c_state.copy_from_slice(&c_out);
+                Some(frames)
+            };
+            self.chunks_executed = self.chunks_executed.saturating_add(1);
+            let frames: &[f32] = dynamic_frames.as_deref().unwrap_or(&self.frames_out_buf);
 
             let done = k * TSE_HOP;
             self.ola.resize(self.ola.len() + done, 0.0);
@@ -418,7 +538,7 @@ impl VoxLockStream {
     }
 
     /// Flushes remaining buffered audio with reflect end-padding and resets stream state,
-    /// matching `voxlock.core.Stream.flush`.
+    /// matching `voxlock.core.Stream.flush` while keeping fixed chunk shapes for `OrtIoBinding`.
     pub fn flush(&mut self, out: &mut Vec<f32>) -> Result<usize, String> {
         if !self.started {
             self.reset_stream();
@@ -443,11 +563,12 @@ impl VoxLockStream {
         }
         if self.in_buf.len() >= TSE_NFFT {
             let nfr = 1 + (self.in_buf.len() - TSE_NFFT) / TSE_HOP;
-            let needed = (nfr - 1) * TSE_HOP + TSE_NFFT;
+            let padded_nfr = nfr.div_ceil(self.chunk_frames) * self.chunk_frames;
+            let needed = (padded_nfr - 1) * TSE_HOP + TSE_NFFT;
             if self.in_buf.len() < needed {
                 self.in_buf.resize(needed, 0.0);
             }
-            let _ = self.run_frames(100, false, out)?;
+            let _ = self.run_frames(self.chunk_frames, true, out)?;
         }
 
         let rem_ola = self.ola.len().min(self.env.len());
@@ -486,6 +607,7 @@ struct AtomicTseMetrics {
     rtf_x1000: AtomicU32,
     latency_ms: AtomicU32,
     overruns: AtomicU64,
+    chunks_executed: AtomicU64,
 }
 
 impl AtomicTseMetrics {
@@ -495,6 +617,7 @@ impl AtomicTseMetrics {
             rtf_x1000: AtomicU32::new(0),
             latency_ms: AtomicU32::new(0),
             overruns: AtomicU64::new(0),
+            chunks_executed: AtomicU64::new(0),
         }
     }
 
@@ -530,6 +653,7 @@ impl AtomicTseMetrics {
 #[allow(clippy::large_enum_variant)]
 enum TseWorkerCmd {
     Frame([f32; TSE_FRAME_10MS]),
+    WakeBatch(Vec<[f32; TSE_FRAME_10MS]>),
     Reset,
     Shutdown,
 }
@@ -640,6 +764,71 @@ impl AsyncTseProcessor {
         Some(out)
     }
 
+    pub fn wake_and_step_10ms(
+        &mut self,
+        pre_frames: &[[f32; TSE_FRAME_10MS]],
+        cur: &[f32; TSE_FRAME_10MS],
+    ) -> Option<[f32; TSE_FRAME_10MS]> {
+        let status = TseBackendStatus::from_u8(self.metrics.status.load(Ordering::Acquire));
+        if !status.is_active() {
+            return None;
+        }
+
+        #[cfg(test)]
+        if let Some(stream) = self.sync_stream.as_mut() {
+            let mut flat = Vec::with_capacity((pre_frames.len() + 1) * TSE_FRAME_10MS);
+            for frame in pre_frames {
+                flat.extend_from_slice(frame);
+            }
+            flat.extend_from_slice(cur);
+            let mut produced = Vec::new();
+            let t0 = Instant::now();
+            match stream.process_samples(&flat, &mut produced) {
+                Ok(n) => {
+                    self.metrics
+                        .chunks_executed
+                        .store(stream.chunks_executed(), Ordering::Relaxed);
+                    if n > 0 {
+                        self.metrics
+                            .record_rtf(t0.elapsed().as_micros() as u64, n);
+                        self.out_fifo.extend(produced);
+                    }
+                }
+                Err(_) => {
+                    self.metrics
+                        .status
+                        .store(TseBackendStatus::Failed as u8, Ordering::Release);
+                    return None;
+                }
+            }
+            return self.drain_output_fifo();
+        }
+
+        let mut batch = Vec::with_capacity(pre_frames.len() + 1);
+        batch.extend_from_slice(pre_frames);
+        batch.push(*cur);
+        if let Some(tx) = &self.in_tx {
+            match tx.try_send(TseWorkerCmd::WakeBatch(batch)) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    self.metrics.overruns.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.metrics
+                        .status
+                        .store(TseBackendStatus::Failed as u8, Ordering::Release);
+                    return None;
+                }
+            }
+        }
+        if let Some(rx) = &self.out_rx {
+            while let Ok(chunk) = rx.try_recv() {
+                self.out_fifo.extend(chunk);
+            }
+        }
+        self.drain_output_fifo()
+    }
+
     pub fn step_10ms(&mut self, in_16k: &[f32; TSE_FRAME_10MS]) -> Option<[f32; TSE_FRAME_10MS]> {
         let status = TseBackendStatus::from_u8(self.metrics.status.load(Ordering::Acquire));
         if !status.is_active() {
@@ -652,6 +841,9 @@ impl AsyncTseProcessor {
             let t0 = Instant::now();
             match stream.process_samples(in_16k, &mut produced) {
                 Ok(n) => {
+                    self.metrics
+                        .chunks_executed
+                        .store(stream.chunks_executed(), Ordering::Relaxed);
                     if n > 0 {
                         self.metrics
                             .record_rtf(t0.elapsed().as_micros() as u64, n);
@@ -707,6 +899,11 @@ impl AsyncTseProcessor {
     }
 
     #[inline]
+    pub fn chunks_executed(&self) -> u64 {
+        self.metrics.chunks_executed.load(Ordering::Relaxed)
+    }
+
+    #[inline]
     pub fn metrics(&self) -> TseMetricsSnapshot {
         self.metrics.snapshot()
     }
@@ -750,7 +947,9 @@ fn run_tse_worker(
         .status
         .store(active_status as u8, Ordering::Release);
 
-    let mut chunk_out = Vec::with_capacity(cfg.chunk_frames.clamp(3, 8) as usize * TSE_HOP + 160);
+    let out_cap = cfg.chunk_frames.clamp(3, 8) as usize * TSE_HOP + 160;
+    let mut chunk_out = Vec::with_capacity(out_cap);
+    let mut wake_flat_buf = Vec::with_capacity(12 * TSE_FRAME_10MS);
     while let Ok(cmd) = in_rx.recv() {
         match cmd {
             TseWorkerCmd::Frame(frame) => {
@@ -758,11 +957,46 @@ fn run_tse_worker(
                 let t0 = Instant::now();
                 match stream.process_samples(&frame, &mut chunk_out) {
                     Ok(n) => {
+                        metrics
+                            .chunks_executed
+                            .store(stream.chunks_executed(), Ordering::Relaxed);
                         if n > 0 {
                             metrics.record_rtf(t0.elapsed().as_micros() as u64, n);
                             let payload = std::mem::replace(
                                 &mut chunk_out,
-                                Vec::with_capacity(cfg.chunk_frames.clamp(3, 8) as usize * TSE_HOP + 160),
+                                Vec::with_capacity(out_cap),
+                            );
+                            if out_tx.try_send(payload).is_err() {
+                                metrics.overruns.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        metrics
+                            .status
+                            .store(TseBackendStatus::Failed as u8, Ordering::Release);
+                        return;
+                    }
+                }
+            }
+            TseWorkerCmd::WakeBatch(frames) => {
+                wake_flat_buf.clear();
+                wake_flat_buf.reserve(frames.len() * TSE_FRAME_10MS);
+                for f in &frames {
+                    wake_flat_buf.extend_from_slice(f);
+                }
+                chunk_out.clear();
+                let t0 = Instant::now();
+                match stream.process_samples(&wake_flat_buf, &mut chunk_out) {
+                    Ok(n) => {
+                        metrics
+                            .chunks_executed
+                            .store(stream.chunks_executed(), Ordering::Relaxed);
+                        if n > 0 {
+                            metrics.record_rtf(t0.elapsed().as_micros() as u64, n);
+                            let payload = std::mem::replace(
+                                &mut chunk_out,
+                                Vec::with_capacity(out_cap),
                             );
                             if out_tx.try_send(payload).is_err() {
                                 metrics.overruns.fetch_add(1, Ordering::Relaxed);
@@ -1053,5 +1287,81 @@ y.astype(np.float32).tofile(f"{d}/py_out.f32")
         eprintln!("VoxLock Rust vs Python parity correlation: {corr:.6}");
         let _ = fs::remove_dir_all(&tmp_dir);
         assert!(corr >= 0.999, "expected corr >= 0.999 vs Python VoxLock, got {corr:.6}");
+    }
+
+    #[test]
+    fn voxlock_io_binding_matches_run_f32_and_flush_emits_exact_len() {
+        let ort_lib = PathBuf::from(
+            "/tmp/tse_spike/venv/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so.1.32.0",
+        );
+        let model_dir = PathBuf::from("/tmp/tse_spike/models/voxlock");
+        let fj_enroll_p = Path::new("/tmp/tse_spike/audio/clean/fangjun-sr-2.wav");
+        let fj_test_p = Path::new("/tmp/tse_spike/audio/clean/fangjun-test-sr-1.wav");
+        if !(ort_lib.is_file()
+            && model_dir.join("chunk_int8.onnx").is_file()
+            && model_dir.join("enroll_fp16.onnx").is_file()
+            && fj_enroll_p.is_file()
+            && fj_test_p.is_file())
+        {
+            return;
+        }
+
+        // Verify CPU enrollment works on enroll_fp16.onnx as well.
+        let rt = OrtRuntime::load(&ort_lib).expect("load ORT");
+        let (mut enroll_fp16_sess, enroll_backend) = rt
+            .create_session(&model_dir.join("enroll_fp16.onnx"), false, 2)
+            .expect("enroll_fp16.onnx must run on CPU EP");
+        assert_eq!(enroll_backend, OrtExecBackend::Cpu);
+        let enroll_raw = read_pcm_wav_16k_mono(fj_enroll_p).expect("fangjun enroll wav");
+        let clip = prepare_enroll_clip_16k(&enroll_raw);
+        let enroll_out = enroll_fp16_sess
+            .run_f32(
+                &[("enroll", &[1, TSE_ENROLL_SAMPLES as i64], &clip)],
+                &["enroll_n", "k", "v"],
+            )
+            .expect("enroll_fp16 CPU run failed");
+        assert_eq!(enroll_out.len(), 3);
+
+        let target_raw = read_pcm_wav_16k_mono(fj_test_p).expect("fangjun test wav");
+        let n = target_raw.len().min(16_000 + 370); // non-multiple of chunk size to exercise flush
+        let sample = &target_raw[..n];
+        let cfg = TsePipelineConfig {
+            runtime_lib_path: ort_lib,
+            model_dir,
+            device: TseDevicePreference::CpuInt8,
+            chunk_frames: 5,
+            ref_pcm_16k: Arc::new(clip),
+        };
+
+        let mut bound = VoxLockStream::new(&cfg).expect("bound VoxLockStream::new");
+        assert!(bound.io_binding.is_some(), "expected OrtIoBinding to initialize");
+        assert_eq!(bound.chunks_executed(), 0);
+
+        let mut unbound = VoxLockStream::new(&cfg).expect("unbound VoxLockStream::new");
+        unbound.disable_io_binding_for_test();
+
+        let mut out_bound = Vec::with_capacity(n);
+        let mut out_unbound = Vec::with_capacity(n);
+        for chunk in sample.chunks(TSE_FRAME_10MS) {
+            bound.process_samples(chunk, &mut out_bound).unwrap();
+            unbound.process_samples(chunk, &mut out_unbound).unwrap();
+        }
+        assert!(bound.chunks_executed() > 0);
+        let before_flush = bound.chunks_executed();
+        bound.flush(&mut out_bound).unwrap();
+        unbound.flush(&mut out_unbound).unwrap();
+        assert!(bound.chunks_executed() >= before_flush);
+        assert_eq!(out_bound.len(), n);
+        assert_eq!(out_unbound.len(), n);
+
+        let max_diff = out_bound
+            .iter()
+            .zip(out_unbound.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "IoBinding output diverged from run_f32: max_diff={max_diff}"
+        );
     }
 }

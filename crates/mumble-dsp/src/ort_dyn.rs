@@ -30,10 +30,17 @@ const IDX_RELEASE_SESSION: usize = 95;
 const IDX_RELEASE_VALUE: usize = 96;
 const IDX_RELEASE_TENSOR_TYPE_AND_SHAPE_INFO: usize = 99;
 const IDX_RELEASE_SESSION_OPTIONS: usize = 100;
+const IDX_ADD_FREE_DIMENSION_OVERRIDE_BY_NAME: usize = 124;
 const IDX_GET_AVAILABLE_PROVIDERS: usize = 125;
 const IDX_RELEASE_AVAILABLE_PROVIDERS: usize = 126;
 const IDX_ADD_SESSION_CONFIG_ENTRY: usize = 130;
+const IDX_RUN_WITH_BINDING: usize = 133;
+const IDX_CREATE_IO_BINDING: usize = 134;
+const IDX_RELEASE_IO_BINDING: usize = 135;
+const IDX_BIND_INPUT: usize = 136;
+const IDX_BIND_OUTPUT: usize = 137;
 const IDX_GET_EXECUTION_PROVIDER_API: usize = 195;
+const IDX_SYNCHRONIZE_BOUND_OUTPUTS: usize = 203;
 
 const ORT_LOGGING_LEVEL_ERROR: c_int = 3;
 const ORT_SEQUENTIAL: c_int = 0;
@@ -89,12 +96,23 @@ type FnGetTensorShapeElemCount = unsafe extern "system" fn(*const c_void, *mut u
 type FnGetTensorTypeAndShape = unsafe extern "system" fn(*const c_void, *mut *mut c_void) -> *mut c_void;
 type FnCreateCpuMemoryInfo = unsafe extern "system" fn(c_int, c_int, *mut *mut c_void) -> *mut c_void;
 type FnRelease = unsafe extern "system" fn(*mut c_void);
+type FnAddFreeDimensionOverrideByName =
+    unsafe extern "system" fn(*mut c_void, *const c_char, i64) -> *mut c_void;
 type FnGetAvailableProviders =
     unsafe extern "system" fn(*mut *mut *mut c_char, *mut c_int) -> *mut c_void;
 type FnReleaseAvailableProviders =
     unsafe extern "system" fn(*mut *mut c_char, c_int) -> *mut c_void;
 type FnAddSessionConfigEntry =
     unsafe extern "system" fn(*mut c_void, *const c_char, *const c_char) -> *mut c_void;
+type FnRunWithBinding =
+    unsafe extern "system" fn(*mut c_void, *const c_void, *const c_void) -> *mut c_void;
+type FnCreateIoBinding =
+    unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> *mut c_void;
+type FnBindInput =
+    unsafe extern "system" fn(*mut c_void, *const c_char, *const c_void) -> *mut c_void;
+type FnBindOutput =
+    unsafe extern "system" fn(*mut c_void, *const c_char, *const c_void) -> *mut c_void;
+type FnSyncBinding = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
 type FnGetExecutionProviderApi =
     unsafe extern "system" fn(*const c_char, u32, *mut *const c_void) -> *mut c_void;
 type FnDmlAppendEp = unsafe extern "system" fn(*mut c_void, c_int) -> *mut c_void;
@@ -508,6 +526,16 @@ impl OrtRuntime {
         prefer_directml: bool,
         intra_threads: usize,
     ) -> Result<(OrtSession, OrtExecBackend), String> {
+        self.create_session_with_dim_overrides(model_path, prefer_directml, intra_threads, &[])
+    }
+
+    pub fn create_session_with_dim_overrides(
+        self: &Arc<Self>,
+        model_path: &Path,
+        prefer_directml: bool,
+        intra_threads: usize,
+        dim_overrides: &[(&CStr, i64)],
+    ) -> Result<(OrtSession, OrtExecBackend), String> {
         if !model_path.is_file() {
             return Err(format!("ONNX model file not found: '{}'", model_path.display()));
         }
@@ -519,6 +547,18 @@ impl OrtRuntime {
             unsafe { api_slot(self.api, IDX_DISABLE_MEM_PATTERN) };
         let set_intra: FnSetThreads = unsafe { api_slot(self.api, IDX_SET_INTRA_OP_THREADS) };
         let set_inter: FnSetThreads = unsafe { api_slot(self.api, IDX_SET_INTER_OP_THREADS) };
+        let add_free_dim: FnAddFreeDimensionOverrideByName =
+            unsafe { api_slot(self.api, IDX_ADD_FREE_DIMENSION_OVERRIDE_BY_NAME) };
+        let release_status: FnRelease = unsafe { api_slot(self.api, IDX_RELEASE_STATUS) };
+
+        let apply_dim_overrides = |opts_ptr: *mut c_void| {
+            for &(dim_name, dim_val) in dim_overrides {
+                let status = unsafe { add_free_dim(opts_ptr, dim_name.as_ptr(), dim_val) };
+                if !status.is_null() {
+                    unsafe { release_status(status) };
+                }
+            }
+        };
 
         if prefer_directml && self.supports_directml() {
             let dml_attempt = (|| -> Result<*mut c_void, String> {
@@ -535,6 +575,7 @@ impl OrtRuntime {
                         "SetSessionExecutionMode(DML)",
                     )?;
                     check_status(self.api, disable_mem(opts.ptr), "DisableMemPattern(DML)")?;
+                    apply_dim_overrides(opts.ptr);
                     let append_dml = self
                         .dml_append_ep_fn()
                         .ok_or_else(|| "OrtDmlApi unavailable".to_owned())?;
@@ -574,6 +615,7 @@ impl OrtRuntime {
             )?;
             check_status(self.api, set_intra(opts.ptr, threads), "SetIntraOpNumThreads")?;
             check_status(self.api, set_inter(opts.ptr, 1), "SetInterOpNumThreads")?;
+            apply_dim_overrides(opts.ptr);
             if threads > 1 {
                 check_status(
                     self.api,
@@ -594,6 +636,115 @@ impl OrtRuntime {
             },
             OrtExecBackend::Cpu,
         ))
+    }
+}
+
+pub struct OrtIoBinding {
+    runtime: Arc<OrtRuntime>,
+    ptr: *mut c_void,
+    pinned_values: Vec<OrtValueGuard>,
+}
+
+// Bound OrtIoBinding is accessed exclusively via &mut self alongside its owning session.
+unsafe impl Send for OrtIoBinding {}
+
+impl Drop for OrtIoBinding {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            let release: FnRelease =
+                unsafe { api_slot(self.runtime.api, IDX_RELEASE_IO_BINDING) };
+            unsafe { release(self.ptr) };
+            self.ptr = ptr::null_mut();
+        }
+        // `pinned_values` drops after `ReleaseIoBinding`.
+    }
+}
+
+impl OrtIoBinding {
+    /// Binds a static input buffer once so ORT/DirectML uploads it once instead of every run.
+    ///
+    /// # Safety
+    /// Caller must ensure `data` stays alive at a stable memory address until after this
+    /// `OrtIoBinding` is dropped.
+    pub unsafe fn bind_static_input_f32(
+        &mut self,
+        name: &CStr,
+        shape: &[i64],
+        data: &[f32],
+    ) -> Result<(), String> {
+        let api = self.runtime.api;
+        let create_tensor: FnCreateTensorWithData =
+            unsafe { api_slot(api, IDX_CREATE_TENSOR_WITH_DATA) };
+        let bind_input: FnBindInput = unsafe { api_slot(api, IDX_BIND_INPUT) };
+        let mut tensor = ptr::null_mut();
+        unsafe {
+            check_status(
+                api,
+                create_tensor(
+                    self.runtime.cpu_mem_info,
+                    data.as_ptr() as *mut c_void,
+                    std::mem::size_of_val(data),
+                    shape.as_ptr(),
+                    shape.len(),
+                    ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                    &mut tensor,
+                ),
+                "CreateTensorWithDataAsOrtValue(static input)",
+            )?;
+        }
+        let guard = OrtValueGuard { api, ptr: tensor };
+        unsafe {
+            check_status(
+                api,
+                bind_input(self.ptr, name.as_ptr(), guard.ptr),
+                "OrtIoBinding::BindInput(static)",
+            )?;
+        }
+        self.pinned_values.push(guard);
+        Ok(())
+    }
+
+    /// Binds a pre-allocated output buffer once to avoid per-run output heap allocations.
+    ///
+    /// # Safety
+    /// Caller must ensure `data` stays alive at a stable memory address until after this
+    /// `OrtIoBinding` is dropped.
+    pub unsafe fn bind_output_f32(
+        &mut self,
+        name: &CStr,
+        shape: &[i64],
+        data: &mut [f32],
+    ) -> Result<(), String> {
+        let api = self.runtime.api;
+        let create_tensor: FnCreateTensorWithData =
+            unsafe { api_slot(api, IDX_CREATE_TENSOR_WITH_DATA) };
+        let bind_output: FnBindOutput = unsafe { api_slot(api, IDX_BIND_OUTPUT) };
+        let mut tensor = ptr::null_mut();
+        unsafe {
+            check_status(
+                api,
+                create_tensor(
+                    self.runtime.cpu_mem_info,
+                    data.as_mut_ptr() as *mut c_void,
+                    std::mem::size_of_val(data),
+                    shape.as_ptr(),
+                    shape.len(),
+                    ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                    &mut tensor,
+                ),
+                "CreateTensorWithDataAsOrtValue(output)",
+            )?;
+        }
+        let guard = OrtValueGuard { api, ptr: tensor };
+        unsafe {
+            check_status(
+                api,
+                bind_output(self.ptr, name.as_ptr(), guard.ptr),
+                "OrtIoBinding::BindOutput",
+            )?;
+        }
+        self.pinned_values.push(guard);
+        Ok(())
     }
 }
 
@@ -618,6 +769,89 @@ impl Drop for OrtSession {
 pub type OrtTensorOutput = (Vec<i64>, Vec<f32>);
 
 impl OrtSession {
+    pub fn create_io_binding(&self) -> Result<OrtIoBinding, String> {
+        let api = self.runtime.api;
+        let create_fn: FnCreateIoBinding = unsafe { api_slot(api, IDX_CREATE_IO_BINDING) };
+        let mut binding = ptr::null_mut();
+        unsafe {
+            check_status(
+                api,
+                create_fn(self.session, &mut binding),
+                "CreateIoBinding",
+            )?;
+        }
+        if binding.is_null() {
+            return Err("CreateIoBinding returned null".to_owned());
+        }
+        Ok(OrtIoBinding {
+            runtime: Arc::clone(&self.runtime),
+            ptr: binding,
+            pinned_values: Vec::new(),
+        })
+    }
+
+    pub fn run_with_binding(
+        &mut self,
+        binding: &mut OrtIoBinding,
+        dynamic_inputs: &[(&CStr, &[i64], &[f32])],
+    ) -> Result<(), String> {
+        let api = self.runtime.api;
+        let create_tensor: FnCreateTensorWithData =
+            unsafe { api_slot(api, IDX_CREATE_TENSOR_WITH_DATA) };
+        let bind_input: FnBindInput = unsafe { api_slot(api, IDX_BIND_INPUT) };
+        let run_with_binding_fn: FnRunWithBinding =
+            unsafe { api_slot(api, IDX_RUN_WITH_BINDING) };
+
+        let mut temp_guards = Vec::with_capacity(dynamic_inputs.len());
+        for &(name, shape, data) in dynamic_inputs {
+            let mut tensor = ptr::null_mut();
+            unsafe {
+                check_status(
+                    api,
+                    create_tensor(
+                        self.runtime.cpu_mem_info,
+                        data.as_ptr() as *mut c_void,
+                        std::mem::size_of_val(data),
+                        shape.as_ptr(),
+                        shape.len(),
+                        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                        &mut tensor,
+                    ),
+                    "CreateTensorWithDataAsOrtValue(dynamic input)",
+                )?;
+            }
+            let guard = OrtValueGuard { api, ptr: tensor };
+            unsafe {
+                check_status(
+                    api,
+                    bind_input(binding.ptr, name.as_ptr(), guard.ptr),
+                    "OrtIoBinding::BindInput(dynamic)",
+                )?;
+            }
+            temp_guards.push(guard);
+        }
+
+        unsafe {
+            check_status(
+                api,
+                run_with_binding_fn(self.session, ptr::null(), binding.ptr),
+                "OrtSession::RunWithBinding",
+            )?;
+        }
+
+        if self.runtime.api_version >= 17 {
+            let sync_out: FnSyncBinding =
+                unsafe { api_slot(api, IDX_SYNCHRONIZE_BOUND_OUTPUTS) };
+            let status = unsafe { sync_out(binding.ptr) };
+            if !status.is_null() {
+                let release_status: FnRelease = unsafe { api_slot(api, IDX_RELEASE_STATUS) };
+                unsafe { release_status(status) };
+            }
+        }
+
+        drop(temp_guards);
+        Ok(())
+    }
     pub fn run_f32(
         &mut self,
         inputs: &[(&str, &[i64], &[f32])],

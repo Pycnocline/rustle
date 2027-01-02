@@ -1203,10 +1203,10 @@ mod tests {
             packets.push(Bytes::copy_from_slice(&pkt_buf[..n]));
         }
 
-        let eval = |strength: DeepFilterStrength| -> (f32, f32, f32, f32) {
+        let eval = |strength: DeepFilterStrength, lufs_enabled: bool| -> (f32, f32, f32, f32) {
             let prefs = UserRxPrefs {
                 ns_mode: UserRxNsOverride::FollowGlobal,
-                gated_lufs_enabled: true,
+                gated_lufs_enabled: lufs_enabled,
                 ..Default::default()
             };
             let mut track = RxUserTrack::new(77, prefs, AutoLevelConfig::default()).unwrap();
@@ -1248,9 +1248,11 @@ mod tests {
             (sp1_db, pause_db, onset_db, lufs_peak_gain)
         };
 
-        let (_, off_pause, _, off_lufs) = eval(DeepFilterStrength::Off);
-        let (bal_sp1, bal_pause, bal_onset, bal_lufs) = eval(DeepFilterStrength::Balanced18dB);
-        let (str_sp1, str_pause, str_onset, str_lufs) = eval(DeepFilterStrength::Strong30dB);
+        let (_, off_pause, _, off_lufs) = eval(DeepFilterStrength::Off, true);
+        let (bal_raw_sp1, _, bal_raw_onset, _) = eval(DeepFilterStrength::Balanced18dB, false);
+        let (str_raw_sp1, _, str_raw_onset, _) = eval(DeepFilterStrength::Strong30dB, false);
+        let (bal_sp1, bal_pause, bal_onset, bal_lufs) = eval(DeepFilterStrength::Balanced18dB, true);
+        let (str_sp1, str_pause, str_onset, str_lufs) = eval(DeepFilterStrength::Strong30dB, true);
 
         assert!(
             off_lufs > 4.0 && bal_lufs > 4.0 && str_lufs > 4.0,
@@ -1264,13 +1266,15 @@ mod tests {
             str_pause <= off_pause - 36.0,
             "Strong30dB must suppress pause noise >=36 dB below Off under LUFS: off={off_pause:.1}, str={str_pause:.1}"
         );
+        let bal_rel = (bal_onset - bal_sp1) - (bal_raw_onset - bal_raw_sp1);
         assert!(
-            (bal_onset - bal_sp1).abs() <= 2.5,
-            "Balanced18dB clipped resumed speech onset: sp1={bal_sp1:.1}, onset={bal_onset:.1}"
+            bal_rel.abs() <= 1.5,
+            "Balanced18dB clipped resumed speech onset vs DF3 baseline: sp1={bal_sp1:.1}, onset={bal_onset:.1}, raw_sp1={bal_raw_sp1:.1}, raw_onset={bal_raw_onset:.1}, rel={bal_rel:+.2}"
         );
+        let str_rel = (str_onset - str_sp1) - (str_raw_onset - str_raw_sp1);
         assert!(
-            (str_onset - str_sp1).abs() <= 3.5,
-            "Strong30dB clipped resumed speech onset: sp1={str_sp1:.1}, onset={str_onset:.1}"
+            str_rel.abs() <= 2.0,
+            "Strong30dB clipped resumed speech onset vs DF3 baseline: sp1={str_sp1:.1}, onset={str_onset:.1}, raw_sp1={str_raw_sp1:.1}, raw_onset={str_raw_onset:.1}, rel={str_rel:+.2}"
         );
     }
 }

@@ -347,6 +347,8 @@ pub struct UiState {
     pub recently_created_channels: HashSet<u32>,
     pub prev_channel_ids: HashSet<u32>,
     pub was_connected: bool,
+    pub window_minimized: bool,
+    pub window_occluded: bool,
 }
 
 impl Default for UiState {
@@ -408,6 +410,8 @@ impl Default for UiState {
             recently_created_channels: HashSet::new(),
             prev_channel_ids: HashSet::new(),
             was_connected: false,
+            window_minimized: false,
+            window_occluded: false,
         }
     }
 }
@@ -3627,25 +3631,41 @@ impl UiRuntime {
             }
         }
 
+        if app.window().is_visible() {
+            let unminimized = app
+                .window()
+                .with_winit_window(|w| !w.is_minimized().unwrap_or(false))
+                .unwrap_or(false);
+            if unminimized {
+                self.state.borrow_mut().window_minimized = false;
+            }
+        }
+
         self.sync_diag_timer(app, active);
     }
 
     pub fn sync_diag_timer(&self, app: &AppWindow, audio_active: bool) {
         let diag_now = self.core.borrow().diagnostics_snapshot();
-        let (muted, mic_preview, ptt_idle) = {
+        let (muted, mic_preview, ptt_idle, hidden_or_bg) = {
             let st = self.state.borrow();
             let idle = st.meta.transmit_mode == ConfigTransmitMode::PushToTalk
                 && !diag_now.ptt_active
                 && !diag_now.tx_active;
-            (st.meta.self_mute || st.meta.self_deaf, st.mic_preview, idle)
+            (
+                st.meta.self_mute || st.meta.self_deaf,
+                st.mic_preview,
+                idle,
+                st.window_minimized || st.window_occluded,
+            )
         };
         let modal = app.get_active_modal();
         let user_modal = modal.as_str() == "user-menu";
         let in_settings = modal.as_str() == "settings";
         let enrolling = app.get_set_vp_enrolling();
-        let need_timer =
-            (audio_active && ((!muted && !ptt_idle) || mic_preview || user_modal || in_settings))
-                || enrolling;
+        let need_timer = (!hidden_or_bg
+            && audio_active
+            && ((!muted && !ptt_idle) || mic_preview || user_modal || in_settings))
+            || enrolling;
 
         if need_timer && !self.diag_timer.running() {
             let core_tick = Rc::clone(&self.core);
@@ -3661,6 +3681,15 @@ impl UiRuntime {
                         timer_tick.stop();
                         return;
                     };
+                    let enrolling = app.get_set_vp_enrolling();
+                    let hidden_or_bg = {
+                        let st = state_tick.borrow();
+                        st.window_minimized || st.window_occluded
+                    };
+                    if hidden_or_bg && !enrolling {
+                        timer_tick.stop();
+                        return;
+                    }
                     tick_n = tick_n.wrapping_add(1);
                     let cur_modal = app.get_active_modal();
                     let in_user_modal = cur_modal.as_str() == "user-menu";
@@ -3668,7 +3697,6 @@ impl UiRuntime {
                     let set_tab = app.get_set_tab();
                     let in_mic_tab = in_settings && set_tab == 1;
                     let in_diag_tab = in_settings && set_tab == 6;
-                    let enrolling = app.get_set_vp_enrolling();
                     let zh = app.global::<crate::I18n>().get_zh();
                     let (active, diag, user_tele, vp_profile) = {
                         let c = core_tick.borrow();
@@ -3771,16 +3799,21 @@ impl UiRuntime {
                             app.set_um_in_comfort_window(in_window);
                         }
                     }
+                    let update_main_diag =
+                        in_mic_tab || in_user_modal || in_diag_tab || enrolling || tick_n.is_multiple_of(2);
                     let keep_running = {
                         let mut st = state_tick.borrow_mut();
                         st.meta.is_audio_active = active;
                         let meta = st.meta.clone();
-                        sync_diagnostics(&app, &diag, &meta, &mut st.meter_cache);
+                        if update_main_diag {
+                            sync_diagnostics(&app, &diag, &meta, &mut st.meter_cache);
+                        }
                         let is_muted = meta.self_mute || meta.self_deaf;
                         let ptt_idle = meta.transmit_mode == ConfigTransmitMode::PushToTalk
                             && !diag.ptt_active
                             && !diag.tx_active;
-                        (active
+                        (!(st.window_minimized || st.window_occluded)
+                            && active
                             && ((!is_muted && !ptt_idle)
                                 || st.mic_preview
                                 || in_user_modal
@@ -3796,8 +3829,10 @@ impl UiRuntime {
             {
                 let mut st = self.state.borrow_mut();
                 st.meta.is_audio_active = audio_active;
-                let meta = st.meta.clone();
-                sync_diagnostics(app, &diag_now, &meta, &mut st.meter_cache);
+                if !hidden_or_bg {
+                    let meta = st.meta.clone();
+                    sync_diagnostics(app, &diag_now, &meta, &mut st.meter_cache);
+                }
             }
             self.diag_timer.stop();
         }
@@ -9529,9 +9564,13 @@ pub fn bind_app_window(
     }
 
     {
+        let core = Rc::clone(&core);
+        let rt = Rc::clone(&runtime);
         let app_w = app.as_weak();
         app.on_window_minimize(move || {
             let Some(app) = app_w.upgrade() else { return };
+            rt.state.borrow_mut().window_minimized = true;
+            rt.sync_diag_timer(&app, core.borrow().is_audio_active());
             app.window().set_minimized(true);
         });
     }
@@ -9589,24 +9628,61 @@ pub fn bind_app_window(
         app.window().on_winit_window_event(move |win, ev| {
             if let Some(app) = app_w.upgrade() {
                 match ev {
+                    winit::event::WindowEvent::Occluded(occluded) => {
+                        let changed = {
+                            let mut st = rt.state.borrow_mut();
+                            let prev = st.window_occluded;
+                            st.window_occluded = *occluded;
+                            prev != *occluded
+                        };
+                        if changed {
+                            rt.sync_diag_timer(&app, core.borrow().is_audio_active());
+                        }
+                    }
                     winit::event::WindowEvent::Resized(_)
                     | winit::event::WindowEvent::Moved(_) => {
-                        let max = win
-                            .with_winit_window(|w| w.is_maximized())
-                            .unwrap_or_else(|| win.is_maximized());
+                        let (max, minimized) = win
+                            .with_winit_window(|w| {
+                                (w.is_maximized(), w.is_minimized().unwrap_or(false))
+                            })
+                            .unwrap_or_else(|| (win.is_maximized(), false));
                         if app.get_window_maximized() != max {
                             app.set_window_maximized(max);
+                        }
+                        let changed = {
+                            let mut st = rt.state.borrow_mut();
+                            let prev = st.window_minimized;
+                            st.window_minimized = minimized;
+                            prev != minimized
+                        };
+                        if changed {
+                            rt.sync_diag_timer(&app, core.borrow().is_audio_active());
                         }
                     }
                     winit::event::WindowEvent::Focused(focused) => {
                         if app.get_window_focused() != *focused {
                             app.set_window_focused(*focused);
                         }
-                        let max = win
-                            .with_winit_window(|w| w.is_maximized())
-                            .unwrap_or_else(|| win.is_maximized());
+                        let (max, minimized) = win
+                            .with_winit_window(|w| {
+                                (w.is_maximized(), w.is_minimized().unwrap_or(false))
+                            })
+                            .unwrap_or_else(|| (win.is_maximized(), false));
                         if app.get_window_maximized() != max {
                             app.set_window_maximized(max);
+                        }
+                        let changed = {
+                            let mut st = rt.state.borrow_mut();
+                            let prev_min = st.window_minimized;
+                            let prev_occ = st.window_occluded;
+                            st.window_minimized = minimized;
+                            if *focused {
+                                st.window_occluded = false;
+                            }
+                            prev_min != st.window_minimized || prev_occ != st.window_occluded
+                        };
+                        if changed {
+                            rt.sync_diag_timer(&app, core.borrow().is_audio_active());
                         }
                     }
                     winit::event::WindowEvent::HoveredFile(path) => {

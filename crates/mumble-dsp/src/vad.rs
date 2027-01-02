@@ -96,6 +96,11 @@ impl SileroVadGate {
         self.test_prob_override = prob;
     }
 
+    #[cfg(test)]
+    pub fn test_prob_override(&self) -> Option<f32> {
+        self.test_prob_override
+    }
+
     pub fn set_params(&mut self, threshold: f32, hangover_ms: u32, preroll_ms: u32) {
         self.threshold = threshold.clamp(0.05, 0.95);
         self.hangover_frames = (hangover_ms / 10).clamp(5, 150);

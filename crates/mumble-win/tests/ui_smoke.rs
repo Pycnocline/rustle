@@ -2354,7 +2354,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert_eq!(app.get_set_spatial_strength_idx(), 0);
     assert!((app.get_set_priority_duck_db() - 7.0).abs() < 0.01);
     assert!((app.get_set_tx_duck_db() - 10.0).abs() < 0.01);
-    assert!((app.get_set_lufs_boost() - 18.0).abs() < 0.01);
+    assert!((app.get_set_lufs_boost() - 20.0).abs() < 0.01);
     assert!((app.get_set_limiter_ceil() - (-3.0)).abs() < 0.01);
     assert!(!app.get_set_preset_notice().is_empty());
 
@@ -2375,7 +2375,7 @@ fn slint_ui_interactive_and_visual_screenshots() {
     assert_eq!(app.get_set_spatial_cooldown_idx(), 1);
     assert!((app.get_set_priority_duck_db() - 7.0).abs() < 0.01);
     assert!((app.get_set_tx_duck_db() - 0.0).abs() < 0.01);
-    assert!((app.get_set_lufs_boost() - 12.0).abs() < 0.01);
+    assert!((app.get_set_lufs_boost() - 18.0).abs() < 0.01);
     assert_eq!(app.get_set_lufs_speed_idx(), 1);
     assert_eq!(app.get_set_bitrate_kbps(), 40.0);
 
@@ -5214,6 +5214,42 @@ fn slint_ui_interactive_and_visual_screenshots() {
         core.borrow().seed_snapshot_for_test(build_rich_snapshot());
         rt.refresh_from_core(&live_app);
         assert_app_switch_multi_dpi_symmetry(&live_app);
+
+        // Verify diag_timer pauses when minimized or occluded and restarts when restored.
+        {
+            let mut st = rt.state.borrow_mut();
+            st.meta.self_mute = false;
+            st.meta.self_deaf = false;
+            st.meta.transmit_mode = mumble_core::ConfigTransmitMode::Vad;
+            st.window_minimized = false;
+            st.window_occluded = false;
+        }
+        rt.sync_diag_timer(&live_app, true);
+        assert!(
+            rt.diag_timer.running(),
+            "expected diag_timer running when visible and unmuted"
+        );
+        rt.state.borrow_mut().window_minimized = true;
+        rt.sync_diag_timer(&live_app, true);
+        assert!(
+            !rt.diag_timer.running(),
+            "expected diag_timer stopped when minimized"
+        );
+        rt.state.borrow_mut().window_minimized = false;
+        rt.sync_diag_timer(&live_app, true);
+        assert!(
+            rt.diag_timer.running(),
+            "expected diag_timer restarted after unminimize"
+        );
+        rt.state.borrow_mut().window_occluded = true;
+        rt.sync_diag_timer(&live_app, true);
+        assert!(
+            !rt.diag_timer.running(),
+            "expected diag_timer stopped when occluded"
+        );
+        rt.state.borrow_mut().window_occluded = false;
+        rt.sync_diag_timer(&live_app, false);
+        assert!(!rt.diag_timer.running());
 
         drop(rt);
         drop(live_app);

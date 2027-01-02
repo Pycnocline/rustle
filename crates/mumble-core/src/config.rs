@@ -633,6 +633,8 @@ pub struct AudioSettings {
     #[serde(default = "default_auto_level_speed")]
     pub auto_level_speed: u8,
     #[serde(default)]
+    pub auto_level_calib_version: u32,
+    #[serde(default)]
     pub tx_ducking_db: f32,
     #[serde(default)]
     pub mic_gain_db: f32,
@@ -684,6 +686,8 @@ pub struct AudioSettings {
     pub custom_cue_paths: BTreeMap<String, String>,
 }
 
+pub const AUTO_LEVEL_CALIB_VERSION: u32 = 2;
+
 impl Default for AudioSettings {
     fn default() -> Self {
         Self {
@@ -717,11 +721,12 @@ impl Default for AudioSettings {
             neteq_time_scale_enabled: true,
             deesser_mode: ConfigDeEsserMode::Gentle,
             rx_auto_level_enabled: true,
-            target_lufs: -20.0,
-            auto_level_floor_lufs: -24.0,
+            target_lufs: -18.0,
+            auto_level_floor_lufs: -20.0,
             auto_level_ceiling_lufs: -16.0,
-            auto_level_max_boost_db: 12.0,
+            auto_level_max_boost_db: 18.0,
             auto_level_speed: 1,
+            auto_level_calib_version: AUTO_LEVEL_CALIB_VERSION,
             tx_ducking_db: 0.0,
             mic_gain_db: 0.0,
             limiter_ceiling_dbtp: -1.0,
@@ -791,6 +796,17 @@ impl AudioSettings {
             .voiceprint_threshold
             .clamp(VOICEPRINT_MIN_THRESHOLD, VOICEPRINT_MAX_THRESHOLD);
         self.tse_chunk_frames = sanitize_tse_chunk_frames(self.tse_chunk_frames);
+        if self.auto_level_calib_version < AUTO_LEVEL_CALIB_VERSION {
+            if (self.auto_level_floor_lufs - (-24.0)).abs() < 0.05
+                && (self.auto_level_ceiling_lufs - (-16.0)).abs() < 0.05
+                && (self.auto_level_max_boost_db - 12.0).abs() < 0.05
+            {
+                self.auto_level_floor_lufs = -20.0;
+                self.auto_level_max_boost_db = 18.0;
+                self.target_lufs = -18.0;
+            }
+            self.auto_level_calib_version = AUTO_LEVEL_CALIB_VERSION;
+        }
     }
 
     #[inline]
@@ -1337,16 +1353,16 @@ fn default_bitrate() -> i32 {
     40_000
 }
 fn default_target_lufs() -> f32 {
-    -20.0
+    -18.0
 }
 fn default_auto_level_floor() -> f32 {
-    -24.0
+    -20.0
 }
 fn default_auto_level_ceiling() -> f32 {
     -16.0
 }
 fn default_auto_level_max_boost() -> f32 {
-    12.0
+    18.0
 }
 fn default_auto_level_speed() -> u8 {
     1
@@ -1829,9 +1845,9 @@ last_username = "LegacyUser"
         assert!(decoded.audio.dugan_automixer_enabled);
         assert!(decoded.audio.spectral_unmasking_enabled);
         assert_eq!(decoded.audio.comfort_ambience, ConfigComfortAmbience::Subtle);
-        assert_eq!(decoded.audio.auto_level_floor_lufs, -24.0);
+        assert_eq!(decoded.audio.auto_level_floor_lufs, -20.0);
         assert_eq!(decoded.audio.auto_level_ceiling_lufs, -16.0);
-        assert_eq!(decoded.audio.auto_level_max_boost_db, 12.0);
+        assert_eq!(decoded.audio.auto_level_max_boost_db, 18.0);
         assert_eq!(decoded.audio.auto_level_speed, 1);
         assert_eq!(decoded.audio.limiter_ceiling_dbtp, -1.0);
         assert_eq!(decoded.audio.rx_eq_preset, ConfigRxEqPreset::Flat);
@@ -2139,6 +2155,53 @@ tse_chunk_frames = 99
         switched.set_voiceprint_mode(ConfigVoiceprintMode::Off);
         assert_eq!(switched.effective_voiceprint_mode(), ConfigVoiceprintMode::Off);
         assert!(!switched.voiceprint_enabled);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_auto_level_defaults_migrate_while_custom_values_are_preserved() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustle-lufs-mig-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let untouched_legacy = r#"
+[audio]
+auto_level_floor_lufs = -24.0
+auto_level_ceiling_lufs = -16.0
+auto_level_max_boost_db = 12.0
+"#;
+        fs::write(dir.join("config.toml"), untouched_legacy).unwrap();
+        let loaded = AppConfig::load_from_dir(&dir);
+        assert_eq!(loaded.audio.auto_level_floor_lufs, -20.0);
+        assert_eq!(loaded.audio.auto_level_ceiling_lufs, -16.0);
+        assert_eq!(loaded.audio.auto_level_max_boost_db, 18.0);
+        assert_eq!(loaded.audio.target_lufs, -18.0);
+        assert_eq!(
+            loaded.audio.auto_level_calib_version,
+            AUTO_LEVEL_CALIB_VERSION
+        );
+
+        let custom_legacy = r#"
+[audio]
+auto_level_floor_lufs = -26.0
+auto_level_ceiling_lufs = -15.0
+auto_level_max_boost_db = 10.0
+"#;
+        fs::write(dir.join("config.toml"), custom_legacy).unwrap();
+        let custom = AppConfig::load_from_dir(&dir);
+        assert_eq!(custom.audio.auto_level_floor_lufs, -26.0);
+        assert_eq!(custom.audio.auto_level_ceiling_lufs, -15.0);
+        assert_eq!(custom.audio.auto_level_max_boost_db, 10.0);
+        assert_eq!(
+            custom.audio.auto_level_calib_version,
+            AUTO_LEVEL_CALIB_VERSION
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

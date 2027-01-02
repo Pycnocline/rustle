@@ -69,9 +69,9 @@ impl Default for AutoLevelConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            floor_lufs: -24.0,
+            floor_lufs: -20.0,
             ceiling_lufs: -16.0,
-            max_boost_db: 12.0,
+            max_boost_db: 18.0,
             max_cut_db: 24.0,
             speed: 1,
         }
@@ -151,9 +151,13 @@ pub struct GatedLufsNormalizer {
     speech_bp: Biquad,
     noise_floor_lufs: f32,
     speech_hangover: u8,
+    recent_lufs: [f32; Self::MOD_WIN_FRAMES],
+    recent_lufs_pos: usize,
+    recent_lufs_len: usize,
 
     // Gated loudness & gain state
-    ema_speech_ms: f64,
+    ema_speech_lufs: f32,
+    voiced_frames: u32,
     has_speech_measurement: bool,
     measured_lufs: f32,
     target_gain_db: f32,
@@ -164,8 +168,9 @@ pub struct GatedLufsNormalizer {
 }
 
 impl GatedLufsNormalizer {
-    pub const DEFAULT_TARGET_LUFS: f32 = -20.0;
+    pub const DEFAULT_TARGET_LUFS: f32 = -18.0;
     const SPEECH_GATE_ABS_LUFS: f32 = -48.0;
+    const MOD_WIN_FRAMES: usize = 32; // 320 ms envelope stationarity window
 
     pub fn new(target_lufs: f32) -> Self {
         let clamped = target_lufs.clamp(-30.0, -10.0);
@@ -203,7 +208,11 @@ impl GatedLufsNormalizer {
             speech_bp,
             noise_floor_lufs: -60.0,
             speech_hangover: 0,
-            ema_speech_ms: 0.0,
+            recent_lufs: [-60.0; Self::MOD_WIN_FRAMES],
+            recent_lufs_pos: 0,
+            recent_lufs_len: 0,
+            ema_speech_lufs: mid,
+            voiced_frames: 0,
             has_speech_measurement: false,
             measured_lufs: mid,
             target_gain_db: 0.0,
@@ -228,6 +237,8 @@ impl GatedLufsNormalizer {
     pub fn mark_idle(&mut self) {
         self.frozen = true;
         self.speech_hangover = 0;
+        self.recent_lufs_pos = 0;
+        self.recent_lufs_len = 0;
         self.noise_floor_lufs += (-60.0 - self.noise_floor_lufs) * 0.01;
     }
 
@@ -235,8 +246,11 @@ impl GatedLufsNormalizer {
     /// while preserving `current_gain_db`/`prev_linear_gain` to avoid audible clicks.
     pub fn on_input_stage_changed(&mut self) {
         self.noise_floor_lufs = -60.0;
+        self.recent_lufs_pos = 0;
+        self.recent_lufs_len = 0;
         self.has_speech_measurement = false;
-        self.ema_speech_ms = 0.0;
+        self.ema_speech_lufs = 0.5 * (self.config.floor_lufs + self.config.ceiling_lufs);
+        self.voiced_frames = 0;
         self.speech_hangover = 0;
     }
 
@@ -277,14 +291,19 @@ impl GatedLufsNormalizer {
     }
 
     pub fn reset(&mut self) {
+        let mid = 0.5 * (self.config.floor_lufs + self.config.ceiling_lufs);
         self.shelf.reset();
         self.highpass.reset();
         self.speech_bp.reset();
         self.noise_floor_lufs = -60.0;
         self.speech_hangover = 0;
-        self.ema_speech_ms = 0.0;
+        self.recent_lufs = [-60.0; Self::MOD_WIN_FRAMES];
+        self.recent_lufs_pos = 0;
+        self.recent_lufs_len = 0;
+        self.ema_speech_lufs = mid;
+        self.voiced_frames = 0;
         self.has_speech_measurement = false;
-        self.measured_lufs = 0.5 * (self.config.floor_lufs + self.config.ceiling_lufs);
+        self.measured_lufs = mid;
         self.target_gain_db = 0.0;
         self.current_gain_db = 0.0;
         self.prev_linear_gain = 1.0;
@@ -349,9 +368,34 @@ impl GatedLufsNormalizer {
             0.0
         };
 
-        // 2. Asymmetric noise floor tracker & speech gating (separate raw vs post-DF3 paths).
+        // 2. Envelope stationarity tracking + asymmetric noise floor & speech gating.
+        let mut lufs_spread_db = 0.0f32;
+        if has_active_packet {
+            self.recent_lufs[self.recent_lufs_pos] = momentary_lufs;
+            self.recent_lufs_pos = (self.recent_lufs_pos + 1) % Self::MOD_WIN_FRAMES;
+            self.recent_lufs_len = (self.recent_lufs_len + 1).min(Self::MOD_WIN_FRAMES);
+            let mut min_l = f32::INFINITY;
+            let mut max_l = f32::NEG_INFINITY;
+            for &v in &self.recent_lufs[..self.recent_lufs_len] {
+                if v < min_l {
+                    min_l = v;
+                }
+                if v > max_l {
+                    max_l = v;
+                }
+            }
+            if max_l >= min_l {
+                lufs_spread_db = max_l - min_l;
+            }
+        }
+        let is_stationary = self.recent_lufs_len >= 12 && lufs_spread_db < 1.5;
+        let is_modulated_speech =
+            self.recent_lufs_len >= 8 && lufs_spread_db >= 2.0 && speech_band_ratio > 0.25;
+
         let abs_gate_lufs = if external_lsnr_db.is_some() {
             -56.0
+        } else if is_modulated_speech {
+            -54.0
         } else {
             Self::SPEECH_GATE_ABS_LUFS
         };
@@ -359,20 +403,28 @@ impl GatedLufsNormalizer {
             Some(lsnr) => {
                 // Audio is already denoised by DeepFilterNet3; accept softer/lower-LSNR speech
                 // without freezing on distant/reverberant voices.
-                let neural_voice = momentary_lufs > abs_gate_lufs
+                let neural_voice = momentary_lufs > -56.0
                     && momentary_lufs > self.noise_floor_lufs + 4.0
                     && lsnr > -6.0;
-                let acoustic_voice = momentary_lufs > Self::SPEECH_GATE_ABS_LUFS
-                    && momentary_lufs > self.noise_floor_lufs + 6.5
-                    && speech_band_ratio > 0.35
+                let acoustic_voice = momentary_lufs > -52.0
+                    && momentary_lufs > self.noise_floor_lufs + 5.0
+                    && speech_band_ratio > 0.28
                     && lsnr > -14.0;
                 let voice = neural_voice || acoustic_voice;
                 if has_active_packet && momentary_lufs > -75.0 {
                     if momentary_lufs < self.noise_floor_lufs {
                         self.noise_floor_lufs += (momentary_lufs - self.noise_floor_lufs) * 0.25;
-                    } else if !voice && lsnr < -6.0 && momentary_lufs < self.noise_floor_lufs + 5.0 {
+                    } else if !voice
+                        && !is_modulated_speech
+                        && lsnr < -6.0
+                        && momentary_lufs < self.noise_floor_lufs + 5.0
+                    {
                         self.noise_floor_lufs = (self.noise_floor_lufs + 0.035).min(-45.0);
-                    } else if !voice && lsnr < -8.0 && momentary_lufs <= -45.0 {
+                    } else if !voice
+                        && !is_modulated_speech
+                        && lsnr < -8.0
+                        && momentary_lufs <= -45.0
+                    {
                         self.noise_floor_lufs =
                             (self.noise_floor_lufs + 0.25).min(momentary_lufs).min(-45.0);
                     }
@@ -380,25 +432,35 @@ impl GatedLufsNormalizer {
                 voice
             }
             None => {
-                // Raw un-denoised path: drops swiftly during pauses, rises quickly for steady <= -40 LUFS noise
+                // Raw un-denoised path: drops swiftly during pauses, rises quickly only for
+                // stationary or non-vocal <= -40 LUFS noise so quiet speech is never trapped.
                 if has_active_packet && momentary_lufs > -75.0 {
                     if momentary_lufs < self.noise_floor_lufs {
-                        self.noise_floor_lufs += (momentary_lufs - self.noise_floor_lufs) * 0.12;
-                    } else if momentary_lufs < self.noise_floor_lufs + 5.0 {
-                        self.noise_floor_lufs = (self.noise_floor_lufs + 0.035).min(-35.0);
-                    } else if momentary_lufs <= -40.0 {
+                        self.noise_floor_lufs += (momentary_lufs - self.noise_floor_lufs) * 0.14;
+                    } else if !is_modulated_speech && momentary_lufs < self.noise_floor_lufs + 5.0 {
+                        self.noise_floor_lufs = (self.noise_floor_lufs + 0.030).min(-35.0);
+                    } else if momentary_lufs <= -40.0
+                        && (is_stationary || speech_band_ratio <= 0.25)
+                    {
                         self.noise_floor_lufs =
-                            (self.noise_floor_lufs + 0.30).min(momentary_lufs).min(-35.0);
+                            (self.noise_floor_lufs + 0.35).min(momentary_lufs).min(-35.0);
                     }
                 }
-                momentary_lufs > Self::SPEECH_GATE_ABS_LUFS
-                    && momentary_lufs > self.noise_floor_lufs + 6.5
-                    && speech_band_ratio > 0.30
+                let raw_abs_ok = if momentary_lufs <= -38.0 {
+                    is_modulated_speech && momentary_lufs > -54.0
+                } else {
+                    true
+                };
+                let snr_margin = if is_modulated_speech { 5.0 } else { 6.5 };
+                let ratio_thresh = if is_modulated_speech { 0.25 } else { 0.30 };
+                raw_abs_ok
+                    && momentary_lufs > self.noise_floor_lufs + snr_margin
+                    && speech_band_ratio > ratio_thresh
             }
         };
 
         if is_voice && has_active_packet {
-            self.speech_hangover = 4; // 40 ms brief syllable bridge
+            self.speech_hangover = 8; // 80 ms consonant bridge
         } else if self.speech_hangover > 0 {
             self.speech_hangover -= 1;
         }
@@ -409,33 +471,54 @@ impl GatedLufsNormalizer {
 
         if speech_gate_open {
             self.frozen = false;
-            let alpha = match self.config.speed {
-                0 => 0.007,
-                2 => 0.022,
-                _ => 0.012,
-            };
-            if !self.has_speech_measurement {
-                self.ema_speech_ms = frame_ms;
-                self.has_speech_measurement = true;
-            } else {
-                self.ema_speech_ms += alpha * (frame_ms - self.ema_speech_ms);
+            if is_voice {
+                self.voiced_frames = self.voiced_frames.saturating_add(1);
+                let base_alpha: f32 = match self.config.speed {
+                    0 => 0.015,
+                    2 => 0.045,
+                    _ => 0.025,
+                };
+                if !self.has_speech_measurement {
+                    self.ema_speech_lufs = momentary_lufs;
+                    self.has_speech_measurement = true;
+                } else if self.voiced_frames <= 12 && momentary_lufs > self.ema_speech_lufs {
+                    // Fast upward tracking during DF3/Opus fade-in prevents under-estimating onset loudness
+                    // and overshooting boost on the first syllable.
+                    self.ema_speech_lufs += 0.40 * (momentary_lufs - self.ema_speech_lufs);
+                } else {
+                    let alpha = if self.voiced_frames <= 50 {
+                        base_alpha.max(1.0 / (self.voiced_frames as f32 + 4.0))
+                    } else {
+                        base_alpha
+                    };
+                    let delta = (momentary_lufs - self.ema_speech_lufs).clamp(-10.0, 10.0);
+                    self.ema_speech_lufs += alpha * delta;
+                }
+                self.measured_lufs = self.ema_speech_lufs;
+                let (target_db, in_window) =
+                    compute_window_gain_db(&self.config, self.measured_lufs);
+                self.target_gain_db = target_db;
+                self.in_comfort_window = in_window;
             }
-            self.measured_lufs = (-0.691 + 10.0 * self.ema_speech_ms.max(1e-12).log10()) as f32;
-            let (target_db, in_window) = compute_window_gain_db(&self.config, self.measured_lufs);
-            self.target_gain_db = target_db;
-            self.in_comfort_window = in_window;
 
-            let slew = if self.target_gain_db < self.current_gain_db {
+            let slew: f32 = if self.target_gain_db < self.current_gain_db {
                 match self.config.speed {
-                    0 => 0.020,
-                    2 => 0.055,
-                    _ => 0.032,
+                    0 => 0.032,
+                    2 => 0.100,
+                    _ => 0.060,
                 }
             } else {
-                match self.config.speed {
-                    0 => 0.007,
-                    2 => 0.022,
-                    _ => 0.012,
+                let base: f32 = match self.config.speed {
+                    0 => 0.018,
+                    2 => 0.065,
+                    _ => 0.038,
+                };
+                if (10..=60).contains(&self.voiced_frames)
+                    && self.target_gain_db > self.current_gain_db + 2.0
+                {
+                    (base * 1.5).min(0.10)
+                } else {
+                    base
                 }
             };
             self.current_gain_db += (self.target_gain_db - self.current_gain_db) * slew;
@@ -503,7 +586,7 @@ mod tests {
         }
 
         assert!(
-            norm_q.current_gain_db() > 5.0 && norm_q.current_gain_db() <= 12.01,
+            norm_q.current_gain_db() > 5.0 && norm_q.current_gain_db() <= 18.01,
             "expected positive boost on quiet speech, got {}",
             norm_q.current_gain_db()
         );
@@ -634,6 +717,80 @@ mod tests {
         assert!(
             (norm.current_gain_db() - before_sil).abs() < 0.1,
             "gain drifted during denoised near-silence: {before_sil} -> {}",
+            norm.current_gain_db()
+        );
+    }
+
+    #[test]
+    fn quiet_modulated_minus_44_lufs_speech_boosts_rapidly_without_noise_floor_trap() {
+        let mut norm = GatedLufsNormalizer::new_with_config(AutoLevelConfig::default());
+        let mut phase = 0usize;
+        // 1.0 s (100 frames) of realistic modulated vocal speech around -44 LUFS:
+        // 180 ms syllables alternating with 80 ms soft gaps so envelope spread >= 2 dB.
+        let mut unfrozen_on_syllable = false;
+        for f in 0..100 {
+            let cycle = f % 26;
+            let env = if cycle < 18 {
+                let syllable_t = cycle as f32 / 18.0;
+                0.55 + 0.45 * (std::f32::consts::PI * syllable_t).sin()
+            } else {
+                0.15
+            };
+            let mut frame = [0.0f32; FRAME_SAMPLES_10MS];
+            for s in &mut frame {
+                let t = phase as f32 / 48_000.0;
+                phase += 1;
+                let wave = (TAU * 300.0 * t).sin() * 0.45
+                    + (TAU * 700.0 * t).sin() * 0.55
+                    + (TAU * 1_400.0 * t).sin() * 0.30;
+                *s = wave * 0.009 * env;
+            }
+            norm.process_10ms_in_place(&mut frame, true, None);
+            if f >= 30 && cycle == 9 && !norm.is_frozen() {
+                unfrozen_on_syllable = true;
+            }
+        }
+        assert!(
+            unfrozen_on_syllable,
+            "quiet modulated -44 LUFS speech must remain unfrozen on active syllables"
+        );
+        assert!(
+            norm.current_gain_db() > 14.0,
+            "expected > 14 dB boost on quiet modulated speech within 1.0 s, got {}",
+            norm.current_gain_db()
+        );
+    }
+
+    #[test]
+    fn quiet_speech_recovers_quickly_after_brief_plosive_spike() {
+        let mut norm = GatedLufsNormalizer::new_with_config(AutoLevelConfig::default());
+        let mut phase = 0usize;
+        for f in 0..100 {
+            let cycle = f % 24;
+            let base_env = if cycle < 16 {
+                0.6 + 0.4 * (std::f32::consts::PI * (cycle as f32 / 16.0)).sin()
+            } else {
+                0.18
+            };
+            let amp = if (40..43).contains(&f) {
+                0.28 // 30 ms ~-12 LUFS plosive spike
+            } else {
+                0.014 * base_env // ~-38 LUFS modulated speech
+            };
+            let mut frame = [0.0f32; FRAME_SAMPLES_10MS];
+            for s in &mut frame {
+                let t = phase as f32 / 48_000.0;
+                phase += 1;
+                let wave = (TAU * 300.0 * t).sin() * 0.45
+                    + (TAU * 700.0 * t).sin() * 0.55
+                    + (TAU * 1_400.0 * t).sin() * 0.30;
+                *s = wave * amp;
+            }
+            norm.process_10ms_in_place(&mut frame, true, None);
+        }
+        assert!(
+            norm.current_gain_db() > 13.0,
+            "expected > 13 dB boost after brief plosive spike, got {}",
             norm.current_gain_db()
         );
     }

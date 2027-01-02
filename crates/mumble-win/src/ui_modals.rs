@@ -2642,7 +2642,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             app.set_set_priority_duck_db(7.0);
             app.set_set_tx_duck_db(6.0);
             app.set_set_rx_lufs(true);
-            set_lufs(-24.0, -16.0, 12.0, 2);
+            set_lufs(-20.0, -16.0, 16.0, 2);
             set_deesser(1);
             set_eq(1);
             app.set_set_limiter_ceil(-1.0);
@@ -2672,7 +2672,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             app.set_set_priority_duck_db(7.0);
             app.set_set_tx_duck_db(10.0);
             app.set_set_rx_lufs(true);
-            set_lufs(-24.0, -16.0, 18.0, 1);
+            set_lufs(-20.0, -16.0, 20.0, 1);
             set_deesser(2);
             set_eq(1);
             app.set_set_limiter_ceil(-3.0);
@@ -2703,7 +2703,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             app.set_set_priority_duck_db(0.0);
             app.set_set_tx_duck_db(0.0);
             app.set_set_rx_lufs(false);
-            set_lufs(-24.0, -16.0, 6.0, 0);
+            set_lufs(-22.0, -16.0, 6.0, 0);
             set_deesser(0);
             set_eq(0);
             app.set_set_limiter_ceil(-1.0);
@@ -2735,7 +2735,7 @@ pub fn apply_audio_preset_to_ui(app: &AppWindow, preset_id: i32, zh: bool) {
             app.set_set_priority_duck_db(7.0);
             app.set_set_tx_duck_db(0.0);
             app.set_set_rx_lufs(true);
-            set_lufs(-24.0, -16.0, 12.0, 1);
+            set_lufs(-20.0, -16.0, 18.0, 1);
             set_deesser(1);
             set_eq(0);
             app.set_set_limiter_ceil(-1.0);
